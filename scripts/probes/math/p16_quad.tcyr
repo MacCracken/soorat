@@ -1,0 +1,140 @@
+# P16b (Part 0c, ADR 0003): src/batch.cyr's quad corners against the exact value, beyond the corpus. The probe builds
+# 20,000 seeded sprites and prints each one's inputs and the 8 positions _sr_emit_quad writes:
+#   Q, then x, y, w, h, rotation and the 8 positions (top-left x, y, top-right x, y, …), one f32 per line, as bits.
+# The sprites come in four kinds, by the generator's draw:
+# - generic (40 %): x, y in [−1000, 1000), w, h in [0, 500), rotation in [−10, 10);
+# - cancelling (30 %): x = −w with h = 0, or y = −h with w = 0, at a rotation of ±2^-k·u for k in [5, 31];
+# - wide (15 %): x, y, w, h each ±2^e·u for e in [−40, 40], rotation in [−100, 100);
+# - huge rotations (15 %): generic sizes, rotation ±2^e·u for e in [10, 127].
+# scripts/probes/math/p16_check.py compares every position with validate.py's quad_positions_ref. It also counts the
+# positions whose fast-path interval straddles a rounding boundary, which src/batch.cyr decides on its accurate path:
+#   cyrius test --bounds scripts/probes/math/p16_quad.tcyr > build/logs/p16-quad.log
+#   python3 -I -B scripts/probes/math/p16_check.py build/logs/p16-quad.log
+#   (from the repository root)
+
+include "tests/lib.cyr"
+
+var _p16_state = 0x2545F4914F6CDD1D;
+
+# The next of a 64-bit LCG's values as an f64 in [0, 1) (its top 53 bits).
+fn p16_u(): f64 {
+    _p16_state = _p16_state * 6364136223846793005 + 1442695040888963407;
+    var m = (_p16_state >> 11) & 0x1FFFFFFFFFFFFF;
+    var u: f64 = f64_from(m);
+    var s: f64 = f32_to(0x25800000);   # 2^-52
+    var h: f64 = 0.5;
+    var r: f64 = u * s * h;
+    return r;
+}
+
+# An integer in [0, n).
+fn p16_int(n): i64 {
+    var u: f64 = p16_u();
+    var nf: f64 = f64_from(n);
+    var x: f64 = u * nf;
+    var k = f64_to(x);
+    if (k >= n) { k = n - 1; }
+    return k;
+}
+
+# The f32 (bits) nearest lo + (hi − lo)·u.
+fn p16_in(lo: f64, hi: f64): i64 {
+    var u: f64 = p16_u();
+    var x: f64 = lo + (hi - lo) * u;
+    return f32_from(x);
+}
+
+# The f32 (bits) ±2^e·u for e in [e0, e1], u in [1, 2).
+fn p16_pow(e0, e1): i64 {
+    var e = e0 + p16_int(e1 - e0 + 1);
+    var u: f64 = p16_u();
+    var one: f64 = 1.0;
+    var m: f64 = one + u;
+    var p: f64 = f32_to(0x3F800000);
+    var two: f64 = 2.0;
+    var half: f64 = 0.5;
+    var k = 0;
+    if (e >= 0) {
+        while (k < e) {
+            p = p * two;
+            k = k + 1;
+        }
+    } else {
+        while (k > e) {
+            p = p * half;
+            k = k - 1;
+        }
+    }
+    var x: f64 = m * p;
+    var b = f32_from(x);
+    if (p16_int(2) == 1) { b = b ^ 0x80000000; }
+    return b;
+}
+
+fn p16_hex(v) {
+    fmt_hex0x(v & 0xFFFFFFFF);
+    println("");
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    var n1k: f64 = -1000.0;
+    var p1k: f64 = 1000.0;
+    var z0: f64 = 0.0;
+    var p500: f64 = 500.0;
+    var n10: f64 = -10.0;
+    var p10: f64 = 10.0;
+    var n100: f64 = -100.0;
+    var p100: f64 = 100.0;
+    var s: u8[68];
+    var v: u8[128];
+    var i = 0;
+    while (i < 20000) {
+        var kind = p16_int(20);
+        var x = p16_in(n1k, p1k);
+        var y = p16_in(n1k, p1k);
+        var w = p16_in(z0, p500);
+        var h = p16_in(z0, p500);
+        var rot = p16_in(n10, p10);
+        if (kind >= 8 && kind < 14) {
+            rot = p16_pow(0 - 31, 0 - 5);
+            if (p16_int(2) == 0) {
+                x = w ^ 0x80000000;
+                h = 0;
+            } else {
+                y = h ^ 0x80000000;
+                w = 0;
+            }
+        } elif (kind >= 14 && kind < 17) {
+            x = p16_pow(0 - 40, 40);
+            y = p16_pow(0 - 40, 40);
+            w = p16_pow(0 - 40, 40);
+            h = p16_pow(0 - 40, 40);
+            rot = p16_in(n100, p100);
+        } elif (kind >= 17) {
+            rot = p16_pow(10, 127);
+        }
+        SrSprite_new(x, y, w, h, &s);
+        SrSprite_with_rotation(&s, rot);
+        _sr_emit_quad(&s, &v);
+        println("Q");
+        p16_hex(x);
+        p16_hex(y);
+        p16_hex(w);
+        p16_hex(h);
+        p16_hex(rot);
+        var j = 0;
+        while (j < 4) {
+            p16_hex(load32(&v + j * 32));
+            p16_hex(load32(&v + j * 32 + 4));
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    println("P16 done");
+    return 0;
+}
+
+var exit_code = main();
+sys_exit_group(exit_code);

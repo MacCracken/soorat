@@ -24,15 +24,16 @@ We are porting **away from Rust to Cyrius**.
 - **Rust 1.2.0** (tag `1.2.0`) is frozen in `rust-old/` as the functionality reference.
 - **The Cyrius port (2.0.0) has M0–M5 ported: the whole CPU track** (last commit `3fee87b`, "handoff").
   - **What "passing" means today is not yet correctness.** The corpus (29 golden modules) holds 26,975 rows
-    recorded from Rust by a Rust generator, plus 155 that Part 0 emitted. After 0c's `color`, `lights`, `tables` and
-    `color_optics` bites, 11,115 of its 27,130 rows still expect **Rust's outputs**. The other 16,015 expect the
-    correct value:
+    recorded from Rust by a Rust generator, plus 170 that Part 0 emitted. After 0c's `color`, `lights`, `tables`,
+    `color_optics` and `sprite` bites, 10,478 of its 27,145 rows still expect **Rust's outputs**. The other 16,667
+    expect the correct value:
     - the 1,436 `math` rows, re-derived (0b);
     - the 3,439 `color` rows, re-derived (0c), 42 of them emitted;
     - the 1,077 `lights` rows, re-derived (0c), 11 of them emitted;
     - the 5,259 `tables` rows, re-derived (0c), 44 of them emitted;
     - the 1,762 `color_optics` rows, re-derived (0c), 58 of them emitted, and 7 of them pending on prakash;
-    - 3,042 swapped in from side tables: 2,965 class E, 3 correctly rounded, 49 adopted (R) and 25 under ADR 0002
+    - the 653 `sprite` rows, re-derived (0c), 15 of them emitted;
+    - 3,041 swapped in from side tables: 2,965 class E, 2 correctly rounded, 49 adopted (R) and 25 under ADR 0002
       #14.
     - So "all pass" means that the port reproduces Rust where no side table overrides it.
     - Probe P2 found Rust's f32 matrix math correctly rounded on only 37–78 % of its outputs.
@@ -52,33 +53,20 @@ We are porting **away from Rust to Cyrius**.
 - **P12 is set up but not measured:** `scripts/probes/bundle/p12_mabda450/` (mabda 4.5.0 as a `[deps.mabda]`
   dependency). It has its consumer, `tests/p12_mabda.tcyr`, committed in `c137b6f`. Its binary and static-data cost
   is not recorded yet. That measurement is step 2 of M6.
-- **Committed by the maintainer:** Part 0a and 0b (`c137b6f`, `9b95cb5`).
-- **Uncommitted in this tree:** Part 0c's `color`, `lights` and `tables` bites. `tables` adds:
-  - `src/tables.cyr`'s f64 sRGB curves and its P14 exception tables;
-  - the regenerated `src/tables_data.cyr`, and `env_cpu.cyr`'s `PART0` calls;
-  - `validate.py`'s `tables_reference`, `tables_extra_rows` and the `PART0` `_srgb8_table`;
-  - `gen_tables.py`'s text;
-  - `tests/golden/tables.tsv`, with `tables.cr.tsv` deleted, and `tests/tables.tcyr`'s table test;
-  - probe P14 (`scripts/probes/math/p14_srgb_pow.tcyr`, `p14_check.py`);
-  - ADR 0002 #35, and port-parity §1.9 and §2.1.
-
-  `lights` adds:
-  - `src/crf32.cyr`, after `src/crsum.cyr` in every `[lib]` profile and in `tests/lib.cyr`;
-  - `src/lights.cyr` on `_sr_cr_cosf`;
-  - `validate.py`'s `cos_f32_ref`, `lights_reference` and `lights_extra_rows`;
-  - `tests/golden/lights.tsv`, with `lights.cr.tsv` deleted;
-  - probe P13 (`scripts/probes/math/p13_cosf_mid.tcyr`);
-  - ADR 0002 #34 (and #16's comparison), and port-parity §1.8 and §2.1.
-
-  The `color` bite has:
-  - New: `src/crsum.cyr`, registered after `src/math.cyr` in every `[lib]` profile and in `tests/lib.cyr`.
-  - Changed:
-    - `src/color.cyr`, plus `src/env_cpu.cyr` and `src/acoustic_render.cyr`'s `PART0` calls;
-    - `validate.py`: `rederive_module`, `color_reference` and `color_extra_rows`;
-    - `tests/golden/color.tsv`;
-    - ADR 0002 #33, and ADR 0003's constants rule;
-    - port-parity §2.1 and §2.2, `state.md`, `CHANGELOG.md`, the oracle README and this file;
-    - the regenerated `dist/` bundles and the bench record.
+- **Committed by the maintainer:** Part 0a and 0b (`c137b6f`, `9b95cb5`), and 0c's `color` (`413a573`), `lights`
+  (`2aab2ef`), `tables` (`358e5b5`) and `color_optics` (`0d64c7e`).
+- **Uncommitted in this tree:** 0c's `sprite` bite:
+  - `src/batch.cyr`'s correctly rounded quads: `_sr_quad_pos`, the plain-f64 table kernel `_sr_quad_sincos`,
+    `_sr_quad_trig`, the per-sprite fast path and the zero-rotation shortcut. Also `src/sprite.cyr`'s `center` and
+    `from_pixel_rect` (`_sr_uv_div`), and `src/crsum.cyr` up to 16 terms;
+  - `validate.py`'s `sprite_reference`, `quad_positions_ref`, `_sincos_q`, `sprite_extra_rows` and
+    `P16_QUAD_TIES`, and `_dec_pi_at`'s early stop (the same π; `validate.py` 30.8 → 22 s);
+  - `tests/golden/sprite.tsv`, with `sprite.cr.tsv` deleted, and `tests/parity.tcyr`'s header;
+  - probes P16 (`scripts/probes/math/p16_quad_ties.py`, `p16_quad.tcyr`, `p16_check.py`) and P17
+    (`p17_quad_sincos.tcyr`);
+  - ADR 0002 #37 (and #16's and #20's comparisons), plan §5's method bounds, port-parity §1.11, §1.12 and §3.1–3.2,
+    `state.md`,
+    `CHANGELOG.md`, the oracle README, this file, the regenerated `dist/` bundles and the bench record.
 
 ## Part 0: correctness becomes the oracle (before M6)
 
@@ -162,8 +150,9 @@ This is large, so take small bites (CLAUDE.md, *Task Sizing*), each gated.
     - `env` keeps Rust's table and encoder: `_sr_srgb8_decode_f32seq` and `_sr_linear_to_srgb_f32seq`, both
       `PART0`, with `validate.py`'s `_srgb8_table` to match.
   - **The f32 transcendentals still on `ganita_f32_*`** (measured, not proven: ganita narrows an f64 that is only
-    within 1 ulp) switch in their modules' bites. `sprite`'s and `debug`'s sin and cos need a `_sr_cr_sinf` beside
-    `_sr_cr_cosf`, with its own P13-style midpoint scan over every f32.
+    within 1 ulp) switch in their modules' bites: `debug_geom`'s circles, spheres and capsules, and the collider
+    outlines. A correctly rounded `sinf` is not the method there. Under ADR 0003 a vertex is its whole formula rounded
+    once, as the `sprite` bite found (below).
   - **`color_optics`: done 2026-11-19.**
     - The port calls prakash, so ADR 0003 gained the **composition rule**. A function that passes another library's
       typed result through soorat's own step is correct when that step is applied to the library's correct result.
@@ -183,8 +172,41 @@ This is large, so take small bites (CLAUDE.md, *Task Sizing*), each gated.
       (1) and pending in tests/parity_features.tcyr, as json's bayan rows are. They are named from `validate.py`'s
       `_co_exponent_changes` and `PRAKASH_ROUNDING_PENDING`. When a prakash release fixes either issue: pin it,
       empty that rule, rerun `validate.py . --write`, and the rows replay under their own names.
-  - **Next, in M2 order:** `sprite`, `text` and `debug`. `sprite`'s and `debug`'s sin and cos need `_sr_cr_sinf`
-    first, with its own P13-style scan.
+  - **`sprite`: done 2026-11-20.**
+    - **The reference** (`sprite_reference`) rounds every coordinate once from its exact value. A quad position is
+      (kx·cos θ − ky·sin θ) + (x + w/2), or its y twin. Its sin and cos come from decimal, at a precision raised until
+      the rounding is decided (`quad_positions_ref`). Zeros take IEEE 754's signs on the formula's operations, and a
+      rotation of ±0 takes Rust's (0, 1).
+    - **Rust was wrong on 649 of the 9,280 recorded positions**, in 50 of the 60 batches, by up to 53 ulp where a
+      corner's terms cancel. It was also wrong on 1 `center` row: it rounds w/2 first (ADR 0002 #37). Its
+      `from_pixel_rect`, `bounds` and orderings are right.
+    - **The port changed.**
+      - `src/batch.cyr` takes each position in two phases. First an f64 evaluation with a proven bound, from crmath's
+        fast sin and cos (one reduction). Where that bound spans two f32s, an exact `crsum` sum with crmath's
+        triple-double sin and cos decides; `crsum` now takes up to 16 terms. A zero rotation is a sum of two f32
+        values: x itself or one addition.
+      - `center` sums in f64. `from_pixel_rect` settles in integers an f64 quotient that is exactly an f32 midpoint;
+        that needs an atlas side above 2^29.
+    - **The method's one gap** (plan §5): an exact value within 2^-130 of the products of an f32 midpoint can be
+      1 ulp off. None is known. Closing it for every input needs an unbounded-precision third phase.
+    - **Probe P16** (port-parity §1.11):
+      - P16a's lattice search found corners 2^-31 to 2^-33 ulp from a midpoint, 5 of the 8 kept among those where
+        narrowing the f64 is wrong;
+      - P16b's 160,000 random positions are all correct. The accurate path took 9,326 of them, nearly all where the
+        terms cancel.
+    - **15 emitted rows**, with a mutation check that each guarded path is needed (port-parity §3.1).
+    - **Speed** (port-parity §3.2): `batch_to_vertices_100` 8.89 → 5.81 µs (4.9× Rust), `_1000` 90.0 → 58.3 µs, and
+      the rotated batch 17.4 → 17.2 µs (9.8×), all inside plan §11's 4–10× band.
+      - The fast path's sin and cos are a plain-f64 kernel over crmath's sin/cos(i/256) table (`_sr_quad_sincos`).
+        It uses only IEEE `+ − ×`, so its bits are the same on every target. Probe P17 checked it against crmath's
+        correctly rounded sin and cos on every f32 it serves: within 5·2^-53 (port-parity §1.12).
+      - **The run is not in `bench-history.csv`.** Other sessions' benchmarks were loading the machine, and the full
+        suite's runs disagreed outside these benches. Record it with `scripts/bench_record.py . --append` once the
+        machine is quiet.
+  - **Next, in M2 order:** `text` and `debug`.
+    - `debug`'s circles take angle = step·i, with step = TAU/n. Under the constants rule its exact value is 2πi/n,
+      and a vertex is c + r·cos(angle) rounded once.
+    - So the batch's two-phase method carries over, with a triple-double argument in place of an f32 one.
   - Class C rows (`.cr.tsv`) become ordinary rows whose value is correctly rounded.
   - Class R (`pbr_optics.r.tsv`, prakash 2.15.2's LUT) is checked against the LUT integral, not against either
     implementation.

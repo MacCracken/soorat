@@ -66,6 +66,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     - Two prakash issues are filed: the exponent (ledger L26) and correct rounding (L27).
     - The 7 rows they change are named `Color::from_*_prakash` and pending until prakash ships the fixes; the other
       1,755 pass.
+  - **`sprite` re-derived from correctness** (Part 0c). `validate.py`'s `sprite_reference` rounds every
+    coordinate once from its exact value. A quad position is (kx·cos θ − ky·sin θ) + (x + w/2), or its y twin, with
+    decimal sin and cos at a precision raised until the rounding is decided. The 638 recorded rows are class A, plus
+    15 emitted rows; `sprite.cr.tsv` is folded in.
+    - Rust 1.2.0 was wrong on 649 of the 9,280 recorded quad positions, by up to 53 ulp where a corner's terms
+      cancel, and on 1 `center` row (ADR 0002 #37). Its `from_pixel_rect`, `bounds` and orderings are right.
+  - **The port's quads are now correctly rounded** (`src/batch.cyr`). Each position takes an f64 evaluation with a
+    proven bound, from a plain-f64 sin and cos over crmath's sin/cos(i/256) table. Probe P17
+    (`scripts/probes/math/p17_quad_sincos.tcyr`) checked that kernel on every f32 it serves: within 5·2^-53 of the
+    exact value. Where the bound spans two f32s, an exact `crsum` sum with crmath's
+    triple-double sin and cos decides; `crsum` now takes up to 16 terms. A zero rotation is a sum of two f32 values.
+    - The one gap is an exact value within 2^-130 of the products of an f32 midpoint, where a position can be 1 ulp
+      off (plan §5). None is known.
+    - Probe P16 (`scripts/probes/math/p16_quad_ties.py`, `p16_quad.tcyr`, `p16_check.py`) found near-ties 2^-33 ulp
+      from a midpoint, where narrowing the f64 corner is wrong. It also checked 160,000 random positions, all correct.
+    - `center` now sums in f64. `from_pixel_rect` settles in integers an f64 quotient that is an f32 midpoint, which
+      needs an atlas side above 2^29.
+    - Speed: `pipeline/batch_to_vertices_100` 8.89 → 5.81 µs (−35 %) and `_1000` 90.0 → 58.3 µs (−35 %), since a
+      zero rotation is x or one f32 addition. `batch_to_vertices_rotated_100` 17.4 → 17.2 µs (−1 %), 9.8× Rust: the
+      shared per-sprite products and bounds, and the table kernel, pay for the exact rounding.
+  - `validate.py`'s decimal π stops its series once a term is below the working precision. The value is the same, and
+    `validate.py` takes 22 s instead of 30.8 s.
 - **The Cyrius port begins** (2.0.0; plan `docs/development/soorat-port-plan.md`, ADRs 0001 and 0002).
   - **M0 step 1** ran 11 probes, recorded in `docs/development/port-parity.md` §1, with their sources in
     `scripts/probes/`.

@@ -7,8 +7,14 @@
 # rectangle result is written through an out pointer; Rust's builders (`with_color(mut self, …) -> Self`) set the
 # field in place and return the sprite.
 #
-# **Precision (D4 rule a).** `center` and `bounds` are Rust's f32 sequence (native f32 helpers); `from_pixel_rect`
-# divides in f64 and narrows once, as Rust does: class A and B rows at 0 ulp (tests/golden/sprite.tsv).
+# **Precision (ADR 0003).** Every coordinate is its exact value rounded once to f32 (tests/golden/sprite.tsv, class A,
+# from scripts/oracle/validate.py's sprite_reference):
+# - `bounds` is one f32 addition each, which is that rounding.
+# - `center` sums x + w/2 in f64. That sum is exact, or within ulp32(x)/32 of an f32 when the exponents are more than
+#   28 apart, so one narrowing is correct. Rust's `x + w / 2.0` rounds w/2 first, wrong when w is an odd subnormal
+#   (ADR 0002 #37).
+# - `from_pixel_rect` divides in f64 and narrows, correct unless the f64 quotient is itself an f32 midpoint, which an
+#   atlas side above 2^29 allows. Then the sign of n − m·d, in integers, picks the neighbour (_sr_uv_div).
 #
 # **SrSpriteBatch** owns a growable array of sprites from the freelist (`fl_alloc`), so a batch reused every frame
 # (`clear`, then `push`) allocates nothing once it has reached its size; free it with SrSpriteBatch_drop. Its
@@ -68,22 +74,54 @@ fn SrUvRect_default(out) {
     return _sr_copy16(out, SR_UV_RECT_FULL);
 }
 
+# n / d correctly rounded to f32 (bits), for integers 0 ≤ n < 2^34 and 0 < d < 2^32.
+# - The f64 quotient q is within half an f64 ulp of n/d. Every f32 midpoint is an f64, so narrowing q is correct
+#   unless q is itself a midpoint m = M·2^s (M odd, 25 bits).
+# - q = m with n/d ≠ m needs |n/d − m| ≥ 2^s/d to be within 2^-54·m, so d > 2^29.
+# - Then the sign of n·2^-s − M·d, in integers, says which neighbour. Both sides are about M·d < 2^57.
+#must_use
+fn _sr_uv_div(n, d): i64 {
+    var fnv: f64 = f64_from(n);
+    var fdv: f64 = f64_from(d);
+    var qv: f64 = fnv / fdv;
+    var r = f32_from(qv);
+    var b = load64(&qv);
+    if ((b & 0x1FFFFFFF) != 0x10000000) { return r; }
+    var e = (b >> 52) & 0x7FF;
+    if (e < 897 || e > 1150) { return r; }        # outside the f32 normal range: no midpoint (q is 0 or ≥ 2^-32)
+    var mm = ((b & 0xFFFFFFFFFFFFF) | 0x10000000000000) >> 28;
+    var sh = e - 1047;                             # q = mm·2^sh: 1075 for the f64 significand, less its 28 zero bits
+    var lhs = n;
+    var rhs = mm * d;
+    if (sh >= 0) {
+        rhs = rhs << sh;
+    } else {
+        lhs = lhs << (0 - sh);
+    }
+    if (lhs == rhs) { return r; }                  # exactly the midpoint: ties to even, as the narrowing did
+    var rv: f64 = f32_to(r);
+    if (lhs > rhs) {
+        if (rv > qv) { return r; }
+        return r + 1;
+    }
+    if (rv < qv) { return r; }
+    return r - 1;
+}
+
 # The UV rectangle of the pixel rectangle (x, y, w, h) in an atlas_w × atlas_h atlas, into out: each coordinate
-# divided in f64 (so x + w can't overflow) and narrowed once. The full texture when either atlas dimension is 0. The
-# arguments are u32 values. Mirrors `UvRect::from_pixel_rect`.
+# n / d correctly rounded (_sr_uv_div), with x + w and y + h exact (below 2^33). The full texture when either atlas
+# dimension is 0. The arguments are u32 values. Mirrors `UvRect::from_pixel_rect`.
 fn SrUvRect_from_pixel_rect(x, y, w, h, atlas_w, atlas_h, out) {
     if (atlas_w == 0 || atlas_h == 0) { return SrUvRect_default(out); }
-    var aw: f64 = f64_from(atlas_w & 0xFFFFFFFF);
-    var ah: f64 = f64_from(atlas_h & 0xFFFFFFFF);
-    var fx: f64 = f64_from(x & 0xFFFFFFFF);
-    var fy: f64 = f64_from(y & 0xFFFFFFFF);
-    var fw: f64 = f64_from(w & 0xFFFFFFFF);
-    var fh: f64 = f64_from(h & 0xFFFFFFFF);
-    var u0: f64 = fx / aw;
-    var v0: f64 = fy / ah;
-    var u1: f64 = (fx + fw) / aw;
-    var v1: f64 = (fy + fh) / ah;
-    return _sr_uv_set(out, f32_from(u0), f32_from(v0), f32_from(u1), f32_from(v1));
+    var aw = atlas_w & 0xFFFFFFFF;
+    var ah = atlas_h & 0xFFFFFFFF;
+    var px = x & 0xFFFFFFFF;
+    var py = y & 0xFFFFFFFF;
+    var u0 = _sr_uv_div(px, aw);
+    var v0 = _sr_uv_div(py, ah);
+    var u1 = _sr_uv_div(px + (w & 0xFFFFFFFF), aw);
+    var v1 = _sr_uv_div(py + (h & 0xFFFFFFFF), ah);
+    return _sr_uv_set(out, u0, v0, u1, v1);
 }
 
 # The quad corners' UVs, [top-left, top-right, bottom-right, bottom-left] as 4 (u, v) pairs (8 f32), into out.
@@ -172,11 +210,14 @@ fn SrSprite_with_uv(s, uv) {
     return s;
 }
 
-# p + q / 2 in native f32.
+# p + q/2 for the f32 p and q (bits), at its exact value rounded once (the f64 sum, narrowed; see the header).
 #must_use
-fn _sr_f32_add_half(p: f32, q: f32, two: f32): i64 {
-    var r: f32 = p + (q / two);
-    return r;
+fn _sr_f32_add_half(p, q): i64 {
+    var a: f64 = f32_to(p);
+    var b: f64 = f32_to(q);
+    var half: f64 = 0.5;
+    var r: f64 = a + (b * half);
+    return f32_from(r);
 }
 
 # p + q in native f32.
@@ -186,16 +227,15 @@ fn _sr_f32_add(p: f32, q: f32): i64 {
     return r;
 }
 
-# s's centre, (x + width / 2, y + height / 2) in f32, as 2 f32 at out. Mirrors `Sprite::center`.
+# s's centre, (x + width / 2, y + height / 2), each correctly rounded, as 2 f32 at out. Mirrors `Sprite::center`.
 fn SrSprite_center(s, out) {
-    var two = 0x40000000;
-    store32(out, _sr_f32_add_half(load32(s + _SR_SP_X), load32(s + _SR_SP_W), two));
-    store32(out + 4, _sr_f32_add_half(load32(s + _SR_SP_Y), load32(s + _SR_SP_H), two));
+    store32(out, _sr_f32_add_half(load32(s + _SR_SP_X), load32(s + _SR_SP_W)));
+    store32(out + 4, _sr_f32_add_half(load32(s + _SR_SP_Y), load32(s + _SR_SP_H)));
     return out;
 }
 
-# s's bounding box (min_x, min_y, max_x, max_y) = (x, y, x + width, y + height) in f32, as 4 f32 at out. Mirrors
-# `Sprite::bounds`.
+# s's bounding box (min_x, min_y, max_x, max_y) = (x, y, x + width, y + height), each one f32 addition, as 4 f32 at
+# out. Mirrors `Sprite::bounds`.
 fn SrSprite_bounds(s, out) {
     var x = load32(s + _SR_SP_X);
     var y = load32(s + _SR_SP_Y);

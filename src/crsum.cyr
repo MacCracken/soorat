@@ -94,7 +94,7 @@ fn _sr_distill_tight(p, n) {
     return p;
 }
 
-# The sign (−1, 0 or 1) of the exact sum of the n f64 at p (n ≤ 8; the slots are overwritten).
+# The sign (−1, 0 or 1) of the exact sum of the n f64 at p (n ≤ 17; the slots are overwritten).
 #must_use
 fn _sr_exact_sign(p, n): i64 {
     _sr_distill(p, n);
@@ -153,8 +153,9 @@ fn _sr_crs_even(a, b): i64 {
     return b;
 }
 
-# The f32 (bits) nearest S / k, ties to even. S is the exact sum of the n f64 at p, where n ≤ 6 and each term is exact
-# (a product of two f32 values, or of an f32 and an integer below 2^29). The slots are overwritten. k > 0 is an integer
+# The f32 (bits) nearest S / k, ties to even. S is the exact sum of the n f64 at p, where n ≤ 16 and each term is exact
+# (a product of two f32 values, or of an f32 and an integer below 2^29; src/batch.cyr's TwoProduct halves of an f32
+# times an f64). The slots are overwritten. k > 0 is an integer
 # below 2^28, as an f64. z0 is the result when S is exactly 0: its sign is the formula's, by IEEE 754's rules on the
 # caller's operations. A nonzero S / k that rounds to zero keeps its sign. Every term must be finite.
 #must_use
@@ -196,7 +197,7 @@ fn _sr_cr_sum_f32(p, n, k: f64, z0): i64 {
     var pvv: f64 = _sr_crs_val(pv);
     var mhi: f64 = (cv + nv) * _SR_CRS_HALF;
     var mlo: f64 = (pvv + cv) * _SR_CRS_HALF;
-    var scratch[72];
+    var scratch[136];
     var r = c;
     var shi = _sr_crs_cmp(p, n, k, mhi, &scratch);
     if (shi > 0) {

@@ -5,8 +5,9 @@
     python3 -I -B scripts/oracle/validate.py . --write   # rewrite the re-derived modules' rows and the side tables
 
 **The oracle is correctness** (ADR 0003): an expected output is its formula's exact value, rounded once, never
-Rust's output. A re-derived module (today `math`, `color`, `lights` and `tables`, by their `*_reference`) has its outputs computed without floating
-point, from exact rationals, and rounded by integer arithmetic; `--write` writes them into the module's rows.
+Rust's output. A re-derived module (today `math`, `color`, `lights`, `tables`, `color_optics` and `sprite`, by their
+`*_reference`) has its outputs computed without floating point, from exact rationals or decimal at a precision raised
+until the rounding is decided, and rounded by integer arithmetic; `--write` writes them into the module's rows.
 
 The modules not yet re-derived still hold the outputs the deleted Rust generator recorded. For them, Python's
 floats are IEEE binary64, and an f64 operation on two f32 values rounded once to f32 IS the f32 operation for
@@ -786,15 +787,18 @@ _PI_AT = {}
 
 
 def _dec_pi_at(prec):
-    """π to prec + 10 digits (Machin's formula), cached per precision."""
+    """π to prec + 10 digits (Machin's formula), cached per precision. Each series stops once a term is below
+    10^-(prec + 14): the rest cannot change the sum at prec + 10 digits (the same value as running it until a term
+    underflows to 0, about a million terms later)."""
     if prec not in _PI_AT:
         with decimal.localcontext() as ctx:
             ctx.prec = prec + 10
+            lim = decimal.Decimal(10) ** -(prec + 14)
 
             def arctan_inv(n):
                 x = decimal.Decimal(1) / n
                 x2, s, term, k = x * x, decimal.Decimal(0), x, 0
-                while term != 0:
+                while term > lim:
                     s += term / (2 * k + 1) if k % 2 == 0 else -term / (2 * k + 1)
                     term *= x2
                     k += 1
@@ -1719,7 +1723,7 @@ def check_json():
     return bad
 
 
-# ── sprite: UvRect, Sprite, sort_by_z, and the quads (f32 sin/cos correctly rounded, ADR 0002 #16) ─────────
+# ── sprite (ADR 0003): UvRect, Sprite, sort_by_z and the quads, each output its exact value rounded once ─────────
 
 def trig_cr(fn, x):
     if math.isnan(x) or math.isinf(x):
@@ -1727,23 +1731,126 @@ def trig_cr(fn, x):
     return r32(fn(x))
 
 
-def quad(s, sn_cs=None):
-    """Rust's sprite_quad and emit_quad for the 13-f32 sprite s: 4 vertices of 8 f32. sn_cs overrides (sin, cos)."""
-    x, y, w, h, rot = s[0:5]
-    hw, hh = r32(w * 0.5), r32(h * 0.5)
-    cx, cy = r32(x + hw), r32(y + hh)
-    if sn_cs is not None:
-        sn, cs = sn_cs
-    elif rot != 0.0:
-        sn, cs = trig_cr(math.sin, rot), trig_cr(math.cos, rot)
+def _sincos_q(x, digits):
+    """(sin x, cos x, err) for the finite f32 x ≠ 0 (a float), as Fractions within err = 10^-digits of the true values,
+    with no libm. x is reduced by 2π, with π to digits + 20 + log10|x| digits, so the reduced argument is within
+    10^-(digits + 10) at any f32 size. Both Taylor series then run at digits + 10 + log10|x| digits, until a term is
+    below 10^-(digits + 8). The total error is far below err."""
+    p = digits + max(0, int(math.log10(abs(x))) + 1)
+    with decimal.localcontext() as ctx:
+        ctx.prec = p + 10
+        two_pi = 2 * _dec_pi_at(p + 10)
+        X = decimal.Decimal(x)
+        r = X - two_pi * (X / two_pi).to_integral_value()
+        lim = decimal.Decimal(10) ** -(digits + 8)
+        s, term, k = decimal.Decimal(0), r, 1
+        while abs(term) > lim:
+            s += term
+            term = -term * r * r / ((2 * k) * (2 * k + 1))
+            k += 1
+        c, term, k = decimal.Decimal(0), decimal.Decimal(1), 1
+        while abs(term) > lim:
+            c += term
+            term = -term * r * r / ((2 * k - 1) * (2 * k))
+            k += 1
+    return _Q(s), _Q(c), _Q(1, 10 ** digits)
+
+
+_QUAD_SIGNS = ((-1, -1), (1, -1), (1, 1), (-1, 1))   # (kx, ky) = (σx·w/2, σy·h/2): top-left, top-right, …
+_ZHALF = (_Q(1, 2), 0)
+
+
+def _zs(z, sigma):
+    return z if sigma > 0 else _zneg(z)
+
+
+def _quad_ieee(x, y, w, h, sn, cs):
+    """Rust's quad formula evaluated in f64 (Python floats) from the f32 inputs, each position rounded to f32: the
+    special-value rule. A position whose inputs are not all finite is then exactly infinite or NaN (IEEE 754's
+    rules); f64 has no f32 overflow in between, as the exact value has none."""
+    hw, hh = w * 0.5, h * 0.5
+    cx, cy = x + hw, y + hh
+    out = []
+    for sx, sy in _QUAD_SIGNS:
+        kx, ky = sx * hw, sy * hh
+        out += [r32((kx * cs - ky * sn) + cx), r32((kx * sn + ky * cs) + cy)]
+    return out
+
+
+def _quad_coord(base, half, p, u, q, v, trig):
+    """((p·u) + (q·v)) + (base + half) at its exact value, rounded once to f32. base, half, p and q are exact
+    z-values. u and v are exact z-values (a rotation of ±0) or "S" and "C", sin and cos of the rotation, which
+    trig(digits) gives as (S, C, err)."""
+    if not isinstance(u, str):
+        return _out(_zadd(_zadd(_zmul(p, u), _zmul(q, v)), _zadd(base, half)))
+    if p[0] == 0 and q[0] == 0:
+        # Both products are signed zeros: their signs are the factors', and sin and cos of a nonzero f32 are nonzero.
+        s, c, err = trig(40)
+        assert abs(s) > err and abs(c) > err
+        sg = {"S": 1 if s < 0 else 0, "C": 1 if c < 0 else 0}
+        return _out(_zadd(_zadd((_Q(0), p[1] ^ sg[u]), (_Q(0), q[1] ^ sg[v])), _zadd(base, half)))
+    # A nonzero p or q makes the value transcendental (Lindemann–Weierstrass: a·cos θ + b·sin θ is not rational for a
+    # rational θ ≠ 0 unless a = b = 0), so it is neither 0 nor an f32 midpoint, and this loop ends.
+    digits = 40
+    while True:
+        s, c, err = trig(digits)
+        val = p[0] * (s if u == "S" else c) + q[0] * (s if v == "S" else c) + base[0] + half[0]
+        bound = (abs(p[0]) + abs(q[0])) * err
+        lo, hi = val - bound, val + bound
+        if lo > 0 or hi < 0:
+            a, b = _rn32_q(lo), _rn32_q(hi)
+            if bits(a) == bits(b):
+                return a
+        digits *= 2
+
+
+def quad_positions_ref(x, y, w, h, rot):
+    """The 8 position outputs of one sprite's quad (ADR 0003). For each corner (kx, ky) = (±w/2, ±h/2), Rust's formula
+    ((kx·cos − ky·sin) + (x + w/2), (kx·sin + ky·cos) + (y + h/2)) at its exact value, rounded once to f32. A rotation
+    of ±0 takes (sin, cos) = (0, 1) exactly, as Rust's does; any other takes sin and cos of the f32 rotation, at a
+    precision raised until each output's rounding is decided. Zeros take IEEE 754's signs on the formula's operations.
+    A position with an input that is not finite takes _quad_ieee's value; a rotation that is not finite makes all
+    eight NaN."""
+    if not math.isfinite(rot):
+        return [math.nan] * 8
+    rot0 = rot == 0.0
+    out = [None] * 8
+    fin = (_finite(x, w, h), _finite(y, w, h))
+    if not (fin[0] and fin[1]):
+        ieee = _quad_ieee(x, y, w, h, 0.0 if rot0 else math.sin(rot), 1.0 if rot0 else math.cos(rot))
+        for j in range(8):
+            if not fin[j % 2]:
+                if not (math.isnan(ieee[j]) or math.isinf(ieee[j])):
+                    raise ValueError(f"sprite reference: a non-finite input gave the finite position {ieee[j]!r}")
+                out[j] = ieee[j]
+    cache = {}
+
+    def trig(digits):
+        if digits not in cache:
+            cache[digits] = _sincos_q(rot, digits)
+        return cache[digits]
+
+    if rot0:
+        sn, cs = _Z0, _Z1
     else:
-        sn, cs = 0.0, 1.0
+        sn, cs = "S", "C"
+    zw, zh = (_zmul(_z(w), _ZHALF), _zmul(_z(h), _ZHALF)) if _finite(w, h) else (None, None)
+    for j, (sx, sy) in enumerate(_QUAD_SIGNS):
+        kx, ky = (_zs(zw, sx), _zs(zh, sy)) if zw is not None else (None, None)
+        if out[2 * j] is None:
+            out[2 * j] = _quad_coord(_z(x), zw, kx, cs, _zneg(ky), sn, trig)
+        if out[2 * j + 1] is None:
+            out[2 * j + 1] = _quad_coord(_z(y), zh, kx, sn, ky, cs, trig)
+    return out
+
+
+def quad_ref(s):
+    """The 32 outputs (4 vertices: position, uv, colour) of the 13-f32 sprite s (x, y, w, h, rotation, colour, uv)."""
+    pos = quad_positions_ref(*s[0:5])
     uv = [(s[9], s[10]), (s[11], s[10]), (s[11], s[12]), (s[9], s[12])]
     out = []
-    for (kx, ky), (u, v) in zip([(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)], uv):
-        px = r32(r32(r32(kx * cs) - r32(ky * sn)) + cx)
-        py = r32(r32(r32(kx * sn) + r32(ky * cs)) + cy)
-        out += [px, py, u, v] + list(s[5:9])
+    for j, (u, v) in enumerate(uv):
+        out += [pos[2 * j], pos[2 * j + 1], u, v] + list(s[5:9])
     return out
 
 
@@ -1754,6 +1861,13 @@ def fnv_halves(data):
     return [h >> 32, h & 0xFFFFFFFF]
 
 
+def _digest_quad(k):
+    """Sprite::new(k, 0, 1, 1)'s 32 outputs. Its exact corners are the integers (k, 0), (k + 1, 0), (k + 1, 1) and
+    (k, 1), each an f32 (k < 2^24); a zero there is a cancellation of nonzero terms, so +0. digest_row checks this
+    against quad_ref on its first, second and last sprite."""
+    return [float(k), 0.0, 0.0, 0.0, float(k + 1), 0.0, 1.0, 0.0, float(k + 1), 1.0, 1.0, 1.0, float(k), 1.0, 0.0, 1.0]
+
+
 def digest_row(n, u32):
     """The digest outputs for n sprites Sprite::new(k, 0, 1, 1): counts, then the vertex and index FNV-1a halves."""
     m = n if u32 else min(n, 16383)
@@ -1761,73 +1875,193 @@ def digest_row(n, u32):
     ib = bytearray()
     one = [1.0, 1.0, 1.0, 1.0]
     for k in range(m):
-        vb += struct.pack("<32f", *quad([r32(float(k)), 0.0, 1.0, 1.0, 0.0] + one + [0.0, 0.0, 1.0, 1.0]))
+        q = _digest_quad(k)
+        vals = []
+        for j in range(4):
+            vals += q[4 * j:4 * j + 4] + one
+        if k in (0, 1, m - 1):
+            assert same(vals, quad_ref([float(k), 0.0, 1.0, 1.0, 0.0] + one + [0.0, 0.0, 1.0, 1.0])), k
+        vb += struct.pack("<32f", *vals)
         base = k * 4
         idx = [base, base + 1, base + 2, base + 2, base + 3, base]
         ib += struct.pack("<6I" if u32 else "<6H", *idx)
     return [m * 4, m * 6] + fnv_halves(vb) + fnv_halves(ib)
 
 
-def check_sprite():
-    """Re-derives every `sprite` row; returns (rows that differ, the sprite.cr.tsv rows)."""
-    path = os.path.join(GOLDEN, "sprite.tsv")
-    if not os.path.exists(path):
-        return 0, []
-    _, body = rows(path)
-    bad, cr = 0, []
-    for fn, _cls, ins, outs, note in body:
-        x = g_values(ins)
-        ok = True
-        if fn == "UvRect::from_pixel_rect":
-            px, py, pw, ph, aw, ah = i_values(ins)
-            mine = [0.0, 0.0, 1.0, 1.0] if aw == 0 or ah == 0 else \
-                [r32(px / aw), r32(py / ah), r32((px + pw) / aw), r32((py + ph) / ah)]
-            ok = same(mine, g_values(outs))
-        elif fn == "UvRect::corners":
-            ok = same([x[0], x[1], x[2], x[1], x[2], x[3], x[0], x[3]], g_values(outs))
-        elif fn == "Sprite::center":
-            ok = same([r32(x[0] + r32(x[2] / 2.0)), r32(x[1] + r32(x[3] / 2.0))], g_values(outs))
-        elif fn == "Sprite::bounds":
-            ok = same([x[0], x[1], r32(x[0] + x[2]), r32(x[1] + x[3])], g_values(outs))
-        elif fn == "Sprite::default":
-            ok = same([0.0, 0.0, 64.0, 64.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0], g_values(outs)) and \
-                i_values(outs) == [0, 0]
-        elif fn == "SpriteBatch::sort_by_z":
-            zs = i_values(ins)
-            ok = sorted(range(len(zs)), key=lambda k: zs[k]) == i_values(outs)
-        elif fn in ("batch_to_vertices", "batch_to_vertices_u32"):
-            n = i_values(ins)[0]
-            sprites = [x[13 * k:13 * k + 13] for k in range(n)]
-            want = g_values(outs)
-            m = n if fn.endswith("u32") or n <= 16383 else 16383
-            mine, explained = [], True
-            for k, sp in enumerate(sprites[:m]):
-                block = quad(sp)
-                got = want[32 * k:32 * k + 32]
-                if not same(block, got):
-                    sn, cs = trig_cr(math.sin, sp[4]), trig_cr(math.cos, sp[4])
-                    alts = [quad(sp, (ulp_step(sn, a), ulp_step(cs, b))) for a in (-1, 0, 1) for b in (-1, 0, 1)]
-                    explained = explained and any(same(alt, got) for alt in alts)
-                mine += block
-            idx = []
-            for k in range(m):
-                idx += [4 * k, 4 * k + 1, 4 * k + 2, 4 * k + 2, 4 * k + 3, 4 * k]
-            if i_values(outs) != idx or len(want) != 32 * m:
-                ok = False
-            elif not same(mine, want):
-                if explained:
-                    cr.append(f"{fn}\t{ins}\t{g_tokens(outs, mine)}\t{note}: glibc's sinf/cosf misround")
-                else:
-                    ok = False
-        elif fn in ("batch_to_vertices_digest", "batch_to_vertices_u32_digest"):
-            ok = digest_row(i_values(ins)[0], fn.startswith("batch_to_vertices_u32")) == i_values(outs)
+def _sum_ref(a, b, halve):
+    """a + b (b/2 when halve) at its exact value rounded once, IEEE 754's zero signs; non-finite inputs by f64 (exact
+    there: an infinity or NaN)."""
+    if not _finite(a, b):
+        return r32(a + (b * 0.5 if halve else b))
+    zb = _zmul(_z(b), _ZHALF) if halve else _z(b)
+    return _out(_zadd(_z(a), zb))
+
+
+def sprite_reference(fn, ins, outs):
+    """The correct outputs of one `sprite` row (ADR 0003), as its output token list."""
+    x = g_values(ins)
+    if fn == "UvRect::from_pixel_rect":
+        px, py, pw, ph, aw, ah = i_values(ins)
+        if aw == 0 or ah == 0:
+            v = [0.0, 0.0, 1.0, 1.0]
         else:
-            ok = False
-            print(f"sprite: {fn}: no re-derivation in validate.py")
-        if not ok:
-            bad += 1
-            print(f"sprite: {fn} {note}: re-derived outputs differ from the corpus")
-    return bad, cr
+            v = [_rn32_q(_Q(px, aw)), _rn32_q(_Q(py, ah)), _rn32_q(_Q(px + pw, aw)), _rn32_q(_Q(py + ph, ah))]
+        return g_tokens(outs, v)
+    if fn == "UvRect::corners":
+        return g_tokens(outs, [x[0], x[1], x[2], x[1], x[2], x[3], x[0], x[3]])
+    if fn == "Sprite::center":
+        return g_tokens(outs, [_sum_ref(x[0], x[2], True), _sum_ref(x[1], x[3], True)])
+    if fn == "Sprite::bounds":
+        return g_tokens(outs, [x[0], x[1], _sum_ref(x[0], x[2], False), _sum_ref(x[1], x[3], False)])
+    if fn == "Sprite::default":
+        return g_tokens(outs, [0.0, 0.0, 64.0, 64.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0])
+    if fn == "SpriteBatch::sort_by_z":
+        zs = i_values(ins)                         # a stable sort by z: equal z keep their order
+        return f"v:{len(zs)}" + "".join(f" i:{k}" for k in sorted(range(len(zs)), key=lambda k: zs[k]))
+    if fn in ("batch_to_vertices", "batch_to_vertices_u32"):
+        n = i_values(ins)[0]
+        m = n if fn.endswith("u32") else min(n, 16383)
+        vals = []
+        for k in range(m):
+            vals += quad_ref(x[13 * k:13 * k + 13])
+        idx = []
+        for k in range(m):
+            idx += [4 * k, 4 * k + 1, 4 * k + 2, 4 * k + 2, 4 * k + 3, 4 * k]
+        return " ".join([f"v:{len(vals)}"] + [_gt(v) for v in vals] + [f"v:{len(idx)}"] + [f"i:{i}" for i in idx])
+    if fn in ("batch_to_vertices_digest", "batch_to_vertices_u32_digest"):
+        return " ".join(f"i:{v}" for v in digest_row(i_values(ins)[0], fn.startswith("batch_to_vertices_u32")))
+    raise KeyError(fn)
+
+
+# Probe P16a's quad corners within 2^-31 ulp of an f32 midpoint (scripts/probes/math/p16_quad_ties.py): (θ bits, W,
+# kind, whether the f64 corner narrows to the wrong f32). Each is the sprite x = y = 0, width W·2^-20, height 0,
+# rotation θ; the kind names the corner coordinate near the midpoint (x+: w/2·(1 + cos θ), x-: w/2·(1 − cos θ), y:
+# w/2·sin θ).
+P16_QUAD_TIES = [
+    (0x3EAB6C28, 12420766, "x+", True), (0x3D950378, 8964506, "x+", False),
+    (0x3F46621B, 9768933, "x-", True), (0x3ED2E8DA, 14514043, "x-", True), (0x3FFDFE71, 14154527, "x-", False),
+    (0x402BD80B, 15097328, "y", True), (0x3FF23999, 12510268, "y", True), (0x40145F26, 13114098, "y", False),
+]
+_P16_SLOT = {"x+": 2, "x-": 0, "y": 3}
+
+
+def _p16_f64_corner(th, hw, kind):
+    """The f64 corner src/batch.cyr's fast path computes for a P16a sprite, from correctly rounded f64 sin and cos, in
+    Rust's order, narrowed to f32."""
+    c, s = cr_cos(th), cr_sin(th)
+    if kind == "x+":
+        return r32(((hw * c) + (0.0 * s)) + (0.0 + hw))
+    if kind == "x-":
+        return r32(((-hw * c) + (0.0 * s)) + (0.0 + hw))
+    return r32(((hw * s) + (-0.0 * c)) + (0.0 + 0.0))
+
+
+def _uv_double_roundings(rnd):
+    """(n, d) pairs where n/d's f64 quotient is exactly an f32 midpoint m but n/d is not. Every such case needs
+    d > 2^29; these have n/d = m ± 2^-25/d for m = M/2^25 with M odd, so M·d ± 1 ≡ 0 mod 2^25. Of the four kinds, by the true side
+    (above or below m) and whether ties-to-even narrowing lands on it, one each."""
+    want, out = {(1, True), (1, False), (-1, True), (-1, False)}, {}
+    while len(out) < 4:
+        d = rnd.randrange(2 ** 29 + 1, 2 ** 32, 2)
+        t = rnd.choice((1, -1))
+        m25 = (-t * pow(d, -1, 2 ** 25)) % 2 ** 25
+        if m25 < 2 ** 24:
+            continue
+        n = (m25 * d + t) // 2 ** 25
+        assert n * 2 ** 25 == m25 * d + t and n < d
+        assert float(n) / float(d) == m25 / 2 ** 25    # the f64 quotient is the midpoint
+        right = bits(r32(float(n) / float(d))) == bits(_rn32_q(_Q(n, d)))
+        if (t, right) in want and (t, right) not in out:
+            out[(t, right)] = (n, d)
+    return [out[k] for k in sorted(out)]
+
+
+def _spr(x, y, w, h, rot, color=(1.0, 1.0, 1.0, 1.0), uv=(0.0, 0.0, 1.0, 1.0)):
+    return [x, y, w, h, rot] + list(color) + list(uv)
+
+
+def _batch_row(fn, sprites, what):
+    ins = f"i:{len(sprites)} " + " ".join(f"v:13 {' '.join(_gt(v) for v in sp)}" for sp in sprites)
+    return (fn, ins, "-", f"{EMITTED}{what}")
+
+
+def sprite_extra_rows():
+    """Emitted `sprite` rows (ADR 0003) for what the recorded grid misses:
+    - `from_pixel_rect`: quotients whose f64 is exactly an f32 midpoint, one of each kind, and the u32 extremes;
+    - `center` at odd subnormal widths (where Rust rounds w/2 first), signed zeros and overflow; `bounds` likewise;
+    - quads at rotation 0 whose exact sums Rust rounds twice: a width far above x, ties, overflow, signed zeros,
+      subnormals;
+    - quads whose corners cancel (x = −w or y = −h at tiny rotations, down to crmath's 2^-27 cut-offs and a subnormal
+      rotation), so the f64 corner has few correct bits;
+    - huge rotations (crmath's 2^20 Payne–Hanek switch, 1e30, the largest f32) and those nearest π/2 and π;
+    - special values; subnormal and overflowing sizes;
+    - probe P16a's near-ties (P16_QUAD_TIES)."""
+    rnd = __import__("random").Random(20261120)
+    out = []
+    pairs = _uv_double_roundings(rnd)
+    for (n1, d1), (n2, d2) in ((pairs[0], pairs[1]), (pairs[2], pairs[3])):
+        out.append(("UvRect::from_pixel_rect", f"v:6 i:{n1} i:{n2 - 7} i:5 i:7 i:{d1} i:{d2}",
+                    "v:4 g:00000000 g:00000000 g:00000000 g:00000000",
+                    f"{EMITTED}f64 quotients {n1}/{d1} and {n2}/{d2} are f32 midpoints"))
+    m32 = 2 ** 32 - 1
+    out.append(("UvRect::from_pixel_rect", f"v:6 i:{m32} i:0 i:{m32} i:{m32} i:1 i:{m32}",
+                "v:4 g:00000000 g:00000000 g:00000000 g:00000000", f"{EMITTED}u32 extremes"))
+    tiny, big = from_bits(1), from_bits(0x7F7FFFFF)
+    for (a, b), (c, d) in (((tiny, tiny), (-tiny, 3 * tiny)), ((0.0, -tiny), (big, big)), ((1.0, -2.0), (-0.0, -0.0)),
+                           ((2.0 ** 100, tiny), (2.0 ** -126, tiny))):
+        ins = f"v:4 {_gt(a)} {_gt(c)} {_gt(b)} {_gt(d)}"
+        out.append(("Sprite::center", ins, "g:00000000 g:00000000", f"{EMITTED}x {a!r}, w {b!r}; y {c!r}, h {d!r}"))
+    for (a, b), (c, d) in (((big, big), (-0.0, -0.0)), ((1.0, -1.0), (tiny, -tiny))):
+        ins = f"v:4 {_gt(a)} {_gt(c)} {_gt(b)} {_gt(d)}"
+        out.append(("Sprite::bounds", ins, "g:00000000 g:00000000 g:00000000 g:00000000",
+                    f"{EMITTED}x {a!r}, w {b!r}; y {c!r}, h {d!r}"))
+    e24 = 2.0 ** 24
+    out.append(_batch_row("batch_to_vertices_u32", [
+        _spr(1.0, 1.0, 2.0 ** 30, 2.0 ** 30, 0.0), _spr(3e38, -3e38, 3e38, 3e38, 0.0),
+        _spr(-0.0, -0.0, -0.0, -0.0, -0.0), _spr(-0.0, -0.0, 0.0, -0.0, 0.0), _spr(5.0, -3.0, -10.0, 6.0, 0.0),
+        _spr(tiny, -tiny, tiny, tiny, 0.0), _spr(e24 + 2.0, e24 + 2.0, 1.0, 3.0, 0.0),
+        _spr(big, -big, -big, big, -0.0), _spr(-0.0, -0.0, 4.0, 4.0, 0.0), _spr(0.0, -0.0, -4.0, 0.0, -0.0)],
+        "rotation 0: exact sums (Rust rounds x + w/2 first)"))
+    out.append(_batch_row("batch_to_vertices", [
+        _spr(-8.0, 3.0, 8.0, 0.0, 2.0 ** -10), _spr(-8.0, 3.0, 8.0, 0.0, 2.0 ** -20),
+        _spr(-8.0, 3.0, 8.0, 0.0, 2.0 ** -27), _spr(-8.0, 3.0, 8.0, 0.0, _next32(2.0 ** -27, -1)),
+        _spr(-8.0, 3.0, 8.0, 0.0, 2.0 ** -30), _spr(-8.0, 3.0, 8.0, 0.0, -2.0 ** -12),
+        _spr(-8.0, 3.0, 8.0, 0.0, _next32(2.0 ** -26)), _spr(-8.0, 3.0, 8.0, 0.0, tiny),
+        _spr(3.0, -6.0, 0.0, 6.0, 2.0 ** -11), _spr(3.0, -6.0, 0.0, 6.0, -2.0 ** -25),
+        _spr(-1000.0, -1000.0, 1000.0, 1000.0, 2.0 ** -9), _spr(1.0, 1.0, -2.0, -2.0, 2.0 ** -15)],
+        "cancelling corners at small rotations"))
+    rots = [1e30, big, -big, _next32(2.0 ** 20, -1), 2.0 ** 20, _next32(2.0 ** 20), r32(math.pi / 2),
+            r32(math.pi), -r32(math.pi), r32(3 * math.pi / 2), 1.0, from_bits(0x59443C0A)]
+    out.append(_batch_row("batch_to_vertices_u32", [_spr(10.0, 20.0, 30.0, 40.0, r) for r in rots],
+                          "huge rotations, and those nearest π/2, π and 3π/2"))
+    nan, inf = math.nan, math.inf
+    out.append(_batch_row("batch_to_vertices", [
+        _spr(1.0, 2.0, 3.0, 4.0, nan), _spr(1.0, 2.0, 3.0, 4.0, -inf), _spr(inf, 2.0, 3.0, 4.0, 0.5),
+        _spr(1.0, 2.0, inf, 4.0, 0.0), _spr(1.0, 2.0, 3.0, nan, 0.3), _spr(1.0, -inf, 3.0, 4.0, 0.0),
+        _spr(-inf, inf, 3.0, 4.0, 0.0), _spr(1.0, 2.0, -inf, inf, 0.25)], "special values"))
+    out.append(_batch_row("batch_to_vertices_u32", [
+        _spr(0.0, 0.0, tiny, tiny, 1.0), _spr(tiny, -tiny, 2 * tiny, 2 * tiny, 0.5),
+        _spr(0.0, 0.0, big, big, 0.7), _spr(-big, big, big, big, 2.5), _spr(0.0, 0.0, 2.0 ** 127, 2.0 ** 127, 0.785398),
+        _spr(2.0 ** -126, 2.0 ** -126, 2.0 ** -125, 2.0 ** -140, 3.0)], "subnormal and overflowing sizes"))
+    ties = []
+    for th_bits, w_units, kind, f64_wrong in P16_QUAD_TIES:
+        th = from_bits(th_bits)
+        sp = _spr(0.0, 0.0, w_units * 2.0 ** -20, 0.0, th)
+        want = quad_positions_ref(*sp[0:5])[_P16_SLOT[kind]]
+        got = _p16_f64_corner(th, sp[2] * 0.5, kind)
+        if (bits(got) != bits(want)) != f64_wrong:
+            raise ValueError(f"P16_QUAD_TIES: {th_bits:#x}'s f64 corner no longer narrows as recorded")
+        ties.append(sp)
+    out.append(_batch_row("batch_to_vertices_u32", ties, "probe P16a's corners within 2^-31 ulp of an f32 midpoint"))
+    return out
+
+
+def check_sprite():
+    """tests/golden/sprite.tsv against sprite_reference (rederive_module); sprite.cr.tsv is folded in."""
+    return rederive_module(
+        "sprite", "copies, sort_by_z's stable order, and every coordinate, UV and quad position at its exact value "
+        "rounded once to f32 (the quads' sin and cos in decimal, its precision raised until the rounding is decided; "
+        "scripts/oracle/validate.py's quad_positions_ref)", sprite_reference, sprite_extra_rows())
 
 
 # ── text: glyph rectangles and the sprites text and UI batches hold ──────────────────
@@ -4468,7 +4702,7 @@ def main():
     sides_e = []
     lbad = check_lights()
     tbad = check_tables_ref()
-    sbad, scr = check_sprite()
+    sbad = check_sprite()
     dbad, dcr = check_debug("debug")
     cbad, ccr = check_debug("debug_collider")
     failures += lbad + tbad + sbad + dbad + cbad
@@ -4505,8 +4739,6 @@ def main():
     sides_e.append(("animation.e.tsv", "class-E rows (ADR 0002 #4, D4 rule b): Rust's formula in f64, rounded once to "
                     "f32, where that differs from Rust's f32 outputs", aerows))
     sides = sides_e + [
-        ("sprite.cr.tsv", "correctly rounded rows (ADR 0002 #16): Rust 1.2.0's sprite quads with each rotation's sinf "
-         "and cosf correctly rounded (glibc's f64 sin/cos, rounded once), where glibc's differ by 1 ulp", scr),
         ("debug.cr.tsv", "correctly rounded rows (ADR 0002 #16): Rust 1.2.0's debug circles with each angle's sinf and "
          "cosf correctly rounded (glibc's f64 sin/cos, rounded once), where glibc's differ by 1 ulp", dcr),
         ("debug_collider.cr.tsv", "correctly rounded rows (ADR 0002 #16): Rust 1.2.0's collider outlines with each "

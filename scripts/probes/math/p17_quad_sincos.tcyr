@@ -1,0 +1,102 @@
+# P17 (Part 0c, ADR 0003): src/batch.cyr's fast sin and cos (_sr_quad_sincos) against crmath's correctly rounded f64
+# sin and cos, on every f32 rotation its plain-f64 table kernel serves: 2^-27 ≤ |x| < 2^20 (crmath's Cody–Waite
+# reduction, then S·cos t + C·sin t from crmath's sin/cos(i/256) table). Below that the fast path takes sin x = x and
+# cos x = 1, and from 2^20 crmath's own Payne–Hanek core. Both functions are odd or even, and the kernel reduces |x|,
+# so the non-negative arguments cover the negatives.
+#
+# For each argument it measures the kernel's distance from crmath's value in f64 ulps and as a relative error in units
+# of u = 2^-53. A correctly rounded value is within u of the exact one, so the kernel is within (worst + 1)·u of it,
+# plus its absolute part k·2^-119, which the measurement already includes. src/batch.cyr's _sr_quad_pos assumes 8·u.
+#   cyrius test --bounds --timeout 0 scripts/probes/math/p17_quad_sincos.tcyr > build/logs/p17-quad-sincos.log
+#   (from the repository root; a few minutes: a progress line every 2^24 arguments)
+
+include "tests/lib.cyr"
+
+var _p17_max_s = 0;
+var _p17_max_c = 0;
+var _p17_arg_s = 0;
+var _p17_arg_c = 0;
+var _p17_rel_s = 0;
+var _p17_rel_c = 0;
+var _p17_rarg_s = 0;
+var _p17_rarg_c = 0;
+var _p17_sign = 0;
+
+# The distance between the f64 values a and b (bits) in ulps, or -1 when their signs differ.
+fn p17_dist(a, b): i64 {
+    if ((a ^ b) < 0) { return 0 - 1; }
+    var d = a - b;
+    if (d < 0) { d = 0 - d; }
+    return d;
+}
+
+# |a − b| / |b| / 2^-53 for the f64 a and b (bits), as f64 bits.
+fn p17_rel(a, b): i64 {
+    var x: f64 = a;
+    var y: f64 = b;
+    var d: f64 = x - y;
+    var ad: f64 = load64(&d) & 0x7FFFFFFFFFFFFFFF;
+    var ay: f64 = load64(&y) & 0x7FFFFFFFFFFFFFFF;
+    var u: f64 = 0x4340000000000000;   # 2^53
+    var r: f64 = (ad / ay) * u;
+    return load64(&r);
+}
+
+fn p17_hex(tag, v) {
+    println(tag);
+    fmt_hex0x(v);
+    println("");
+    return 0;
+}
+
+fn main() {
+    var tr: f64[10];
+    var b = 0x32000000;                  # 2^-27
+    while (b < 0x49800000) {             # 2^20
+        _sr_quad_sincos(b, &tr);
+        var xd: f64 = f32_to(b);
+        var cs: f64 = _sr_km_cr_sin(xd);
+        var cc: f64 = _sr_km_cr_cos(xd);
+        var ks = load64(&tr + 64);
+        var kc = load64(&tr + 72);
+        var ds = p17_dist(ks, load64(&cs));
+        var dc = p17_dist(kc, load64(&cc));
+        if (ds < 0 || dc < 0) { _p17_sign = _p17_sign + 1; }
+        if (ds > _p17_max_s) {
+            _p17_max_s = ds;
+            _p17_arg_s = b;
+        }
+        if (dc > _p17_max_c) {
+            _p17_max_c = dc;
+            _p17_arg_c = b;
+        }
+        var rs: f64 = p17_rel(ks, load64(&cs));
+        var rc: f64 = p17_rel(kc, load64(&cc));
+        var ms: f64 = _p17_rel_s;
+        var mc: f64 = _p17_rel_c;
+        if (rs > ms) {
+            _p17_rel_s = load64(&rs);
+            _p17_rarg_s = b;
+        }
+        if (rc > mc) {
+            _p17_rel_c = load64(&rc);
+            _p17_rarg_c = b;
+        }
+        b = b + 1;
+        if ((b & 0xFFFFFF) == 0) { p17_hex("at", b); }
+    }
+    println("P17 done");
+    p17_hex("sin worst ulps", _p17_max_s);
+    p17_hex("at argument", _p17_arg_s);
+    p17_hex("cos worst ulps", _p17_max_c);
+    p17_hex("at argument", _p17_arg_c);
+    p17_hex("sin worst relative (f64 bits, units of 2^-53)", _p17_rel_s);
+    p17_hex("at argument", _p17_rarg_s);
+    p17_hex("cos worst relative (f64 bits, units of 2^-53)", _p17_rel_c);
+    p17_hex("at argument", _p17_rarg_c);
+    p17_hex("sign mismatches", _p17_sign);
+    return 0;
+}
+
+var exit_code = main();
+sys_exit_group(exit_code);

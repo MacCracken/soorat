@@ -46,7 +46,7 @@ turn.
 | `json` | M1 | 180 | serde_json 1.0.154 (rust-old's dev-dependency, at its version) reading `Color` documents: its own output for a colour grid, and hand-written ones for serde's derive semantics; `E:Deserialize` for a refusal (A). The three `Color::from_json_bayan_*` rows are pending (ADR 0002 #19) |
 | `lights` | M1 | 1,077 | the three light constructors and the light array; `GpuLight::spot`'s cone cosines. **Re-derived (Part 0c, 2026-11-18)**: class A from `lights_reference`, each cosine from `cos_f32_ref` (decimal, no libm); `lights.cr.tsv` is folded in, plus 11 emitted rows for probe P13's midpoint arguments and the range edges. Rust 1.2.0 (glibc `cosf`) was wrong on 28 rows (ADR 0002 #34) |
 | `lod` | M1 | 770 | `LodChain` and `TerrainLod`: every threshold ± 1 ulp, NaN, ±∞, empty chains, mismatched lengths (`E:Pipeline`) (A) |
-| `sprite` | M2 | 638 | `UvRect`, `Sprite`, `sort_by_z`'s permutation, `batch_to_vertices` (C: rotated quads, `sprite.cr.tsv`), and the limit batches as FNV-1a digests |
+| `sprite` | M2 | 653 | `UvRect`, `Sprite`, `sort_by_z`'s permutation, `batch_to_vertices`, and the limit batches as FNV-1a digests. **Re-derived (Part 0c, 2026-11-20)**: class A from `sprite_reference`. Every coordinate, UV and quad position is its exact value rounded once; the quads' sin and cos are decimal, at a precision raised until each rounding is decided (`quad_positions_ref`). `sprite.cr.tsv` is folded in. 15 emitted rows: double-rounding quotients, subnormal ties, rotation-0 sums, cancellations, huge and special rotations, extreme sizes, and probe P16a's near-ties. Rust 1.2.0 was wrong on 649 positions in 50 of its 60 batches, and on 1 `center` row (ADR 0002 #37) |
 | `text` | M2 | 479 | glyph rectangles, and the sprites of text and UI batches (A) |
 | `debug` | M2 | 151 | `LineBatch`'s lines and wire shapes (A; circles C, `debug.cr.tsv`) |
 | `debug_collider` | M2 | 60 | `LineBatch::collider` over impetus 1.4.0's shapes (the oracle turns on `physics-debug`), C. Replayed by tests/parity_features.tcyr |
@@ -138,7 +138,7 @@ bytes; checks `constants` against `rust-old/src`; and writes the side tables:
   `thermo_render.e.tsv` and `fluid_render.e.tsv` (their exp, log10, sin, cos and acos correctly rounded by `decimal`),
   each a fresh token list, since an f32 overflow can change an output's length;
 - correctly rounded, where a glibc f32 function misrounds (ADR 0002 #16): `lights.cr.tsv` (cone cosines), `tables.cr.tsv`
-  (sRGB `powf`), `sprite.cr.tsv`, `debug.cr.tsv` and `debug_collider.cr.tsv` (`sinf`/`cosf`), `env.cr.tsv` (empty), and
+  (sRGB `powf`), `debug.cr.tsv` and `debug_collider.cr.tsv` (`sinf`/`cosf`), `env.cr.tsv` (empty), and
   `gltf.cr.tsv` (a JSON decimal serde_json misreads, #14);
 - adopted (class R, #27): `pbr_optics.r.tsv`, prakash 2.15.2's BRDF LUT.
 

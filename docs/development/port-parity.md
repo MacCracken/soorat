@@ -352,6 +352,59 @@ fails only where the exact value lies within that error of an f32 midpoint. The 
 `tests/golden/color_optics.tsv` find 2 such inputs (ledger L27). In both, the correctly rounded f64 is the midpoint
 itself and prakash's is 1 ulp off it.
 
+### 1.11 P16: sprite quad corners (`math/p16_quad_ties.py`, `math/p16_quad.tcyr`, `math/p16_check.py`, Part 0c)
+
+Under ADR 0003 a quad position is the exact value of Rust's formula, (kx·cos θ − ky·sin θ) + (x + w/2) and its y
+twin, rounded once. `src/batch.cyr` gets it in two phases (`_sr_quad_pos`):
+1. an f64 evaluation with a proven bound;
+2. where that bound spans two f32s, an exact sum (`src/crsum.cyr`) with crmath's triple-double sin and cos.
+
+P16 tests that method beyond the corpus.
+
+**P16a, near-ties.** A sprite with x = y = 0, height 0 and width W·2^-20 has corners that depend on one transcendental
+factor each: w/2·(1 ± cos θ) and w/2·sin θ. For a seeded f32 θ, the W that puts the corner nearest an f32 midpoint
+is a 2-D closest-vector problem, which a Lagrange-reduced basis and Babai's point solve. Over 1,500 rotations, the
+closest per kind lie 2^-31 to 2^-33.4 ulp from a midpoint. For 9 of the 18 printed, narrowing the f64 corner alone
+gives the wrong f32. `validate.py`'s `P16_QUAD_TIES` keeps 8 of them, 5 of the wrong ones among them, as an emitted
+batch, and checks on every run that the f64 still narrows as recorded.
+
+**P16b, random sprites through the port.** 20,000 seeded sprites, 160,000 positions, in four kinds: generic (40 %);
+cancelling (30 %: x = −w with h = 0, or y = −h with w = 0, at rotations ±2^-k·u for k in [5, 31]); wide magnitudes
+(15 %: each size ±2^e·u, e in [−40, 40]); huge rotations (15 %: up to 2^128).
+
+| Positions | Correctly rounded | On the accurate path | Where narrowing the f64 alone is wrong |
+|---|---|---|---|
+| cancelling, 48,424 | all | 9,534 | 7,284 |
+| the rest, 111,576 | all | 3 | 0 |
+
+The accurate path's own bound leaves one gap. An exact value within 2^-130 of the products (2^-150 of their f32
+factors) of an f32 midpoint is not decided, and the f32 nearest the triple-double sum is returned, 1 ulp at most from
+the correct one. No such input is known. Closing the gap for every input would need an unbounded-precision third
+phase.
+
+### 1.12 P17: the quads' fast sin and cos (`math/p17_quad_sincos.tcyr`, Part 0c)
+
+`src/batch.cyr`'s fast path needs the rotation's sin and cos to a stated bound, not correctly rounded. Its kernel
+(`_sr_quad_sincos`) uses plain IEEE `+ − ×` only, so it gives the same bits on every target:
+1. crmath's Cody–Waite reduction gives rh + rl, with crmath's bound k·2^-119 on its error;
+2. rh is split as i/256 + t0, exactly as crmath's fast path splits it;
+3. then S·cos t + C·sin t and C·cos t − S·sin t, with S and C crmath's sin(i/256) and cos(i/256) table entries
+   rounded, and two-term Taylor polynomials for sin t and cos t (|t| ≤ 2^-9).
+
+Below 2^-27 the kernel takes sin x = x and cos x = 1. From 2^20 it uses crmath's Payne–Hanek core.
+
+P17 ran the kernel on every f32 in [2^-27, 2^20), 390,070,272 arguments (the negatives mirror them), against
+crmath's correctly rounded sin and cos:
+
+| | Worst distance | Worst relative error | Within of the exact value |
+|---|---|---|---|
+| sin | 3 ulps | 4.0·2^-53 (at 2^-9, where S·cos t + C·sin t cancels near i = 1) | 5·2^-53 |
+| cos | 2 ulps | 4.0·2^-53 | 5·2^-53 |
+
+There were no sign mismatches. `_sr_quad_pos` assumes 8·2^-53 per factor, and so takes 2^-48 of the terms'
+magnitudes as its bound, above the 1.75·2^-50 the analysis needs. A first, Taylor-only kernel (to x^17) measured
+1 ulp and 2.0·2^-53, but cost 1.6 times as much.
+
 ### 1.5 P6, P7 and P8: the GPU path (`scripts/probes/gpu/`)
 
 **Setup.**
@@ -770,11 +823,36 @@ These run at setup, not per frame. The first full run of the three read slow aga
 
 | Module | Rows | Classes | Result |
 |---|---|---|---|
-| `sprite` | 638 | A, B, C | all identical but one row: the rotated batch where glibc's `sinf`/`cosf` misround gives the correctly rounded corners (`sprite.cr.tsv`). `center`/`bounds` are identical even with class B held to exact bits. Batches of 16,382, 16,383, 16,384 and 16,483 sprites (u16) and 16,384 and 70,000 (u32) match as FNV-1a digests of the vertex and index bytes, so the truncation at 16,383 is Rust's |
+| `sprite` | 653 | A | **against the correct value since ADR 0003 (Part 0c, 2026-11-20; below)**: all 653 identical. At M2 the 638 Rust rows were identical but for one rotated batch where glibc's `sinf`/`cosf` misround (`sprite.cr.tsv`, now folded in). Batches of 16,382, 16,383, 16,384 and 16,483 sprites (u16) and 16,384 and 70,000 (u32) match as FNV-1a digests of the vertex and index bytes, so the truncation at 16,383 is Rust's |
 | `text` | 479 | A | glyph rectangles for every code point 0–300 and unusual fonts (zero atlas, zero columns, saturating cells), and the sprites of 48 text batches (ASCII, spaces, empty, multi-byte UTF-8, control characters; scales including NaN) and 30 UI panels: all identical |
 | `debug` | 151 | A, C | lines, boxes, grids (NaN and −0 edges), circles, spheres and capsules from 0 to 100 segments: all identical but one circle, where glibc's `sinf`/`cosf` misround and the port gives the correctly rounded vertices (`debug.cr.tsv`; `validate.py` explains every difference as glibc 1 ulp off on that angle) |
 | `debug_collider` | 60 | C | each impetus shape kind, with f64 dimensions that don't fit f32: all identical (Rust impetus 1.4.0 against Cyrius impetus 2.0.0), replayed by `tests/parity_features.tcyr` |
 | `json` | + 117 | A | `UvRect` and `Sprite`: serde_json's documents, and hand-written ones for serde's u64 / i32 rules (negative, float and out-of-range integers), the array forms and nested arrays; one bayan row pending (a `texture_id` above i64::MAX) |
+
+**`sprite` against the correct value (ADR 0003, 2026-11-20).** `validate.py`'s `sprite_reference` gives every
+coordinate, UV and quad position its exact value rounded once. The quads' sin and cos are decimal, at a precision
+raised until each rounding is decided (`quad_positions_ref`). Zeros take IEEE 754's signs on the formula's
+operations; a rotation of ±0 takes (0, 1), as Rust's code does. Against it, Rust 1.2.0 (ADR 0002 #37):
+
+| Function | Rows | Rust wrong | Worst |
+|---|---|---|---|
+| `batch_to_vertices`, `_u32` | 60 (9,280 positions) | 649 positions in 50 batches | 53 ulp, where a corner's terms cancel |
+| `Sprite::center` | 204 | 1 | 1 ulp: w/2 rounded first, an odd subnormal w making it a tie |
+| `from_pixel_rect`, `bounds`, `corners`, `default`, `sort_by_z`, the digests | 374 | 0 | — |
+
+The 15 emitted rows add:
+- `from_pixel_rect` quotients whose f64 is exactly an f32 midpoint, one of each kind, which narrowing gets wrong half
+  the time;
+- `center` at odd subnormal widths;
+- rotation-0 sums that Rust rounds twice (x = 1 beside a width of 2^30 comes out 0);
+- corners that cancel at rotations down to 2^-149;
+- rotations past crmath's 2^20 switch, up to the largest f32;
+- special values, and subnormal and overflowing sizes;
+- probe P16a's near-ties (§1.11).
+
+The port is identical on all 653 rows. A mutation check confirms the rows' reach. Without the accurate path, 4
+recorded batches fail, as do the cancelling and near-tie rows. Without `from_pixel_rect`'s midpoint test, its 2
+emitted rows fail. With Rust's `center`, 3 rows fail.
 
 ### 3.2 Speed (`taskset -c 2 cyrius bench`; two runs agreed)
 
@@ -811,6 +889,24 @@ These run at setup, not per frame. The first full run of the three read slow aga
   count (the values it would compute; module state, as the JSON arena), plus one typed call for a segment's 8 points:
   `wire_sphere_100` 566 → 153 µs. Every row stays identical.
 - A rotated sprite costs about 83 ns more than an unrotated one: correctly rounded `sin` and `cos`, about 40 ns each.
+- **Part 0c (2026-11-20), the correctly rounded quads** (§3.1, ADR 0002 #37). `taskset -c 4 cyrius bench`. These
+  benches agreed within 1.3 % across every run and core (4, 6, 10, 14). The rest of the suite did not, since other
+  sessions' benchmarks were loading the machine, so the run is not in `bench-history.csv` yet:
+
+  | Bench | Rust | Before | After | Ratio | Plan §11 |
+  |---|---|---|---|---|---|
+  | `pipeline/batch_to_vertices_100` | 1.19 µs | 8.89 µs | 5.81 µs | 4.88× | 4–10× |
+  | `pipeline/batch_to_vertices_1000` | 11.9 µs | 90.0 µs | 58.3 µs | 4.90× | 4–10× |
+  | `pipeline/batch_to_vertices_rotated_100` | 1.75 µs | 17.4 µs | 17.2 µs | 9.83× | 4–10× |
+  | `pipeline/batch_to_vertices_into_1000` | 12.0 µs | 89.6 µs | 59.0 µs | 4.93× | 4–10× |
+
+  - A zero rotation is x itself or one f32 addition, faster than the port's old f32 sequence.
+  - **A rotated sprite**, as first written, cost 36.6 µs per 100 sprites. Four steps brought it to 17.2:
+    - crmath's correctly rounded sin and cos (236 ns a pair) gave way to its fast evaluation from one reduction
+      (200 ns), then to the plain-f64 table kernel (82 ns), which P17 checked (§1.12);
+    - each sprite's four products and two error bounds are computed once and shared by its corners;
+    - the eight positions are unrolled;
+    - sign flips are inline XORs, not calls.
 
 ### 3.3 What part a taught
 

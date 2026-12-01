@@ -3026,7 +3026,7 @@ fn _sr_distill_tight(p, n) {
     return p;
 }
 
-# The sign (−1, 0 or 1) of the exact sum of the n f64 at p (n ≤ 8; the slots are overwritten).
+# The sign (−1, 0 or 1) of the exact sum of the n f64 at p (n ≤ 17; the slots are overwritten).
 #must_use
 fn _sr_exact_sign(p, n): i64 {
     _sr_distill(p, n);
@@ -3085,8 +3085,9 @@ fn _sr_crs_even(a, b): i64 {
     return b;
 }
 
-# The f32 (bits) nearest S / k, ties to even. S is the exact sum of the n f64 at p, where n ≤ 6 and each term is exact
-# (a product of two f32 values, or of an f32 and an integer below 2^29). The slots are overwritten. k > 0 is an integer
+# The f32 (bits) nearest S / k, ties to even. S is the exact sum of the n f64 at p, where n ≤ 16 and each term is exact
+# (a product of two f32 values, or of an f32 and an integer below 2^29; src/batch.cyr's TwoProduct halves of an f32
+# times an f64). The slots are overwritten. k > 0 is an integer
 # below 2^28, as an f64. z0 is the result when S is exactly 0: its sign is the formula's, by IEEE 754's rules on the
 # caller's operations. A nonzero S / k that rounds to zero keeps its sign. Every term must be finite.
 #must_use
@@ -3128,7 +3129,7 @@ fn _sr_cr_sum_f32(p, n, k: f64, z0): i64 {
     var pvv: f64 = _sr_crs_val(pv);
     var mhi: f64 = (cv + nv) * _SR_CRS_HALF;
     var mlo: f64 = (pvv + cv) * _SR_CRS_HALF;
-    var scratch[72];
+    var scratch[136];
     var r = c;
     var shi = _sr_crs_cmp(p, n, k, mhi, &scratch);
     if (shi > 0) {
@@ -3921,8 +3922,14 @@ fn SrTerrainLod_select_resolution(t, distance): i64 {
 # rectangle result is written through an out pointer; Rust's builders (`with_color(mut self, …) -> Self`) set the
 # field in place and return the sprite.
 #
-# **Precision (D4 rule a).** `center` and `bounds` are Rust's f32 sequence (native f32 helpers); `from_pixel_rect`
-# divides in f64 and narrows once, as Rust does: class A and B rows at 0 ulp (tests/golden/sprite.tsv).
+# **Precision (ADR 0003).** Every coordinate is its exact value rounded once to f32 (tests/golden/sprite.tsv, class A,
+# from scripts/oracle/validate.py's sprite_reference):
+# - `bounds` is one f32 addition each, which is that rounding.
+# - `center` sums x + w/2 in f64. That sum is exact, or within ulp32(x)/32 of an f32 when the exponents are more than
+#   28 apart, so one narrowing is correct. Rust's `x + w / 2.0` rounds w/2 first, wrong when w is an odd subnormal
+#   (ADR 0002 #37).
+# - `from_pixel_rect` divides in f64 and narrows, correct unless the f64 quotient is itself an f32 midpoint, which an
+#   atlas side above 2^29 allows. Then the sign of n − m·d, in integers, picks the neighbour (_sr_uv_div).
 #
 # **SrSpriteBatch** owns a growable array of sprites from the freelist (`fl_alloc`), so a batch reused every frame
 # (`clear`, then `push`) allocates nothing once it has reached its size; free it with SrSpriteBatch_drop. Its
@@ -3982,22 +3989,54 @@ fn SrUvRect_default(out) {
     return _sr_copy16(out, SR_UV_RECT_FULL);
 }
 
+# n / d correctly rounded to f32 (bits), for integers 0 ≤ n < 2^34 and 0 < d < 2^32.
+# - The f64 quotient q is within half an f64 ulp of n/d. Every f32 midpoint is an f64, so narrowing q is correct
+#   unless q is itself a midpoint m = M·2^s (M odd, 25 bits).
+# - q = m with n/d ≠ m needs |n/d − m| ≥ 2^s/d to be within 2^-54·m, so d > 2^29.
+# - Then the sign of n·2^-s − M·d, in integers, says which neighbour. Both sides are about M·d < 2^57.
+#must_use
+fn _sr_uv_div(n, d): i64 {
+    var fnv: f64 = f64_from(n);
+    var fdv: f64 = f64_from(d);
+    var qv: f64 = fnv / fdv;
+    var r = f32_from(qv);
+    var b = load64(&qv);
+    if ((b & 0x1FFFFFFF) != 0x10000000) { return r; }
+    var e = (b >> 52) & 0x7FF;
+    if (e < 897 || e > 1150) { return r; }        # outside the f32 normal range: no midpoint (q is 0 or ≥ 2^-32)
+    var mm = ((b & 0xFFFFFFFFFFFFF) | 0x10000000000000) >> 28;
+    var sh = e - 1047;                             # q = mm·2^sh: 1075 for the f64 significand, less its 28 zero bits
+    var lhs = n;
+    var rhs = mm * d;
+    if (sh >= 0) {
+        rhs = rhs << sh;
+    } else {
+        lhs = lhs << (0 - sh);
+    }
+    if (lhs == rhs) { return r; }                  # exactly the midpoint: ties to even, as the narrowing did
+    var rv: f64 = f32_to(r);
+    if (lhs > rhs) {
+        if (rv > qv) { return r; }
+        return r + 1;
+    }
+    if (rv < qv) { return r; }
+    return r - 1;
+}
+
 # The UV rectangle of the pixel rectangle (x, y, w, h) in an atlas_w × atlas_h atlas, into out: each coordinate
-# divided in f64 (so x + w can't overflow) and narrowed once. The full texture when either atlas dimension is 0. The
-# arguments are u32 values. Mirrors `UvRect::from_pixel_rect`.
+# n / d correctly rounded (_sr_uv_div), with x + w and y + h exact (below 2^33). The full texture when either atlas
+# dimension is 0. The arguments are u32 values. Mirrors `UvRect::from_pixel_rect`.
 fn SrUvRect_from_pixel_rect(x, y, w, h, atlas_w, atlas_h, out) {
     if (atlas_w == 0 || atlas_h == 0) { return SrUvRect_default(out); }
-    var aw: f64 = f64_from(atlas_w & 0xFFFFFFFF);
-    var ah: f64 = f64_from(atlas_h & 0xFFFFFFFF);
-    var fx: f64 = f64_from(x & 0xFFFFFFFF);
-    var fy: f64 = f64_from(y & 0xFFFFFFFF);
-    var fw: f64 = f64_from(w & 0xFFFFFFFF);
-    var fh: f64 = f64_from(h & 0xFFFFFFFF);
-    var u0: f64 = fx / aw;
-    var v0: f64 = fy / ah;
-    var u1: f64 = (fx + fw) / aw;
-    var v1: f64 = (fy + fh) / ah;
-    return _sr_uv_set(out, f32_from(u0), f32_from(v0), f32_from(u1), f32_from(v1));
+    var aw = atlas_w & 0xFFFFFFFF;
+    var ah = atlas_h & 0xFFFFFFFF;
+    var px = x & 0xFFFFFFFF;
+    var py = y & 0xFFFFFFFF;
+    var u0 = _sr_uv_div(px, aw);
+    var v0 = _sr_uv_div(py, ah);
+    var u1 = _sr_uv_div(px + (w & 0xFFFFFFFF), aw);
+    var v1 = _sr_uv_div(py + (h & 0xFFFFFFFF), ah);
+    return _sr_uv_set(out, u0, v0, u1, v1);
 }
 
 # The quad corners' UVs, [top-left, top-right, bottom-right, bottom-left] as 4 (u, v) pairs (8 f32), into out.
@@ -4086,11 +4125,14 @@ fn SrSprite_with_uv(s, uv) {
     return s;
 }
 
-# p + q / 2 in native f32.
+# p + q/2 for the f32 p and q (bits), at its exact value rounded once (the f64 sum, narrowed; see the header).
 #must_use
-fn _sr_f32_add_half(p: f32, q: f32, two: f32): i64 {
-    var r: f32 = p + (q / two);
-    return r;
+fn _sr_f32_add_half(p, q): i64 {
+    var a: f64 = f32_to(p);
+    var b: f64 = f32_to(q);
+    var half: f64 = 0.5;
+    var r: f64 = a + (b * half);
+    return f32_from(r);
 }
 
 # p + q in native f32.
@@ -4100,16 +4142,15 @@ fn _sr_f32_add(p: f32, q: f32): i64 {
     return r;
 }
 
-# s's centre, (x + width / 2, y + height / 2) in f32, as 2 f32 at out. Mirrors `Sprite::center`.
+# s's centre, (x + width / 2, y + height / 2), each correctly rounded, as 2 f32 at out. Mirrors `Sprite::center`.
 fn SrSprite_center(s, out) {
-    var two = 0x40000000;
-    store32(out, _sr_f32_add_half(load32(s + _SR_SP_X), load32(s + _SR_SP_W), two));
-    store32(out + 4, _sr_f32_add_half(load32(s + _SR_SP_Y), load32(s + _SR_SP_H), two));
+    store32(out, _sr_f32_add_half(load32(s + _SR_SP_X), load32(s + _SR_SP_W)));
+    store32(out + 4, _sr_f32_add_half(load32(s + _SR_SP_Y), load32(s + _SR_SP_H)));
     return out;
 }
 
-# s's bounding box (min_x, min_y, max_x, max_y) = (x, y, x + width, y + height) in f32, as 4 f32 at out. Mirrors
-# `Sprite::bounds`.
+# s's bounding box (min_x, min_y, max_x, max_y) = (x, y, x + width, y + height), each one f32 addition, as 4 f32 at
+# out. Mirrors `Sprite::bounds`.
 fn SrSprite_bounds(s, out) {
     var x = load32(s + _SR_SP_X);
     var y = load32(s + _SR_SP_Y);
@@ -4277,10 +4318,20 @@ fn _sr_batch_scratch(b, cap): i64 {
 # emitted, which `sr_batch_sprite_count` gives. The allocating forms take an allocator (a frame arena, `alloc_via`)
 # and fill an SrQuadData with the two arrays and their counts.
 #
-# **Precision (D4 rule a; plan §5, class B).** Each corner is Rust's f32 sequence: c = (x + w·0.5, y + h·0.5), the
-# corner (±w·0.5, ±h·0.5) rotated as (cx·cos − cy·sin) + c. The rotation's sin and cos are correctly rounded
-# (ganita's f32 tier) where Rust's are host glibc's, so rows where glibc misrounds are class C against
-# tests/golden/sprite.cr.tsv (ADR 0002 #16). A rotation of ±0 skips them (sin 0, cos 1), as Rust does.
+# **Precision (ADR 0003).** Each position is the exact value of Rust's formula, rounded once to f32: for the corner
+# (kx, ky) = (±w/2, ±h/2), x = (kx·cos θ − ky·sin θ) + (x + w/2) and y = (kx·sin θ + ky·cos θ) + (y + h/2). A rotation
+# of ±0 takes (sin, cos) = (0, 1), as Rust does. tests/golden/sprite.tsv holds it (class A, scripts/oracle/validate.py's
+# quad_positions_ref).
+# - **Rust 1.2.0** rounds the centre, each product and each sum to f32, with glibc's sinf and cosf. It was wrong on 649
+#   of the corpus's 9,280 positions, by up to 53 ulp where the terms cancel (ADR 0002 #37).
+# - **_sr_quad_pos** rounds correctly in two phases. First an f64 evaluation with a proven error bound, from a
+#   plain-f64 sin and cos within 5·2^-53 (_sr_quad_sincos; probe P17 checked every f32 it serves). Where that bound
+#   spans two f32s, an exact sum with crmath's triple-double sin and cos decides. Probe P16 (port-parity §1.11):
+#   - the accurate path took 3 of 111,576 random positions, and 9,534 of 48,424 where the terms cancel;
+#   - narrowing the f64 alone would have been wrong on 7,284 of those;
+#   - all 160,000 were correct.
+# - **Its one gap:** an exact value within 2^-130 of the products (2^-150 of their f32 factors) of an f32 midpoint.
+#   There it returns the f32 nearest its triple-double sum, at most 1 ulp off. No such input is known.
 
 # The most sprites one u16-indexed batch holds. Mirrors `MAX_SPRITES_PER_BATCH`.
 var SR_MAX_SPRITES_PER_BATCH = 16383;
@@ -4297,51 +4348,468 @@ fn sr_batch_sprite_count(b, u32): i64 {
     return n;
 }
 
-# One corner: position ((kx·cos − ky·sin) + cx, (kx·sin + ky·cos) + cy) in native f32, stored at v.
-fn _sr_corner(v, kx: f32, ky: f32, c: f32, s: f32, cx: f32, cy: f32) {
-    var px: f32 = ((kx * c) - (ky * s)) + cx;
-    var py: f32 = ((kx * s) + (ky * c)) + cy;
-    store32(v, px);
-    store32(v + 4, py);
-    return v;
+# 2^-48 (f64 bits): the fast path's error bound per unit of Σ|term| (_sr_quad_pos).
+var _SR_QD_ERR = 0x3CF0000000000000;
+# 2^-130 and 2^-150 (f64 bits): the accurate path's bounds, relative to the products and to their f32 factors.
+var _SR_QD_REL = 0x37D0000000000000;
+var _SR_QD_ABS = 0x3690000000000000;
+
+# −x, its sign bit flipped (so −(+0) = −0).
+#must_use
+fn _sr_qd_neg(x: f64): f64 {
+    var b = load64(&x) ^ 0x8000000000000000;
+    var r: f64 = b;
+    return r;
 }
 
-# The centre and half extents of (x, y, w, h) in native f32, into the 4 words at out: cx = x + w·0.5,
-# cy = y + h·0.5, hw = w·0.5, hh = h·0.5.
-fn _sr_center_half2(out, x: f32, y: f32, w: f32, h: f32, half: f32) {
-    var hw: f32 = w * half;
-    var hh: f32 = h * half;
-    var cx: f32 = x + hw;
-    var cy: f32 = y + hh;
-    store64(out, cx);
-    store64(out + 8, cy);
-    store64(out + 16, hw);
-    store64(out + 24, hh);
-    return out;
+# The fast path's polynomials for sin t and cos t, |t| ≤ 2^-9 + 2^-52: Taylor's −1/3!, 1/5! and −1/2!, 1/4!, as f64
+# bits, each the f64 nearest the rational. The first dropped terms are below 2^-66 of sin t and 2^-63 of cos t.
+var _SR_QD_S1 = 0xBFC5555555555555;
+var _SR_QD_S2 = 0x3F81111111111111;
+var _SR_QD_C1 = 0xBFE0000000000000;
+var _SR_QD_C2 = 0x3FA5555555555555;
+
+# The fast sin and cos of the finite, nonzero f32 rotation r (bits): sin at tr[8], cos at tr[9], and at tr[7] the
+# absolute part of their error bound. Each is within 2^-50 of its value plus that absolute part:
+# - below 2^-27, sin r = r and cos r = 1, within 2^-56.6 and 2^-55;
+# - below 2^20, crmath's Cody–Waite reduction gives rh + rl, |rl| ≤ 2^-53·|rh|, with absolute error dr = k·2^-119
+#   (crmath's bound). rh = i/256 + t0 exactly, as crmath's fast path splits it, and t = t0 + rl. Then
+#   sin(i/256 + t) = S·cos t + C·sin t and cos(i/256 + t) = C·cos t − S·sin t, in plain f64: S and C are crmath's
+#   table values (A + B, to 2^-78) rounded, and sin t, cos t short Taylor polynomials. Probe P17 checked every f32
+#   there against crmath's correctly rounded sin and cos: at most 3 and 2 ulps, and 4·2^-53 of the value, off them, so
+#   within 5·2^-53 of the exact value (port-parity §1.12). The worst is S·cos t + C·sin t cancelling, near i = 1;
+# - from 2^20, crmath's Payne–Hanek core: hi + lo rounded, within half an ulp plus its bound err.
+fn _sr_quad_sincos(r, tr) {
+    var x: f64 = f32_to(r & 0xFFFFFFFF);
+    var ax = load64(&x) & 0x7FFFFFFFFFFFFFFF;
+    var sv: f64 = 0.0;
+    var cv: f64 = 1.0;
+    var ek: f64 = 0.0;
+    if (ax < 0x3E40000000000000) {
+        store64(&sv, ax);
+    } elif (ax >= 0x4130000000000000) {          # |r| ≥ 2^20: Payne–Hanek, through crmath's core
+        var ph, pl, pe = _sr_km_sc_core(ax, 0);
+        var qh, ql, qe = _sr_km_sc_core(ax, 1);
+        sv = ph + pl;
+        cv = qh + ql;
+        ek = pe;
+        if (qe > pe) { ek = qe; }
+    } else {
+        var a: f64 = ax;                          # crmath's Cody–Waite reduction, as _sr_km_cr_sin inlines it
+        var inv: f64 = _SR_KM_CR_SC_INVPIO2;
+        var p1: f64 = _SR_KM_CR_SC_P1;
+        var p2: f64 = _SR_KM_CR_SC_P2;
+        var p3: f64 = _SR_KM_CR_SC_P3;
+        var tt: f64 = (a * inv) + 6755399441055744.0;
+        var kd: f64 = tt - 6755399441055744.0;
+        var k = load64(&tt) - 0x4338000000000000;
+        var d1: f64 = a - (kd * p1);
+        var q2: f64 = kd * p2;
+        var nq2: f64 = -q2;
+        var su: f64 = d1 + nq2;
+        var bb: f64 = su - d1;
+        var e: f64 = (d1 - (su - bb)) + (nq2 - bb);
+        var wv: f64 = e - (kd * p3);
+        var rh: f64 = su + wv;
+        var rl: f64 = wv - (rh - su);
+        var k119: f64 = 0x3880000000000000;
+        var dr: f64 = kd * k119;
+        var cc: f64 = rh + 26388279066624.0;      # 1.5·2^44: rounds rh to a multiple of 2^-8
+        var ad: f64 = cc - 26388279066624.0;
+        var i = load64(&cc) - 0x42B8000000000000;
+        var t0: f64 = rh - ad;                    # exact, |t0| ≤ 2^-9
+        var t: f64 = t0 + rl;
+        var ai = i;
+        if (i < 0) { ai = 0 - i; }
+        var off = ai * 64;                        # sin(i/256) then cos(i/256), eight words per i
+        var sa: f64 = load64(&_SR_KM_CR_SC_T + off);
+        var sb: f64 = load64(&_SR_KM_CR_SC_T + off + 8);
+        var ca: f64 = load64(&_SR_KM_CR_SC_T + off + 32);
+        var cb: f64 = load64(&_SR_KM_CR_SC_T + off + 40);
+        var si: f64 = sa + sb;
+        var ci: f64 = ca + cb;
+        if (i < 0) { store64(&si, load64(&si) ^ 0x8000000000000000); }
+        var z: f64 = t * t;
+        var s1: f64 = _SR_QD_S1;
+        var s2: f64 = _SR_QD_S2;
+        var c1: f64 = _SR_QD_C1;
+        var c2: f64 = _SR_QD_C2;
+        var one: f64 = 1.0;
+        var st: f64 = t + (t * (z * (s1 + (z * s2))));   # sin t
+        var ct: f64 = one + (z * (c1 + (z * c2)));       # cos t
+        var sr: f64 = (si * ct) + (ci * st);      # sin(rh + rl)
+        var cr: f64 = (ci * ct) - (si * st);      # cos(rh + rl)
+        var q = k & 3;                            # r = |x| − k·π/2: sin |x| = sin r, cos r, −sin r, −cos r
+        sv = sr;
+        cv = cr;
+        if (q == 1) {
+            sv = cr;
+            store64(&cv, load64(&sr) ^ 0x8000000000000000);
+        } elif (q == 2) {
+            store64(&sv, load64(&sr) ^ 0x8000000000000000);
+            store64(&cv, load64(&cr) ^ 0x8000000000000000);
+        } elif (q == 3) {
+            store64(&sv, load64(&cr) ^ 0x8000000000000000);
+            cv = sr;
+        }
+        ek = dr;
+    }
+    if ((r & 0x80000000) != 0) { store64(&sv, load64(&sv) ^ 0x8000000000000000); }
+    store64(tr + 56, load64(&ek));
+    store64(tr + 64, load64(&sv));
+    store64(tr + 72, load64(&cv));
+    return tr;
+}
+
+# The accurate sin and cos of the finite, nonzero f32 rotation r (bits), as triple-doubles: sin at tr[0..2], cos at
+# tr[3..5], by crmath's accurate path (to about 2^-150; its reduction needs |r| ≥ 2^-27, and below that the argument
+# is already reduced). tr[6] is set to 1.
+fn _sr_quad_trig(r, tr) {
+    var xd: f64 = f32_to(r & 0xFFFFFFFF);
+    var ax = load64(&xd) & 0x7FFFFFFFFFFFFFFF;
+    var rb: f64[3];
+    var k = 0;
+    if (ax < 0x3E40000000000000) {
+        store64(&rb, ax);
+        rb[1] = 0.0;
+        rb[2] = 0.0;
+    } else {
+        k = _sr_km_sc_reduce_acc(ax, &rb);
+    }
+    _sr_km_sc_acc_td(k & 3, rb[0], rb[1], rb[2], 1, tr);
+    if ((r & 0x80000000) != 0) {
+        var i = 0;
+        while (i < 3) {
+            store64(tr + i * 8, load64(tr + i * 8) ^ 0x8000000000000000);
+            i = i + 1;
+        }
+    }
+    store64(tr + 48, 1);
+    return tr;
+}
+
+# Appends a·u to the terms at t from slot n, for the f32 a and the triple-double u at up (a·u0 and a·u1 exactly,
+# by TwoProduct; a·u2 rounded, below 2^-150 of the product). Returns the new count.
+fn _sr_qd_terms(t, n, a: f64, up): i64 {
+    var k = n;
+    var i = 0;
+    while (i < 2) {
+        var ui: f64 = load64(up + i * 8);
+        var ph, pl = _sr_km_two_prod(a, ui);
+        store64(t + k * 8, ph);
+        store64(t + k * 8 + 8, pl);
+        k = k + 2;
+        i = i + 1;
+    }
+    var u2: f64 = load64(up + 16);
+    var p2: f64 = a * u2;
+    store64(t + k * 8, p2);
+    return k + 1;
+}
+
+# The f32 nearest the exact sum of the n terms at t plus d (an extra term), from a copy (crsum overwrites its terms).
+fn _sr_qd_sum(t, n, d: f64, z0): i64 {
+    var c: f64[16];
+    var i = 0;
+    while (i < n) {
+        store64(&c + i * 8, load64(t + i * 8));
+        i = i + 1;
+    }
+    store64(&c + n * 8, load64(&d));
+    var one: f64 = 1.0;
+    return _sr_cr_sum_f32(&c, n + 1, one, z0);
+}
+
+# One quad position, ((p·u) + (q·v)) + (b + hf), at its exact value rounded once to f32 (bits). b, hf, p and q are f32
+# values widened to f64 (hf = w/2 or h/2, exact). u and v are the rotation's sin and cos, or the exact 1 and +0 of a
+# zero rotation (tr = 0). For a nonzero rotation, tr is the sprite's 10-word trig buffer: words 7–9 from
+# _sr_quad_sincos (the bound ek, sin, cos), and words 0–5 the triple-doubles _sr_quad_trig fills on first use from the
+# rotation rot (bits), word 6 saying whether it has; su and sv say which triple-double u and v are (0 sin, 1 cos).
+# - **Fast path.** The f64 evaluation in Rust's order. Each factor is within 2^-50 of its value plus ek
+#   (_sr_quad_sincos), so each product is within 1.125·2^-50 of itself plus |p|·ek (it rounds once too), and each sum
+#   within 2^-53 of the terms' magnitudes: the result is within 1.5·2^-50·T + (|p| + |q|)·ek, T = Σ|term|. With the
+#   two roundings of e ± err, 1.75·2^-50·T. The bound taken is 2^-48·T plus the ek term. When e − err and e + err
+#   narrow to one f32, that f32 is the answer: narrowing is monotone.
+# - **Accurate path** (3 positions in 111,576 at random, about 1 in 5 where the terms cancel). The exact sum of b, hf
+#   and the products with the triple-double sin and cos (12 terms), plus and minus the bound on their error: 2^-130
+#   of the products and 2^-150 of p and q, far above the triple-double's. Both sides narrowing to one f32 decides it.
+#   That is every case but an exact value within that bound of an f32 midpoint, where the f32 nearest the sum is
+#   returned (1 ulp at most from the correct one).
+# - **A zero rotation** needs neither: its value is a sum of two f32 values (below).
+# - **Specials.** An input that is not finite returns the f64 evaluation, exact there (an infinity or NaN; f64 has no
+#   f32 overflow in between). All-zero terms make e an exact signed zero, IEEE 754's on the formula; a zero sum of
+#   nonzero terms is +0, as IEEE 754 rounds one.
+fn _sr_quad_pos(b: f64, hf: f64, p: f64, u: f64, q: f64, v: f64, rot, tr, su, sv): i64 {
+    var t1: f64 = p * u;
+    var t2: f64 = q * v;
+    var d: f64 = t1 + t2;
+    var c: f64 = b + hf;
+    var e: f64 = d + c;
+    var a0: f64 = load64(&t1) & 0x7FFFFFFFFFFFFFFF;
+    var a1: f64 = load64(&t2) & 0x7FFFFFFFFFFFFFFF;
+    var a2: f64 = load64(&b) & 0x7FFFFFFFFFFFFFFF;
+    var a3: f64 = load64(&hf) & 0x7FFFFFFFFFFFFFFF;
+    var mag: f64 = ((a0 + a1) + a2) + a3;
+    var mb = load64(&mag);
+    if ((mb & 0x7FF0000000000000) == 0x7FF0000000000000) { return f32_from(e); }
+    if (mb == 0) { return f32_from(e); }
+    if (tr == 0) {
+        # A zero rotation: one product is ±0 and the other ±hf, so d + hf is 0 or 2·hf = w exactly, and the value is
+        # b + (d + hf), a sum of two f32 values. Its f64 sum is exact, or within ulp32(b)/32 of b when the exponents are
+        # more than 28 apart, so one narrowing rounds it correctly. A zero there is +0: nonzero terms cancelled.
+        var sx: f64 = d + hf;
+        var r: f64 = b + sx;
+        if ((load64(&r) << 1) == 0) { return 0; }
+        return f32_from(r);
+    }
+    var ke: f64 = _SR_QD_ERR;
+    var ap: f64 = load64(&p) & 0x7FFFFFFFFFFFFFFF;
+    var aq: f64 = load64(&q) & 0x7FFFFFFFFFFFFFFF;
+    var ek: f64 = load64(tr + 56);
+    var err: f64 = (mag * ke) + ((ap + aq) * ek);
+    var lo = f32_from(e - err);
+    var hi = f32_from(e + err);
+    if (lo == hi) { return lo; }
+    var ts: f64[16];
+    store64(&ts, load64(&b));
+    store64(&ts + 8, load64(&hf));
+    if (load64(tr + 48) == 0) { _sr_quad_trig(rot, tr); }
+    var n = _sr_qd_terms(&ts, 2, p, tr + su * 24);
+    n = _sr_qd_terms(&ts, n, q, tr + sv * 24);
+    var kr: f64 = _SR_QD_REL;
+    var ka: f64 = _SR_QD_ABS;
+    var dl: f64 = ((a0 + a1) * kr) + ((ap + aq) * ka);
+    var ndl: f64 = _sr_qd_neg(dl);
+    var rlo = _sr_qd_sum(&ts, n, ndl, 0);
+    var rhi = _sr_qd_sum(&ts, n, dl, 0);
+    if (rlo == rhi) { return rlo; }
+    var zero: f64 = 0.0;
+    return _sr_qd_sum(&ts, n, zero, 0);
+}
+
+# Position j (0–7: x then y of each corner in turn) of the sprite at s, by _sr_quad_pos with the exact (sin, cos) =
+# (0, 1) of a zero rotation: the general form, for the zero results of _sr_emit_quad's shortcut (their signs).
+fn _sr_quad_pos0(s, j): i64 {
+    var half: f64 = 0.5;
+    var one: f64 = 1.0;
+    var zero: f64 = 0.0;
+    var x: f64 = f32_to(load32(s + _SR_SP_X));
+    var y: f64 = f32_to(load32(s + _SR_SP_Y));
+    var w: f64 = f32_to(load32(s + _SR_SP_W));
+    var h: f64 = f32_to(load32(s + _SR_SP_H));
+    var hw: f64 = w * half;
+    var hh: f64 = h * half;
+    var c = j >> 1;
+    var kx: f64 = hw;
+    if (c == 0 || c == 3) { kx = _sr_qd_neg(hw); }
+    var ky: f64 = hh;
+    if (c < 2) { ky = _sr_qd_neg(hh); }
+    if ((j & 1) == 0) { return _sr_quad_pos(x, hw, kx, one, _sr_qd_neg(ky), zero, 0, 0, 1, 0); }
+    return _sr_quad_pos(y, hh, kx, zero, ky, one, 0, 0, 0, 1);
+}
+
+# 1 when none of the f32 (bits) a, b, c, d is an infinity or NaN.
+#must_use
+fn _sr_fin4(a, b, c, d): i64 {
+    if ((a & 0x7F800000) == 0x7F800000 || (b & 0x7F800000) == 0x7F800000) { return 0; }
+    if ((c & 0x7F800000) == 0x7F800000 || (d & 0x7F800000) == 0x7F800000) { return 0; }
+    return 1;
 }
 
 # Writes the sprite at s as 4 SrVertex2D at v (128 bytes): Rust's `sprite_quad` and `emit_quad`'s vertices.
+# - A zero rotation with finite inputs: each position is exactly x or x + w (y or y + h), so x itself or one f32
+#   addition. A zero result is +0 (a cancellation), or with a zero width (height) takes _sr_quad_pos0, for its sign.
+# - Otherwise every position goes through _sr_quad_pos, with the rotation's fast sin and cos.
 fn _sr_emit_quad(s, v) {
-    var ch[32];
-    _sr_center_half2(&ch, load32(s + _SR_SP_X), load32(s + _SR_SP_Y), load32(s + _SR_SP_W), load32(s + _SR_SP_H),
-      _SR_SHALF);
-    var cx = load64(&ch) & 0xFFFFFFFF;
-    var cy = load64(&ch + 8) & 0xFFFFFFFF;
-    var hw = load64(&ch + 16) & 0xFFFFFFFF;
-    var hh = load64(&ch + 24) & 0xFFFFFFFF;
-    var nhw = hw ^ 0x80000000;
-    var nhh = hh ^ 0x80000000;
     var rot = load32(s + _SR_SP_ROT);
-    var sn = _SR_S0;
-    var cs = _SR_S1;
-    if ((rot & 0x7FFFFFFF) != 0) {
-        sn = ganita_f32_sin(rot);
-        cs = ganita_f32_cos(rot);
+    var xb = load32(s + _SR_SP_X);
+    var yb = load32(s + _SR_SP_Y);
+    var wb = load32(s + _SR_SP_W);
+    var hb = load32(s + _SR_SP_H);
+    if ((rot & 0x7FFFFFFF) == 0 && _sr_fin4(xb, yb, wb, hb) == 1) {
+        var xr = _sr_f32_add(xb, wb);
+        var yr = _sr_f32_add(yb, hb);
+        store32(v, xb);
+        store32(v + 4, yb);
+        store32(v + 32, xr);
+        store32(v + 36, yb);
+        store32(v + 64, xr);
+        store32(v + 68, yr);
+        store32(v + 96, xb);
+        store32(v + 100, yr);
+        # A zero there is +0 when the width (height) is nonzero: nonzero terms cancelled. With a zero width every
+        # term is zero, and the sign is IEEE 754's on the formula's operations (_sr_quad_pos0).
+        if ((xb & 0x7FFFFFFF) == 0) {
+            if ((wb & 0x7FFFFFFF) != 0) {
+                store32(v, 0);
+                store32(v + 96, 0);
+            } else {
+                store32(v, _sr_quad_pos0(s, 0));
+                store32(v + 96, _sr_quad_pos0(s, 6));
+            }
+        }
+        if ((yb & 0x7FFFFFFF) == 0) {
+            if ((hb & 0x7FFFFFFF) != 0) {
+                store32(v + 4, 0);
+                store32(v + 36, 0);
+            } else {
+                store32(v + 4, _sr_quad_pos0(s, 1));
+                store32(v + 36, _sr_quad_pos0(s, 3));
+            }
+        }
+        if ((xr & 0x7FFFFFFF) == 0) {
+            if ((wb & 0x7FFFFFFF) != 0) {
+                store32(v + 32, 0);
+                store32(v + 64, 0);
+            } else {
+                store32(v + 32, _sr_quad_pos0(s, 2));
+                store32(v + 64, _sr_quad_pos0(s, 4));
+            }
+        }
+        if ((yr & 0x7FFFFFFF) == 0) {
+            if ((hb & 0x7FFFFFFF) != 0) {
+                store32(v + 68, 0);
+                store32(v + 100, 0);
+            } else {
+                store32(v + 68, _sr_quad_pos0(s, 5));
+                store32(v + 100, _sr_quad_pos0(s, 7));
+            }
+        }
+    } else {
+        var half: f64 = 0.5;
+        var x: f64 = f32_to(xb);
+        var y: f64 = f32_to(yb);
+        var w: f64 = f32_to(wb);
+        var h: f64 = f32_to(hb);
+        var hw: f64 = w * half;
+        var hh: f64 = h * half;
+        var nhw: f64 = load64(&hw) ^ 0x8000000000000000;
+        var nhh: f64 = load64(&hh) ^ 0x8000000000000000;
+        var sn: f64 = 0.0;
+        var cs: f64 = 1.0;
+        var tr: f64[10];
+        var trp = 0;
+        if ((rot & 0x7FFFFFFF) != 0) {
+            tr[6] = 0.0;
+            trp = &tr;
+            if ((rot & 0x7F800000) == 0x7F800000) {
+                store64(&sn, 0x7FF8000000000000);   # sin and cos of an infinity or NaN: NaN
+                store64(&cs, 0x7FF8000000000000);
+                tr[7] = 0.0;
+            } else {
+                _sr_quad_sincos(rot, trp);
+                store64(&sn, load64(trp + 64));
+                store64(&cs, load64(trp + 72));
+            }
+        }
+        # Corners (kx, ky) = (−hw, −hh), (hw, −hh), (hw, hh), (−hw, hh): x = (kx·cos + (−ky)·sin) + (x + hw),
+        # y = (kx·sin + ky·cos) + (y + hh). Each product is ±A, ±B, ±C or ±D exactly (a sign flip is exact), so
+        # _sr_quad_pos's fast path is done inline once per sprite: its bound, mag·2^-48 + (|p| + |q|)·ek, is the
+        # same for the four x (and the four y). A position it leaves undecided, zero or not finite goes to
+        # _sr_quad_pos itself.
+        var ke: f64 = _SR_QD_ERR;
+        var ek: f64 = 0.0;
+        if (trp != 0) { store64(&ek, load64(trp + 56)); }
+        var pa: f64 = hw * cs;
+        var pb: f64 = hh * sn;
+        var pc: f64 = hw * sn;
+        var pd: f64 = hh * cs;
+        var na: f64 = load64(&pa) ^ 0x8000000000000000;
+        var nb: f64 = load64(&pb) ^ 0x8000000000000000;
+        var nc: f64 = load64(&pc) ^ 0x8000000000000000;
+        var nd: f64 = load64(&pd) ^ 0x8000000000000000;
+        var cx: f64 = x + hw;
+        var cy: f64 = y + hh;
+        var a1: f64 = load64(&pa) & 0x7FFFFFFFFFFFFFFF;
+        var a2: f64 = load64(&pb) & 0x7FFFFFFFFFFFFFFF;
+        var a3: f64 = load64(&pc) & 0x7FFFFFFFFFFFFFFF;
+        var a4: f64 = load64(&pd) & 0x7FFFFFFFFFFFFFFF;
+        var ax: f64 = load64(&x) & 0x7FFFFFFFFFFFFFFF;
+        var ay: f64 = load64(&y) & 0x7FFFFFFFFFFFFFFF;
+        var ahw: f64 = load64(&hw) & 0x7FFFFFFFFFFFFFFF;
+        var ahh: f64 = load64(&hh) & 0x7FFFFFFFFFFFFFFF;
+        var eka: f64 = (ahw + ahh) * ek;
+        var mx: f64 = ((a1 + a2) + ax) + ahw;
+        var my: f64 = ((a3 + a4) + ay) + ahh;
+        var okx = 0;
+        var oky = 0;
+        if (trp != 0) {
+            if ((load64(&mx) & 0x7FF0000000000000) != 0x7FF0000000000000 && load64(&mx) != 0) { okx = 1; }
+            if ((load64(&my) & 0x7FF0000000000000) != 0x7FF0000000000000 && load64(&my) != 0) { oky = 1; }
+        }
+        var erx: f64 = (mx * ke) + eka;
+        var ery: f64 = (my * ke) + eka;
+        if (okx == 1) {
+            var e0: f64 = (na + pb) + cx;
+            var le0 = f32_from(e0 - erx);
+            if (le0 == f32_from(e0 + erx)) {
+                store32(v, le0);
+            } else {
+                store32(v, _sr_quad_pos(x, hw, nhw, cs, hh, sn, rot, trp, 1, 0));
+            }
+            var e1: f64 = (pa + pb) + cx;
+            var le1 = f32_from(e1 - erx);
+            if (le1 == f32_from(e1 + erx)) {
+                store32(v + 32, le1);
+            } else {
+                store32(v + 32, _sr_quad_pos(x, hw, hw, cs, hh, sn, rot, trp, 1, 0));
+            }
+            var e2: f64 = (pa + nb) + cx;
+            var le2 = f32_from(e2 - erx);
+            if (le2 == f32_from(e2 + erx)) {
+                store32(v + 64, le2);
+            } else {
+                store32(v + 64, _sr_quad_pos(x, hw, hw, cs, nhh, sn, rot, trp, 1, 0));
+            }
+            var e3: f64 = (na + nb) + cx;
+            var le3 = f32_from(e3 - erx);
+            if (le3 == f32_from(e3 + erx)) {
+                store32(v + 96, le3);
+            } else {
+                store32(v + 96, _sr_quad_pos(x, hw, nhw, cs, nhh, sn, rot, trp, 1, 0));
+            }
+        } else {
+            store32(v, _sr_quad_pos(x, hw, nhw, cs, hh, sn, rot, trp, 1, 0));
+            store32(v + 32, _sr_quad_pos(x, hw, hw, cs, hh, sn, rot, trp, 1, 0));
+            store32(v + 64, _sr_quad_pos(x, hw, hw, cs, nhh, sn, rot, trp, 1, 0));
+            store32(v + 96, _sr_quad_pos(x, hw, nhw, cs, nhh, sn, rot, trp, 1, 0));
+        }
+        if (oky == 1) {
+            var f0: f64 = (nc + nd) + cy;
+            var lf0 = f32_from(f0 - ery);
+            if (lf0 == f32_from(f0 + ery)) {
+                store32(v + 4, lf0);
+            } else {
+                store32(v + 4, _sr_quad_pos(y, hh, nhw, sn, nhh, cs, rot, trp, 0, 1));
+            }
+            var f1: f64 = (pc + nd) + cy;
+            var lf1 = f32_from(f1 - ery);
+            if (lf1 == f32_from(f1 + ery)) {
+                store32(v + 36, lf1);
+            } else {
+                store32(v + 36, _sr_quad_pos(y, hh, hw, sn, nhh, cs, rot, trp, 0, 1));
+            }
+            var f2: f64 = (pc + pd) + cy;
+            var lf2 = f32_from(f2 - ery);
+            if (lf2 == f32_from(f2 + ery)) {
+                store32(v + 68, lf2);
+            } else {
+                store32(v + 68, _sr_quad_pos(y, hh, hw, sn, hh, cs, rot, trp, 0, 1));
+            }
+            var f3: f64 = (nc + pd) + cy;
+            var lf3 = f32_from(f3 - ery);
+            if (lf3 == f32_from(f3 + ery)) {
+                store32(v + 100, lf3);
+            } else {
+                store32(v + 100, _sr_quad_pos(y, hh, nhw, sn, hh, cs, rot, trp, 0, 1));
+            }
+        } else {
+            store32(v + 4, _sr_quad_pos(y, hh, nhw, sn, nhh, cs, rot, trp, 0, 1));
+            store32(v + 36, _sr_quad_pos(y, hh, hw, sn, nhh, cs, rot, trp, 0, 1));
+            store32(v + 68, _sr_quad_pos(y, hh, hw, sn, hh, cs, rot, trp, 0, 1));
+            store32(v + 100, _sr_quad_pos(y, hh, nhw, sn, hh, cs, rot, trp, 0, 1));
+        }
     }
-    _sr_corner(v, nhw, nhh, cs, sn, cx, cy);
-    _sr_corner(v + 32, hw, nhh, cs, sn, cx, cy);
-    _sr_corner(v + 64, hw, hh, cs, sn, cx, cy);
-    _sr_corner(v + 96, nhw, hh, cs, sn, cx, cy);
     var uv = s + _SR_SP_UV;
     var u0 = load32(uv);
     var v0 = load32(uv + 4);
