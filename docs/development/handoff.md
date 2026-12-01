@@ -62,18 +62,16 @@ We are porting **away from Rust to Cyrius**.
   is not recorded yet. That measurement is step 2 of M6.
 - **Committed by the maintainer:** Part 0a and 0b (`c137b6f`, `9b95cb5`), and 0c's `color` (`413a573`), `lights`
   (`2aab2ef`), `tables` (`358e5b5`), `color_optics` (`0d64c7e`), `sprite` (`73ee854`), `text` (`2500ba5`), `debug`
-  (`556a4f7`), `primitives` (`70f4573`), `viz` (`2528699`), `terrain` (`d1cd765`) and `animation`'s first and second
-  bites (`2023aa4`: brackets, linear interpolation, local transforms; `f09dcbb`: world transforms, joint matrices).
-- **Uncommitted in this tree:** `animation`'s third bite (slerp and rotation tracks; ADR 0002 #45):
-  - `src/crsum.cyr`: arbitrary precision (`_sr_bn_top`, `_trunc`, `_divs`, `_mulq`, `_to64`, …; `_sr_mp_pi2`,
-    `_sr_mp_sc`, `_sr_mp_acos`, `_sr_mp_recip`);
-  - `src/animation.cyr`: `sr_slerp` on `_sr_slerp_core` (exact c by TwoSum; t = n/d), the rational f64 tier
-    (`_sr_slerp_rat64`), the transcendental one (`_sr_slerp_far64`), `_sr_slerp_out64`, and the arbitrary-precision
-    tier (`_sr_slerp_bn`, `_sr_slerp_outbn`, `_sr_slerp_mcmp`, the big pool `_sr_bp*`); `_sr_slerp_br` gives
-    `sr_interpolate_rotation` bracket's exact t;
-  - `scripts/oracle/validate.py` (`slerp_exact`, `rotation_keys_exact`, `slerp_extra_rows`, `P23_*`; `ANIM_KEEP` is
-    now `AnimationClip::sample` alone), `scripts/probes/math/p23_slerp_ties.py`, `tests/animation.tcyr`
-    (`test_mp`, `test_sum_bound`, `test_slerp_tiers`), the golden files, the docs.
+  (`556a4f7`), `primitives` (`70f4573`), `viz` (`2528699`), `terrain` (`d1cd765`) and `animation`'s first three
+  bites (`2023aa4`: brackets, linear interpolation, local transforms; `f09dcbb`: world transforms, joint matrices;
+  `d177fcf`: slerp, rotation tracks).
+- **Uncommitted in this tree:** `animation`'s fourth bite (clip sampling's exact time wrap; ADR 0002 #46):
+  `src/animation.cyr`'s `_sr_wrap_time`, `_sr_bracket_w` (the time an exact f64 pair; `_sr_key_le`, `_sr_time_le`),
+  `_sr_rq32` and `_sr_rq_cmp`, `_sr_lerp_w`, `_sr_rot_bracket`, `_sr_cubic_bracket`; `validate.py`'s `sample_exact`
+  and `sample_extra_rows` (`check_anim`, `ANIM_KEEP` and the Rust models only they used removed;
+  `animation.e.tsv` retired); `tests/animation.tcyr`'s `test_time_pairs`; the golden files and the docs.
+- **Committed in `d177fcf`:** `animation`'s third bite (slerp and rotation tracks; ADR 0002 #45): `src/crsum.cyr`'s
+  arbitrary precision (`_sr_mp_*`), `src/animation.cyr`'s slerp tiers, probe P23.
 - **Committed in `f09dcbb` (for reference):** `animation`'s second bite (world transforms, joint matrices; ADR 0002 #44):
   - `src/crsum.cyr`: exact dyadic numbers (`_sr_bn_*`: 26-bit limbs and an exponent, ±∞ and NaN);
   - `src/animation.cyr`: the bounded f64 chain (`_sr_local64_rec`, `_sr_mul64_aff`, `_sr_rec_step`, `_sr_nz_mul`,
@@ -365,9 +363,14 @@ This is large, so take small bites (CLAUDE.md, *Task Sizing*), each gated.
       tier agreement on 240 seeded slerps. The even tie choice is unreachable.
     - **Speed:** `sample_rotation_64x32` 39.8 → 54.5 µs (about 16× Rust; no plan §11 band for it). No full run is
       recorded for parts 2 and 3: the machine was loaded both times. Record one when it is quiet.
-  - **Next: `animation`, part 4: `sample`'s exact time wrap.** time mod duration exactly (x − ⌊x/d⌋·d, in [0, d)),
-    which is not always an f32: Rust's rem_euclid can even return d itself (−2^-30 mod 2 rounds to 2). Bracket,
-    lerp and slerp then take a two-part time; `n` has three parts (`_sr_slerp_core` already takes them).
+  - **`animation`, part 4: done 2026-12-01** (clip sampling's exact time wrap; `animation` is fully re-derived).
+    - **The reference** (`sample_exact`): time − ⌊time/d⌋·d exactly (the wrap is sample's own step), then the exact
+      interpolation there. Rust's f32 rem_euclid rounds r + d, even to d (ADR 0002 #46). The previous port was right
+      on all 61 recorded rows, wrong on the 3 emitted ones.
+    - **The port** carries the time as an exact f64 pair (TwoSum(r, d)) through bracket (exact comparisons; t by
+      `_sr_rq32`), the lerp (`_sr_lerp_w`) and slerp (n in three parts). An f32 time keeps its paths.
+    - **Checks:** 3 emitted rows, `test_time_pairs`, and mutation checks for each use of the low part.
+    - **Speed:** not measurable this time (another project's 6-thread job); a control bench moved as much as sample.
   - **Then** M4's `shadow`, `env` and `pbr_material`, and M5's renderers. `gltf`, `json`, `lod` and `render_graph`
     belong to 0e.
   - Class C rows (`.cr.tsv`) become ordinary rows whose value is correctly rounded.

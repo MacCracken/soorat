@@ -1368,6 +1368,30 @@ weight (c = 0 with t = 3: (−0) + (−0) = −0), signed zeros (t = −0, u·(�
   test.
 
 The even choice at a tie is never reached: no rational output is a midpoint, and no transcendental one is known.
+
+**Clip sampling against the correct value (ADR 0003, 2026-12-01).** `validate.py`'s `sample_exact` wraps the time at
+its exact value, time − ⌊time/d⌋·d (fmod's exact remainder r, plus d when r < 0, not rounded: the wrap is sample's own
+step), then interpolates each channel exactly there. Rust's f32 `rem_euclid` rounds r + d, up to d itself or onto a
+key (ADR 0002 #46):
+
+| Function | Rows | Rust wrong | The previous port wrong |
+|---|---|---|---|
+| `AnimationClip::sample` | 64 | 23 of 61 recorded (362 outputs: its f32 lerp and slerp), 3 of 3 emitted | 0 recorded, 3 emitted (11 outputs) |
+
+The port carries the wrapped time as an exact pair of f64, (h, l) = TwoSum(r, d), with h = RN(r + d):
+- `_sr_bracket_w` compares it with each f32 key time exactly: h > k puts the time above k, h < k below, and h = k
+  leaves l's sign;
+- a pair that is not one f32 takes bracket's t from `_sr_rq32`, the correctly rounded quotient of up to 13 exact
+  f64 terms (an f64 bound, then `_sr_step32` on the exact sign of S − m·D), the lerp from its ten exact terms
+  (`_sr_lerp_w`, TwoProduct splitting the products with h and l), and slerp's n = time − ta in three parts;
+- an f32 time keeps the paths above.
+
+The 3 emitted rows wrap −2^-30, −2^-149 and 1 − 2^-24 − 2 to 2 − 2^-30, 2 − 2^-149 (no f64) and 1 + 2^-24 (an f64, no
+f32). Mutation checks fail a row or a unit test for each of: the comparisons without l, the wrap without l, the lerp
+and slerp without it, bracket's t without it, `_sr_rq32`'s bound and comparator (the latter hangs the stepper), and
+the f32-only lerp on an f64 time. `tests/animation.tcyr` brackets at an f32 midpoint ± 2^-80 and at a key ± 2^-80,
+and lerps at an f64 time whose f64 product lands on a midpoint the exact value lies 1.7·10^-18 above. Zero-testing
+t by its leading part alone survives: for these parts a zero leading part means a zero t.
 `tests/animation.tcyr` checks π/2, sin, cos, acos and 1/d at 2^-300 against identities and crmath's correctly rounded
 f64, `_sr_sum_b`'s bound on 200 wide sums, and 240 seeded slerps (unit or not, t up to 10^7 or from a bracket): θ, u
 and v within their bounds, and the 200-bit tier (nlerp: the exact one) agreeing with every output.
@@ -1439,6 +1463,11 @@ Over the 65,537 points k/65536 of [0, 1], against glibc 2.44:
   memory. Folding the weights' helper into its caller (one call less) changed nothing measurable; inlining TwoSum and
   the absolute values took 58.7 → 53.3 µs. No full run is recorded: at load average 4 the two runs differed by more
   than 5 % on 8 unrelated benches (the animation ones agreed).
+- **Part 0c (2026-12-01), clip sampling's exact time wrap** (§4.4): the bench samples at a positive f32 time, so it
+  keeps the f32-time paths; the bracket's comparisons are now inline f64 ones. A first cut with a call per
+  comparison was not measurably slower either. Another project's 6-thread job held the machine (load average 5), so
+  only a control is meaningful: on core 14, `compute_joints_64` (untouched) 45.6 µs and `sample_rotation_64x32`
+  61.1 µs, both about 11 % above their earlier quiet runs.
 
 ### 4.7 What part b taught
 

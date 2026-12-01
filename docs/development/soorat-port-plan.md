@@ -499,6 +499,7 @@ Rules:
     the port takes the tie: the even neighbour, an exact zero's sign, the identity. Exact ties (a rational ratio of
     the weights, a zero weight) are therefore right. No such near-tie is known, and none is expected among the 2^288
     inputs at 2^-1076 each. The rational branches (nlerp; t = 0, ½, 1) have no gap (port-parity §4.4).
+  - `AnimationClip::sample`'s time wrap has no gap: the wrapped time is an exact pair, compared and divided exactly.
 - **Class G belongs to one machine.** The render corpus is recorded on the dev box and replayed there. CI runs classes A–E and R, and the GPU smoke tests skip without an adapter. Class G is gated per milestone locally, as mabda's HW gates are.
 - **D4(a) wins ties.** If a value is both bound for the GPU and quantized (for example a u8 vertex colour), it is quantized from Rust's f32 sequence.
 

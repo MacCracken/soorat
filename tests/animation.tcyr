@@ -3,7 +3,7 @@
 # tests: CUBICSPLINE playback (ADR 0002 #13, class R against the glTF formula evaluated here independently), the exact
 # f32 fmod, the correctly rounded acos and sin (src/crmath.cyr), the layouts, and the exact tiers (ADR 0003): joint
 # chains and dyadics, slerp's arbitrary precision and its tiers' agreement and bounds. The golden rows
-# (tests/golden/animation.tsv, its .e.tsv) are replayed by tests/parity.tcyr.
+# (tests/golden/animation.tsv) are replayed by tests/parity.tcyr.
 
 include "tests/lib.cyr"
 include "src/gltf.cyr"
@@ -398,6 +398,49 @@ fn test_sum_bound() {
     return 0;
 }
 
+# soorat's own (ADR 0003): brackets and lerps at a time that is an exact pair h + l (AnimationClip::sample's wrapped
+# time): at an f32 midpoint ± 2^-80, bracket's t rounds by l's sign; at a key ± 2^-80, the pair picks the span and t,
+# and the lerp's value is 2^-80 past the key's; at an f64 time that is no f32, the lerp's products are not exact in
+# f64 (one rounds onto a midpoint that the exact value lies 1.7·10^-18 above).
+fn test_time_pairs() {
+    var keys = alloc(3 * 40);
+    var vals = alloc(12);
+    store32(vals, 0);
+    store32(vals + 4, 0x3F800000);
+    store32(vals + 8, 0x3F800000);
+    _sr_key_set(keys, 0, vals, 1);
+    _sr_key_set(keys + 40, 0x3F800000, vals + 4, 1);
+    _sr_key_set(keys + 80, 0x40000000, vals + 8, 1);
+    var br = alloc(48);
+    var out = alloc(16);
+    var m: f64 = 0x3FE8000010000000;                # 0.75 + 2^-25: the midpoint of 0.75 and its successor
+    var e80: f64 = 0x3AF0000000000000;              # 2^-80
+    var ne80: f64 = 0.0 - e80;
+    var one: f64 = 1.0;
+    test_group("time_pairs");
+    var k = _sr_bracket_w(keys, 3, m, e80, br);
+    assert(k == SR_BRACKET_BETWEEN && load64(br + 16) == 0x3F400001 && load64(br + 24) == _SR_T_INSIDE,
+      "0.75 + 2^-25 + 2^-80: t rounds up");
+    _sr_bracket_w(keys, 3, m, ne80, br);
+    assert(load64(br + 16) == 0x3F400000, "0.75 + 2^-25 − 2^-80: t rounds down");
+    _sr_bracket_w(keys, 3, one, ne80, br);
+    assert(load64(br) == 0 && load64(br + 8) == 1 && load64(br + 16) == 0x3F800000, "1 − 2^-80: the first span, t 1");
+    k = _sr_bracket_w(keys, 3, one, e80, br);
+    assert(load64(br) == 1 && load64(br + 8) == 2 && load64(br + 16) == 0x17800000, "1 + 2^-80: the second span");
+    _sr_lerp_bracket(keys, k, br, out, 1);
+    assert(load32(out) == 0x3F800000, "its lerp: 1 + 0·2^-80 = 1");
+    _sr_bracket_w(keys, 3, m, e80, br);
+    _sr_lerp_bracket(keys, SR_BRACKET_BETWEEN, br, out, 1);
+    assert(load32(out) == 0x3F400001, "a lerp from 0 to 1 at the pair: its t, rounded up");
+    store32(vals + 4, 0x3F888392);
+    var h: f64 = 0x3FDE994EE4226271;               # an f64, not an f32: vb·h rounds in f64 onto a midpoint
+    var zero: f64 = 0.0;
+    k = _sr_bracket_w(keys, 3, h, zero, br);
+    _sr_lerp_bracket(keys, k, br, out, 1);
+    assert(load32(out) == 0x3F02895F, "a lerp at an f64 time: vb·h 1.7e-18 above the midpoint, not its even neighbour");
+    return 0;
+}
+
 # The big n/d of the slerp context cx (t's parts at 96 and 120), within 2^-260.
 fn ctx_t(cx): i64 {
     var nb = _sr_bn_add(_sr_bn_add(_sr_bn_f64(load64(cx + 96)), _sr_bn_f64(load64(cx + 104)), 0),
@@ -521,6 +564,7 @@ fn main() {
     A = arena_allocator_growable(1 << 20);
     test_mp();
     test_sum_bound();
+    test_time_pairs();
     test_slerp_tiers();
     var one = 0x3F800000;
     var tol: f64 = 0.00001;
@@ -907,8 +951,23 @@ fn main() {
     assert_eq(_sr_f32_fmod(0x7F800000, 0x40000000), 0x7FC00000, "inf % y = NaN");
     assert_eq(_sr_f32_fmod(0x40000000, 0), 0x7FC00000, "x % 0 = NaN");
     assert_eq(_sr_f32_fmod(0x40000000, 0x7F800000), 0x40000000, "x % inf = x");
-    assert_eq(_sr_f32_rem_euclid(0xBF000000, 0x40000000), 0x3FC00000, "rem_euclid(-0.5, 2) = 1.5");
-    assert_eq(_sr_f32_rem_euclid(0xB089705F, 0x40000000), 0x40000000, "rem_euclid(-1e-9, 2) rounds up to 2");
+    var tw = alloc(16);
+    _sr_wrap_time(0xBF000000, 0x40000000, tw);
+    var w15: f64 = 1.5;
+    assert(load64(tw) == load64(&w15) && load64(tw + 8) == 0, "rem_euclid(-0.5, 2) = 1.5 exactly");
+    _sr_wrap_time(0x80000001, 0x40000000, tw);
+    var two: f64 = 2.0;
+    var w4[32];
+    store64(&w4, load64(tw));
+    store64(&w4 + 8, load64(tw + 8));
+    var mtwo: f64 = 0.0 - 2.0;
+    store64(&w4 + 16, mtwo);
+    var s149: f64 = 0x36A0000000000000;             # 2^-149
+    store64(&w4 + 24, s149);
+    assert(load64(tw) == load64(&two) && _sr_exact_sign(&w4, 4) == 0,
+      "rem_euclid(-2^-149, 2) = 2 − 2^-149 exactly: (2, −2^-149), not 2");
+    _sr_wrap_time(0x80000000, 0x40000000, tw);
+    assert(load64(tw) == (1 << 63) && load64(tw + 8) == 0, "rem_euclid(-0, 2) = -0");
 
     test_group("animation_layouts");
     assert(sizeof(SrJoint) == 112 && sizeof(SrKeyframe) == 40 && sizeof(SrSkeleton) == 16, "joint, keyframe, skeleton");

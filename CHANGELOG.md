@@ -192,6 +192,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
       that an undecided output is taken as its tie, which is right for every exact tie;
     - rotation tracks take bracket's exact t.
     - Speed: `animation/sample_rotation_64x32` 39.8 → 54.5 µs (about 16× Rust).
+  - **`animation` re-derived from correctness, part 4** (Part 0c): `AnimationClip::sample`, so all of `animation`.
+    `validate.py`'s `sample_exact` wraps the time at its exact value (time − ⌊time/d⌋·d, sample's own step) and
+    interpolates exactly there. All 64 rows are class A, with 3 emitted wraps (to 2 − 2^-30, 2 − 2^-149 and
+    1 + 2^-24), and `animation.e.tsv` is removed. Rust 1.2.0's f32 `rem_euclid` rounds the wrap, even to the duration
+    itself; it is wrong on 23 recorded rows (ADR 0002 #46). `check_anim` and the Rust models only it used are removed;
+    `animation_reference` derives the copies and constants itself.
+  - **The port's clip sampling wraps its time exactly** (`src/animation.cyr`): an exact f64 pair (`_sr_wrap_time`)
+    through the bracket (`_sr_bracket_w`: exact comparisons, t by the new `_sr_rq32`), the lerp (`_sr_lerp_w`) and
+    slerp. An f32 time keeps its paths.
   - `validate.py`'s decimal π stops its series once a term is below the working precision. The value is the same, and
     `validate.py` takes 22 s instead of 30.8 s.
 - **The Cyrius port begins** (2.0.0; plan `docs/development/soorat-port-plan.md`, ADRs 0001 and 0002).

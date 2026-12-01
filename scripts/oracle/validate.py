@@ -3269,7 +3269,7 @@ def partition_point(keys, time):
 
 
 def bracket_ref(keys, time):
-    """("At", value) / ("Between", a, b, t), or None: Rust's `bracket` in f32."""
+    """("At", value) / ("Between", a, b, t), or None: Rust's `bracket` in f32 (probe P22's model of Rust)."""
     if not keys:
         return None
     if len(keys) == 1 or math.isnan(time) or time <= keys[0][0]:
@@ -3281,42 +3281,6 @@ def bracket_ref(keys, time):
     dt = r32(b[0] - a[0])
     t = clamp32(r32(r32(time - a[0]) / dt), 0.0, 1.0) if abs(dt) > F32_EPS else 0.0
     return ("Between", a[1], b[1], t)
-
-
-def lerp_keys(br):
-    if br is None:
-        return []
-    if br[0] == "At":
-        return list(br[1])
-    _, a, b, t = br
-    return [r32(x + r32(r32(y - x) * t)) for x, y in zip(a, b)]
-
-
-def slerp32(a, b, t, d=(0, 0, 0, 0)):
-    """Rust's f32 slerp, each sinf/acosf correctly rounded and then moved d[k] ulps (glibc may differ by 1)."""
-    c = r32(r32(r32(r32(a[0] * b[0]) + r32(a[1] * b[1])) + r32(a[2] * b[2])) + r32(a[3] * b[3]))
-    if c < 0.0:
-        b = [-x for x in b]
-        c = -c
-    if c > F32_9995:
-        wa, wb = r32(1.0 - t), t
-    else:
-        cc = clamp32(c, -1.0, 1.0)
-        th = ulp_step(math.nan if math.isnan(cc) else r32(math.acos(cc)), d[0])
-        sn = ulp_step(trig_cr(math.sin, th), d[1])
-        wa = r32(ulp_step(trig_cr(math.sin, r32(r32(1.0 - t) * th)), d[2]) / sn) if sn != 0.0 else math.nan
-        wb = r32(ulp_step(trig_cr(math.sin, r32(t * th)), d[3]) / sn) if sn != 0.0 else math.nan
-    q = [r32(r32(wa * x) + r32(wb * y)) for x, y in zip(a, b)]
-    ss = r32(r32(r32(r32(q[0] * q[0]) + r32(q[1] * q[1])) + r32(q[2] * q[2])) + r32(q[3] * q[3]))
-    ln = math.nan if math.isnan(ss) else r32(math.sqrt(ss))
-    if math.isfinite(ln) and ln > F32_1E_12:
-        return [r32(x / ln) for x in q]
-    return list(IDENT4)
-
-
-def slerp32_alts(a, b, t):
-    """Every output Rust's slerp can give when glibc's sinf/acosf are each within 1 ulp of correctly rounded."""
-    return [slerp32(a, b, t, (p, q, r, s)) for p in (0, -1, 1) for q in (0, -1, 1) for r in (0, -1, 1) for s in (0, -1, 1)]
 
 
 _DEC_PREC = 80
@@ -3424,77 +3388,6 @@ def slerp64(a, b, t):
     if math.isfinite(ln) and ln > F32_1E_12:
         return [r32(x / ln) for x in q]
     return list(IDENT4)
-
-
-def rotation_keys(keys, time, once):
-    """Rust's `interpolate_rotation`: (the f32 value or the f64-once value, every value Rust's glibc could give)."""
-    br = bracket_ref(keys, time)
-    if br is not None and br[0] == "Between" and len(br[1]) >= 4 and len(br[2]) >= 4:
-        a, b, t = br[1][0:4], br[2][0:4], br[3]
-        if once:
-            return slerp64(a, b, t), None
-        return slerp32(a, b, t), (lambda a=a, b=b, t=t: slerp32_alts(a, b, t))
-    v = lerp_keys(br)
-    return v, None
-
-
-def world_ref(joints, q, resolve):
-    """World transforms of the first MAX_JOINTS joints: Rust's (q = r32) or f64 throughout (q = ident)."""
-    js = joints[:128]
-    n = len(js)
-    local = [compose_trs(j["t"], j["r"], j["s"], q) for j in js]
-    world = [None] * n
-    if not resolve and all(j["parent"] < 0 or j["parent"] < i for i, j in enumerate(js)):
-        for i, j in enumerate(js):
-            world[i] = mul_mat4(world[j["parent"]], local[i], q) if j["parent"] >= 0 else local[i]
-        return world
-
-    def parent_of(i):
-        p = js[i]["parent"]
-        return p if 0 <= p < n and p != i else None
-    state = [0] * n
-    for start in range(n):
-        if state[start] == 2:
-            continue
-        chain, j = [], start
-        while True:
-            state[j] = 1
-            chain.append(j)
-            p = parent_of(j)
-            if p is not None and state[p] == 0:
-                j = p
-            else:
-                break
-        for k in reversed(chain):
-            p = parent_of(k)
-            world[k] = mul_mat4(world[p], local[k], q) if p is not None and state[p] == 2 else local[k]
-            state[k] = 2
-    return world
-
-
-def rem_euclid32(x, y):
-    r = math.fmod(x, y)
-    return r32(r + abs(y)) if r < 0.0 else r
-
-
-def sample_ref(dur, channels, joints, time, once):
-    """Rust's `AnimationClip::sample`: each joint's (translation, rotation, scale), and per joint the alternatives
-    Rust's glibc could give for its rotation (None when exact)."""
-    t = rem_euclid32(time, dur) if dur > 0.0 and math.isfinite(time) else 0.0
-    pose = [[list(j["t"]), list(j["r"]), list(j["s"])] for j in joints]
-    alts = [None] * len(joints)
-    for ji, prop, keys in channels:
-        if ji >= len(joints):
-            continue
-        if prop == 1:
-            v, alt = rotation_keys(keys, t, once)
-            if len(v) >= 4:
-                pose[ji][1], alts[ji] = v[0:4], alt
-        else:
-            v = lerp_keys(bracket_ref(keys, t))
-            if len(v) >= 3:
-                pose[ji][0 if prop == 0 else 2] = v[0:3]
-    return pose, alts
 
 
 def build_ref(mode, times, width, flat_values):
@@ -3793,6 +3686,28 @@ def slerp_exact(a, b, t):
     if not kappa * s > _Q_L2:
         return list(IDENT4)
     return [_out(v, s) for v in q]
+
+
+def sample_exact(dur, channels, joints, time):
+    """AnimationClip::sample's correct pose (each joint's translation, rotation, scale): the time wrapped into
+    [0, duration) at its exact value, time − ⌊time/d⌋·d (fmod's exact remainder r, plus d when r < 0, not rounded: the
+    wrap is sample's own step), then each channel's exact interpolation there. A non-finite time or a duration ≤ 0
+    samples at 0; an infinite duration wraps a negative time to ∞, as Rust's operations do (exactly)."""
+    if dur > 0.0 and math.isfinite(time):
+        r = math.fmod(time, dur)                   # exact; an infinite duration: r + ∞ = ∞ (IEEE, exact there)
+        w = r if r >= 0.0 or math.isnan(r) else (r + dur if math.isinf(dur) else _Q(r) + _Q(dur))
+    else:
+        w = 0.0
+    pose = [[list(j["t"]), list(j["r"]), list(j["s"])] for j in joints]
+    for ji, prop, keys in channels:
+        if ji >= len(joints):
+            continue
+        v = rotation_keys_exact(keys, w) if prop == 1 else _lerp_exact(_bracket_exact(keys, w))
+        if prop == 1 and len(v) >= 4:
+            pose[ji][1] = v[0:4]
+        elif prop != 1 and len(v) >= 3:
+            pose[ji][0 if prop == 0 else 2] = v[0:3]
+    return pose
 
 
 def rotation_keys_exact(keys, time):
@@ -4119,25 +4034,62 @@ def slerp_extra_rows():
     return out
 
 
+def _sample_tokens(dur, channels, joints, time):
+    out = [_gt(dur), f"i:{len(channels)}"]
+    for ji, prop, keys in channels:
+        out += [f"i:{ji}", f"i:{prop}", f"i:{len(keys)}"]
+        for t, v in keys:
+            out += [_gt(t), f"v:{len(v)}"] + [_gt(x) for x in v]
+    return " ".join(out + [_skel_tokens(joints), _gt(time)])
+
+
+def sample_extra_rows():
+    """Emitted `AnimationClip::sample` rows (ADR 0003): times whose exact wrap Rust's f32 rem_euclid rounds: to the
+    duration itself (−2^-30 and −2^-149 mod 2), and to a key (1 − 2^-24 − 2 wraps to 1 + 2^-24, an f64 but not an
+    f32). −2^-149 mod 2 = 2 − 2^-149 is not an f64 either."""
+    f = from_bits
+    j1 = [(-1, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0])]
+    z3, o3 = [0.0, 0.0, 0.0], [1.0, 1.0, 1.0]
+    a, b = [2.0 ** -10, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]
+    s6, s8 = r32(0.6), r32(0.8)
+    rows = [
+        ([(0, 0, [(0.0, z3), (f(0x3FFFFFF0), z3), (2.0, o3)])], f(0xB0800000),
+         "−2^-30 wraps to 2 − 2^-30, not 2: t = 1 − 2^-11 on the last span"),
+        ([(0, 0, [(0.0, o3), (f(0x3FFFFFFE), o3), (2.0, z3)]),
+          (0, 1, [(0.0, a), (f(0x3FFFFFFE), a), (2.0, b)])], f(0x80000001),
+         "−2^-149 wraps to 2 − 2^-149 (no f64): 2^-127 left of 1 → 0, and of the nlerp's x"),
+        ([(0, 0, [(0.0, [3.0, 3.0, 3.0]), (1.0, [f(0x3F8CCCCD)] * 3), (2.0, [f(0x40133333)] * 3)]),
+          (0, 1, [(0.0, b), (1.0, b), (2.0, [0.0, 0.0, s6, s8])]),
+          (0, 2, [(0.0, o3), (1.0, o3), (2.0, [2.0, 2.0, 2.0])])], f(0xBF7FFFFF),
+         "1 − 2^-24 − 2 wraps to 1 + 2^-24 (an f64, not an f32): t = 2^-24 past the key at 1"),
+    ]
+    return [("AnimationClip::sample", _sample_tokens(2.0, ch, j1, t), "-", f"{EMITTED}{what}") for ch, t, what in rows]
+
+
 def check_animation():
-    """tests/golden/animation.tsv against animation_reference (rederive_module): brackets, interpolation, slerp,
-    local and world transforms, joint matrices and the copies. ANIM_KEEP's rows wait for a later bite (check_anim's
-    class E)."""
+    """tests/golden/animation.tsv against animation_reference (rederive_module): every function at its exact value
+    rounded once."""
     return rederive_module(
-        "animation", "each bracket's t, interpolated value, slerp, local and world transform and joint matrix at its "
-        "exact value rounded once (scripts/oracle/validate.py's animation_reference); AnimationClip::sample is still "
-        "Rust 1.2.0's, class E against animation.e.tsv, until its bite", animation_reference,
-        animation_extra_rows() + world_extra_rows() + slerp_extra_rows(), keep=ANIM_KEEP)
-
-
-ANIM_KEEP = ("AnimationClip::sample",)
+        "animation", "each bracket's t, interpolated value, slerp, local and world transform, joint matrix and sampled "
+        "pose at its exact value rounded once (scripts/oracle/validate.py's animation_reference)", animation_reference,
+        animation_extra_rows() + world_extra_rows() + slerp_extra_rows() + sample_extra_rows())
 
 
 def animation_reference(fn, ins, outs):
     """The correct outputs of one `animation` row (ADR 0003)."""
     rd = Rd(ins)
-    if fn in ("Joint::default", "JointUniforms::default", "JointUniforms::set_joints", "build_keyframes"):
-        return outs                                # copies and constants: check_anim's model checks them
+    if fn == "Joint::default":                     # Rust's `impl Default for Joint`
+        return _joint_tokens([0.0] * 3, IDENT4, [1.0] * 3, -1, IDENT16)
+    if fn == "JointUniforms::default":
+        return _gs_tokens([0.0] * 4) + " " + _gs_tokens(IDENT16 * 128)
+    if fn == "JointUniforms::set_joints":          # the first min(n, 128) matrices, the rest the identity
+        n, ms = rd.i(), rd.gs()
+        c = min(n, 128)
+        return _gs_tokens([float(c), 0.0, 0.0, 0.0]) + " " + _gs_tokens(ms[:16 * c] + IDENT16 * (128 - c))
+    if fn == "build_keyframes":                    # glTF sampler pairing (build_ref)
+        mode, times, width, vals = rd.i(), rd.gs(), rd.i(), rd.gs()
+        ref = build_ref(mode, times, width, vals)
+        return " ".join([f"i:{len(ref)}"] + [_gt(t) + " " + _gs_tokens(v) for t, v in ref])
     if fn in ("bracket", "interpolate_keyframes"):
         keys, time = rd.track(), rd.g()
         br = _bracket_exact(keys, time)
@@ -4156,122 +4108,15 @@ def animation_reference(fn, ins, outs):
     if fn == "interpolate_rotation":
         keys, time = rd.track(), rd.g()
         return _gs_tokens(rotation_keys_exact(keys, time))
+    if fn == "AnimationClip::sample":
+        dur = rd.g()
+        channels = [(rd.i(), rd.i(), rd.track()) for _ in range(rd.i())]
+        joints, time = rd.skeleton(), rd.g()
+        return _gs_tokens([v for p in sample_exact(dur, channels, joints, time) for part in p for v in part])
     if fn in ("world_transforms", "world_transforms_resolved", "Skeleton::compute_joint_matrices"):
         return _gs_tokens(world_out(rd.skeleton(), fn == "world_transforms_resolved",
                                     fn == "Skeleton::compute_joint_matrices"))
     raise KeyError(fn)
-
-
-def sample_interim(dur, channels, joints, time):
-    """The port's AnimationClip::sample until its bite: Rust's f32 time wrap, then the exact interpolation and slerp
-    at that time."""
-    t = rem_euclid32(time, dur) if dur > 0.0 and math.isfinite(time) else 0.0
-    pose = [[list(j["t"]), list(j["r"]), list(j["s"])] for j in joints]
-    for ji, prop, keys in channels:
-        if ji >= len(joints):
-            continue
-        v = rotation_keys_exact(keys, t) if prop == 1 else _lerp_exact(_bracket_exact(keys, t))
-        if len(v) >= (4 if prop == 1 else 3):
-            if prop == 1:
-                pose[ji][1] = v[0:4]
-            else:
-                pose[ji][0 if prop == 0 else 2] = v[0:3]
-    return pose
-
-
-def check_anim(plat, only=None):
-    """Re-derives the `animation` rows still recorded from Rust (`only` names their functions: animation_reference
-    re-derives the rest); returns (rows that differ, its class-E rows, {fn: (rows, differing)}). The class-E outputs
-    are the port's interim method (sample_interim: Rust's f32 time wrap, then the exact bracket, lerp and slerp)."""
-    path = os.path.join(GOLDEN, "animation.tsv")
-    if not os.path.exists(path):
-        return 0, [], {}
-    _, body = rows(path)
-    bad, erows, gains = 0, [], {}
-    for fn, cls, ins, outs, note in body:
-        if only is not None and fn not in only:
-            continue
-        rd, want = Rd(ins), Rd(outs)
-        once, ok = None, True
-        if fn == "Joint::default":
-            j = want.joint()
-            ok = j == {"parent": -1, "ib": IDENT16, "t": [0.0] * 3, "r": IDENT4, "s": [1.0] * 3}
-        elif fn == "JointUniforms::default":
-            ok = want.gs() == [0.0] * 4 and want.gs() == IDENT16 * 128
-        elif fn == "JointUniforms::set_joints":
-            n = rd.i()
-            ms = rd.gs()
-            c = min(n, 128)
-            ok = same(want.gs(), [float(c), 0.0, 0.0, 0.0]) and same(want.gs(), ms[:16 * c] + IDENT16 * (128 - c))
-        elif fn == "slerp":
-            a, b, t = rd.gs(), rd.gs(), rd.g()
-            got = want.gs()
-            ok = same(slerp32(a, b, t), got) or any(same(x, got) for x in slerp32_alts(a, b, t))
-            once = slerp64(a, b, t)
-        elif fn in ("bracket", "interpolate_keyframes", "interpolate_rotation"):
-            keys, time = rd.track(), rd.g()
-            br = bracket_ref(keys, time)
-            if fn == "bracket":
-                if br is None:
-                    ok = outs == "n:"
-                elif br[0] == "At":
-                    ok = want.tok("s") == "At" and same(want.gs(), br[1])
-                else:
-                    ok = want.tok("s") == "Between" and same(want.gs(), br[1]) and same(want.gs(), br[2]) and same([want.g()], [br[3]])
-            elif fn == "interpolate_keyframes":
-                ok = same(want.gs(), lerp_keys(br))
-            else:
-                got = want.gs()
-                v, alt = rotation_keys(keys, time, False)
-                ok = same(v, got) or (alt is not None and any(same(x, got) for x in alt()))
-                once = rotation_keys_exact(keys, time)
-        elif fn == "build_keyframes":
-            mode, times, width, vals = rd.i(), rd.gs(), rd.i(), rd.gs()
-            got = want.track()
-            ref = build_ref(mode, times, width, vals)
-            ok = len(got) == len(ref) and all(same([g[0]], [r[0]]) and same(g[1], r[1]) for g, r in zip(got, ref))
-        elif fn == "local_transform":
-            j = rd.joint()
-            ok = same(want.gs(), [r32(v) for v in compose_trs(j["t"], j["r"], j["s"], r32)])
-            once = [r32(v) for v in compose_trs(j["t"], j["r"], j["s"], ident)]
-        elif fn in ("world_transforms", "world_transforms_resolved", "Skeleton::compute_joint_matrices"):
-            joints = rd.skeleton()
-            resolve = fn == "world_transforms_resolved"
-
-            def mats(q, joints=joints, resolve=resolve, fn=fn):
-                w = world_ref(joints, q, resolve)
-                if fn == "Skeleton::compute_joint_matrices":
-                    w = [mul_mat4(m, j["ib"], q) for m, j in zip(w, joints)]
-                return [r32(v) for m in w for v in m]
-            ok = same(want.gs(), mats(r32))
-            once = mats(ident)
-        elif fn == "AnimationClip::sample":
-            dur = rd.g()
-            channels = [(rd.i(), rd.i(), rd.track()) for _ in range(rd.i())]
-            joints, time = rd.skeleton(), rd.g()
-            got = want.gs()
-            pose, alts = sample_ref(dur, channels, joints, time, False)
-            for k, (tt, rr, ss) in enumerate(pose):
-                g = got[10 * k:10 * k + 10]
-                if not (same(g[0:3], tt) and same(g[7:10], ss)):
-                    ok = False
-                elif not same(g[3:7], rr) and not (alts[k] is not None and any(same(x, g[3:7]) for x in alts[k]())):
-                    ok = False
-            ok = ok and len(got) == 10 * len(pose)
-            once = [v for p in sample_interim(dur, channels, joints, time) for part in p for v in part]
-        else:
-            ok = False
-            print(f"animation: {fn}: no re-derivation in validate.py")
-        if not ok:
-            bad += 1
-            print(f"animation: {fn} {note}: re-derived outputs differ from the corpus")
-        elif cls == "E" and once is not None:
-            n, d = gains.get(fn, (0, 0))
-            if not same(once, g_values(outs)):
-                erows.append(f"{fn}\t{ins}\t{g_tokens(outs, once)}\t{note}: f64 once vs Rust f32")
-                d += 1
-            gains[fn] = (n + 1, d)
-    return bad, erows, gains
 
 
 # ── gltf (M3 part c): the accepted documents re-derived from the fixture bytes ──────────────────────────────
@@ -6001,8 +5846,6 @@ def main():
     glbad, glcr, gltally = check_gltf()
     failures += glbad
     failures += check_animation()
-    abad, aerows, again = check_anim(plat, ANIM_KEEP)
-    failures += abad
     acbad, acerows, acgain = check_acoustic()
     failures += acbad
     thbad, therows, thgain = check_thermo()
@@ -6017,9 +5860,6 @@ def main():
     sides_e.append(("acoustic_render.e.tsv", "class-E rows (ADR 0002 #4, #29, D4 rule b): Rust's formula in f64 from "
                     "goonj's f64 inputs (exp and log10 correctly rounded), rounded once to f32, where that differs from "
                     "Rust's f32 outputs", acerows))
-    sides_e.append(("animation.e.tsv", "class-E rows (ADR 0002 #4, D4 rule b): the port's interim method (Rust's "
-                    "f32 time wrap, then the exact bracket, lerp and slerp), where that differs from Rust's f32 "
-                    "outputs", aerows))
     sides = sides_e + [
         ("env.cr.tsv", "correctly rounded rows (ADR 0002 #16): Rust 1.2.0's sRGB face encoding with powf correctly "
          "rounded (glibc's f64 pow, rounded once), where glibc's is 1 ulp off and a byte changes", envcr),
@@ -6071,8 +5911,6 @@ def main():
         print(f"thermo_render {fn:<29} class E rows {n:4d}: f64-once differs from Rust's f32 on {d:4d} ({100 * d / n:5.1f} %)")
     for fn, (n, d) in sorted(acgain.items()):
         print(f"acoustic_render {fn:<27} class E rows {n:4d}: f64-once differs from Rust's f32 on {d:4d} ({100 * d / n:5.1f} %)")
-    for fn, (n, d) in sorted(again.items()):
-        print(f"animation {fn:<33} class E rows {n:4d}: f64-once differs from Rust's f32 on {d:4d} ({100 * d / n:5.1f} %)")
 
     print("validate:", "ok" if failures == 0 else f"{failures} failure(s)")
     return 1 if failures else 0

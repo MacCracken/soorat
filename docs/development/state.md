@@ -40,7 +40,7 @@ Decisions: [ADR 0001](../adr/0001-cyrius-port-with-rust-oracle.md),
 | M5 part d: fluid renderers (`fluids`, pravash) | ✅ 2026-11-15 (below) |
 | M5 close: the gate on three targets; `em_render` to 2.1.0 (D7) | ✅ 2026-11-15: **M5 complete**, the CPU track done |
 | MB1–MB5 (mabda) | ✅ 2026-11-16 in mabda 4.3.0 and 4.3.1 |
-| Part 0 (ADR 0003): the corpus re-derived from correctness | 0a ✅ (Rust out of the test path), 0b ✅ (`math`), 0c: `color`, `lights`, `tables`, `color_optics` ✅ 2026-11-18/19, `sprite` ✅ 2026-11-20, `text` and `debug` ✅ 2026-12-01 (M2 done), `primitives`, `viz` and `terrain` ✅ 2026-12-01 (M3 part a done), `animation`'s brackets, lerps, local transforms, world transforms, joint matrices, slerp and rotation tracks ✅ 2026-12-01; the rest of 0c (`animation`'s clip sampling next), 0d–0f ☐ |
+| Part 0 (ADR 0003): the corpus re-derived from correctness | 0a ✅ (Rust out of the test path), 0b ✅ (`math`), 0c: `color`, `lights`, `tables`, `color_optics` ✅ 2026-11-18/19, `sprite` ✅ 2026-11-20, `text` and `debug` ✅ 2026-12-01 (M2 done), `primitives`, `viz` and `terrain` ✅ 2026-12-01 (M3 part a done), `animation` ✅ 2026-12-01 (M3 part b done); the rest of 0c (M4's `shadow`, `env`, `pbr_material` next, then M5's renderers), 0d–0f ☐ |
 | M6–M10 | ☐ (after Part 0: see [handoff.md](handoff.md)) |
 
 **M1.** 13,793 golden rows over nine modules pass:
@@ -73,11 +73,10 @@ holding the correct value since ADR 0003 (Part 0c, 2026-12-01). Rust 1.2.0 was w
 (#40), on the normalizations' midpoints, overflowing ranges and its heatmaps (#41), and on most height fields and
 terrains (#42). All 37 Rust tests are ported; the 4 bench twins run 5.1–8.4× Rust. `create_terrain_mesh` uploads to the GPU, so it moved to M6. Measurements: `port-parity.md` §4.
 
-**M3 part b.** `src/animation.cyr` (ADR 0002 #24): 1,841 golden rows pass, 23 of them class E (clip sampling). The
-brackets, linear interpolation, local transforms, world transforms, joint matrices, slerp and rotation tracks hold the
-correct value since ADR 0003 (Part 0c, 2026-12-01; #43, #44, #45): the joint chains run in f64 with rigorous bounds,
+**M3 part b.** `src/animation.cyr` (ADR 0002 #24): all 1,844 golden rows hold the correct value since ADR 0003
+(Part 0c, 2026-12-01; #43–#46), and `animation.e.tsv` is retired. The joint chains run in f64 with rigorous bounds,
 then double-doubles, then exact dyadic numbers; slerp runs in f64 with bounds, then exact dyadics (its rational
-branches) or arbitrary precision up to 1100 bits (plan §5).
+branches) or arbitrary precision up to 1100 bits (plan §5); clip sampling wraps its time exactly (an f64 pair).
 Before that, joint chains accumulated
 in f64 (the 64-joint leaf: Rust's f32 is 183 ulp off). slerp's `acos` and `sin` are correctly rounded by
 `src/crmath.cyr`, vendored from kimiya 2.0.1 by `scripts/vendor_crmath.py` (ledger L1). It costs every binary that
@@ -190,13 +189,13 @@ so the cross-target builds use `--locked`.
   `src/crmath_ext.cyr` are vendored (`scripts/vendor_crmath.py`). `src/main.cyr` is still the scaffold's smoke program.
 - **Port machinery (M0):**
   - `scripts/oracle/`: `validate.py` (the correctness reference, ADR 0003), `gen_layout.py` and `gen_tables.py`. The
-    Rust generator that recorded the corpus is deleted. `tests/golden/` holds 29 modules, 27,278 rows, and 2,896
-    side-table rows: 2,846 class E (`*.e.tsv`), 1 correctly rounded (`*.cr.tsv`) and 49 adopted
+    Rust generator that recorded the corpus is deleted. `tests/golden/` holds 29 modules, 27,306 rows, and 2,459
+    side-table rows: 2,409 class E (`*.e.tsv`), 1 correctly rounded (`*.cr.tsv`) and 49 adopted
     (`pbr_optics.r.tsv`), with the glTF fixtures in `tests/golden/gltf/`. Re-derived from correctness so far:
     `math` (1,436 rows), `color` (3,439, 42 of them emitted), `lights` (1,077, 11 emitted), `tables` (5,259, 44
     emitted), `color_optics` (1,762, 58 emitted), `sprite` (653, 15 emitted), `text` (492, 13 emitted), `debug` (163,
     12 emitted), `debug_collider` (60), `primitives` (35, 7 emitted), `viz` (654, 55 emitted), `terrain` (17, 7
-    emitted) and `animation`'s brackets, lerps, transforms, joint matrices and copies (924, 39 emitted); the rest
+    emitted) and `animation` (1,844, 67 emitted); the rest
     still expect the Rust-recorded outputs (Part 0, handoff.md);
   - `tests/parity.tcyr` with `parity_core.cyr`, `ulp.cyr` and the generated `layout_probe.cyr`: the replay;
   - `scripts/render_ref/`: the class-G scene definitions. The Rust renderer is deleted, and its renders in
