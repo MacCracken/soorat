@@ -24,15 +24,16 @@ We are porting **away from Rust to Cyrius**.
 - **Rust 1.2.0** (tag `1.2.0`) is frozen in `rust-old/` as the functionality reference.
 - **The Cyrius port (2.0.0) has M0–M5 ported: the whole CPU track** (last commit `3fee87b`, "handoff").
   - **What "passing" means today is not yet correctness.** The corpus (29 golden modules) holds 26,975 rows
-    recorded from Rust by a Rust generator, plus 170 that Part 0 emitted. After 0c's `color`, `lights`, `tables`,
-    `color_optics` and `sprite` bites, 10,478 of its 27,145 rows still expect **Rust's outputs**. The other 16,667
-    expect the correct value:
+    recorded from Rust by a Rust generator, plus 183 that Part 0 emitted. After 0c's `color`, `lights`, `tables`,
+    `color_optics`, `sprite` and `text` bites, 9,999 of its 27,158 rows still expect **Rust's outputs**. The other
+    17,159 expect the correct value:
     - the 1,436 `math` rows, re-derived (0b);
     - the 3,439 `color` rows, re-derived (0c), 42 of them emitted;
     - the 1,077 `lights` rows, re-derived (0c), 11 of them emitted;
     - the 5,259 `tables` rows, re-derived (0c), 44 of them emitted;
     - the 1,762 `color_optics` rows, re-derived (0c), 58 of them emitted, and 7 of them pending on prakash;
     - the 653 `sprite` rows, re-derived (0c), 15 of them emitted;
+    - the 492 `text` rows, re-derived (0c), 13 of them emitted;
     - 3,041 swapped in from side tables: 2,965 class E, 2 correctly rounded, 49 adopted (R) and 25 under ADR 0002
       #14.
     - So "all pass" means that the port reproduces Rust where no side table overrides it.
@@ -54,19 +55,15 @@ We are porting **away from Rust to Cyrius**.
   dependency). It has its consumer, `tests/p12_mabda.tcyr`, committed in `c137b6f`. Its binary and static-data cost
   is not recorded yet. That measurement is step 2 of M6.
 - **Committed by the maintainer:** Part 0a and 0b (`c137b6f`, `9b95cb5`), and 0c's `color` (`413a573`), `lights`
-  (`2aab2ef`), `tables` (`358e5b5`) and `color_optics` (`0d64c7e`).
-- **Uncommitted in this tree:** 0c's `sprite` bite:
-  - `src/batch.cyr`'s correctly rounded quads: `_sr_quad_pos`, the plain-f64 table kernel `_sr_quad_sincos`,
-    `_sr_quad_trig`, the per-sprite fast path and the zero-rotation shortcut. Also `src/sprite.cyr`'s `center` and
-    `from_pixel_rect` (`_sr_uv_div`), and `src/crsum.cyr` up to 16 terms;
-  - `validate.py`'s `sprite_reference`, `quad_positions_ref`, `_sincos_q`, `sprite_extra_rows` and
-    `P16_QUAD_TIES`, and `_dec_pi_at`'s early stop (the same π; `validate.py` 30.8 → 22 s);
-  - `tests/golden/sprite.tsv`, with `sprite.cr.tsv` deleted, and `tests/parity.tcyr`'s header;
-  - probes P16 (`scripts/probes/math/p16_quad_ties.py`, `p16_quad.tcyr`, `p16_check.py`) and P17
-    (`p17_quad_sincos.tcyr`);
-  - ADR 0002 #37 (and #16's and #20's comparisons), plan §5's method bounds, port-parity §1.11, §1.12 and §3.1–3.2,
-    `state.md`,
-    `CHANGELOG.md`, the oracle README, this file, the regenerated `dist/` bundles and the bench record.
+  (`2aab2ef`), `tables` (`358e5b5`), `color_optics` (`0d64c7e`) and `sprite` (`73ee854`).
+- **Uncommitted in this tree:** 0c's `text` bite:
+  - `src/text.cyr`'s `_sr_text_pos` (exact glyph positions and sizes; `_sr_f32_madd` removed);
+  - `validate.py`'s `text_reference`, `text_pos`, `text_size`, `text_extra_rows` and `_text_limb_ties`;
+  - `tests/golden/text.tsv`, and `tests/parity.tcyr`'s header;
+  - the new extra bench `tests/text.bcyr` (`text/draw_text_40`), registered in `scripts/bench_record.py`; the
+    2026-12-01 run in `bench-history.csv`, and the regenerated bench record;
+  - ADR 0002 #38, port-parity §3.1, `state.md`, `CHANGELOG.md`, the oracle README, this file and the regenerated
+    `dist/` bundles.
 
 ## Part 0: correctness becomes the oracle (before M6)
 
@@ -200,10 +197,27 @@ This is large, so take small bites (CLAUDE.md, *Task Sizing*), each gated.
       - The fast path's sin and cos are a plain-f64 kernel over crmath's sin/cos(i/256) table (`_sr_quad_sincos`).
         It uses only IEEE `+ − ×`, so its bits are the same on every target. Probe P17 checked it against crmath's
         correctly rounded sin and cos on every f32 it serves: within 5·2^-53 (port-parity §1.12).
-      - **The run is not in `bench-history.csv`.** Other sessions' benchmarks were loading the machine, and the full
-        suite's runs disagreed outside these benches. Record it with `scripts/bench_record.py . --append` once the
-        machine is quiet.
-  - **Next, in M2 order:** `text` and `debug`.
+      - Recorded in `bench-history.csv` with the `text` bite's run (2026-12-01, `73ee854+wip`): 5.64 µs and 16.83 µs.
+  - **`text`: done 2026-12-01.**
+    - **The reference** (`text_reference`) takes a glyph's size as glyph_width·scale and its x as
+      x + i·glyph_width·scale, each exact and rounded once, with IEEE 754's zero signs. Its UVs are the integer cell
+      over the atlas size, as `from_pixel_rect`'s.
+    - **Rust was right on all 479 recorded rows**, but its f32 sequence (`glyph_width as f32 * scale`, then
+      `x + i as f32 * char_w`) is not right in general (ADR 0002 #38). The emitted rows show three failures:
+      - lines where positions are 1 ulp off;
+      - overflowing widths, where its first glyph's x is NaN;
+      - `glyph_uv` cells that inherit `from_pixel_rect`'s midpoint misrounding.
+    - **The port changed:** `_sr_text_pos` rounds x + n·scale once through `crsum`, with n = i·glyph_width split
+      into 29-bit limbs above 2^29. Two emitted rows (`_text_limb_ties`) are glyph widths whose product with the scale
+      rounds in f64 to an f32 midpoint, so a single f64 product fails them. A mutation check fails 6 rows with Rust's
+      sequence and the 2 limb rows with a single product.
+    - **Speed:** no Rust bench exists, so `tests/text.bcyr` adds the extra `text/draw_text_40`. A 40-character line
+      takes 4.25 → 5.38 µs measured back to back, about 28 ns more a glyph for the exact sum (5.66 µs in the recorded
+      run).
+    - **Bench record:** the full suite ran clean twice on core 4 (within 5.5 % of each other, and outside the changed
+      benches within 7 % of the last record but two). That run, 2026-12-01 at `73ee854+wip`, is in
+      `bench-history.csv` and covers the `sprite` bite too.
+  - **Next, in M2 order:** `debug`.
     - `debug`'s circles take angle = step·i, with step = TAU/n. Under the constants rule its exact value is 2πi/n,
       and a vertex is c + r·cos(angle) rounded once.
     - So the batch's two-phase method carries over, with a triple-double argument in place of an f32 one.

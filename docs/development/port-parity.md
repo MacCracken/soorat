@@ -824,7 +824,7 @@ These run at setup, not per frame. The first full run of the three read slow aga
 | Module | Rows | Classes | Result |
 |---|---|---|---|
 | `sprite` | 653 | A | **against the correct value since ADR 0003 (Part 0c, 2026-11-20; below)**: all 653 identical. At M2 the 638 Rust rows were identical but for one rotated batch where glibc's `sinf`/`cosf` misround (`sprite.cr.tsv`, now folded in). Batches of 16,382, 16,383, 16,384 and 16,483 sprites (u16) and 16,384 and 70,000 (u32) match as FNV-1a digests of the vertex and index bytes, so the truncation at 16,383 is Rust's |
-| `text` | 479 | A | glyph rectangles for every code point 0–300 and unusual fonts (zero atlas, zero columns, saturating cells), and the sprites of 48 text batches (ASCII, spaces, empty, multi-byte UTF-8, control characters; scales including NaN) and 30 UI panels: all identical |
+| `text` | 492 | A | **against the correct value since ADR 0003 (Part 0c, 2026-12-01; below)**: glyph rectangles for every code point 0–300 and unusual fonts (zero atlas, zero columns, saturating cells), the sprites of 48 text batches (ASCII, spaces, empty, multi-byte UTF-8, control characters; scales including NaN) and 30 UI panels, and 13 emitted rows: all identical |
 | `debug` | 151 | A, C | lines, boxes, grids (NaN and −0 edges), circles, spheres and capsules from 0 to 100 segments: all identical but one circle, where glibc's `sinf`/`cosf` misround and the port gives the correctly rounded vertices (`debug.cr.tsv`; `validate.py` explains every difference as glibc 1 ulp off on that angle) |
 | `debug_collider` | 60 | C | each impetus shape kind, with f64 dimensions that don't fit f32: all identical (Rust impetus 1.4.0 against Cyrius impetus 2.0.0), replayed by `tests/parity_features.tcyr` |
 | `json` | + 117 | A | `UvRect` and `Sprite`: serde_json's documents, and hand-written ones for serde's u64 / i32 rules (negative, float and out-of-range integers), the array forms and nested arrays; one bayan row pending (a `texture_id` above i64::MAX) |
@@ -853,6 +853,25 @@ The 15 emitted rows add:
 The port is identical on all 653 rows. A mutation check confirms the rows' reach. Without the accurate path, 4
 recorded batches fail, as do the cancelling and near-tie rows. Without `from_pixel_rect`'s midpoint test, its 2
 emitted rows fail. With Rust's `center`, 3 rows fail.
+
+**`text` against the correct value (ADR 0003, 2026-12-01).** `validate.py`'s `text_reference` gives a glyph's size
+glyph_width·scale and its x as x + i·glyph_width·scale, each exact and rounded once, with IEEE 754's zero signs. Its
+UVs come from the integer cell over the atlas size. Rust 1.2.0 rounds up to four times on the way
+(`glyph_width as f32 * scale`, then `x + i as f32 * char_w`), yet it is right on all 479 recorded rows: their fonts
+and scales never meet a rounding that differs. The 13 emitted rows show where it does not (ADR 0002 #38):
+
+| Emitted rows | What Rust's f32 sequence gives |
+|---|---|
+| 3 lines of 40 glyphs from a seeded search over fonts, scales and x | 29 positions 1 ulp off |
+| 2 widths that overflow f32 (2^30 at 1e30, 2 at 3e38) | the first glyph's x is 0·∞ = NaN; its exact value is x |
+| 2 glyph widths above 2^31 whose product with the scale rounds in f64 to an f32 midpoint | wrong; a single f64 product, narrowed, is wrong too |
+| 4 signed-zero cases of x and scale | right |
+| 2 `glyph_uv` cells whose quotient's f64 is an f32 midpoint (as `from_pixel_rect`'s rows, #37) | `u_min` and `u_max` wrong in both, 4 outputs: Rust's `from_pixel_rect`; the port's division settles them |
+
+The port (`_sr_text_pos`) rounds x + n·scale once through `src/crsum.cyr`, with n = i·glyph_width split into 29-bit
+limbs above 2^29. It is identical on all 492 rows. With Rust's f32 sequence put back, 6 rows fail. With a single f64
+product in place of the limbs, the 2 limb rows fail. Laying out a 40-character line costs 4.25 → 5.38 µs (the new extra
+`text/draw_text_40`; Rust has no text bench). The difference is the exact sum, about 28 ns a glyph.
 
 ### 3.2 Speed (`taskset -c 2 cyrius bench`; two runs agreed)
 
@@ -890,8 +909,8 @@ emitted rows fail. With Rust's `center`, 3 rows fail.
   `wire_sphere_100` 566 → 153 µs. Every row stays identical.
 - A rotated sprite costs about 83 ns more than an unrotated one: correctly rounded `sin` and `cos`, about 40 ns each.
 - **Part 0c (2026-11-20), the correctly rounded quads** (§3.1, ADR 0002 #37). `taskset -c 4 cyrius bench`. These
-  benches agreed within 1.3 % across every run and core (4, 6, 10, 14). The rest of the suite did not, since other
-  sessions' benchmarks were loading the machine, so the run is not in `bench-history.csv` yet:
+  benches agreed within 1.3 % across every run and core (4, 6, 10, 14). The full suite was first recorded clean on
+  2026-12-01 (`73ee854+wip`, with the `text` bite): 5.64, 57.2, 16.83 and 58.1 µs.
 
   | Bench | Rust | Before | After | Ratio | Plan §11 |
   |---|---|---|---|---|---|

@@ -4930,8 +4930,14 @@ fn sr_batch_to_vertices_u32(b, a, out) {
 # can't contain (ADR 0002 #21). Each character, at index i, is a sprite at x + i·char_w; a space is skipped but still
 # advances i.
 #
-# **Precision (D4 rule a).** char_w = glyph_width as f32 · scale and each position are Rust's f32 sequence; the UVs
-# come from SrUvRect_from_pixel_rect: class A rows (tests/golden/text.tsv).
+# **Precision (ADR 0003).** Every value is exact, rounded once to f32 (tests/golden/text.tsv, class A, from
+# scripts/oracle/validate.py's text_reference):
+# - a glyph's size is glyph_width·scale (glyph_height·scale);
+# - its x is x + i·glyph_width·scale;
+# - its UVs are the integer cell over the atlas size, through SrUvRect_from_pixel_rect.
+# Rust's `glyph_width as f32 * scale` and `x + i as f32 * char_w` round up to four times. That is right on every
+# recorded row, but not in general (ADR 0002 #38): a position can land 1 ulp off, and a width that overflows makes the
+# first glyph's x NaN (0·∞), where its exact value is x.
 
 struct SrBitmapFont { texture_id; glyph_width; glyph_height; columns; atlas_width; atlas_height; first_char;
     glyph_count; }
@@ -4997,18 +5003,51 @@ fn SrTextBatch_drop(tb) {
     return 0;
 }
 
-# (p + i·w) in native f32.
+# x + n·s for the f32 x and s (bits) and the integer 0 ≤ n < 2^63, at its exact value rounded once to f32 (bits):
+# Rust's `x + i as f32 * (glyph_width as f32 * s)` with n = i·glyph_width.
+# - **Finite inputs.** n·s is exact in f64 below 2^29 (29 + 24 bits). Above, n splits into 29-bit limbs, each times s
+#   exact. src/crsum.cyr rounds the exact sum once. A zero takes IEEE 754's sign on the formula: x + (±0), the product's
+#   sign that of s, when every term is zero, else +0, as a cancellation rounds.
+# - **x or s not finite.** The f64 evaluation, exact there: an infinity or NaN.
 #must_use
-fn _sr_f32_madd(p: f32, i: f32, w: f32): i64 {
-    var r: f32 = p + (i * w);
-    return r;
+fn _sr_text_pos(x, n, s): i64 {
+    var xd: f64 = f32_to(x & 0xFFFFFFFF);
+    var sd: f64 = f32_to(s & 0xFFFFFFFF);
+    var nd: f64 = f64_from(n);
+    var pz: f64 = nd * sd;
+    if ((x & 0x7F800000) == 0x7F800000 || (s & 0x7F800000) == 0x7F800000) {
+        var r: f64 = xd + pz;
+        return f32_from(r);
+    }
+    var z0 = 0;
+    if ((x & 0x7FFFFFFF) == 0 && (load64(&pz) << 1) == 0) {
+        var zz: f64 = xd + pz;                     # both terms zero: the IEEE sum is exact
+        z0 = f32_from(zz);
+    }
+    var one: f64 = 1.0;
+    if (n < 0x20000000) {
+        var zero: f64 = 0.0;
+        return _sr_cr_sum3_f32(xd, pz, zero, one, z0);
+    }
+    var t: f64[4];
+    var a: f64 = f64_from(n >> 58);
+    var b: f64 = f64_from((n >> 29) & 0x1FFFFFFF);
+    var c: f64 = f64_from(n & 0x1FFFFFFF);
+    var p58: f64 = 0x4390000000000000;            # 2^58
+    var p29: f64 = 0x41C0000000000000;            # 2^29
+    t[0] = xd;
+    t[1] = (a * p58) * sd;
+    t[2] = (b * p29) * sd;
+    t[3] = c * sd;
+    return _sr_cr_sum_f32(&t, 4, one, z0);
 }
 
 # Lays out the len bytes of UTF-8 text at (x, y), each glyph scale × its atlas size, tinted color, with z-order z: one
 # sprite per character but spaces. 1, or 0 when an allocation fails (the sprites before it stay).
 fn _sr_text_draw(tb, font, text, len, x, y, scale, color, z): i64 {
-    var cw = _sr_f32_mul(_sr_i64_to_f32(load64(font + 8) & 0xFFFFFFFF), scale);
-    var chh = _sr_f32_mul(_sr_i64_to_f32(load64(font + 16) & 0xFFFFFFFF), scale);
+    var gw = load64(font + 8) & 0xFFFFFFFF;
+    var cw = _sr_text_pos(0x80000000, gw, scale);   # −0 + gw·scale: the product, its zero signed as Rust's
+    var chh = _sr_text_pos(0x80000000, load64(font + 16) & 0xFFFFFFFF, scale);
     var tex = load64(font);
     var s[_SR_SPRITE_SIZE];
     var uv[16];
@@ -5020,7 +5059,7 @@ fn _sr_text_draw(tb, font, text, len, x, y, scale, color, z): i64 {
         var ch = load64(&cp);
         if (ch != 32) {
             SrBitmapFont_glyph_uv(font, ch, &uv);
-            SrSprite_new(_sr_f32_madd(x, _sr_i64_to_f32(i), cw), y, cw, chh, &s);
+            SrSprite_new(_sr_text_pos(x, i * gw, scale), y, cw, chh, &s);
             SrSprite_with_z_order(SrSprite_with_uv(SrSprite_with_texture(SrSprite_with_color(&s, color), tex), &uv), z);
             if (SrSpriteBatch_push(load64(tb), &s) == 0) { return 0; }
         }

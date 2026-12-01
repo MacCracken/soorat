@@ -2064,60 +2064,173 @@ def check_sprite():
         "scripts/oracle/validate.py's quad_positions_ref)", sprite_reference, sprite_extra_rows())
 
 
-# ── text: glyph rectangles and the sprites text and UI batches hold ──────────────────
+# ── text (ADR 0003): glyph rectangles, and the sprites text and UI batches hold, each value rounded once ───────
+
+def _decode_text(tok):
+    """A row's `s:` token: percent-escaped bytes, as UTF-8."""
+    return re.sub(r"%([0-9A-F]{2})", lambda m: chr(int(m.group(1), 16)), tok[2:]).encode("latin-1").decode("utf-8")
+
 
 def glyph_uv(fnt, ch):
+    """`BitmapFont::glyph_uv`: the glyph's cell in integers (u32 multiplies saturating, as Rust's `saturating_mul`), then
+    each coordinate n / atlas size at its exact value rounded once (`from_pixel_rect`)."""
     _tex, gw, gh, cols, aw, ah, first, count = fnt
     if aw == 0 or ah == 0 or cols == 0:
         return [0.0, 0.0, 1.0, 1.0]
     index = ch - first if ch >= first and ch - first < count else 0
     x = min(index % cols * gw, 0xFFFFFFFF)
     y = min(index // cols * gh, 0xFFFFFFFF)
-    return [r32(x / aw), r32(y / ah), r32((x + gw) / aw), r32((y + gh) / ah)]
+    return [_rn32_q(_Q(x, aw)), _rn32_q(_Q(y, ah)), _rn32_q(_Q(x + gw, aw)), _rn32_q(_Q(y + gh, ah))]
+
+
+def text_pos(x, i, g, scale):
+    """x + i·(g·scale) for the f32 x and scale and the integers i, g ≥ 0, at its exact value rounded once: Rust's
+    `x + i as f32 * (glyph_width as f32 * scale)`. Zeros take IEEE 754's signs on those operations; with x or scale
+    not finite, the f64 evaluation (an infinity or NaN, exactly)."""
+    if not _finite(x, scale):
+        v = r32(x + float(i) * (float(g) * scale))
+        if not (math.isnan(v) or math.isinf(v)):
+            raise ValueError("text reference: a non-finite input gave a finite position")
+        return v
+    return _out(_zadd(_z(x), _zmul((_Q(i), 0), _zmul((_Q(g), 0), _z(scale)))))
+
+
+def text_size(g, scale):
+    """g·scale (`glyph_width as f32 * scale`) at its exact value rounded once, IEEE 754's zero sign; f64 when scale is
+    not finite."""
+    if not _finite(scale):
+        return r32(float(g) * scale)
+    return _out(_zmul((_Q(g), 0), _z(scale)))
 
 
 def sprite_tokens(x, y, w, h, color, uv, tex, z):
     return [x, y, w, h, 0.0] + color + uv, [tex, z]
 
 
+def text_reference(fn, ins, outs):
+    """The correct outputs of one `text` row (ADR 0003), as its output token list."""
+    toks = ins.split(" ")
+    if fn == "BitmapFont::glyph_uv":
+        ints = i_values(ins)
+        return g_tokens(outs, glyph_uv(ints[0:8], ints[8]))
+    if fn == "TextBatch::draw_text_z":
+        fnt = [int(t[2:]) for t in toks[1:9]]
+        text = _decode_text(toks[9])
+        x, y, scale = (from_bits(int(t[2:], 16)) for t in toks[10:13])
+        color = [from_bits(int(t[2:], 16)) for t in toks[14:18]]
+        z = int(toks[18][2:])
+        cw, chh = text_size(fnt[1], scale), text_size(fnt[2], scale)
+        sprites = []
+        for i, ch in enumerate(text):
+            if ch == " ":                          # skipped, but it still advances i
+                continue
+            sprites.append(sprite_tokens(text_pos(x, i, fnt[1], scale), y, cw, chh, color, glyph_uv(fnt, ord(ch)),
+                                         fnt[0], z))
+        return _sprites_out(sprites)
+    if fn == "UiBatch::add_panel":
+        v = g_values(ins)
+        tex, z = i_values(ins)
+        return _sprites_out([sprite_tokens(v[0], v[1], v[2], v[3], v[4:8], [0.0, 0.0, 1.0, 1.0], tex, z)])   # copies
+    raise KeyError(fn)
+
+
+def _sprites_out(sprites):
+    """A batch's sprites as output tokens: the count, then each sprite's 13 f32 (`v:13`), texture id and z-order."""
+    out = [f"i:{len(sprites)}"]
+    for f, (tex, z) in sprites:
+        out += ["v:13"] + [_gt(v) for v in f] + [f"i:{tex}", f"i:{z}"]
+    return " ".join(out)
+
+
+def _text_enc(t):
+    """A text as a row's `s:` token: printable ASCII but `%` as itself, every other byte as %XX."""
+    return "s:" + "".join(c if 0x21 <= ord(c) <= 0x7E and c != "%" else "".join(f"%{b:02X}" for b in c.encode("utf-8"))
+                          for c in t)
+
+
+def _text_row(fnt, text, x, y, scale, what, z=0, color=(1.0, 1.0, 1.0, 1.0)):
+    ins = ("v:8 " + " ".join(f"i:{v}" for v in fnt) + f" {_text_enc(text)} {_gt(x)} {_gt(y)} {_gt(scale)} v:4 "
+           + " ".join(_gt(c) for c in color) + f" i:{z}")
+    return ("TextBatch::draw_text_z", ins, "-", f"{EMITTED}{what}")
+
+
+def _rust_text_differs(fnt, text, x, scale):
+    """Whether Rust 1.2.0's f32 sequence, `x + i as f32 * (glyph_width as f32 * scale)`, misrounds a width or a
+    position of this text."""
+    cw = r32(r32(float(fnt[1])) * scale)
+    if not same([cw], [text_size(fnt[1], scale)]):
+        return True
+    return any(not same([r32(x + r32(r32(float(i)) * cw))], [text_pos(x, i, fnt[1], scale)])
+               for i, ch in enumerate(text) if ch != " ")
+
+
+def _text_limb_ties(rnd):
+    """(glyph width n, scale) pairs, one per sign of r, where n·scale is not an f64 but its f64 rounding is exactly an
+    f32 midpoint m, and narrowing m (ties to even) goes the wrong way. With the scale S·2^-23 (S odd, 24 bits) and
+    n ≥ 2^31: n·S = q·2^31 + r, r = ±1 and q odd (25 bits), which needs n ≡ r·S^-1 mod 2^31. The f64 keeps 53 of n·S's
+    56 bits, so it is q·2^31, and the exact value lies on r's side of it."""
+    out = []
+    for r in (1, -1):
+        while True:
+            big_s = rnd.randrange(2 ** 23 + 1, 2 ** 24, 2)
+            n = (r * pow(big_s, -1, 2 ** 31)) % 2 ** 31 + 2 ** 31
+            q, rem = divmod(n * big_s - r, 2 ** 31)
+            if rem or not (q & 1) or not 2 ** 24 <= q < 2 ** 25:
+                continue
+            even_up = (q + 1) // 2 % 2 == 0      # ties to even goes up
+            if even_up == (r < 0):              # narrowing the midpoint lands on the wrong side
+                sc = big_s * 2.0 ** -23
+                assert float(n) * sc == q * 2.0 ** 8 and r32(float(n) * sc) != text_size(n, sc)
+                out.append((n, sc))
+                break
+    return out
+
+
+def text_extra_rows():
+    """Emitted `text` rows (ADR 0003) for what the recorded grid misses:
+    - texts whose glyph positions Rust's f32 sequence misrounds (a seeded search over fonts, scales and positions);
+    - a glyph width whose size overflows f32, where Rust's first glyph is 0·∞ = NaN and its exact x is x;
+    - glyph widths above 2^31 whose product with the scale rounds in f64 to an f32 midpoint, so that the port
+      needs its limbs (_text_limb_ties);
+    - signed zeros of x and scale;
+    - `glyph_uv` cells whose quotient's f64 is exactly an f32 midpoint, one of each kind (`from_pixel_rect`'s)."""
+    rnd = __import__("random").Random(20261201)
+    out = []
+    letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+    found = 0
+    while found < 3:
+        gw, gh = rnd.randint(1, 64), rnd.randint(1, 64)
+        fnt = [21 + found, gw, gh, 16, 1024, 1024, 32, 96]
+        text = "".join(rnd.choice(letters) for _ in range(40))
+        scale, x = r32(rnd.uniform(0.05, 5.0)), r32(rnd.uniform(-2000.0, 2000.0))
+        if _rust_text_differs(fnt, text, x, scale):
+            out.append(_text_row(fnt, text, x, r32(rnd.uniform(-500.0, 500.0)), scale,
+                                 f"glyph width {gw} at scale {scale!r}: Rust's f32 sequence misrounds", z=found))
+            found += 1
+    big = [9, 2 ** 30, 2 ** 30, 1, 2 ** 31, 2 ** 31, 65, 26]
+    out.append(_text_row(big, "AB", 5.0, 7.0, r32(1e30), "glyph width 2^30 at scale 1e30: the width overflows"))
+    out.append(_text_row([9, 2, 3, 4, 64, 64, 65, 26], "ABC", -5.0, 7.0, r32(3e38),
+                         "glyph width 2 at scale 3e38: the width overflows"))
+    for n, sc in _text_limb_ties(rnd):
+        out.append(_text_row([9, n, 3, 4, 64, 64, 65, 26], "AB", 0.0, 2.0, sc,
+                             f"glyph width {n} at scale {sc!r}: its f64 product is an f32 midpoint"))
+    for x, scale in ((-0.0, -0.0), (-0.0, -1.0), (0.0, -0.0), (-0.0, 0.0)):
+        out.append(_text_row([1, 8, 16, 16, 128, 128, 32, 96], "ab cd", x, -0.0, scale,
+                             f"signed zeros: x {x!r}, scale {scale!r}"))
+    pairs = _uv_double_roundings(rnd)
+    for (n1, d1), (n2, d2) in ((pairs[0], pairs[1]), (pairs[2], pairs[3])):
+        fnt = [11, n1, n2, 2, d1, d2, 65, 4]
+        out.append(("BitmapFont::glyph_uv", "v:8 " + " ".join(f"i:{v}" for v in fnt) + " i:66",
+                    "v:4 g:00000000 g:00000000 g:00000000 g:00000000",
+                    f"{EMITTED}glyph 1's cell: f64 quotients {n1}/{d1} and {n2}/{d2} are f32 midpoints"))
+    return out
+
+
 def check_text():
-    path = os.path.join(GOLDEN, "text.tsv")
-    if not os.path.exists(path):
-        return 0
-    _, body = rows(path)
-    bad = 0
-    for fn, _cls, ins, outs, note in body:
-        toks = ins.split(" ")
-        if fn == "BitmapFont::glyph_uv":
-            ints = i_values(ins)
-            ok = same(glyph_uv(ints[0:8], ints[8]), g_values(outs))
-        elif fn == "TextBatch::draw_text_z":
-            fnt = [int(t[2:]) for t in toks[1:9]]
-            text = re.sub(r"%([0-9A-F]{2})", lambda m: chr(int(m.group(1), 16)), toks[9][2:]).encode("latin-1").decode("utf-8")
-            x, y, scale = (from_bits(int(t[2:], 16)) for t in toks[10:13])
-            color = [from_bits(int(t[2:], 16)) for t in toks[14:18]]
-            z = int(toks[18][2:])
-            cw, chh = r32(r32(float(fnt[1])) * scale), r32(r32(float(fnt[2])) * scale)
-            fs, ints = [], []
-            for i, ch in enumerate(text):
-                if ch == " ":
-                    continue
-                f, k = sprite_tokens(r32(x + r32(r32(float(i)) * cw)), y, cw, chh, color, glyph_uv(fnt, ord(ch)), fnt[0], z)
-                fs += f
-                ints += k
-            ok = same(fs, g_values(outs)) and i_values(outs) == [len(ints) // 2] + ints
-        elif fn == "UiBatch::add_panel":
-            v = g_values(ins)
-            tex, z = i_values(ins)
-            f, k = sprite_tokens(v[0], v[1], v[2], v[3], v[4:8], [0.0, 0.0, 1.0, 1.0], tex, z)
-            ok = same(f, g_values(outs)) and i_values(outs) == [1] + k
-        else:
-            ok = False
-            print(f"text: {fn}: no re-derivation in validate.py")
-        if not ok:
-            bad += 1
-            print(f"text: {fn} {note}: re-derived outputs differ from the corpus")
-    return bad
+    """tests/golden/text.tsv against text_reference (rederive_module)."""
+    return rederive_module(
+        "text", "copies, the glyph cells in integers, and every UV, glyph position and size at its exact value rounded "
+        "once to f32 (scripts/oracle/validate.py's text_reference)", text_reference, text_extra_rows())
 
 
 # ── debug: LineBatch geometry (f32 sin/cos correctly rounded, ADR 0002 #16) ───────────

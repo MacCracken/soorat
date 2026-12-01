@@ -27,8 +27,9 @@
 #   prakash and is replayed by tests/parity_features.tcyr.
 # - M2 part a: `sprite` (UvRect, Sprite, sort_by_z, batch_to_vertices; the limit batches as FNV-1a digests), class
 #   A against the correct value since ADR 0003 (Part 0c); sprite.cr.tsv is folded in.
-# - M2 part b: `text` (glyph rectangles, text and UI batches) and `debug` (the line batch; circles class C at 0 ulp
-#   against debug.cr.tsv). `debug_collider` is tests/parity_features.tcyr's.
+# - M2 part b: `text` (glyph rectangles, text and UI batches; class A against the correct value since ADR 0003) and
+#   `debug` (the line batch; circles class C at 0 ulp against debug.cr.tsv). `debug_collider` is
+#   tests/parity_features.tcyr's.
 # - M3 part a: `primitives`, `viz`, `terrain` (geometry class E against <module>.e.tsv); `constants`' MAX_QUADS,
 #   MAX_SEGMENTS, XZ_QUAD_INDICES.
 

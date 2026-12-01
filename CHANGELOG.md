@@ -86,6 +86,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     - Speed: `pipeline/batch_to_vertices_100` 8.89 → 5.81 µs (−35 %) and `_1000` 90.0 → 58.3 µs (−35 %), since a
       zero rotation is x or one f32 addition. `batch_to_vertices_rotated_100` 17.4 → 17.2 µs (−1 %), 9.8× Rust: the
       shared per-sprite products and bounds, and the table kernel, pay for the exact rounding.
+  - **`text` re-derived from correctness** (Part 0c). `validate.py`'s `text_reference` takes a glyph's size as
+    glyph_width·scale and its x as x + i·glyph_width·scale, each exact and rounded once, and its UVs from the integer
+    cell. The 479 recorded rows are class A, plus 13 emitted rows.
+    - Rust 1.2.0 was right on every recorded row, but its f32 sequence is not right in general (ADR 0002 #38). On the
+      emitted rows, positions come out 1 ulp off, an overflowing width makes the first glyph's x NaN, and its
+      `glyph_uv` inherits `from_pixel_rect`'s midpoint misrounding.
+  - **The port's text placement is now correctly rounded** (`src/text.cyr`'s `_sr_text_pos`): x + n·scale rounded
+    once through `crsum`, n = i·glyph_width split into 29-bit limbs above 2^29.
+    - A new extra bench, `text/draw_text_40` (`tests/text.bcyr`; Rust has none): a 40-character line 4.25 → 5.38 µs
+      (+27 %), the exact sum's cost.
   - `validate.py`'s decimal π stops its series once a term is below the working precision. The value is the same, and
     `validate.py` takes 22 s instead of 30.8 s.
 - **The Cyrius port begins** (2.0.0; plan `docs/development/soorat-port-plan.md`, ADRs 0001 and 0002).

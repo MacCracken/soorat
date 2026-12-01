@@ -106,6 +106,8 @@ EXTRA = {
     "gltf/load_rich": "M3: both glTF loaders on rich.glb (4.8 KB of JSON, every feature read); no Rust bench",
     "gltf/load_float_stress": "M3: both glTF loaders on float_stress.glb (125 KB of JSON, 400 joints); no Rust bench",
     "noop": "the scaffold's harness check: an empty call, i.e. loop and call overhead (tests/soorat.bcyr)",
+    # Text layout (M2 part b) has no Rust bench; a UI lays out its labels each frame (tests/text.bcyr).
+    "text/draw_text_40": "M2: a 40-character line as glyph sprites, each position and size correctly rounded (Part 0c); no Rust bench",
     # math_util has no Rust bench; M4's shadow benches call it, so these give them a baseline (tests/math.bcyr).
     "math/mul_mat4": "M1: `mul_mat4` in f64, rounded once (D4 rule b); no Rust bench (`shadow/*` call it, M4)",
     "math/look_at": "M1: `look_at` in f64, rounded once; no Rust bench (`shadow/directional_matrix` calls it, M4)",

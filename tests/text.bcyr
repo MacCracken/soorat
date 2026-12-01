@@ -1,0 +1,37 @@
+# text.bcyr — text layout (M2 part b). Rust 1.2.0 has no bench for it, so this is an extra: a 40-character line
+# laid out as glyph sprites, each position and size correctly rounded (src/text.cyr, Part 0c).
+
+include "tests/lib.cyr"
+
+var _sink = 0;
+
+# Runs the text bench.
+fn main(): i64 {
+    alloc_init();
+    var font: u8[64];                    # an 8 × 16 font: 16 columns of a 128 × 128 atlas, glyphs 32–127
+    store64(&font, 1);
+    store64(&font + 8, 8);
+    store64(&font + 16, 16);
+    store64(&font + 24, 16);
+    store64(&font + 32, 128);
+    store64(&font + 40, 128);
+    store64(&font + 48, 32);
+    store64(&font + 56, 96);
+    var tb = SrTextBatch_with_capacity(64);
+    var txt = "The quick brown fox jumps over the lazy.";
+    var b1 = bench_new("text/draw_text_40");
+    bench_batch_start(b1);
+    var i = 0;
+    while (i < 20000) {
+        SrTextBatch_clear(tb);
+        _sink = SrTextBatch_draw_text(tb, &font, txt, 40, 0x42C80000, 0x43480000, 0x3FAAAAAB, SR_COLOR_WHITE);
+        i = i + 1;
+    }
+    bench_batch_stop(b1, 20000);
+    bench_report(b1);
+    SrTextBatch_drop(tb);
+    return 0;
+}
+
+var r = main();
+sys_exit_group(r);
