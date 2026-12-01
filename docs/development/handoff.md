@@ -62,10 +62,17 @@ We are porting **away from Rust to Cyrius**.
   is not recorded yet. That measurement is step 2 of M6.
 - **Committed by the maintainer:** Part 0a and 0b (`c137b6f`, `9b95cb5`), and 0c's `color` (`413a573`), `lights`
   (`2aab2ef`), `tables` (`358e5b5`), `color_optics` (`0d64c7e`), `sprite` (`73ee854`), `text` (`2500ba5`), `debug`
-  (`556a4f7`), `primitives` (`70f4573`), `viz` (`2528699`), `terrain` (`d1cd765`) and `animation`'s first three
+  (`556a4f7`), `primitives` (`70f4573`), `viz` (`2528699`), `terrain` (`d1cd765`) and `animation`'s four
   bites (`2023aa4`: brackets, linear interpolation, local transforms; `f09dcbb`: world transforms, joint matrices;
-  `d177fcf`: slerp, rotation tracks).
-- **Uncommitted in this tree:** `animation`'s fourth bite (clip sampling's exact time wrap; ADR 0002 #46):
+  `d177fcf`: slerp, rotation tracks; `9b92f5f`: clip sampling's time wrap).
+- **Uncommitted in this tree:** M4's first bite (ADR 0002 #47): `pbr_material` re-derived (copies; Rust right),
+  and `env`'s `decode_face`, `encode_face`, `downsample` and `mip_level_count`. `src/env_cpu.cyr` decodes through
+  `_sr_srgb8_decode`, encodes by `_SR_SRGB8_ENC`'s exact thresholds (new in `src/tables_data.cyr`, written by
+  `gen_tables.py` from `validate.py`'s `srgb8_encode_thresholds`), alpha by `_sr_color_q8`, and box-filters with
+  `_sr_cr_sum_f32`; the mip chain keeps Rust's sequence through `_rs`/`rs` paths (`PART0(env chain)`).
+  `validate.py`: `env_reference`, `env_extra_rows`, `check_env` on `rederive_module` with `keep=("face_mip_chain",)`
+  (`check_env_kept`), `pbr_material_reference`. `tests/env_cpu.tcyr` checks every threshold exactly.
+- **Committed in `9b92f5f`:** `animation`'s fourth bite (clip sampling's exact time wrap; ADR 0002 #46):
   `src/animation.cyr`'s `_sr_wrap_time`, `_sr_bracket_w` (the time an exact f64 pair; `_sr_key_le`, `_sr_time_le`),
   `_sr_rq32` and `_sr_rq_cmp`, `_sr_lerp_w`, `_sr_rot_bracket`, `_sr_cubic_bracket`; `validate.py`'s `sample_exact`
   and `sample_extra_rows` (`check_anim`, `ANIM_KEEP` and the Rust models only they used removed;
@@ -371,8 +378,20 @@ This is large, so take small bites (CLAUDE.md, *Task Sizing*), each gated.
       `_sr_rq32`), the lerp (`_sr_lerp_w`) and slerp (n in three parts). An f32 time keeps its paths.
     - **Checks:** 3 emitted rows, `test_time_pairs`, and mutation checks for each use of the low part.
     - **Speed:** not measurable this time (another project's 6-thread job); a control bench moved as much as sample.
-  - **Then** M4's `shadow`, `env` and `pbr_material`, and M5's renderers. `gltf`, `json`, `lod` and `render_graph`
-    belong to 0e.
+  - **M4, bite 1: done 2026-12-01** (`pbr_material`; `env`'s codecs, box filter, `mip_level_count`; ADR 0002 #47).
+    Rust was wrong on 4 decode, 28 encode and 10 downsample rows; its encoder byte differs at 170 of 255 exact
+    thresholds. No gap. The `env/face_mip_chain_128_srgb` bench still runs Rust's sequence (1.55 ms under load).
+  - **Next: M4, bite 2: `env`'s `face_mip_chain`.** By ADR 0003's own-step rule each level is the exact average
+    (with the clamped odd edges' multiplicities) of the exactly decoded texels, encoded once. f16: rational, so the
+    exact sum rounded to binary16. sRGB: a colour byte compares Σ m_b·D(b)/4^L with the thresholds, D(b) =
+    ((40b + 561)/10761)^(12/5) past the knee (b ≥ 11) and 5b/16473 below it. With only bytes ≤ 10 it is a weighted
+    byte sum against k − ½ (integers; ties possible, half away). Otherwise no tie is possible: by Besicovitch the
+    fifth-root classes of 40b + 561 and 40k + 541 never meet (no ratio of them in range is a rational fifth power), so
+    f64 with a bound and an uncapped Ziv fallback (`_sr_mp_*` fifth roots) decide every byte. Alpha: the weighted
+    byte sum, exact.
+  - **Then** M4's `shadow` (6,972 rows: matrices through `look_at`/`normalize`, splits with `powf`, atlas tiles), and
+    M5's renderers. `pbr_optics` (`from_ior` through prakash, the class-R LUT) needs its own look: the composition
+    rule. `gltf`, `json`, `lod` and `render_graph` belong to 0e.
   - Class C rows (`.cr.tsv`) become ordinary rows whose value is correctly rounded.
   - Class R (`pbr_optics.r.tsv`, prakash 2.15.2's LUT) is checked against the LUT integral, not against either
     implementation.

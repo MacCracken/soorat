@@ -14,6 +14,37 @@ fn is4(p, a, b, c, d): i64 {
     return 0;
 }
 
+# The big a^n (n ≥ 1).
+fn bn_pow(a, n): i64 {
+    var r = _sr_bn_copy(a);
+    var i = 1;
+    while (i < n) {
+        r = _sr_bn_mul(r, a);
+        i = i + 1;
+    }
+    return r;
+}
+
+# 1 when the f32 l (bits, positive) has an exact sRGB byte of at least k: 255·srgb(l) ≥ k − ½, srgb on IEC
+# 61966-2-1's exact constants. Up to byte 10 the linear branch, 32946·l ≥ 5·(2k − 1); past it
+# l^5·10761^12 ≥ (40k + 541)^12.
+fn enc_at_least(k, l): i64 {
+    var lv: f64 = f32_to(l);
+    if (k <= 10) {
+        var c: f64 = 32946.0;
+        var x: f64 = c * lv;
+        var y: f64 = f64_from(5 * (2 * k - 1));
+        if (x >= y) { return 1; }
+        return 0;
+    }
+    var base: f64 = 10761.0;
+    var z: f64 = f64_from(40 * k + 541);
+    var lhs = _sr_bn_mul(bn_pow(_sr_bn_f64(lv), 5), bn_pow(_sr_bn_f64(base), 12));
+    var d = _sr_bn_add(lhs, bn_pow(_sr_bn_f64(z), 12), 1);
+    if (_sr_bn_is0(d) == 1 || load64(d + 8) == 0) { return 1; }
+    return 0;
+}
+
 # Runs the ported env tests.
 fn main() {
     alloc_init();
@@ -80,31 +111,48 @@ fn main() {
 
     # ── Cyrius-only ──
 
-    test_group("srgb_threshold_encoding_matches_the_direct_one");
-    # Every threshold ± 4 ulps, every 2^16th non-negative f32, the knee and the specials: the same byte as
-    # linear_to_srgb's, pow and all.
+    test_group("srgb_rust_threshold_encoding_matches_the_direct_one");
+    # PART0(env chain): every Rust threshold ± 4 ulps, every 2^16th non-negative f32, the knee and the specials: the
+    # same byte as Rust's linear_to_srgb, pow and all.
     var same = 1;
     var k = 1;
     while (k < 256) {
         var t = load64(_sr_srgb_thresholds() + k * 8);
         var d = 0 - 4;
         while (d <= 4) {
-            if (_sr_srgb_byte(t + d) != _sr_srgb_byte_direct(t + d)) { same = 0; }
+            if (_sr_srgb_byte_rs(t + d) != _sr_srgb_byte_direct(t + d)) { same = 0; }
             d = d + 1;
         }
         k = k + 1;
     }
     var b = 0;
     while (b <= 0x7F800000) {
-        if (_sr_srgb_byte(b) != _sr_srgb_byte_direct(b)) { same = 0; }
+        if (_sr_srgb_byte_rs(b) != _sr_srgb_byte_direct(b)) { same = 0; }
         b = b + 65536;
     }
     var kn = 0x3B4D2E1C - 64;
     while (kn < 0x3B4D2E1C + 64) {
-        if (_sr_srgb_byte(kn) != _sr_srgb_byte_direct(kn)) { same = 0; }
+        if (_sr_srgb_byte_rs(kn) != _sr_srgb_byte_direct(kn)) { same = 0; }
         kn = kn + 1;
     }
     assert(same == 1, "identical bytes");
+
+    test_group("srgb_encode_thresholds_are_exact");
+    # soorat's own (ADR 0003): each generated threshold t is the smallest f32 whose exact sRGB byte is at least k, by
+    # a check independent of the generator: up to the knee 32946·t ≥ 5·(2k − 1) (exact in f64), past it
+    # t^5·10761^12 ≥ (40k + 541)^12 (exact dyadics); t passes, its predecessor fails, and _sr_srgb_byte counts k at t
+    # and k − 1 below it.
+    var exact = 1;
+    k = 1;
+    while (k < 256) {
+        var th = load32(_SR_SRGB8_ENC + (k - 1) * 4) & 0xFFFFFFFF;
+        if (enc_at_least(k, th) != 1 || enc_at_least(k, th - 1) != 0) { exact = 0; }
+        if (_sr_srgb_byte(th) != k || _sr_srgb_byte(th - 1) != k - 1) { exact = 0; }
+        k = k + 1;
+    }
+    assert(exact == 1, "255 thresholds, each the boundary of its byte");
+    assert(_sr_srgb_byte(0x7F800000) == 255 && _sr_srgb_byte(0x7FC00000) == 0 && _sr_srgb_byte(0x80000000) == 0,
+      "+∞ 255, NaN 0, −0 0");
     assert(_sr_srgb_byte(0x7FC00000) == 0 && _sr_srgb_byte(0x80000000) == 0, "NaN, -0: 0");
     assert_eq(_sr_srgb_byte(0xBF800000), 0, "-1: 0");
     assert(_sr_srgb_byte(0x7F800000) == 255 && _sr_srgb_byte(0x3F800000) == 255, "inf, 1: 255");

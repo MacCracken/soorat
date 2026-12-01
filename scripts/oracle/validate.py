@@ -4677,14 +4677,158 @@ def chain_toks(levels):
     return t
 
 
+# ── env: the correctness reference (ADR 0003) ─────────────────────────────────────────────────────────────────
+# - decode_face: an sRGB colour byte decodes to srgb_to_linear(b / 255) with b / 255 exact (tables' correct table,
+#   srgb8_table_ref); alpha is b / 255 rounded once; a half widens exactly.
+# - encode_face: an sRGB colour byte is round(255·clamp(srgb(l), 0, 1)) half away from zero on the exact srgb(l)
+#   (IEC 61966-2-1's exact constants, tables' constants rule): the count of the 255 thresholds at or below l, each the
+#   smallest f32 at or above srgb⁻¹((k − ½)/255) (srgb8_encode_thresholds). Alpha is round(255·clamp(a, 0, 1)) half
+#   away, exact; a half is the f32's correctly rounded binary16.
+# - downsample: each channel (a + b + c + d)/4 at its exact value rounded once; zeros signed as Rust's sum signs them,
+#   a non-finite tap by IEEE 754 (f64, exact there).
+# - face_mip_chain waits for its bite (`keep`): its rows stay Rust's, with env.cr.tsv.
+
+_SRGB8_ENC = []
+
+
+def srgb8_encode_thresholds():
+    """The 255 encode thresholds (f32 values): entry k − 1 is the smallest f32 l ≥ 0 whose exact sRGB byte is at least
+    k, i.e. the smallest f32 at or above srgb⁻¹((k − ½)/255). Up to the knee (k ≤ 10) that is (k − ½)/(255·12.92),
+    rational; past it ((k − ½)/255 + 0.055)/1.055)^(12/5), decided exactly by l^5 against its base's 12th power."""
+    if not _SRGB8_ENC:
+        for k in range(1, 256):
+            y = _Q(2 * k - 1, 510)
+            if y / SRGB_SLOPE <= SRGB_LKNEE:
+                t = y / SRGB_SLOPE
+                f = _rn32_q(t)
+                if _Q(f) < t:
+                    f = _next32(f)
+                if _Q(_next32(f, -1)) >= t:
+                    raise ValueError("encode threshold: not the smallest")
+            else:
+                z12 = ((y + SRGB_A) / SRGB_B) ** 12
+                f = r32(float((y + SRGB_A) / SRGB_B) ** 2.4)
+                while _Q(f) ** 5 < z12:
+                    f = _next32(f)
+                while _Q(_next32(f, -1)) ** 5 >= z12:
+                    f = _next32(f, -1)
+                if not _Q(f) > SRGB_LKNEE:
+                    raise ValueError("encode threshold: below the knee")
+            _SRGB8_ENC.append(f)
+    return _SRGB8_ENC
+
+
+def srgb_byte_exact(l):
+    """An sRGB colour byte: round(255·clamp(srgb(l), 0, 1)) half away from zero on the exact srgb(l); NaN → 0."""
+    if math.isnan(l) or l <= 0.0:
+        return 0
+    t = srgb8_encode_thresholds()
+    return sum(1 for x in t if x <= l)
+
+
+def env_reference(fn, ins, outs):
+    """The correct outputs of one `env` row (ADR 0003)."""
+    rd = Rd(ins)
+    if fn == "mip_level_count":
+        return f"i:{mip_count(rd.i(), rd.i())}"
+    if fn == "decode_face":
+        fmt = rd.i()
+        b = [rd.i() for _ in range(int(rd.tok("v")))]
+        out = []
+        if fmt == 0:
+            tab = srgb8_table_ref()
+            for k in range(len(b) // 4):
+                px = b[4 * k:4 * k + 4]
+                out += [tab[px[0]], tab[px[1]], tab[px[2]], _rn32_q(_Q(px[3], 255))]
+        else:
+            for k in range(len(b) // 8):
+                out += [f16_to_f32_ref_exact(b[8 * k + i] | (b[8 * k + i + 1] << 8)) for i in (0, 2, 4, 6)]
+        return _gs_tokens(out)
+    if fn == "encode_face":
+        fmt, t = rd.i(), rd.gs()
+        out = []
+        for k in range(len(t) // 4):
+            px = t[4 * k:4 * k + 4]
+            if fmt == 0:
+                out += [srgb_byte_exact(px[0]), srgb_byte_exact(px[1]), srgb_byte_exact(px[2]), _ref_to_u8(px[3])]
+            else:
+                for c in px:
+                    h = f32_to_f16_ref_exact(c)
+                    out += [h & 0xFF, h >> 8]
+        return " ".join([f"v:{len(out)}"] + [f"i:{x}" for x in out])
+    if fn == "downsample":
+        size, t = rd.i(), rd.gs()
+        if size == 0 or len(t) < 4 * size * size:
+            return _gs_tokens([])
+        last, dst, out = size - 1, max(size // 2, 1), []
+        for y in range(dst):
+            y0, y1 = min(2 * y, last), min(2 * y + 1, last)
+            for x in range(dst):
+                x0, x1 = min(2 * x, last), min(2 * x + 1, last)
+                for c in range(4):
+                    v = [t[4 * (y0 * size + x0) + c], t[4 * (y0 * size + x1) + c],
+                         t[4 * (y1 * size + x0) + c], t[4 * (y1 * size + x1) + c]]
+                    if not _finite(*v):
+                        f = 0.25 * (((v[0] + v[1]) + v[2]) + v[3])
+                        if math.isfinite(f):
+                            raise ValueError("env reference: a non-finite tap gave a finite average")
+                        out.append(r32(f))
+                    else:
+                        z = [_z(x) for x in v]
+                        sm = _zadd(_zadd(_zadd(z[0], z[1]), z[2]), z[3])
+                        out.append(_out((sm[0] / 4, sm[1])))
+        return _gs_tokens(out)
+    raise KeyError(fn)
+
+
+def env_extra_rows():
+    """Emitted `env` rows (ADR 0003): every exact encode threshold and its predecessor, alpha near a half, and
+    downsamples whose f32 sum rounds (a tie, a cancellation, zeros)."""
+    th = srgb8_encode_thresholds()
+    vals = []
+    for f in th:
+        vals += [f, f, f, 0.5, _next32(f, -1), _next32(f, -1), _next32(f, -1), 0.5]
+    rows = [("encode_face", "i:0 " + _gs_tokens(vals[:1024]), "-", f"{EMITTED}the exact thresholds 1–128 and their predecessors"),
+            ("encode_face", "i:0 " + _gs_tokens(vals[1024:]), "-", f"{EMITTED}the exact thresholds 129–255 and their predecessors")]
+    al = []
+    for k in (0, 1, 127, 254):
+        m = _Q(2 * k + 1, 510)                     # alpha's (k + ½)/255: never an f32, so its neighbours
+        f = _rn32_q(m)
+        for g in (_next32(f, -1), f, _next32(f)):
+            al += [0.0, 0.0, 0.0, g]
+    rows.append(("encode_face", "i:0 " + _gs_tokens(al), "-", f"{EMITTED}alpha around (k + ½)/255"))
+    e24 = 2.0 ** -24
+    taps = [1.0, e24, e24, e24, 1e8, 1.0, -1e8, 1.0, -0.0, -0.0, -0.0, -0.0, 0.0, -0.0, -0.0, -0.0]
+    t2 = []                                        # a 2×2 image: texel (x, y), channel c holds taps[4c + 2y + x]
+    for y in range(2):
+        for x in range(2):
+            t2 += [taps[4 * c + 2 * y + x] for c in range(4)]
+    rows.append(("downsample", "i:2 " + _gs_tokens(t2), "-",
+                 f"{EMITTED}(1 + 3·2^-24)/4: a tie; (10^8 + 1 − 10^8 + 1)/4 = 1/2; four −0; +0 and three −0"))
+    return rows
+
+
 def check_env():
-    """Re-derives every `env` row; returns (rows that differ, the env.cr.tsv rows)."""
+    """tests/golden/env.tsv against env_reference (rederive_module); face_mip_chain kept as recorded."""
+    failures = rederive_module(
+        "env", "each decoded texel, encoded byte and downsampled value at its exact value rounded once "
+        "(scripts/oracle/validate.py's env_reference); face_mip_chain is still Rust 1.2.0's until its bite",
+        env_reference, env_extra_rows(), keep=("face_mip_chain",))
+    bad, cr = check_env_kept()
+    return failures + bad, cr
+
+
+def check_env_kept():
+    """Re-derives the kept `env` rows (face_mip_chain) from Rust's sequence; returns (rows that differ, the
+    env.cr.tsv rows)."""
     path = os.path.join(GOLDEN, "env.tsv")
     if not os.path.exists(path):
         return 0, []
     _, body = rows(path)
     bad, cr = 0, []
     for fn, _cls, ins, outs, note in body:
+        if fn != "face_mip_chain":
+            continue
         rd = Rd(ins)
         fix = None
         if fn == "mip_level_count":
@@ -5747,12 +5891,23 @@ def check_render_graph():
     return bad
 
 
+def pbr_material_reference(fn, ins, outs):
+    """The correct outputs of one `pbr_material` row: copies and constants (no arithmetic)."""
+    rd = Rd(ins)
+    if fn == "MaterialUniforms::default":
+        return g_tokens(outs, [1.0, 1.0, 1.0, 1.0, 0.0, 0.5, 0.0, 0.0])
+    c, rough = rd.gs(), rd.g()
+    return g_tokens(outs, material_ref(c, rough, 1.0 if fn.endswith("metal") else 0.0))
+
+
 def check_pbr():
-    """Re-derives every `pbr_material` and `pbr_optics` row; returns (rows that differ, the pbr_optics.r.tsv rows:
-    the LUT under Cyrius prakash 2.15.2, where its bytes differ from Rust 1.2.0's)."""
-    bad = 0
+    """tests/golden/pbr_material.tsv against pbr_material_reference (rederive_module), and every `pbr_optics` row
+    re-derived; returns (rows that differ, the pbr_optics.r.tsv rows: the LUT under Cyrius prakash 2.15.2, where its
+    bytes differ from Rust 1.2.0's)."""
+    bad = rederive_module("pbr_material", "each field a copy or a constant (scripts/oracle/validate.py's "
+                          "pbr_material_reference)", pbr_material_reference)
     r_rows = []
-    for name in ("pbr_material", "pbr_optics"):
+    for name in ("pbr_optics",):
         path = os.path.join(GOLDEN, name + ".tsv")
         if not os.path.exists(path):
             continue

@@ -1597,6 +1597,38 @@ How far Rust's f32 sits from the f64-once value:
 - **Rounding a LUT channel.** Rust's `round` is half away from zero. `floor(v + 0.5)` rounds k + 0.49999999999999994 up,
   so the port takes the fraction exactly, and so does the Python reference.
 
+**The codecs and the box filter against the correct value (ADR 0003, 2026-12-01).** `validate.py`'s
+`env_reference` takes each output's exact value rounded once: the decode of the exact b / 255 (`tables`' table),
+the sRGB byte round(255·clamp(srgb(l), 0, 1)) half away from zero on the exact srgb(l) (IEC 61966-2-1's exact
+constants), alpha's byte the same without the transfer, and (a + b + c + d)/4 for the box filter. Rust 1.2.0 (ADR 0002
+#47):
+
+| Function | Rows | Rust wrong | The previous port wrong |
+|---|---|---|---|
+| `decode_face` | 5 | 4 (652 of 1,112 values: its table rounds b / 255 first) | the same (Rust's table) |
+| `encode_face` | 37 | 28 of 34 recorded (1,543 of 10,260 bytes), 3 of 3 emitted | the same (Rust's thresholds) |
+| `downsample` | 18 | 10 of 17 recorded (476 of 5,692 values), 1 of 1 emitted | the same (Rust's f32 sum) |
+| `mip_level_count`, `pbr_material` | 121, 69 | 0 (integers, copies) | 0 |
+
+The port:
+- decodes through `_sr_srgb8_decode`;
+- encodes by counting 255 exact thresholds, `src/tables_data.cyr`'s `_SR_SRGB8_ENC`, which `gen_tables.py` writes from
+  `validate.py`'s `srgb8_encode_thresholds`: each the smallest f32 at or above srgb⁻¹((k − ½)/255), (k − ½)/3294.6 up
+  to the knee (k ≤ 10), ((40k + 541)/10761)^(12/5) past it. `tests/env_cpu.tcyr` re-checks each one in exact
+  dyadics (32946·t ≥ 5(2k − 1); t^5·10761^12 ≥ (40k + 541)^12) and its predecessor's failure. Rust's byte differs at
+  170 of the 255 thresholds or their predecessors. Monotonicity makes the count the byte: srgb rises on both sides
+  of its knee, and both sides give byte 10 there;
+- takes alpha's byte from `color`'s exact `_sr_color_q8`;
+- filters each channel with `_sr_cr_sum_f32` (four taps, k = 4): −0 only when all four taps are; a non-finite tap
+  by IEEE 754 in f64.
+
+The 4 emitted rows hold every exact threshold and its predecessor, alpha around (k + ½)/255 (never an f32: its
+neighbours), and a downsample with a tie ((1 + 3·2^-24)/4), a cancellation ((10^8 + 1 − 10^8 + 1)/4 = ½) and signed
+zeros. Mutation checks fail 1, 30, 15, 11, 1 and 30 rows for Rust's table, Rust's thresholds, Rust's alpha byte, Rust's
+box filter, a +0 for four −0 taps and a threshold compared with < instead of ≤. `face_mip_chain` keeps Rust's
+sequence (the `rs` paths, `PART0(env chain)`) until its bite: by ADR 0003 each level is the exact average of the
+exactly decoded texels, encoded once, which for sRGB compares sums of 12/5 powers with the thresholds.
+
 ### 5.4 Part b speed
 
 | Bench (extra: no Rust twin) | Cyrius | Notes |

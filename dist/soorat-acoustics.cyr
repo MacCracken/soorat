@@ -2288,6 +2288,103 @@ fn _sr_srgb8_decode_init(): i64 {
 }
 var _sr_srgb8_decode_ready = _sr_srgb8_decode_init();
 
+# The 255 sRGB-byte encode thresholds (f32 bits): entry k − 1 is the smallest f32 whose exact sRGB byte,
+# round(255·srgb(l)) half away from zero, is at least k (ADR 0003). Read through `_sr_srgb_byte` (src/env_cpu.cyr).
+var _sr_srgb8_enc_data: u8[1020];
+var _SR_SRGB8_ENC = &_sr_srgb8_enc_data;
+
+# Fills the thresholds. Runs once, at load.
+fn _sr_srgb8_enc_init(): i64 {
+    var t = _SR_SRGB8_ENC;
+    store32(t + 0, 0x391F22B4); store32(t + 4, 0x39EEB40E); store32(t + 8, 0x3A46EB61);
+    store32(t + 12, 0x3A8B3E5E); store32(t + 16, 0x3AB3070B); store32(t + 20, 0x3ADACFB8);
+    store32(t + 24, 0x3B014C33); store32(t + 28, 0x3B153089); store32(t + 32, 0x3B2914DF);
+    store32(t + 36, 0x3B3CF936); store32(t + 40, 0x3B50F2D1); store32(t + 44, 0x3B65FB9B);
+    store32(t + 48, 0x3B7C3403); store32(t + 52, 0x3B89D060); store32(t + 56, 0x3B962333);
+    store32(t + 60, 0x3BA314BD); store32(t + 64, 0x3BB0A731); store32(t + 68, 0x3BBEDCB7);
+    store32(t + 72, 0x3BCDB76D); store32(t + 76, 0x3BDD3967); store32(t + 80, 0x3BED64AF);
+    store32(t + 84, 0x3BFE3B46); store32(t + 88, 0x3C07DF91); store32(t + 92, 0x3C10F91B);
+    store32(t + 96, 0x3C1A6B32); store32(t + 100, 0x3C2436C8); store32(t + 104, 0x3C2E5CC7);
+    store32(t + 108, 0x3C38DE1A); store32(t + 112, 0x3C43BBA4); store32(t + 116, 0x3C4EF648);
+    store32(t + 120, 0x3C5A8EE4); store32(t + 124, 0x3C668654); store32(t + 128, 0x3C72DD71);
+    store32(t + 132, 0x3C7F950F); store32(t + 136, 0x3C865702); store32(t + 140, 0x3C8D148F);
+    store32(t + 144, 0x3C940396); store32(t + 148, 0x3C9B247C); store32(t + 152, 0x3CA277A6);
+    store32(t + 156, 0x3CA9FD78); store32(t + 160, 0x3CB1B653); store32(t + 164, 0x3CB9A298);
+    store32(t + 168, 0x3CC1C2A9); store32(t + 172, 0x3CCA16E3); store32(t + 176, 0x3CD29FA4);
+    store32(t + 180, 0x3CDB5D4B); store32(t + 184, 0x3CE45032); store32(t + 188, 0x3CED78B5);
+    store32(t + 192, 0x3CF6D72E); store32(t + 196, 0x3D0035FC); store32(t + 200, 0x3D051BB4);
+    store32(t + 204, 0x3D0A1CEC); store32(t + 208, 0x3D0F39D0); store32(t + 212, 0x3D14728A);
+    store32(t + 216, 0x3D19C745); store32(t + 220, 0x3D1F382C); store32(t + 224, 0x3D24C567);
+    store32(t + 228, 0x3D2A6F22); store32(t + 232, 0x3D303584); store32(t + 236, 0x3D3618B7);
+    store32(t + 240, 0x3D3C18E4); store32(t + 244, 0x3D423632); store32(t + 248, 0x3D4870CA);
+    store32(t + 252, 0x3D4EC8D2); store32(t + 256, 0x3D553E73); store32(t + 260, 0x3D5BD1D3);
+    store32(t + 264, 0x3D628318); store32(t + 268, 0x3D69526A); store32(t + 272, 0x3D703FEE);
+    store32(t + 276, 0x3D774BCA); store32(t + 280, 0x3D7E7624); store32(t + 284, 0x3D82DF90);
+    store32(t + 288, 0x3D869372); store32(t + 292, 0x3D8A56CB); store32(t + 296, 0x3D8E29AB);
+    store32(t + 300, 0x3D920C27); store32(t + 304, 0x3D95FE4F); store32(t + 308, 0x3D9A0035);
+    store32(t + 312, 0x3D9E11EC); store32(t + 316, 0x3DA23384); store32(t + 320, 0x3DA66510);
+    store32(t + 324, 0x3DAAA6A0); store32(t + 328, 0x3DAEF847); store32(t + 332, 0x3DB35A15);
+    store32(t + 336, 0x3DB7CC1B); store32(t + 340, 0x3DBC4E6B); store32(t + 344, 0x3DC0E114);
+    store32(t + 348, 0x3DC58429); store32(t + 352, 0x3DCA37B9); store32(t + 356, 0x3DCEFBD6);
+    store32(t + 360, 0x3DD3D08F); store32(t + 364, 0x3DD8B5F5); store32(t + 368, 0x3DDDAC19);
+    store32(t + 372, 0x3DE2B30A); store32(t + 376, 0x3DE7CAD9); store32(t + 380, 0x3DECF395);
+    store32(t + 384, 0x3DF22D50); store32(t + 388, 0x3DF77817); store32(t + 392, 0x3DFCD3FC);
+    store32(t + 396, 0x3E012087); store32(t + 400, 0x3E03DFAE); store32(t + 404, 0x3E06A77B);
+    store32(t + 408, 0x3E0977F6); store32(t + 412, 0x3E0C5126); store32(t + 416, 0x3E0F3314);
+    store32(t + 420, 0x3E121DC5); store32(t + 424, 0x3E151143); store32(t + 428, 0x3E180D95);
+    store32(t + 432, 0x3E1B12C2); store32(t + 436, 0x3E1E20D1); store32(t + 440, 0x3E2137CB);
+    store32(t + 444, 0x3E2457B6); store32(t + 448, 0x3E278099); store32(t + 452, 0x3E2AB27D);
+    store32(t + 456, 0x3E2DED68); store32(t + 460, 0x3E313161); store32(t + 464, 0x3E347E70);
+    store32(t + 468, 0x3E37D49C); store32(t + 472, 0x3E3B33EC); store32(t + 476, 0x3E3E9C67);
+    store32(t + 480, 0x3E420E15); store32(t + 484, 0x3E4588FB); store32(t + 488, 0x3E490D22);
+    store32(t + 492, 0x3E4C9A90); store32(t + 496, 0x3E50314C); store32(t + 500, 0x3E53D15D);
+    store32(t + 504, 0x3E577ACA); store32(t + 508, 0x3E5B2D9A); store32(t + 512, 0x3E5EE9D4);
+    store32(t + 516, 0x3E62AF7E); store32(t + 520, 0x3E667E9F); store32(t + 524, 0x3E6A573E);
+    store32(t + 528, 0x3E6E3962); store32(t + 532, 0x3E722511); store32(t + 536, 0x3E761A52);
+    store32(t + 540, 0x3E7A192C); store32(t + 544, 0x3E7E21A5); store32(t + 548, 0x3E8119E2);
+    store32(t + 552, 0x3E8327C7); store32(t + 556, 0x3E853A86); store32(t + 560, 0x3E875222);
+    store32(t + 564, 0x3E896E9D); store32(t + 568, 0x3E8B8FFC); store32(t + 572, 0x3E8DB641);
+    store32(t + 576, 0x3E8FE170); store32(t + 580, 0x3E92118B); store32(t + 584, 0x3E944696);
+    store32(t + 588, 0x3E968095); store32(t + 592, 0x3E98BF89); store32(t + 596, 0x3E9B0377);
+    store32(t + 600, 0x3E9D4C62); store32(t + 604, 0x3E9F9A4C); store32(t + 608, 0x3EA1ED38);
+    store32(t + 612, 0x3EA4452B); store32(t + 616, 0x3EA6A226); store32(t + 620, 0x3EA9042E);
+    store32(t + 624, 0x3EAB6B44); store32(t + 628, 0x3EADD76D); store32(t + 632, 0x3EB048AA);
+    store32(t + 636, 0x3EB2BF00); store32(t + 640, 0x3EB53A71); store32(t + 644, 0x3EB7BB00);
+    store32(t + 648, 0x3EBA40B1); store32(t + 652, 0x3EBCCB85); store32(t + 656, 0x3EBF5B81);
+    store32(t + 660, 0x3EC1F0A7); store32(t + 664, 0x3EC48AF9); store32(t + 668, 0x3EC72A7C);
+    store32(t + 672, 0x3EC9CF32); store32(t + 676, 0x3ECC791E); store32(t + 680, 0x3ECF2842);
+    store32(t + 684, 0x3ED1DCA2); store32(t + 688, 0x3ED49641); store32(t + 692, 0x3ED75521);
+    store32(t + 696, 0x3EDA1946); store32(t + 700, 0x3EDCE2B2); store32(t + 704, 0x3EDFB168);
+    store32(t + 708, 0x3EE2856A); store32(t + 712, 0x3EE55EBD); store32(t + 716, 0x3EE83D63);
+    store32(t + 720, 0x3EEB215D); store32(t + 724, 0x3EEE0AB1); store32(t + 728, 0x3EF0F95F);
+    store32(t + 732, 0x3EF3ED6B); store32(t + 736, 0x3EF6E6D8); store32(t + 740, 0x3EF9E5A8);
+    store32(t + 744, 0x3EFCE9DE); store32(t + 748, 0x3EFFF37E); store32(t + 752, 0x3F018145);
+    store32(t + 756, 0x3F030B82); store32(t + 760, 0x3F049877); store32(t + 764, 0x3F062827);
+    store32(t + 768, 0x3F07BA92); store32(t + 772, 0x3F094FB9); store32(t + 776, 0x3F0AE79F);
+    store32(t + 780, 0x3F0C8244); store32(t + 784, 0x3F0E1FAA); store32(t + 788, 0x3F0FBFD2);
+    store32(t + 792, 0x3F1162BE); store32(t + 796, 0x3F13086E); store32(t + 800, 0x3F14B0E4);
+    store32(t + 804, 0x3F165C22); store32(t + 808, 0x3F180A29); store32(t + 812, 0x3F19BAFA);
+    store32(t + 816, 0x3F1B6E96); store32(t + 820, 0x3F1D24FF); store32(t + 824, 0x3F1EDE36);
+    store32(t + 828, 0x3F209A3C); store32(t + 832, 0x3F225913); store32(t + 836, 0x3F241ABC);
+    store32(t + 840, 0x3F25DF38); store32(t + 844, 0x3F27A689); store32(t + 848, 0x3F2970AF);
+    store32(t + 852, 0x3F2B3DAD); store32(t + 856, 0x3F2D0D83); store32(t + 860, 0x3F2EE032);
+    store32(t + 864, 0x3F30B5BD); store32(t + 868, 0x3F328E24); store32(t + 872, 0x3F346968);
+    store32(t + 876, 0x3F36478B); store32(t + 880, 0x3F38288F); store32(t + 884, 0x3F3A0C73);
+    store32(t + 888, 0x3F3BF33A); store32(t + 892, 0x3F3DDCE5); store32(t + 896, 0x3F3FC975);
+    store32(t + 900, 0x3F41B8EB); store32(t + 904, 0x3F43AB48); store32(t + 908, 0x3F45A08F);
+    store32(t + 912, 0x3F4798BF); store32(t + 916, 0x3F4993DB); store32(t + 920, 0x3F4B91E3);
+    store32(t + 924, 0x3F4D92D8); store32(t + 928, 0x3F4F96BD); store32(t + 932, 0x3F519D92);
+    store32(t + 936, 0x3F53A758); store32(t + 940, 0x3F55B411); store32(t + 944, 0x3F57C3BE);
+    store32(t + 948, 0x3F59D65F); store32(t + 952, 0x3F5BEBF7); store32(t + 956, 0x3F5E0486);
+    store32(t + 960, 0x3F60200E); store32(t + 964, 0x3F623E90); store32(t + 968, 0x3F64600C);
+    store32(t + 972, 0x3F668485); store32(t + 976, 0x3F68ABFB); store32(t + 980, 0x3F6AD670);
+    store32(t + 984, 0x3F6D03E5); store32(t + 988, 0x3F6F345A); store32(t + 992, 0x3F7167D2);
+    store32(t + 996, 0x3F739E4D); store32(t + 1000, 0x3F75D7CC); store32(t + 1004, 0x3F781451);
+    store32(t + 1008, 0x3F7A53DD); store32(t + 1012, 0x3F7C9671); store32(t + 1016, 0x3F7EDC0E);
+    return 1;
+}
+var _sr_srgb8_enc_ready = _sr_srgb8_enc_init();
+
 # --- tables.cyr ---
 
 # tables.cyr — Rust 1.2.0's f16 and sRGB conversions (M1 part d), crate-private in its `environment` module.
@@ -11718,10 +11815,11 @@ fn sr_tile_uv(config, index, out) {
 # downsample and the CPU mip chain, with mabda's `mip_level_count`. The environment map and the IBL bind group are GPU
 # objects (M7). Rust keeps these crate-private; the golden rows reach them through the oracle hooks.
 #
-# A face is RGBA8 sRGB (SR_FACE_SRGB8, 4 bytes a texel) or RGBA16 float (SR_FACE_F16, 8). Decoding reads the sRGB
-# table and the f16 conversion of src/tables.cyr (class A); the box filter is Rust's f32 sequence (class B, exact);
-# sRGB encoding is the correctly rounded `linear_to_srgb`'s bytes (class C, bound 0, ADR 0002 #16), found by threshold
-# search rather than a pow per channel (ADR 0002 #27).
+# A face is RGBA8 sRGB (SR_FACE_SRGB8, 4 bytes a texel) or RGBA16 float (SR_FACE_F16, 8). Each output is its exact
+# value rounded once (ADR 0003, ADR 0002 #47): decoding reads src/tables.cyr's correct decode table (b / 255 exact) and
+# its f16 conversion; sRGB encoding counts src/tables_data.cyr's exact thresholds (the byte of the exact srgb(l)), alpha
+# through color's exact byte; the box filter is each channel's exact (a + b + c + d)/4 (src/crsum.cyr).
+# PART0(env chain): the mip chain keeps Rust's f32 sequence (the `rs` paths) until its bite.
 
 # A cube face's encoding. Mirrors the crate-private `FaceEncoding`.
 enum SrFaceEncoding {
@@ -11754,9 +11852,15 @@ fn sr_face_bytes_per_texel(enc): i64 {
 }
 
 # Decodes the len bytes at bytes (a trailing partial texel ignored) into linear RGBA texels (4 f32 each) at out;
-# returns how many. sRGB: the colour bytes through the decode table, alpha / 255 in f32. f16: each half widened.
+# returns how many. sRGB: the colour bytes through the correct decode table (srgb_to_linear(b / 255), b / 255 exact),
+# alpha b / 255 rounded once. f16: each half widened.
 # Mirrors `FaceEncoding::decode`.
 fn sr_face_decode(enc, bytes, len, out): i64 {
+    return _sr_face_decode_k(enc, bytes, len, out, 0);
+}
+
+# sr_face_decode, or (rs 1) Rust's: its f32-sequence decode table (PART0, the mip chain's).
+fn _sr_face_decode_k(enc, bytes, len, out, rs): i64 {
     var bpt = sr_face_bytes_per_texel(enc);
     var n = len / bpt;
     var k = 0;
@@ -11769,10 +11873,15 @@ fn sr_face_decode(enc, bytes, len, out): i64 {
             store32(q + 4, _sr_f16_to_f32(load16(p + 2)));
             store32(q + 8, _sr_f16_to_f32(load16(p + 4)));
             store32(q + 12, _sr_f16_to_f32(load16(p + 6)));
-        } else {
+        } elif (rs == 1) {
             store32(q, _sr_srgb8_decode_f32seq(load8(p)));
             store32(q + 4, _sr_srgb8_decode_f32seq(load8(p + 1)));
             store32(q + 8, _sr_srgb8_decode_f32seq(load8(p + 2)));
+            store32(q + 12, _sr_f32_div(_sr_gl_u8f(load8(p + 3)), f255));
+        } else {
+            store32(q, _sr_srgb8_decode(load8(p)));
+            store32(q + 4, _sr_srgb8_decode(load8(p + 1)));
+            store32(q + 8, _sr_srgb8_decode(load8(p + 2)));
             store32(q + 12, _sr_f32_div(_sr_gl_u8f(load8(p + 3)), f255));
         }
         k = k + 1;
@@ -11784,15 +11893,16 @@ fn sr_face_decode(enc, bytes, len, out): i64 {
 #must_use
 fn _sr_gl_u8f(b): i64 { return f32_from(f64_from(b & 0xFF)); }
 
-# The sRGB byte of the linear l (f32 bits) the direct way: `(linear_to_srgb(l).clamp(0, 1) · 255).round() as u8`, with
-# linear_to_srgb's pow correctly rounded (about 270 ns).
+# PART0(env chain): Rust's sRGB byte of the linear l (f32 bits) the direct way, `(linear_to_srgb(l).clamp(0, 1) ·
+# 255).round() as u8` in its f32 sequence, with linear_to_srgb's pow correctly rounded (about 270 ns).
 #must_use
 fn _sr_srgb_byte_direct(l): i64 {
     return _sr_color_q8_f32seq(_sr_linear_to_srgb_f32seq(l));
 }
 
-# The 255 encode thresholds: entry k (1 … 255) is the smallest non-negative f32 (bits) whose sRGB byte is at least k.
-# Found once, by binary search over the f32 bit patterns with the direct encoding (about 2 ms).
+# PART0(env chain): Rust's 255 encode thresholds: entry k (1 … 255) is the smallest non-negative f32 (bits) whose
+# Rust sRGB byte is at least k. Found once, by binary search over the f32 bit patterns with the direct encoding (about
+# 2 ms).
 var _sr_srgb_thr = 0;
 fn _sr_srgb_thresholds(): i64 {
     if (_sr_srgb_thr != 0) { return _sr_srgb_thr; }
@@ -11813,13 +11923,27 @@ fn _sr_srgb_thresholds(): i64 {
     return t;
 }
 
-# The sRGB byte of the linear l (f32 bits), bit-identical to _sr_srgb_byte_direct without its pow: the count of
-# thresholds at or below l. Exact because the byte is a non-decreasing function of l: linear_to_srgb is monotone on
-# each side of its knee (a correctly rounded pow, then a positive scale and a constant offset), and at the knee both
-# sides encode to byte 10, far from a rounding boundary; the clamp and the rounding are monotone. NaN, −0 and the
-# negatives give 0, as the direct encoding does.
+# The sRGB byte of the linear l (f32 bits): round(255·clamp(srgb(l), 0, 1)) half away from zero on the exact srgb(l),
+# IEC 61966-2-1's exact constants (ADR 0003): the count of src/tables_data.cyr's exact thresholds at or below l. The
+# byte is a non-decreasing function of l (srgb is increasing on each side of its knee, and both sides give byte 10 at
+# it, far from a boundary), so the count is the byte. NaN, −0 and the negatives give 0, +∞ 255.
 #must_use
 fn _sr_srgb_byte(l): i64 {
+    var b = l & 0xFFFFFFFF;
+    if (b >= 0x7F800001) { return 0; }
+    var lo = 0;
+    var hi = 255;
+    while (lo < hi) {
+        var mid = (lo + hi + 1) / 2;
+        if ((load32(_SR_SRGB8_ENC + (mid - 1) * 4) & 0xFFFFFFFF) <= b) { lo = mid; } else { hi = mid - 1; }
+    }
+    return lo;
+}
+
+# PART0(env chain): Rust's sRGB byte of l, bit-identical to _sr_srgb_byte_direct without its pow: the count of Rust's
+# thresholds at or below l (its byte is non-decreasing in l too).
+#must_use
+fn _sr_srgb_byte_rs(l): i64 {
     var b = l & 0xFFFFFFFF;
     if (b >= 0x7F800001) { return 0; }
     var t = _sr_srgb_thresholds();
@@ -11834,10 +11958,15 @@ fn _sr_srgb_byte(l): i64 {
 }
 
 # Encodes the n linear RGBA texels at texels into out; returns the bytes written. sRGB: each colour channel
-# `(linear_to_srgb(c).clamp(0, 1) · 255).round() as u8`, alpha without the transfer. f16: each channel to its half,
-# little-endian. The sRGB bytes come from the encode thresholds (_sr_srgb_byte), which give the direct encoding's bytes
-# without its pow. Mirrors `FaceEncoding::encode`.
+# round(255·clamp(srgb(c), 0, 1)) half away from zero on the exact srgb(c) (_sr_srgb_byte), alpha the same without the
+# transfer (color's exact byte). f16: each channel to its correctly rounded half, little-endian. Mirrors
+# `FaceEncoding::encode`.
 fn sr_face_encode(enc, texels, n, out): i64 {
+    return _sr_face_encode_k(enc, texels, n, out, 0);
+}
+
+# sr_face_encode, or (rs 1) Rust's bytes (PART0, the mip chain's).
+fn _sr_face_encode_k(enc, texels, n, out, rs): i64 {
     var bpt = sr_face_bytes_per_texel(enc);
     var k = 0;
     while (k < n) {
@@ -11851,11 +11980,16 @@ fn sr_face_encode(enc, texels, n, out): i64 {
                 store8(q + c * 2 + 1, (h >> 8) & 0xFF);
                 c = c + 1;
             }
+        } elif (rs == 1) {
+            store8(q, _sr_srgb_byte_rs(load32(t)));
+            store8(q + 1, _sr_srgb_byte_rs(load32(t + 4)));
+            store8(q + 2, _sr_srgb_byte_rs(load32(t + 8)));
+            store8(q + 3, _sr_color_q8_f32seq(load32(t + 12)));
         } else {
             store8(q, _sr_srgb_byte(load32(t)));
             store8(q + 1, _sr_srgb_byte(load32(t + 4)));
             store8(q + 2, _sr_srgb_byte(load32(t + 8)));
-            store8(q + 3, _sr_color_q8_f32seq(load32(t + 12)));
+            store8(q + 3, _sr_color_q8(load32(t + 12)));
         }
         k = k + 1;
     }
@@ -11863,14 +11997,60 @@ fn sr_face_encode(enc, texels, n, out): i64 {
 }
 
 # The 2×2 box downsample of the size × size linear image src (n texels) into out: max(size / 2, 1)² texels, each
-# channel 0.25 · (((a + b) + c) + d) in f32 over the block at (2x, 2y), an odd edge clamped to the last texel. Returns
-# the texels written: 0 for size 0 or n < size². Mirrors `downsample`.
+# channel (a + b + c + d)/4 over the block at (2x, 2y) at its exact value rounded once (src/crsum.cyr; an exact zero
+# −0 only when all four taps are), an odd edge clamped to the last texel; a non-finite tap gives Rust's operations in
+# f64, exact there. Returns the texels written: 0 for size 0 or n < size². Mirrors `downsample`.
 fn sr_downsample(src, n, size, out): i64 {
+    return _sr_downsample_k(src, n, size, out, 0);
+}
+
+# One channel of the box filter: (a + b + c + d)/4 for the f32 bits a … d, rounded once (or, rs 1, Rust's
+# 0.25 · (((a + b) + c) + d) in f32: PART0, the mip chain's).
+#must_use
+fn _sr_box4(a, b, c, d, rs): i64 {
+    if (rs == 1) {
+        var quarter = 0x3E800000;
+        var s = _sr_f32_add(_sr_f32_add(_sr_f32_add(a, b), c), d);
+        return _sr_f32_mul(quarter, s);
+    }
+    var av: f64 = f32_to(a & 0xFFFFFFFF);
+    var bv: f64 = f32_to(b & 0xFFFFFFFF);
+    var cv: f64 = f32_to(c & 0xFFFFFFFF);
+    var dv: f64 = f32_to(d & 0xFFFFFFFF);
+    if (((a | b | c | d) & 0x7F800000) == 0x7F800000 && _sr_box_nonfinite(a, b, c, d) == 1) {
+        var q: f64 = 0.25;
+        var sm: f64 = ((av + bv) + cv) + dv;
+        var r: f64 = q * sm;
+        return f32_from(r);
+    }
+    var w[32];
+    store64(&w, av);
+    store64(&w + 8, bv);
+    store64(&w + 16, cv);
+    store64(&w + 24, dv);
+    var z0 = 0;
+    if ((a & 0xFFFFFFFF) == 0x80000000 && (b & 0xFFFFFFFF) == 0x80000000 && (c & 0xFFFFFFFF) == 0x80000000 &&
+      (d & 0xFFFFFFFF) == 0x80000000) {
+        z0 = 0x80000000;
+    }
+    var four: f64 = 4.0;
+    return _sr_cr_sum_f32(&w, 4, four, z0);
+}
+
+# 1 when one of the f32 bits a … d is not finite.
+#must_use
+fn _sr_box_nonfinite(a, b, c, d): i64 {
+    if ((a & 0x7F800000) == 0x7F800000 || (b & 0x7F800000) == 0x7F800000) { return 1; }
+    if ((c & 0x7F800000) == 0x7F800000 || (d & 0x7F800000) == 0x7F800000) { return 1; }
+    return 0;
+}
+
+# sr_downsample, or (rs 1) Rust's f32 sequence (PART0, the mip chain's).
+fn _sr_downsample_k(src, n, size, out, rs): i64 {
     if (size <= 0 || n < size * size) { return 0; }
     var last = size - 1;
     var dst = size / 2;
     if (dst < 1) { dst = 1; }
-    var quarter = 0x3E800000;
     var y = 0;
     while (y < dst) {
         var y0 = 2 * y;
@@ -11890,9 +12070,7 @@ fn sr_downsample(src, n, size, out): i64 {
             var o = out + (y * dst + x) * 16;
             var ch = 0;
             while (ch < 16) {
-                var ab = _sr_f32_add(load32(a + ch), load32(b + ch));
-                var s = _sr_f32_add(_sr_f32_add(ab, load32(c + ch)), load32(d + ch));
-                store32(o + ch, _sr_f32_mul(quarter, s));
+                store32(o + ch, _sr_box4(load32(a + ch), load32(b + ch), load32(c + ch), load32(d + ch), rs));
                 ch = ch + 4;
             }
             x = x + 1;
@@ -11905,7 +12083,8 @@ fn sr_downsample(src, n, size, out): i64 {
 # The CPU mip chain of one size × size face (len bytes at face, encoding enc): levels 1 … mip_count − 1, each the box
 # filter of the one before in linear space, encoded. Into out, 24 bytes a level (edge size, bytes pointer, byte
 # length), every buffer from the allocator a. Returns the level count (0 when mip_count ≤ 1), or −1 when an allocation
-# fails. A face shorter than size² texels gives empty levels, as in Rust. Mirrors `face_mip_chain`.
+# fails. A face shorter than size² texels gives empty levels, as in Rust. PART0(env chain): Rust's f32 sequence
+# throughout (the `rs` paths) until its bite. Mirrors `face_mip_chain`.
 fn sr_face_mip_chain(enc, face, len, size, mip_count, a, out): i64 {
     if (mip_count <= 1) { return 0; }
     var bpt = sr_face_bytes_per_texel(enc);
@@ -11913,16 +12092,16 @@ fn sr_face_mip_chain(enc, face, len, size, mip_count, a, out): i64 {
     var level = alloc_via(a, n * 16 + 16);
     var next = alloc_via(a, n * 16 + 16);
     if (level == 0 || next == 0) { return 0 - 1; }
-    n = sr_face_decode(enc, face, len, level);
+    n = _sr_face_decode_k(enc, face, len, level, 1);
     var ls = size;
     var i = 1;
     while (i < mip_count) {
-        var m = sr_downsample(level, n, ls, next);
+        var m = _sr_downsample_k(level, n, ls, next, 1);
         ls = ls / 2;
         if (ls < 1) { ls = 1; }
         var bytes = alloc_via(a, m * bpt + 8);
         if (bytes == 0) { return 0 - 1; }
-        var bl = sr_face_encode(enc, next, m, bytes);
+        var bl = _sr_face_encode_k(enc, next, m, bytes, 1);
         var o = out + (i - 1) * 24;
         store64(o, ls);
         store64(o + 8, bytes);
