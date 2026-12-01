@@ -137,6 +137,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `tests/viz.tcyr` tests it on subnormal and near-overflow products.
     - Speed: `thermo/grid_32x32` 165 → 174 µs and `acoustic/pressure_slice_32x32` 179 → 189 µs (+5.5 %). A first cut
       cost +67 %; caching each column's edges and a bit test in the fast path recovered it.
+  - **`heightfield_mesh` and `terrain` re-derived from correctness** (Part 0c; M3 part a now all correct values).
+    `validate.py`'s `heightfield_ref` and `terrain_ref` round each position, normal and UV once: the normal
+    c/√(1 + s² + s'²) from the slopes over the exact heights and span, with the guard on the exact span.
+    `generate_terrain`'s f32 `HeightField` and heights h·scale are its own intermediates, so it is exact end to end
+    (vertex i at −world/2 + i·world/cells). 19 emitted rows (probe P21's normals near f32 midpoints, overflowing
+    slopes, spacing and world-size edge cases); `viz.e.tsv` and `terrain.e.tsv` are retired.
+    - Rust 1.2.0 was wrong on 5 of 7 height fields and 5 of 6 terrains (ADR 0002 #42); its normals overflow f32 to
+      (NaN, 0, 0) or (0, 0, 0). The previous f64-once port was wrong on 2 terrains (951 outputs), from Rust's f32
+      spacing and heights. A height past the largest f32 is now y = +∞ with a finite slope, where Rust drew 0.
+  - **The port's height fields and terrain are now correctly rounded** (`src/viz.cyr`'s `_sr_hf_build`, shared by
+    `sr_heightfield_mesh` and `sr_generate_terrain`). Each normal component is two-phase: f64 with a bound tested on
+    its bits, then the exact sign of the component² − m², a degree-6 polynomial. A component is never an f32
+    midpoint, so no gap remains.
+  - **`src/crsum.cyr`:** `_sr_xs_prodn` adds exact products of up to 12 factors to the accumulator, and `_sr_step32`
+    is the midpoint stepper `viz`'s quotients, the terrain's positions and the normals share.
+    - Speed: `terrain/generate_32x32` 95 → 98 µs, `generate_256x256` 5.74 → 5.98 ms (+3–4 %, 8.0–8.4× Rust);
+      `acoustic/mode_pattern_32x32` and `fluid/shallow_water_64x64` +1–2 %. A first cut cost 24–29 %; precomputing
+      each axis's factor and inlining the slopes and bit tests recovered it.
   - `validate.py`'s decimal π stops its series once a term is below the working precision. The value is the same, and
     `validate.py` takes 22 s instead of 30.8 s.
 - **The Cyrius port begins** (2.0.0; plan `docs/development/soorat-port-plan.md`, ADRs 0001 and 0002).

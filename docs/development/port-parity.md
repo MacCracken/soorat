@@ -435,6 +435,16 @@ while the exact one is beside it, and ties-to-even picks a neighbour regardless:
 `unit_t` gets no subnormal midpoints, since a subnormal t needs v within 2^-149·(max − min) of min. `validate.py`'s
 `P20_VIZ_TIES` keeps the seeded search's first 4 of each kind, 20 in all, as emitted rows.
 
+### 1.16 P21: height-field normals near midpoints (`math/p21_normal_ties.py`, Part 0c)
+
+A two-sample height field (spacing 1) has the slope s = h0 − h1 and the normal (s, 1, 0)/√(1 + s²). For an f32
+midpoint m, P21 solves for the s that puts the x or y component at m, and takes h0 = s rounded to f32 and h1 = h0 − s
+rounded to f32. Their exact difference (up to 48 bits) then puts the component within about 2^-24 of an f32 ulp of m.
+That is inside `src/viz.cyr`'s fast-path band, so its exact path decides it. About 10 % of these near-ties (6 of 47
+for x, 6 of 70 for y) sit 2^-30 to 2^-36 ulp from m, close enough that the f64 evaluation narrows to the wrong f32.
+`validate.py`'s `P21_NORMAL_TIES` keeps the first 2 of each component as emitted rows. The first x pair also becomes
+a z column, and the second x pair a 1 × 1 terrain.
+
 ### 1.5 P6, P7 and P8: the GPU path (`scripts/probes/gpu/`)
 
 **Setup.**
@@ -1003,8 +1013,8 @@ both grid rows with Rust's count.
 | Module | Rows | Classes | Result |
 |---|---|---|---|
 | `primitives` | 35 | A | **against the correct value since ADR 0003 (Part 0c, 2026-12-01; below)**: the cube, spheres from 0 × 0 (clamped to 3 × 2) to 64 × 32, planes, cylinders up to 100 segments, and 7 emitted rows: all identical. At M3, 23 rows differed from Rust's f32 and matched the f64-once value (`primitives.e.tsv`, now retired) |
-| `viz` | 642 | A, E | **against the correct value since ADR 0003 (Part 0c, 2026-12-01; below), all but `heightfield_mesh`**: the normalizations, `finite_min_max`, the grid checks, the colour maps, `with_alpha`, `lattice_indices` and the heatmaps, with 43 emitted rows: all identical. At M3, 3 heatmap rows differed from Rust's f32 and matched the f64-once value. `heightfield_mesh`'s 7 rows (non-finite heights, zero spacing, single rows) are still Rust's, 5 class E against `viz.e.tsv`, until the terrain bite |
-| `terrain` | 10 | A, E | the default and `flat_heightmap` identical; six terrains (0 × 5 to 32 × 32, a short height map, a NaN height): 5 rows class E |
+| `viz` | 654 | A | **against the correct value since ADR 0003 (Part 0c, 2026-12-01; below)**: the normalizations, `finite_min_max`, the grid checks, the colour maps, `with_alpha`, `lattice_indices`, the heatmaps and the height fields (non-finite heights, zero spacing, single rows), with 55 emitted rows: all identical. At M3, 8 rows differed from Rust's f32 and matched the f64-once value (`viz.e.tsv`, now retired) |
+| `terrain` | 17 | A | **against the correct value since ADR 0003 (Part 0c, 2026-12-01; below)**: the default, `flat_heightmap`, and six terrains (0 × 5 to 32 × 32, a short height map, a NaN height) with 7 emitted rows: all identical. At M3, 5 rows were class E (`terrain.e.tsv`, now retired) |
 
 How far Rust's f32 sits from the f64-once value on the 36 class-E rows:
 
@@ -1084,6 +1094,49 @@ Mutation checks:
 A subnormal input changes no viz comparison except by its sign, since the guard keeps the range above 2^-52. So
 `tests/viz.tcyr` signs products of subnormals directly; a subnormal's exponent off by one crashes it.
 
+**Height fields and terrain against the correct value (ADR 0003, 2026-12-01).** `validate.py`'s `heightfield_ref`
+and `terrain_ref` round each output once from its exact value:
+- the positions o + i·d, and for the terrain −world/2 + i·world/cells;
+- the slopes over the exact heights and the exact span k·d, the guard on that span (f32::EPSILON as declared);
+- the normal components c/√(1 + s² + s'²), by `_out`;
+- the UVs i/(n − 1).
+
+`generate_terrain`'s `HeightField` (−world·0.5, world/cells in f32) and its f32 heights h·scale are its own
+intermediates, so its formula is exact end to end. Rust 1.2.0 (ADR 0002 #42):
+
+| Function | Rows | Rust wrong | The previous port wrong |
+|---|---|---|---|
+| `heightfield_mesh` | 19 | 5 of 7 recorded (122 of 1,212 outputs), 6 of 12 emitted | 6 emitted (11 outputs) |
+| `generate_terrain` | 13 | 5 of 6 recorded (1,744 of 15,396), 5 of 7 emitted | 2 recorded (951), 3 emitted |
+| `TerrainConfig::default`, `flat_heightmap` | 4 | 0 | 0 |
+
+Rust's f32 normals break where the height difference or a slope's square overflows f32: (NaN, 0, 0) and (0, 0, 0),
+for (1, 1.5·10^-39, 0) and (1, 5.4·10^-20, 0). A 7-cell terrain over 1 unit puts vertex 3 at Rust's
+−0.07142854, 5 ulp from −1/14. The previous port's far vertex is 0.50000006, from its spacing RN(1/7). The port now:
+- takes the positions from exact sums (`_sr_text_pos`, and `_sr_tr_pos` for the terrain), once per column or row;
+- takes the slopes as (h[lo] − h[hi])·(c/(k·d)), with c/(k·d) and the guard computed once per axis;
+- decides each normal component two-phase. The f64 value is within 10·2^-53; where its low bits are within 64 of
+  a midpoint's, `_sr_step32` decides by the exact sign of the component² − m². That is a degree-6 polynomial in the
+  heights, spacings and m, summed exactly by `_sr_xs_prodn` (up to 12 factors).
+
+No component is a midpoint itself (with M odd, 4^j − M² ≡ 3 mod 4 is no sum of two squares), so there is no gap and
+no plan §5 bound. The 19 emitted rows are P21's ties (§1.16), the overflow cases, negative and infinite spacings, the
+guard's edge (a span of exactly f32::EPSILON), an edge 2^-55 past a midpoint, the 7-cell terrain, an exact midpoint
+vertex (−3·5592407/8, ties to even), a height past the largest f32 (y = +∞, its slope finite), missing samples
+under a negative scale (+0, where 0·−1 is −0), and zero and infinite world sizes.
+
+Mutation checks:
+- without the normals' exact path, 6 rows fail;
+- with a strict guard (<), 1 fails;
+- with the terrain's heights rounded to f32, 2 recorded terrains fail;
+- with a single f64 edge, 1 fails;
+- with the polynomial's cross term wrong, 2 fail;
+- dropping the 12-factor product's lowest limb fails 2 of `tests/viz.tcyr`'s tests, not a corpus row: P21's ties are
+  decided far above it.
+
+The stepper's tie branch is defensive. A candidate narrowed from an f64 that sits on a midpoint is already its even
+neighbour, so no row can reach it.
+
 ### 4.2 Speed (`taskset -c 10 cyrius bench`; two runs agreed)
 
 | Bench | Rust | Cyrius | Ratio | Plan §11 |
@@ -1108,6 +1161,15 @@ A subnormal input changes no viz comparison except by its sign, since the guard 
 
   The recorded run (`70f4573+wip`) agrees within 5 % with a second, and with the last record (`2500ba5+wip`) except
   `primitives/sphere_32x16` (§4.1's change) and three benches under 20 ns.
+- **Part 0c (2026-12-01), the correctly rounded height fields and terrain** (§4.1), interleaved with the `viz` bite's
+  port on core 4:
+  - `terrain/generate_32x32` 95 → 98 µs, `generate_64x64` 368 → 377 µs, `generate_256x256` 5.74 → 5.98 ms (+3–4 %);
+  - `acoustic/mode_pattern_32x32` 152 → 154 µs, `fluid/shallow_water_64x64` 459 → 467 µs (+1–2 %).
+
+  A first cut cost 24–29 %. Two changes recovered it: each axis's c/(k·d) and guard are computed once, and the
+  slopes and the components' bit tests are inline. The exact path's operands are now filled only when it runs. The
+  recorded run (`70f4573+wip`, 2026-12-01T20:36Z) agrees within 5 % with a second. The terrain twins are 8.0–8.4×
+  Rust, inside plan §11's 4–10×.
 - A terrain vertex costs about 90 ns. That covers two callbacks through `fncall` (height and colour), two clamped
   slopes, a `sqrt` and four f64 divisions.
 - **Core 2 was busy.** A long-running process from another project sat on core 2 during this part. Every bench ran

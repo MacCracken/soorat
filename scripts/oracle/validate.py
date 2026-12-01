@@ -398,28 +398,26 @@ def math_reference(fn, ins):
 EMITTED = "ADR 0003: "   # the note prefix of a row emitted here (its inputs built in Python), not recorded from Rust
 
 
-def rederive_module(module, expected, derive, extra=(), rename=None, keep=()):
+def rederive_module(module, expected, derive, extra=(), rename=None):
     """A re-derived module (ADR 0003): every row of tests/golden/<module>.tsv gets the outputs `derive(fn, ins, outs)`
     returns (its correct values, as a token list), class A; the inputs and notes are kept. `extra` rows (fn, inputs,
     an output template, a note starting EMITTED) replace the previously emitted ones at the end of the file. `rename`
     (fn, inputs) gives a row's name, for rows that wait on a dependency. --write writes the file and removes the
     module's retired side tables (.e.tsv, .cr.tsv, .r.tsv); the check fails on any difference, or on a side table
-    still present. `keep` names functions whose rows wait for a later bite: they keep their recorded class and
-    outputs, and the module's side tables stay (check_geom owns them). Returns the failure count."""
+    still present. Returns the failure count."""
     path = os.path.join(GOLDEN, f"{module}.tsv")
     _, body = rows(path)
     body = [r for r in body if not r[4].startswith(EMITTED)] + [[fn, "A", ins, outs, note] for fn, ins, outs, note in extra]
     if rename is not None:
         body = [[rename(fn, ins), cls, ins, outs, note] for fn, cls, ins, outs, note in body]
-    out_rows = [f"{fn}\t{cls}\t{ins}\t{outs}\t{note}" if fn in keep else
-                f"{fn}\tA\t{ins}\t{derive(fn, ins, outs)}\t{note}" for fn, cls, ins, outs, note in body]
+    out_rows = [f"{fn}\tA\t{ins}\t{derive(fn, ins, outs)}\t{note}" for fn, _cls, ins, outs, note in body]
     head = [f"# soorat golden corpus, format 1: {module}",
             f"# expected: the correct value (ADR 0003): {expected}",
             "# regenerate: python3 -I -B scripts/oracle/validate.py . --write (never patch a row)",
             "# columns: fn<TAB>class<TAB>inputs<TAB>outputs<TAB>note (tokens: scripts/oracle/README.md)",
             f"# rows: {len(out_rows)}"]
     text = "\n".join(head + out_rows) + "\n"
-    sides = [] if keep else [os.path.join(GOLDEN, module + ext) for ext in (".e.tsv", ".cr.tsv", ".r.tsv")]
+    sides = [os.path.join(GOLDEN, module + ext) for ext in (".e.tsv", ".cr.tsv", ".r.tsv")]
     failures = 0
     if WRITE:
         with open(path, "w", encoding="utf-8") as f:
@@ -2701,10 +2699,9 @@ def check_primitives():
 #   the zeros signed as Rust's operations sign them; its UVs are i / n. With an origin or step not finite: the f64
 #   evaluation, exact there.
 # - heat_rgba is the colour reference's heat map. The rest are exact operations: copies, clamps, integer products.
-# - heightfield_mesh's rows keep Rust's recorded outputs (class E against viz.e.tsv) until the terrain bite.
+# - heightfield_mesh is the height-field section's (below).
 
 _EPS64_Q = _Q(1, 2 ** 52)
-VIZ_KEEP = ("heightfield_mesh",)
 
 
 def _clamp_kept(x, lo, hi):
@@ -2820,6 +2817,10 @@ def viz_reference(fn, ins, outs):
     if fn == "xz_heatmap_mesh":
         nx, nz = i_values(ins)
         return _mesh_tokens(*xz_ref(nx, nz, *g_values(ins)[0:5]))
+    if fn == "heightfield_mesh":
+        cols, rows = i_values(ins)
+        x = g_values(ins)
+        return _mesh_tokens(*heightfield_ref(cols, rows, *x[0:4], x[4:]))
     raise KeyError(fn)
 
 
@@ -2906,13 +2907,184 @@ def viz_extra_rows():
 
 
 def check_viz():
-    """tests/golden/viz.tsv against viz_reference (rederive_module). heightfield_mesh's rows are kept as recorded
-    (class E against viz.e.tsv, check_geom's) until the terrain bite."""
+    """tests/golden/viz.tsv against viz_reference (rederive_module); viz.e.tsv is retired."""
     return rederive_module(
-        "viz", "each normalization's exact quotient rounded once to f32 and clamped, the heatmap's edges and UVs at "
-        "their exact values rounded once, the colours the colour reference's, the sizes and indices exact "
-        "(scripts/oracle/validate.py's viz_reference); heightfield_mesh's rows are still Rust 1.2.0's, class E against "
-        "viz.e.tsv, until the terrain bite", viz_reference, viz_extra_rows(), keep=VIZ_KEEP)
+        "viz", "each normalization's exact quotient rounded once to f32 and clamped, the heatmap's edges and UVs and "
+        "the height field's positions, normals and UVs at their exact values rounded once, the colours the colour "
+        "reference's, the sizes and indices exact (scripts/oracle/validate.py's viz_reference)", viz_reference,
+        viz_extra_rows() + heightfield_extra_rows())
+
+
+# ── heightfield_mesh and terrain: the correctness reference (ADR 0003) ────────────────────────────
+# A vertex is (x, y, z), its normal (s, 1, s')/√(1 + s² + s'²), its UV (ix/(cols − 1), iz/(rows − 1)) and colour.
+# - The slopes are neg_slope's exact values: s = (h[lo] − h[hi]) / span, span = (hi − lo)·d exactly. The guard takes the
+#   exact span: NaN, or |span| ≤ f32::EPSILON (2^-23, the declared threshold), gives +0. An infinite span gives a zero
+#   of the difference's sign over the span's. Each normal component is rounded once from its exact value (`_out`).
+# - heightfield_mesh's struct fields and the heights its callback returns are inputs (f32); a non-finite height is +0.
+#   Its x is origin + ix·dx rounded once, as the heatmap's edges.
+# - generate_terrain's HeightField is its own intermediate, so its formula is exact end to end: vertex ix at
+#   −ww·0.5 + ix·(ww/w) (Rust's order for the zeros' signs), the heights h·scale exactly (a non-finite product is +0,
+#   a missing sample +0), the slopes over those exact heights and the span k·ww/w. y is h·scale rounded once, which
+#   overflows to ±∞ where the exact height exceeds the largest f32. With a non-finite world size: Rust's operations
+#   in f64, exact there.
+# The zeros' signs follow Rust's operations (z-values).
+
+_EPS32_Q = _Q(1, 2 ** 23)
+
+
+def _hf_slope(hlo, hhi, k, d):
+    """neg_slope's exact value as a z-value: (hlo − hhi) / (k·d), hlo and hhi z-values. d is the spacing: a z-value, or
+    a float when it is not finite (NaN or ±∞)."""
+    if isinstance(d, float):
+        if math.isnan(d) or k == 0:                # a NaN span (0·∞ too)
+            return _Z0
+        diff = _zsub(hlo, hhi)
+        return (_Q(0), diff[1] ^ (1 if d < 0 else 0))      # finite / ±∞
+    span = _zmul((_Q(k), 0), d)
+    if abs(span[0]) <= _EPS32_Q:
+        return _Z0
+    return _zdiv(_zsub(hlo, hhi), span)
+
+
+def _hf_core(cols, rows, xs, zs, hz, ys, dx, dz, color):
+    """The height-field mesh: per-column x and per-row z (f32), exact heights hz (z-values) with their output y (f32),
+    spacings dx, dz (as _hf_slope takes them) and color(ix, iz, y)."""
+    iu, iv = max(cols - 1, 1), max(rows - 1, 1)
+    vs = []
+    for iz in range(rows):
+        for ix in range(cols):
+            lo, hi = max(ix - 1, 0), min(ix + 1, cols - 1)
+            sx = _hf_slope(hz[iz * cols + lo], hz[iz * cols + hi], hi - lo, dx)
+            lo, hi = max(iz - 1, 0), min(iz + 1, rows - 1)
+            sz = _hf_slope(hz[lo * cols + ix], hz[hi * cols + ix], hi - lo, dz)
+            w = 1 + sx[0] * sx[0] + sz[0] * sz[0]
+            y = ys[iz * cols + ix]
+            vs.append([xs[ix], y, zs[iz], _out(sx, w), _out(_Z1, w), _out(sz, w), _rn32_q(_Q(ix, iu)),
+                       _rn32_q(_Q(iz, iv))] + color(ix, iz, y))
+    idx = []
+    for iz in range(rows - 1):
+        for ix in range(cols - 1):
+            tl = iz * cols + ix
+            idx += [tl, tl + cols, tl + 1, tl + 1, tl + cols, tl + cols + 1]
+    return vs, idx
+
+
+def _spacing(d):
+    return _z(d) if math.isfinite(d) else d
+
+
+def heightfield_ref(cols, rows, ox, oz, dx, dz, heights):
+    """`heightfield_mesh` with the golden rows' callbacks: heights row-major, colour (y, ix, iz, 1)."""
+    n = cols * rows
+    if n == 0 or n > 0xFFFFFFFF:
+        return [], []
+    hs = [h if math.isfinite(h) else 0.0 for h in heights[:n]]
+    xs = [_xz_edges(ox, ix, dx)[0] for ix in range(cols)]
+    zs = [_xz_edges(oz, iz, dz)[0] for iz in range(rows)]
+    return _hf_core(cols, rows, xs, zs, [_z(h) for h in hs], hs, _spacing(dx), _spacing(dz),
+                    lambda ix, iz, y: [y, r32(float(ix)), r32(float(iz)), 1.0])
+
+
+def _terrain_axis(world, cells):
+    """generate_terrain's vertex coordinates along one axis (cells + 1 of them) and its spacing ww/w for _hf_slope."""
+    if not math.isfinite(world):
+        o, d = -world * 0.5, world / cells
+        cs = [r32(o + float(i) * d) for i in range(cells + 1)]
+        if any(math.isfinite(c) for c in cs):
+            raise ValueError("terrain reference: a non-finite world size gave a finite coordinate")
+        return cs, d
+    o = _zmul(_zneg(_z(world)), _ZHALF)
+    d = _zdiv(_z(world), (_Q(cells), 0))
+    return [_out(_zadd(o, _zmul((_Q(i), 0), d))) for i in range(cells + 1)], d
+
+
+def terrain_ref(w, d, ww, wd, scale, heights):
+    """`generate_terrain`'s vertices and indices."""
+    if w == 0 or d == 0:
+        return [], []
+    cols, rows = w + 1, d + 1
+    xs, dx = _terrain_axis(ww, w)
+    zs, dz = _terrain_axis(wd, d)
+    hz = []
+    for i in range(cols * rows):                   # a missing sample is Rust's literal 0.0, not 0·scale
+        h = heights[i] if i < len(heights) else None
+        hz.append(_zmul(_z(h), _z(scale)) if h is not None and _finite(h, scale) else _Z0)
+    return _hf_core(cols, rows, xs, zs, hz, [_out(h) for h in hz], dx, dz, lambda ix, iz, y: list(WHITE4))
+
+
+def terrain_reference(fn, ins, outs):
+    """The correct outputs of one `terrain` row (ADR 0003)."""
+    iv = i_values(ins)
+    if fn == "TerrainConfig::default":
+        return "i:64 i:64 v:3 g:42800000 g:42800000 g:41200000"      # 64, 64, 64.0, 64.0, 10.0
+    if fn == "flat_heightmap":
+        return f"i:{(iv[0] + 1) * (iv[1] + 1)}"
+    if fn == "generate_terrain":
+        x = g_values(ins)
+        return _mesh_tokens(*terrain_ref(iv[0], iv[1], *x[0:3], x[3:]))
+    raise KeyError(fn)
+
+
+def _hf_ins(cols, rows, ox, oz, dx, dz, heights):
+    return " ".join([f"i:{cols}", f"i:{rows}", "v:4"] + [_gt(v) for v in (ox, oz, dx, dz)] + [f"v:{len(heights)}"]
+                    + [_gt(h) for h in heights])
+
+
+def _terrain_ins(w, d, ww, wd, scale, heights):
+    return " ".join([f"i:{w}", f"i:{d}", "v:3"] + [_gt(v) for v in (ww, wd, scale)] + [f"v:{len(heights)}"]
+                    + [_gt(h) for h in heights])
+
+
+# Probe P21's normals within 2^-31 to 2^-36 ulp of an f32 midpoint whose f64 evaluation narrows wrong
+# (scripts/probes/math/p21_normal_ties.py): (component, h0, h1) as f32 bits, the slope h0 − h1 over a spacing of 1.
+P21_NORMAL_TIES = [("x", 0x40583e22, 0x33addcb4), ("x", 0x3f892a7a, 0xb259497a),
+                   ("y", 0x3f0d968b, 0xb2aee958), ("y", 0x3e9e7e6e, 0x32672fc8)]
+
+
+def heightfield_extra_rows():
+    """Emitted `heightfield_mesh` rows (ADR 0003): slopes whose f32 difference or square overflows, negative and
+    infinite spacings, the span guard's edge, and an edge 2^-55 past an f32 midpoint."""
+    big = from_bits(0x7F7FFFFF)                    # the largest f32
+    rows = [
+        ((2, 1, 0.0, 0.0, 1.0, 1.0, [big, -big]), "h[lo] − h[hi] = 2·(the largest f32): its f32 difference overflows"),
+        ((2, 1, 0.0, 0.0, 1.0, 1.0, [2.0 ** 64, 0.0]), "slope 2^64: its f32 square overflows"),
+        ((3, 2, 0.0, 0.0, -1.0, -0.5, [0.0] * 6), "flat, negative spacings: −0 slopes"),
+        ((2, 2, 0.0, 0.0, math.inf, -math.inf, [1.0, 2.0, -3.0, 4.0]), "spacings +∞ and −∞"),
+        ((3, 1, 0.0, 0.0, 2.0 ** -24, 1.0, [0.0, 1.0, 2.0]), "span 2·2^-24 = f32::EPSILON: the guard"),
+        ((3, 1, 0.0, 0.0, from_bits(0x34000001), 1.0, [0.0, 1.0, 2.0]), "span just above f32::EPSILON"),
+        ((66, 1, 1.0, 0.0, from_bits(_XZ_TIE_STEP), 1.0, [0.0] * 66), "x edge 65 is 1 − 2^-25 − 2^-55"),
+    ]
+    for which, h0, h1 in P21_NORMAL_TIES:
+        rows.append(((2, 1, 0.0, 0.0, 1.0, 1.0, [from_bits(h0), from_bits(h1)]),
+                     f"probe P21: normal {which} near an f32 midpoint"))
+    which, h0, h1 = P21_NORMAL_TIES[0]
+    rows.append(((1, 2, 0.0, 0.0, 1.0, 1.0, [from_bits(h0), from_bits(h1)]), "probe P21: normal z near an f32 midpoint"))
+    return [("heightfield_mesh", _hf_ins(*a), "-", f"{EMITTED}{what}") for a, what in rows]
+
+
+def terrain_extra_rows():
+    """Emitted `generate_terrain` rows (ADR 0003): a far edge Rust's spacing misses, an exact f32 midpoint, a height
+    past the largest f32, missing samples under a negative scale, and zero and infinite world sizes."""
+    rows = [
+        ((7, 3, 1.0, 1.0, 1.0, [0.0] * 32), "7 cells over 1: vertex i at (2i − 7)/14, which a spacing of RN(1/7) misses by up to 5 ulp"),
+        ((8, 1, 5592407.0, 2.0, 1.0, [0.0] * 18), "x(1) = −3·5592407/8, an f32 midpoint: ties to even"),
+        ((1, 1, 1.0, 1.0, 1e30, [1e10, 0.0, 0.0, 0.0]), "height 1e40 overflows f32: y = +∞, the slope finite"),
+        ((2, 1, 2.0, 1.0, -1.0, [0.0, 1.0]), "scale −1, 4 samples missing: 0·−1 = −0, a missing one +0"),
+        ((2, 2, 0.0, -0.0, 1.0, [1.0] * 9), "world sizes +0 and −0: every coordinate +0, the slopes guarded"),
+        ((2, 1, math.inf, 1.0, 1.0, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]), "world width +∞"),
+    ]
+    _w, h0, h1 = P21_NORMAL_TIES[1]
+    hs = [from_bits(h0), from_bits(h1)] * 2
+    rows.append(((1, 1, 1.0, 1.0, 1.0, hs), "probe P21: normal x near an f32 midpoint"))
+    return [("generate_terrain", _terrain_ins(*a), "-", f"{EMITTED}{what}") for a, what in rows]
+
+
+def check_terrain():
+    """tests/golden/terrain.tsv against terrain_reference (rederive_module); terrain.e.tsv is retired."""
+    return rederive_module(
+        "terrain", "the default and the height map's length exact; every terrain position, normal and UV at its exact "
+        "value rounded once: vertex i at −world/2 + i·world/cells, the heights h·scale exactly, the normals from the "
+        "exact slopes (scripts/oracle/validate.py's terrain_reference)", terrain_reference, terrain_extra_rows())
 
 
 # ── heightfield and terrain (recorded), and M5's meshes: Rust's f32 sequence; f64 once for class E ──────────────
@@ -3030,65 +3202,6 @@ def signed_t_ref(v, mn, mx, mag):
     if not math.isfinite(v) or math.isnan(sc) or sc <= 2.220446049250313e-16:
         return 0.0
     return clamp32(r32(abs(v) / sc), 0.0, 1.0) if mag else clamp32(r32(v / sc), -1.0, 1.0)
-
-
-def check_geom(name, plat, only=None):
-    """Re-derives the rows of viz or terrain still recorded from Rust (`only` names viz's: rederive_module re-derives
-    the rest); returns (rows that differ, its class-E rows)."""
-    path = os.path.join(GOLDEN, name + ".tsv")
-    if not os.path.exists(path):
-        return 0, []
-    _, body = rows(path)
-    bad, erows = 0, []
-    for fn, cls, ins, outs, note in body:
-        if only is not None and fn not in only:
-            continue
-        x, iv = g_values(ins), i_values(ins)
-        rust_f, rust_i = g_values(outs), i_values(outs)
-        once = None
-        ok = True
-        if fn == "heightfield_mesh":
-            cols, rws = iv
-            hs = x[4:]
-
-            def hgt(ix, iz, hs=hs, cols=cols):
-                return hs[iz * cols + ix]
-
-            def col(ix, iz, y):
-                return [y, float(ix), float(iz), 1.0]
-            vs, idx = hf_mesh(cols, rws, *x[0:4], hgt, col, True)
-            ok = same(flat(vs), rust_f) and idx == rust_i
-            once = flat(hf_mesh(cols, rws, *x[0:4], hgt, col, False)[0])
-        elif fn == "TerrainConfig::default":
-            ok = rust_i == [64, 64] and same([64.0, 64.0, 10.0], rust_f)
-        elif fn == "generate_terrain":
-            w, dp = iv
-            ww, wd, hsc = x[0:3]
-            heights = x[3:]
-            if w == 0 or dp == 0:
-                vs, idx = [], []
-                ok = rust_f == [] and rust_i == []
-            else:
-                cols = w + 1
-
-                def hgt(ix, iz, heights=heights, cols=cols, hsc=hsc):
-                    i = iz * cols + ix
-                    return r32(heights[i] * hsc) if i < len(heights) else 0.0
-                args = (cols, dp + 1, r32(-ww * 0.5), r32(-wd * 0.5), r32(ww / w), r32(wd / dp), hgt, lambda a, b, c: WHITE4)
-                vs, idx = hf_mesh(*args, True)
-                ok = same(flat(vs), rust_f) and idx == rust_i
-                once = flat(hf_mesh(*args, False)[0])
-        elif fn == "flat_heightmap":
-            ok = rust_i == [(iv[0] + 1) * (iv[1] + 1)]
-        else:
-            ok = False
-            print(f"{name}: {fn}: no re-derivation in validate.py")
-        if not ok:
-            bad += 1
-            print(f"{name}: {fn} {note}: re-derived outputs differ from the corpus")
-        elif cls == "E" and once is not None and not same(once, rust_f):
-            erows.append(f"{fn}\t{ins}\t{g_tokens(outs, once)}\t{note}: f64 once vs Rust f32")
-    return bad, erows
 
 
 # ── animation (M3 part b): brackets and lerp in Rust's f32 (A); slerp and joint chains in f64 once (E) ──────────
@@ -5203,11 +5316,7 @@ def main():
     failures += lbad + tbad + sbad + dbad + cbad
     failures += check_primitives()
     failures += check_viz()
-    for gname, only in (("viz", VIZ_KEEP), ("terrain", None)):
-        gbad, gerows = check_geom(gname, plat, only)
-        failures += gbad
-        sides_e.append((gname + ".e.tsv", "class-E rows (ADR 0002 #4, D4 rule b): Rust's formula in f64, rounded once to "
-                        "f32, where that differs from Rust's f32 outputs", gerows))
+    failures += check_terrain()
     envbad, envcr = check_env()
     pbad, prrows = check_pbr()
     failures += envbad + pbad

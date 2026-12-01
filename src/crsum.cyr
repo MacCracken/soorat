@@ -339,3 +339,97 @@ fn _sr_xs_sign(acc): i64 {
     if (carry < 0) { return 0 - 1; }
     return nz;
 }
+
+# Adds ±Π f[0..n) to acc (neg 1 subtracts), for n ≤ 12 finite f64 (an f32 value, an integer, an f32 midpoint or an
+# exact product of two f32). The product's lowest bit must be at least 2^-2148 and its value below 2^2048; such
+# factors, 12 of them, keep inside both. Each significand loses its trailing zeros, the product is built exactly in
+# 26-bit limbs, and each limb is added at its bit.
+fn _sr_xs_prodn(acc, f, n, neg) {
+    var pl[256];                                   # up to 32 limbs: 12 significands of 53 bits need 25
+    store64(&pl, 1);
+    var len = 1;
+    var e = 0;
+    var sg = neg & 1;
+    var i = 0;
+    while (i < n) {
+        var b = load64(f + i * 8);
+        sg = sg ^ ((b >> 63) & 1);
+        var ex = (b >> 52) & 0x7FF;
+        var mx = b & 0xFFFFFFFFFFFFF;
+        if (ex == 0) {
+            ex = 1;
+        } else {
+            mx = mx | 0x10000000000000;
+        }
+        if (mx == 0) { return acc; }
+        var ee = ex - 1075;
+        while ((mx & 1) == 0) {
+            mx = mx >> 1;
+            ee = ee + 1;
+        }
+        e = e + ee;
+        var ml = mx & 0x3FFFFFF;
+        var mh = mx >> 26;
+        var prev = 0;
+        var carry = 0;
+        var j = 0;
+        while (j <= len) {
+            var lj = 0;
+            if (j < len) { lj = load64(&pl + j * 8); }
+            var v = (lj * ml) + (prev * mh) + carry;
+            store64(&pl + j * 8, v & 0x3FFFFFF);
+            carry = v >> 26;
+            prev = lj;
+            j = j + 1;
+        }
+        while (carry != 0) {
+            store64(&pl + j * 8, carry & 0x3FFFFFF);
+            carry = carry >> 26;
+            j = j + 1;
+        }
+        len = j;
+        i = i + 1;
+    }
+    var q = e + 2148;
+    var k = 0;
+    while (k < len) {
+        var w = load64(&pl + k * 8);
+        if (w != 0) { _sr_xs_add(acc, w, q + 26 * k, sg); }
+        k = k + 1;
+    }
+    return acc;
+}
+
+# The f32 (bits) nearest a value t, ties to even, from the candidate r (f32 bits, |r| < 2^127, a few ulps from t's).
+# cmp(ctx) returns the sign of t − m for the midpoint m it reads as an f64 at ctx, where this stores it. Each step moves
+# r past a midpoint t lies beyond; the steps only go one way, so the loop ends.
+#must_use
+fn _sr_step32(r, cmp, ctx): i64 {
+    var half: f64 = 0.5;
+    var o = _sr_f32_ord(r);
+    var moved = 1;
+    while (moved == 1) {
+        moved = 0;
+        var rv: f64 = f32_to(r);
+        var nv: f64 = f32_to(_sr_f32_unord(o + 1));
+        var up: f64 = (rv + nv) * half;            # a midpoint of two f32: exact in f64
+        store64(ctx, up);
+        var su = fncall1(cmp, ctx);
+        if (su > 0 || (su == 0 && (r & 1) == 1)) {
+            o = o + 1;
+            r = _sr_f32_unord(o);
+            moved = 1;
+        } else {
+            var pv: f64 = f32_to(_sr_f32_unord(o - 1));
+            var dn: f64 = (pv + rv) * half;
+            store64(ctx, dn);
+            var sd = fncall1(cmp, ctx);
+            if (sd < 0 || (sd == 0 && (r & 1) == 1)) {
+                o = o - 1;
+                r = _sr_f32_unord(o);
+                moved = 1;
+            }
+        }
+    }
+    return r;
+}

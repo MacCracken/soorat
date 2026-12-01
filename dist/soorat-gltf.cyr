@@ -8,11 +8,11 @@
 include "lib/sakshi.cyr"
 include "lib/string.cyr"
 include "lib/ganita.cyr"
+include "lib/fnptr.cyr"
 include "lib/freelist.cyr"
 include "lib/result.cyr"
 include "lib/alloc.cyr"
 include "lib/tagged.cyr"
-include "lib/fnptr.cyr"
 include "lib/bayan.cyr"
 include "lib/str.cyr"
 
@@ -3281,6 +3281,100 @@ fn _sr_xs_sign(acc): i64 {
     return nz;
 }
 
+# Adds ±Π f[0..n) to acc (neg 1 subtracts), for n ≤ 12 finite f64 (an f32 value, an integer, an f32 midpoint or an
+# exact product of two f32). The product's lowest bit must be at least 2^-2148 and its value below 2^2048; such
+# factors, 12 of them, keep inside both. Each significand loses its trailing zeros, the product is built exactly in
+# 26-bit limbs, and each limb is added at its bit.
+fn _sr_xs_prodn(acc, f, n, neg) {
+    var pl[256];                                   # up to 32 limbs: 12 significands of 53 bits need 25
+    store64(&pl, 1);
+    var len = 1;
+    var e = 0;
+    var sg = neg & 1;
+    var i = 0;
+    while (i < n) {
+        var b = load64(f + i * 8);
+        sg = sg ^ ((b >> 63) & 1);
+        var ex = (b >> 52) & 0x7FF;
+        var mx = b & 0xFFFFFFFFFFFFF;
+        if (ex == 0) {
+            ex = 1;
+        } else {
+            mx = mx | 0x10000000000000;
+        }
+        if (mx == 0) { return acc; }
+        var ee = ex - 1075;
+        while ((mx & 1) == 0) {
+            mx = mx >> 1;
+            ee = ee + 1;
+        }
+        e = e + ee;
+        var ml = mx & 0x3FFFFFF;
+        var mh = mx >> 26;
+        var prev = 0;
+        var carry = 0;
+        var j = 0;
+        while (j <= len) {
+            var lj = 0;
+            if (j < len) { lj = load64(&pl + j * 8); }
+            var v = (lj * ml) + (prev * mh) + carry;
+            store64(&pl + j * 8, v & 0x3FFFFFF);
+            carry = v >> 26;
+            prev = lj;
+            j = j + 1;
+        }
+        while (carry != 0) {
+            store64(&pl + j * 8, carry & 0x3FFFFFF);
+            carry = carry >> 26;
+            j = j + 1;
+        }
+        len = j;
+        i = i + 1;
+    }
+    var q = e + 2148;
+    var k = 0;
+    while (k < len) {
+        var w = load64(&pl + k * 8);
+        if (w != 0) { _sr_xs_add(acc, w, q + 26 * k, sg); }
+        k = k + 1;
+    }
+    return acc;
+}
+
+# The f32 (bits) nearest a value t, ties to even, from the candidate r (f32 bits, |r| < 2^127, a few ulps from t's).
+# cmp(ctx) returns the sign of t − m for the midpoint m it reads as an f64 at ctx, where this stores it. Each step moves
+# r past a midpoint t lies beyond; the steps only go one way, so the loop ends.
+#must_use
+fn _sr_step32(r, cmp, ctx): i64 {
+    var half: f64 = 0.5;
+    var o = _sr_f32_ord(r);
+    var moved = 1;
+    while (moved == 1) {
+        moved = 0;
+        var rv: f64 = f32_to(r);
+        var nv: f64 = f32_to(_sr_f32_unord(o + 1));
+        var up: f64 = (rv + nv) * half;            # a midpoint of two f32: exact in f64
+        store64(ctx, up);
+        var su = fncall1(cmp, ctx);
+        if (su > 0 || (su == 0 && (r & 1) == 1)) {
+            o = o + 1;
+            r = _sr_f32_unord(o);
+            moved = 1;
+        } else {
+            var pv: f64 = f32_to(_sr_f32_unord(o - 1));
+            var dn: f64 = (pv + rv) * half;
+            store64(ctx, dn);
+            var sd = fncall1(cmp, ctx);
+            if (sd < 0 || (sd == 0 && (r & 1) == 1)) {
+                o = o - 1;
+                r = _sr_f32_unord(o);
+                moved = 1;
+            }
+        }
+    }
+    return r;
+}
+
 # --- crf32.cyr ---
 
 # crf32.cyr — correctly rounded f32 transcendentals (ADR 0003, Part 0c).
@@ -5955,9 +6049,9 @@ fn SrLineBatch_vertex_count(b): i64 {
 # mesh is written into an `SrMeshData` from the caller's allocator (`alloc_via`, a frame arena: ADR 0002 #6).
 #
 # **Precision (ADR 0003).** Each output is its formula's exact value rounded once: the normalizations' quotients
-# (`unit_t` and the rest) and the heatmap's edges and UVs, by exact paths where an f64 evaluation rounds twice. A
-# struct's f32 fields (a grid's `dx`) are inputs, as they are in Rust. `heightfield_mesh` is still Rust's formula
-# evaluated in f64 and rounded once, class E against `viz.e.tsv` (D4 rule b, ADR 0002 #4), until the terrain bite.
+# (`unit_t` and the rest), the heatmap's edges and UVs, and the height field's positions, normals and UVs, by exact
+# paths where an f64 evaluation rounds twice. A struct's f32 fields (a grid's `dx`) and a callback's f32 results (a
+# height) are inputs, as they are in Rust.
 
 # A mesh: vertex_count SrVertex3D (48 bytes each) at vertices, index_count u32 at indices, and its glTF material's
 # index, or SR_MATERIAL_NONE (Rust's `material_index: Option<usize>`). Mirrors `MeshData` (src/gltf_loader.rs).
@@ -6074,9 +6168,15 @@ fn _sr_abs_scale(mn: f64, mx: f64): f64 {
     return r;
 }
 
-# The sign (−1, 0 or 1) of (a − b) − m·(c − b), exactly (src/crsum.cyr's accumulator; acc is its scratch).
+# _sr_step32's comparator for _sr_viz_exact: the sign (−1, 0 or 1) of (a − b) − m·(c − b), exactly (src/crsum.cyr's
+# accumulator). ctx holds m, a, b, c (f64) and the accumulator's address.
 #must_use
-fn _sr_viz_cmp(acc, a: f64, b: f64, c: f64, m: f64): i64 {
+fn _sr_viz_cmp(ctx): i64 {
+    var m: f64 = load64(ctx);
+    var a: f64 = load64(ctx + 8);
+    var b: f64 = load64(ctx + 16);
+    var c: f64 = load64(ctx + 24);
+    var acc = load64(ctx + 32);
     var one: f64 = 1.0;
     _sr_xs_clear(acc);
     _sr_xs_prod(acc, a, one, 0);
@@ -6087,36 +6187,16 @@ fn _sr_viz_cmp(acc, a: f64, b: f64, c: f64, m: f64): i64 {
 }
 
 # _sr_viz_t's exact path: from the candidate r (f32 bits, |r| < 2, a few ulps from t), the f32 nearest
-# t = (a − b) / (c − b), ties to even. Each step compares t with a midpoint m between r and a neighbour, by the exact
-# sign of (a − b) − m·(c − b) (c − b > 0), and moves r past it; the steps only go one way, so the loop ends.
+# t = (a − b) / (c − b), ties to even (c − b > 0): src/crsum.cyr's _sr_step32 with _sr_viz_cmp.
 #must_use
 fn _sr_viz_exact(a: f64, b: f64, c: f64, r): i64 {
     var acc[1072];
-    var half: f64 = 0.5;
-    var o = _sr_f32_ord(r);
-    var moved = 1;
-    while (moved == 1) {
-        moved = 0;
-        var rv: f64 = f32_to(r);
-        var nv: f64 = f32_to(_sr_f32_unord(o + 1));
-        var up: f64 = (rv + nv) * half;            # a midpoint of two f32: exact in f64
-        var su = _sr_viz_cmp(&acc, a, b, c, up);
-        if (su > 0 || (su == 0 && (r & 1) == 1)) {
-            o = o + 1;
-            r = _sr_f32_unord(o);
-            moved = 1;
-        } else {
-            var pv: f64 = f32_to(_sr_f32_unord(o - 1));
-            var dn: f64 = (pv + rv) * half;
-            var sd = _sr_viz_cmp(&acc, a, b, c, dn);
-            if (sd < 0 || (sd == 0 && (r & 1) == 1)) {
-                o = o - 1;
-                r = _sr_f32_unord(o);
-                moved = 1;
-            }
-        }
-    }
-    return r;
+    var ctx[40];
+    store64(&ctx + 8, a);
+    store64(&ctx + 16, b);
+    store64(&ctx + 24, c);
+    store64(&ctx + 32, &acc);
+    return _sr_step32(r, &_sr_viz_cmp, &ctx);
 }
 
 # t = (a − b) / (c − b) at its exact value rounded once to f32 (bits, ties to even), clamped to [lo, hi] (f32 bits) as
@@ -6393,85 +6473,343 @@ fn sr_xz_heatmap_mesh(grid, color_fn, ctx, a, out) {
     return out;
 }
 
-# The negated slope across sample i of a row or column (stride apart, n samples) of the f32 heights at h, by central
-# difference (one-sided at the ends), in f64: (h[lo] − h[hi]) / ((hi − lo)·step), 0 when that span is NaN or within
-# f32::EPSILON of 0.
+# ── height fields: heightfield_mesh, and generate_terrain's mesh (src/terrain.cyr) ─────────────
+# A vertex is (x, y, z), its normal (s, 1, s')/√(1 + s² + s'²), its UV (ix/(cols − 1), iz/(rows − 1)) and its colour,
+# each output its exact value rounded once (ADR 0003, ADR 0002 #42).
+# - An axis's slope at sample i is neg_slope's, (h[lo] − h[hi])·c / (k·d) with k = hi − lo: the exact heights h (f64),
+#   the spacing d (an f32) and a count c ≥ 1, so the span is k·d / c. heightfield_mesh's c is 1 and d its dx;
+#   generate_terrain's c is the cell count and d the world size. The guard takes the exact span: a NaN d, a single
+#   sample, or |k·d| ≤ f32::EPSILON·c gives +0. An infinite d gives a zero of the difference's sign over d's.
+# - The normal is two-phase. Its f64 evaluation is within 10·2^-53 of each component, relatively; when the component
+#   ± 2^-48 of it narrow to one f32, that is the answer. Otherwise src/crsum.cyr's _sr_step32 decides each midpoint m
+#   by the exact sign of the component² − m², a polynomial in the heights, spacings and m (_sr_hf_cmp). No component
+#   is an f32 midpoint itself: with M odd, 4^j − M² ≡ 3 mod 4 is no sum of two squares.
+
+# 2^-23 (f32::EPSILON) and 2^-48 (the normal's fast-path bound), as f64.
+var _SR_HF_EPS32: f64 = 0x3E80000000000000;
+var _SR_HF_SLACK: f64 = 0x3CF0000000000000;
+
+# Fills the axis block ax (6 slots: zero flag, p1, p2, c, k, d) for sample i of an axis (n samples, stride apart in the
+# f64 heights at h; spacing d, count c), and returns the f64 slope: (p1 − p2)·c / (k·d), or a zero by the rules above
+# (flag 1).
 #must_use
-fn _sr_neg_slope(h, i, stride, n, step: f64): f64 {
+fn _sr_hf_axis(h, i, stride, n, d: f64, c: f64, ax): f64 {
     var lo = i - 1;
     if (lo < 0) { lo = 0; }
     var hi = i + 1;
     if (hi > n - 1) { hi = n - 1; }
-    var span: f64 = f64_from(hi - lo) * step;
+    var p1: f64 = load64(h + lo * stride * 8);
+    var p2: f64 = load64(h + hi * stride * 8);
+    var k: f64 = f64_from(hi - lo);
+    var dv: f64 = d;
     var zero: f64 = 0.0;
-    var as: f64 = _sr_abs64(span);
-    if (span != span || as <= _SR_VIZ_EPS32) { return zero; }
-    var a: f64 = f32_to(load32(h + lo * stride * 4));
-    var b: f64 = f32_to(load32(h + hi * stride * 4));
-    var r: f64 = (a - b) / span;
-    return r;
+    store64(ax, 1);
+    store64(ax + 8, p1);
+    store64(ax + 16, p2);
+    store64(ax + 24, c);
+    store64(ax + 32, k);
+    store64(ax + 40, dv);
+    if (dv != dv || hi == lo) { return zero; }
+    var diff: f64 = p1 - p2;
+    var fd: f64 = dv - dv;
+    if (fd != zero) {                              # d = ±∞: a finite difference over an infinite span
+        var neg_one: f64 = 0.0 - 1.0;
+        var nz: f64 = zero * neg_one;
+        if ((((load64(&diff) ^ load64(&dv)) >> 63) & 1) == 1) { return nz; }
+        return zero;
+    }
+    var kd: f64 = k * dv;
+    var akd: f64 = _sr_abs64(kd);
+    var lim: f64 = c * _SR_HF_EPS32;
+    if (akd <= lim) { return zero; }
+    store64(ax, 0);
+    var s: f64 = (diff * c) / kd;
+    return s;
 }
 
-# A height-field mesh: a vertex per sample (cols × rows), at (origin_x + ix·dx, height, origin_z + iz·dz), its normal
-# from the central-difference slopes, UVs ix / (cols − 1), coloured by color_fn(cctx, ix, iz, y, out); heights from
-# height_fn(hctx, ix, iz), a non-finite one read as 0. Two triangles per cell, counter-clockwise about +Y. Empty
-# for 0 samples or more than u32::MAX (warning). Into out from the allocator a: out, or 0. Mirrors
-# `heightfield_mesh`.
-fn sr_heightfield_mesh(hf, height_fn, hctx, color_fn, cctx, a, out) {
-    var cols = load64(hf);
-    var rows = load64(hf + 8);
-    if (cols <= 0 || rows <= 0 || cols > 9223372036854775807 / rows) { return _sr_mesh_empty(out); }
-    var count = cols * rows;
-    if (count > 4294967295) {
-        _sr_warn("soorat::viz: height field exceeds u32 index range — skipping");
-        return _sr_mesh_empty(out);
+# The sign (−1, 0 or 1) of the slope of the axis block ax.
+#must_use
+fn _sr_hf_sgn(ax): i64 {
+    if (load64(ax) == 1) { return 0; }
+    var p1: f64 = load64(ax + 8);
+    var p2: f64 = load64(ax + 16);
+    var d: f64 = load64(ax + 40);
+    var zero: f64 = 0.0;
+    var s = 0;
+    if (p1 > p2) { s = 1; }
+    if (p1 < p2) { s = 0 - 1; }
+    if (d < zero) { s = 0 - s; }
+    return s;
+}
+
+# Adds ±(the n0 factors at f)·B²·(m² when wm) to acc, B = k·d of the axis block o (1 for a zero axis). f has room for
+# 12 factors.
+fn _sr_hf_term(acc, f, n0, o, m: f64, wm, neg) {
+    var n = n0;
+    if (load64(o) == 0) {
+        store64(f + n * 8, load64(o + 32));
+        store64(f + n * 8 + 8, load64(o + 32));
+        store64(f + n * 8 + 16, load64(o + 40));
+        store64(f + n * 8 + 24, load64(o + 40));
+        n = n + 4;
     }
-    var quads = (cols - 1) * (rows - 1);
-    var hs = alloc_via(a, count * 4);
-    if (hs == 0) { return 0; }
-    if (_sr_mesh_alloc(a, out, count, quads * 6) == 0) { return 0; }
-    var vb = load64(out);
-    var ib = load64(out + 16);
+    if (wm == 1) {
+        store64(f + n * 8, m);
+        store64(f + n * 8 + 8, m);
+        n = n + 2;
+    }
+    _sr_xs_prodn(acc, f, n, neg);
+    return acc;
+}
+
+# Adds ±A²·B_o²·(m² when wm) to acc, A = (p1 − p2)·c of the axis block a (nothing for a zero axis): the three terms
+# p1²c², −2·p1p2c² and p2²c².
+fn _sr_hf_a2(acc, a, o, m: f64, wm, neg) {
+    if (load64(a) == 1) { return acc; }
+    var f[96];
+    var p1 = load64(a + 8);
+    var p2 = load64(a + 16);
+    var c = load64(a + 24);
+    store64(&f, p1);
+    store64(&f + 8, p1);
+    store64(&f + 16, c);
+    store64(&f + 24, c);
+    _sr_hf_term(acc, &f, 4, o, m, wm, neg);
+    store64(&f, 0x4000000000000000);              # 2
+    store64(&f + 8, p1);
+    store64(&f + 16, p2);
+    store64(&f + 24, c);
+    store64(&f + 32, c);
+    _sr_hf_term(acc, &f, 5, o, m, wm, neg ^ 1);
+    store64(&f, p2);
+    store64(&f + 8, p2);
+    store64(&f + 16, c);
+    store64(&f + 24, c);
+    _sr_hf_term(acc, &f, 4, o, m, wm, neg);
+    return acc;
+}
+
+# Adds ±B_a²·B_o²·(m² when wm) to acc.
+fn _sr_hf_b2(acc, a, o, m: f64, wm, neg) {
+    var f[96];
+    var n = 0;
+    if (load64(a) == 0) {
+        store64(&f, load64(a + 32));
+        store64(&f + 8, load64(a + 32));
+        store64(&f + 16, load64(a + 40));
+        store64(&f + 24, load64(a + 40));
+        n = 4;
+    }
+    _sr_hf_term(acc, &f, n, o, m, wm, neg);
+    return acc;
+}
+
+# _sr_step32's comparator for a normal component: the sign of the component − m. ctx holds m, the component (0 x,
+# 1 y, 2 z), the accumulator's address and the x and z axis blocks (at 24 and 72). Where the component and m share a
+# sign, that of the component² − m² decides: with A, B an axis's slope's numerator and denominator, x̂² − m² has the
+# sign of Ax²Bz² − m²(Bx²Bz² + Ax²Bz² + Az²Bx²); ŷ's leads with Bx²Bz², ẑ's with Az²Bx².
+#must_use
+fn _sr_hf_cmp(ctx): i64 {
+    var m: f64 = load64(ctx);
+    var which = load64(ctx + 8);
+    var acc = load64(ctx + 16);
+    var xa = ctx + 24;
+    var za = ctx + 72;
+    var sg = 1;
+    if (which == 0) { sg = _sr_hf_sgn(xa); }
+    if (which == 2) { sg = _sr_hf_sgn(za); }
+    var zero: f64 = 0.0;
+    var sm = 1;
+    if (m < zero) { sm = 0 - 1; }
+    if (sg == 0) { return 0 - sm; }
+    if (sg != sm) { return sg; }
+    _sr_xs_clear(acc);
+    if (which == 0) { _sr_hf_a2(acc, xa, za, m, 0, 0); }
+    if (which == 1) { _sr_hf_b2(acc, xa, za, m, 0, 0); }
+    if (which == 2) { _sr_hf_a2(acc, za, xa, m, 0, 0); }
+    _sr_hf_b2(acc, xa, za, m, 1, 1);
+    _sr_hf_a2(acc, xa, za, m, 1, 1);
+    _sr_hf_a2(acc, za, xa, m, 1, 1);
+    return sg * _sr_xs_sign(acc);
+}
+
+# A normal component's slow route (f32 bits): its f64 value q narrowed when q ± 2^-48·|q| narrow alike, else the exact
+# path's. ctx is _sr_hf_cmp's, with the heights, cols, rows and the spacings at 120, 128, 136, 144: this fills its two
+# axis blocks for vertex (ix, iz) first. which names the component.
+#must_use
+fn _sr_hf_slow(q: f64, which, ctx, ix, iz): i64 {
+    var r = f32_from(q);
+    var e: f64 = _sr_abs64(q);
+    e = e * _SR_HF_SLACK;
+    var ql: f64 = q - e;
+    var qh: f64 = q + e;
+    if (f32_from(ql) == r && f32_from(qh) == r) { return r; }
+    var hs = load64(ctx + 120);
+    var cols = load64(ctx + 128);
+    var rows = load64(ctx + 136);
+    var sp = load64(ctx + 144);
+    var dx: f64 = load64(sp);
+    var cx: f64 = load64(sp + 8);
+    var dz: f64 = load64(sp + 16);
+    var cz: f64 = load64(sp + 24);
+    var sx: f64 = _sr_hf_axis(hs + iz * cols * 8, ix, 1, cols, dx, cx, ctx + 24);
+    var sz: f64 = _sr_hf_axis(hs + ix * 8, iz, cols, rows, dz, cz, ctx + 72);
+    store64(ctx + 8, which);                       # sx and sz are the fast path's; the blocks are what the steps need
+    return _sr_step32(r, &_sr_hf_cmp, ctx);
+}
+
+# A normal component (f32 bits) from its f64 value q (within 10·2^-53 of it, relatively, so within 10 of its f64
+# ulps). In f32's normal range an f32 midpoint is an f64 whose low 29 bits are 0x10000000: when q's are more than 64
+# from that, q narrows to the component's f32 (a binade's ends are f32 values, not midpoints). A zero is exact.
+# Otherwise the slow route.
+#must_use
+fn _sr_hf_comp(q: f64, which, ctx, ix, iz): i64 {
+    var qv: f64 = q;
+    var bq = load64(&qv);
+    var ex = (bq >> 52) & 0x7FF;
+    var gap = (bq & 0x1FFFFFFF) - 0x10000000;
+    if ((ex > 896 && ex < 1151 && (gap > 64 || gap < 0 - 64)) || (bq << 1) == 0) { return f32_from(qv); }
+    return _sr_hf_slow(qv, which, ctx, ix, iz);
+}
+
+# An axis's slope rule for a span of k samples: 0 when it is c / (k·d) times the difference (written at f), 1 when the
+# slope is +0 (a NaN d, or the guard |k·d| ≤ f32::EPSILON·c), 2 when d is infinite (a zero of the difference's sign over
+# d's).
+fn _sr_hf_rule(d: f64, c: f64, k: f64, f): i64 {
+    var dv: f64 = d;
+    var zero: f64 = 0.0;
+    if (dv != dv) { return 1; }
+    var fd: f64 = dv - dv;
+    if (fd != zero) { return 2; }
+    var kd: f64 = k * dv;
+    var akd: f64 = _sr_abs64(kd);
+    var lim: f64 = c * _SR_HF_EPS32;
+    if (akd <= lim) { return 1; }
+    var fk: f64 = c / kd;
+    store64(f, fk);
+    return 0;
+}
+
+# The slope from the difference p1 − p2 under rule 1 (+0) or 2 (a zero of the difference's sign over the infinite
+# spacing d's). Under rule 0 the builder takes diff·fk inline: within 3·2^-53 of the exact slope, since the difference,
+# the factor and the product each round once.
+#must_use
+fn _sr_hf_apply(diff: f64, rule, d: f64): f64 {
+    var zero: f64 = 0.0;
+    if (rule == 2) {
+        var dv: f64 = d;
+        var df: f64 = diff;
+        if ((((load64(&df) ^ load64(&dv)) >> 63) & 1) == 1) {
+            var neg_one: f64 = 0.0 - 1.0;
+            var nz: f64 = zero * neg_one;
+            return nz;
+        }
+    }
+    return zero;
+}
+
+# Builds a height-field mesh into vb (cols × rows SrVertex3D) and ib ((cols − 1)·(rows − 1)·6 u32). colx holds each
+# column's x and u (f32 bits, 8 bytes a column), rowz each row's z and v, hs the exact heights (f64) and hy their y
+# (f32 bits, 4 bytes each); sp = (dx, cx, dz, cz) are the spacings and counts (f64). Colours come from
+# color_fn(cctx, ix, iz, y, out). Each axis's rule and factor for spans of 1 and 2 samples is computed once.
+fn _sr_hf_build(cols, rows, colx, rowz, hs, hy, sp, color_fn, cctx, vb, ib) {
+    var acc[1072];
+    var ctx[160];
+    store64(&ctx + 16, &acc);
+    store64(&ctx + 120, hs);
+    store64(&ctx + 128, cols);
+    store64(&ctx + 136, rows);
+    store64(&ctx + 144, sp);
+    var dx: f64 = load64(sp);
+    var cx: f64 = load64(sp + 8);
+    var dz: f64 = load64(sp + 16);
+    var cz: f64 = load64(sp + 24);
+    var one: f64 = 1.0;
+    var two: f64 = 2.0;
+    var zero: f64 = 0.0;
+    var fx[16];
+    var fz[16];
+    var rx1 = _sr_hf_rule(dx, cx, one, &fx);
+    var rx2 = _sr_hf_rule(dx, cx, two, &fx + 8);
+    var rz1 = _sr_hf_rule(dz, cz, one, &fz);
+    var rz2 = _sr_hf_rule(dz, cz, two, &fz + 8);
     var iz = 0;
     while (iz < rows) {
+        var row = hs + iz * cols * 8;
+        var zlo = iz - 1;
+        if (zlo < 0) { zlo = 0; }
+        var zhi = iz + 1;
+        if (zhi > rows - 1) { zhi = rows - 1; }
+        var rz = rz1;
+        var fzk: f64 = load64(&fz);
+        if (zhi - zlo == 2) {
+            rz = rz2;
+            fzk = load64(&fz + 8);
+        }
+        if (zhi == zlo) { rz = 1; }
         var ix = 0;
         while (ix < cols) {
-            var h = fncall3(height_fn, hctx, ix, iz) & 0xFFFFFFFF;
-            if ((h & 0x7F800000) == 0x7F800000) { h = 0; }
-            store32(hs + (iz * cols + ix) * 4, h);
+            var xlo = ix - 1;
+            if (xlo < 0) { xlo = 0; }
+            var xhi = ix + 1;
+            if (xhi > cols - 1) { xhi = cols - 1; }
+            var rx = rx1;
+            var fxk: f64 = load64(&fx);
+            if (xhi - xlo == 2) {
+                rx = rx2;
+                fxk = load64(&fx + 8);
+            }
+            if (xhi == xlo) { rx = 1; }
+            var ax1: f64 = load64(row + xlo * 8);
+            var ax2: f64 = load64(row + xhi * 8);
+            var dfx: f64 = ax1 - ax2;
+            var sx: f64 = dfx * fxk;
+            if (rx != 0) { sx = _sr_hf_apply(dfx, rx, dx); }
+            var az1: f64 = load64(hs + (zlo * cols + ix) * 8);
+            var az2: f64 = load64(hs + (zhi * cols + ix) * 8);
+            var dfz: f64 = az1 - az2;
+            var sz: f64 = dfz * fzk;
+            if (rz != 0) { sz = _sr_hf_apply(dfz, rz, dz); }
+            var w: f64 = ((sx * sx) + one) + (sz * sz);
+            var len: f64 = f64_sqrt(w);
+            var qx: f64 = sx / len;
+            var qy: f64 = one / len;
+            var qz: f64 = sz / len;
+            var i = iz * cols + ix;
+            var v = vb + i * 48;
+            var yb = load32(hy + i * 4) & 0xFFFFFFFF;
+            store32(v, load32(colx + ix * 8));
+            store32(v + 4, yb);
+            store32(v + 8, load32(rowz + iz * 8));
+            # Each component: q narrowed when its low 29 bits are more than 64 from a midpoint's (_sr_hf_comp's test).
+            var bq = load64(&qx);
+            var gq = (bq & 0x1FFFFFFF) - 0x10000000;
+            var eq = (bq >> 52) & 0x7FF;
+            if (eq > 896 && eq < 1151 && (gq > 64 || gq < 0 - 64)) {
+                store32(v + 12, f32_from(qx));
+            } else {
+                store32(v + 12, _sr_hf_comp(qx, 0, &ctx, ix, iz));
+            }
+            bq = load64(&qy);
+            gq = (bq & 0x1FFFFFFF) - 0x10000000;
+            eq = (bq >> 52) & 0x7FF;
+            if (eq > 896 && eq < 1151 && (gq > 64 || gq < 0 - 64)) {
+                store32(v + 16, f32_from(qy));
+            } else {
+                store32(v + 16, _sr_hf_comp(qy, 1, &ctx, ix, iz));
+            }
+            bq = load64(&qz);
+            gq = (bq & 0x1FFFFFFF) - 0x10000000;
+            eq = (bq >> 52) & 0x7FF;
+            if (eq > 896 && eq < 1151 && (gq > 64 || gq < 0 - 64)) {
+                store32(v + 20, f32_from(qz));
+            } else {
+                store32(v + 20, _sr_hf_comp(qz, 2, &ctx, ix, iz));
+            }
+            store32(v + 24, load32(colx + ix * 8 + 4));
+            store32(v + 28, load32(rowz + iz * 8 + 4));
+            fncall5(color_fn, cctx, ix, iz, yb, v + 32);
             ix = ix + 1;
-        }
-        iz = iz + 1;
-    }
-    var one: f64 = 1.0;
-    var cu = cols - 1;
-    if (cu < 1) { cu = 1; }
-    var cv = rows - 1;
-    if (cv < 1) { cv = 1; }
-    var inv_u: f64 = one / f64_from(cu);
-    var inv_v: f64 = one / f64_from(cv);
-    var ox: f64 = f32_to(load32(hf + 16));
-    var oz: f64 = f32_to(load32(hf + 20));
-    var dx: f64 = f32_to(load32(hf + 24));
-    var dz: f64 = f32_to(load32(hf + 28));
-    iz = 0;
-    while (iz < rows) {
-        var row = hs + iz * cols * 4;
-        var ix2 = 0;
-        while (ix2 < cols) {
-            var yb = load32(row + ix2 * 4);
-            var y: f64 = f32_to(yb);
-            var sx: f64 = _sr_neg_slope(row, ix2, 1, cols, dx);
-            var sz: f64 = _sr_neg_slope(hs + ix2 * 4, iz, cols, rows, dz);
-            var len: f64 = f64_sqrt(((sx * sx) + one) + (sz * sz));
-            var fx: f64 = f64_from(ix2);
-            var fz: f64 = f64_from(iz);
-            var v = vb + (iz * cols + ix2) * 48;
-            _sr_put3(v, ox + (fx * dx), y, oz + (fz * dz));
-            _sr_put3(v + 12, sx / len, one / len, sz / len);
-            _sr_put2(v + 24, fx * inv_u, fz * inv_v);
-            fncall5(color_fn, cctx, ix2, iz, yb, v + 32);
-            ix2 = ix2 + 1;
         }
         iz = iz + 1;
     }
@@ -6493,6 +6831,82 @@ fn sr_heightfield_mesh(hf, height_fn, hctx, color_fn, cctx, a, out) {
         }
         r = r + 1;
     }
+    return vb;
+}
+
+# Allocates a height field's scratch from a: the exact heights (count f64), their y (count f32), and the column and
+# row tables (8 bytes each). Writes the four addresses at sc; returns 1, or 0 when an allocation fails.
+fn _sr_hf_scratch(a, cols, rows, sc): i64 {
+    var count = cols * rows;
+    store64(sc, alloc_via(a, count * 8));
+    store64(sc + 8, alloc_via(a, count * 4));
+    store64(sc + 16, alloc_via(a, cols * 8));
+    store64(sc + 24, alloc_via(a, rows * 8));
+    if (load64(sc) == 0 || load64(sc + 8) == 0 || load64(sc + 16) == 0 || load64(sc + 24) == 0) { return 0; }
+    return 1;
+}
+
+# A height-field mesh: a vertex per sample (cols × rows), at (origin_x + ix·dx, height, origin_z + iz·dz) (each rounded
+# once, as the heatmap's edges), with the section's normal, UVs ix / (cols − 1), coloured by
+# color_fn(cctx, ix, iz, y, out); heights from height_fn(hctx, ix, iz) (f32 bits), a non-finite one read as 0. Two
+# triangles per cell, counter-clockwise about +Y. Empty for 0 samples or more than u32::MAX (warning). Into out from the
+# allocator a: out, or 0. Mirrors `heightfield_mesh`.
+fn sr_heightfield_mesh(hf, height_fn, hctx, color_fn, cctx, a, out) {
+    var cols = load64(hf);
+    var rows = load64(hf + 8);
+    if (cols <= 0 || rows <= 0 || cols > 9223372036854775807 / rows) { return _sr_mesh_empty(out); }
+    var count = cols * rows;
+    if (count > 4294967295) {
+        _sr_warn("soorat::viz: height field exceeds u32 index range — skipping");
+        return _sr_mesh_empty(out);
+    }
+    var sc[32];
+    if (_sr_hf_scratch(a, cols, rows, &sc) == 0) { return 0; }
+    if (_sr_mesh_alloc(a, out, count, (cols - 1) * (rows - 1) * 6) == 0) { return 0; }
+    var hs = load64(&sc);
+    var hy = load64(&sc + 8);
+    var colx = load64(&sc + 16);
+    var rowz = load64(&sc + 24);
+    var iz = 0;
+    while (iz < rows) {
+        var ix = 0;
+        while (ix < cols) {
+            var h = fncall3(height_fn, hctx, ix, iz) & 0xFFFFFFFF;
+            if ((h & 0x7F800000) == 0x7F800000) { h = 0; }
+            var i = iz * cols + ix;
+            store32(hy + i * 4, h);
+            var hv: f64 = f32_to(h);
+            store64(hs + i * 8, hv);
+            ix = ix + 1;
+        }
+        iz = iz + 1;
+    }
+    var ox = load32(hf + 16) & 0xFFFFFFFF;
+    var oz = load32(hf + 20) & 0xFFFFFFFF;
+    var dx = load32(hf + 24) & 0xFFFFFFFF;
+    var dz = load32(hf + 28) & 0xFFFFFFFF;
+    var cu = cols - 1;
+    if (cu < 1) { cu = 1; }
+    var cv = rows - 1;
+    if (cv < 1) { cv = 1; }
+    var c = 0;
+    while (c < cols) {
+        store32(colx + c * 8, _sr_xz_edge(ox, c, dx, 0));
+        store32(colx + c * 8 + 4, _sr_uv_div(c, cu));
+        c = c + 1;
+    }
+    var r = 0;
+    while (r < rows) {
+        store32(rowz + r * 8, _sr_xz_edge(oz, r, dz, 0));
+        store32(rowz + r * 8 + 4, _sr_uv_div(r, cv));
+        r = r + 1;
+    }
+    var sp: f64[4];
+    sp[0] = f32_to(dx);
+    sp[1] = 1.0;
+    sp[2] = f32_to(dz);
+    sp[3] = 1.0;
+    _sr_hf_build(cols, rows, colx, rowz, hs, hy, &sp, color_fn, cctx, load64(out), load64(out + 16));
     return out;
 }
 
@@ -6942,9 +7356,14 @@ fn sr_cylinder(segments, a, out) {
 #
 # `SrTerrainConfig` (width, depth as u32; world_width, world_depth, height_scale as f32 at 16, 20, 24) is filled by
 # the caller, or by SrTerrainConfig_default. `SrTerrainData` is an SrMeshData (src/viz.cyr) without the material
-# index, as Rust's `TerrainData` is. The mesh is sr_heightfield_mesh's, so its geometry is class E (D4 rule b); the
-# HeightField's f32 fields (origin = −world · 0.5, d = world / cells) are Rust's f32 values. `create_terrain_mesh`
-# uploads to the GPU: M6.
+# index, as Rust's `TerrainData` is. `create_terrain_mesh` uploads to the GPU: M6.
+#
+# **Precision (ADR 0003, ADR 0002 #42).** Rust builds a HeightField with f32 fields (origin −world·0.5, spacing
+# world / cells) and an f32 height callback (h·scale). Those are the function's own intermediates, so the formula is
+# exact end to end: vertex i of an axis at −world/2 + i·world/cells, the heights h·scale exactly (f64 holds the product
+# of two f32), and the slopes over those heights and the span k·world/cells. Each output is rounded once; y is h·scale
+# rounded once, which overflows to ±∞ where the exact height passes the largest f32. The mesh is src/viz.cyr's
+# _sr_hf_build, with c = cells and d = world.
 
 struct SrTerrainConfig { width; depth; world_width: f32; world_depth: f32; height_scale: f32; }
 struct SrTerrainData { vertices; vertex_count; indices; index_count; }
@@ -6959,17 +7378,7 @@ fn SrTerrainConfig_default(out) {
     return out;
 }
 
-# The terrain's height-callback context: the heights, how many, the row length and the scale.
-struct _SrTerrainCtx { heights; n; cols; scale; }
-
-# heights[iz·cols + ix] · scale in f32, or 0 past the end of the heights (sr_heightfield_mesh's height_fn).
-fn _sr_terrain_height(ctx, ix, iz): i64 {
-    var i = iz * load64(ctx + 16) + ix;
-    if (i >= load64(ctx + 8)) { return 0; }
-    return _sr_f32_mul(load32(load64(ctx) + i * 4), load64(ctx + 24));
-}
-
-# White (sr_heightfield_mesh's color_fn).
+# White (_sr_hf_build's color_fn).
 fn _sr_terrain_white(ctx, ix, iz, y, out) {
     store64(out, 0x3F8000003F800000);
     store64(out + 8, 0x3F8000003F800000);
@@ -6985,9 +7394,62 @@ fn _sr_terrain_set(out, vb, nv, ib, ni) {
     return out;
 }
 
+# _sr_step32's comparator for _sr_tr_pos: the sign of world·m − mid·n. ctx holds mid, world, m, n (f64) and the
+# accumulator's address.
+#must_use
+fn _sr_tr_cmp(ctx): i64 {
+    var mid: f64 = load64(ctx);
+    var wv: f64 = load64(ctx + 8);
+    var mf: f64 = load64(ctx + 16);
+    var nf: f64 = load64(ctx + 24);
+    var acc = load64(ctx + 32);
+    _sr_xs_clear(acc);
+    _sr_xs_prod(acc, wv, mf, 0);
+    _sr_xs_prod(acc, mid, nf, 1);
+    return _sr_xs_sign(acc);
+}
+
+# Vertex i of an axis of `cells` cells over `world` (f32 bits): −world·0.5 + i·(world / cells) at its exact value,
+# world·(2i − cells) / (2·cells), rounded once (f32 bits). An exact zero is +0, as Rust's cancellation is. The f64
+# quotient q is within 2·2^-53 of it (one rounding of the product, one of the quotient): when q ± 2^-50·|q| narrow
+# alike, that is the answer, else src/crsum.cyr's _sr_step32 decides. With world not finite: Rust's operations in f64,
+# exact there.
+#must_use
+fn _sr_tr_pos(world, cells, i): i64 {
+    var wv: f64 = f32_to(world & 0xFFFFFFFF);
+    var cf: f64 = f64_from(cells);
+    if ((world & 0x7F800000) == 0x7F800000) {
+        var zero: f64 = 0.0;
+        var half: f64 = 0.5;
+        var o: f64 = (zero - wv) * half;
+        var dd: f64 = wv / cf;
+        var fi: f64 = f64_from(i);
+        var x: f64 = o + (fi * dd);
+        return f32_from(x);
+    }
+    var m = 2 * i - cells;
+    if ((world & 0x7FFFFFFF) == 0 || m == 0) { return 0; }
+    var mf: f64 = f64_from(m);
+    var nf: f64 = f64_from(2 * cells);
+    var q: f64 = (wv * mf) / nf;
+    var r = f32_from(q);
+    var e: f64 = _sr_abs64(q);
+    e = e * _SR_VIZ_SLACK;
+    var ql: f64 = q - e;
+    var qh: f64 = q + e;
+    if (f32_from(ql) == r && f32_from(qh) == r) { return r; }
+    var acc[1072];
+    var ctx[40];
+    store64(&ctx + 8, wv);
+    store64(&ctx + 16, mf);
+    store64(&ctx + 24, nf);
+    store64(&ctx + 32, &acc);
+    return _sr_step32(r, &_sr_tr_cmp, &ctx);
+}
+
 # The terrain mesh of config over the n heights at heights (row-major, (width + 1) × (depth + 1); a missing sample is 0,
 # with a DEBUG event), into out (an SrTerrainData) from the allocator a: out, or 0 when an allocation fails. Empty,
-# with a WARN event, when width or depth is 0. Mirrors `generate_terrain`.
+# with a WARN event, when width or depth is 0, or the vertex count passes u32::MAX. Mirrors `generate_terrain`.
 fn sr_generate_terrain(config, heights, n, a, out) {
     var w = load64(config) & 0xFFFFFFFF;
     var d = load64(config + 8) & 0xFFFFFFFF;
@@ -6997,31 +7459,64 @@ fn sr_generate_terrain(config, heights, n, a, out) {
     }
     var cols = w + 1;
     var rows = d + 1;
-    if (n < cols * rows) {
+    if (cols > 9223372036854775807 / rows) {
+        _sr_warn("soorat::terrain: generate_terrain: vertex count overflows");
+        return _sr_terrain_set(out, 0, 0, 0, 0);
+    }
+    var count = cols * rows;
+    if (n < count) {
         _sr_debug("soorat::terrain: generate_terrain: heightmap shorter than grid — missing samples are 0");
     }
-    var hf: SrHeightField;
-    hf.cols = cols;
-    hf.rows = rows;
-    var hp = &hf;
-    var ww = load32(config + 16);
-    var wd = load32(config + 20);
-    var half = 0x3F000000;
-    store32(hp + 16, _sr_f32_mul(ww ^ 0x80000000, half));
-    store32(hp + 20, _sr_f32_mul(wd ^ 0x80000000, half));
-    store32(hp + 24, _sr_f32_div(ww, _sr_i64_to_f32(w)));
-    store32(hp + 28, _sr_f32_div(wd, _sr_i64_to_f32(d)));
-    var ctx: _SrTerrainCtx;
-    ctx.heights = heights;
-    ctx.n = n;
-    ctx.cols = cols;
-    ctx.scale = load32(config + 24);
+    if (count > 4294967295) {
+        _sr_warn("soorat::viz: height field exceeds u32 index range — skipping");
+        return _sr_terrain_set(out, 0, 0, 0, 0);
+    }
+    var sc[32];
     var m: SrMeshData;
     var mp = &m;
-    if (sr_heightfield_mesh(hp, &_sr_terrain_height, &ctx, &_sr_terrain_white, 0, a, mp) == 0) {
+    if (_sr_hf_scratch(a, cols, rows, &sc) == 0 || _sr_mesh_alloc(a, mp, count, w * d * 6) == 0) {
         _sr_terrain_set(out, 0, 0, 0, 0);
         return 0;
     }
+    var hs = load64(&sc);
+    var hy = load64(&sc + 8);
+    var colx = load64(&sc + 16);
+    var rowz = load64(&sc + 24);
+    var sv: f64 = f32_to(load32(config + 24) & 0xFFFFFFFF);
+    var zero: f64 = 0.0;
+    var i = 0;
+    while (i < count) {
+        var p: f64 = zero;                         # a missing sample: Rust's literal 0.0
+        if (i < n) {
+            var hv: f64 = f32_to(load32(heights + i * 4) & 0xFFFFFFFF);
+            p = hv * sv;                           # exact: two f32
+            var fp: f64 = p - p;
+            if (fp != zero) { p = zero; }          # a non-finite height or scale
+        }
+        store64(hs + i * 8, p);
+        store32(hy + i * 4, f32_from(p));
+        i = i + 1;
+    }
+    var ww = load32(config + 16) & 0xFFFFFFFF;
+    var wd = load32(config + 20) & 0xFFFFFFFF;
+    var c = 0;
+    while (c < cols) {
+        store32(colx + c * 8, _sr_tr_pos(ww, w, c));
+        store32(colx + c * 8 + 4, _sr_uv_div(c, w));
+        c = c + 1;
+    }
+    var r = 0;
+    while (r < rows) {
+        store32(rowz + r * 8, _sr_tr_pos(wd, d, r));
+        store32(rowz + r * 8 + 4, _sr_uv_div(r, d));
+        r = r + 1;
+    }
+    var sp: f64[4];
+    sp[0] = f32_to(ww);
+    sp[1] = f64_from(w);
+    sp[2] = f32_to(wd);
+    sp[3] = f64_from(d);
+    _sr_hf_build(cols, rows, colx, rowz, hs, hy, &sp, &_sr_terrain_white, 0, load64(mp), load64(mp + 16));
     return _sr_terrain_set(out, load64(mp), load64(mp + 8), load64(mp + 16), load64(mp + 24));
 }
 

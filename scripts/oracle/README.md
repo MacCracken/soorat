@@ -51,8 +51,8 @@ turn.
 | `debug` | M2 | 163 | `LineBatch`'s lines and wire shapes. **Re-derived (Part 0c, 2026-12-01)**: class A from `debug_reference`, circle angles exactly 2πi/n, their sin and cos rational at Niven angles and decimal elsewhere, each coordinate rounded once; the grid's count the exact ceiling. 12 emitted rows: probe P18's near-ties, Niven midpoints, and grid counts Rust's f32 quotient gets wrong. Rust 1.2.0 was wrong on 36 of the 118 circle, sphere and capsule rows (ADR 0002 #39) |
 | `debug_collider` | M2 | 60 | `LineBatch::collider` over impetus's shapes (the oracle turned on `physics-debug`). Replayed by tests/parity_features.tcyr. **Re-derived (Part 0c, 2026-12-01)**: class A from `debug_reference`, the f64 dimensions combined with the position exactly. Rust 1.2.0 was wrong on 17 rows (ADR 0002 #39) |
 | `primitives` | M3 | 35 | the cube, spheres from 0 × 0 (clamped) to 64 × 32, planes and cylinders up to 100 segments. **Re-derived (Part 0c, 2026-12-01)**: class A from `primitives_reference`, π exact, sin and cos rational at Niven angles and decimal elsewhere, each value rounded once; `primitives.e.tsv` is retired. 7 emitted rows: probe P19's sphere, an exact rational product, Niven-rich meshes and an odd plane. Rust 1.2.0 was wrong on every sphere and cylinder row (ADR 0002 #40) |
-| `viz` | M3 | 642 | `unit_t`, `signed_t`, `magnitude_t` on a grid with NaN, ±∞, ±0 and empty ranges; `finite_min_max`, the grid checks, `with_alpha`, `heat_rgba`, `signed_rgba`; XZ heatmaps and height fields with non-finite heights, zero spacing and single rows; `lattice_indices`. **Re-derived (Part 0c, 2026-12-01), all but `heightfield_mesh`**: class A from `viz_reference`, each quotient exact and rounded once, `unit_t`'s guard on the exact range, the heatmap's edges o + i·d and UVs i/n rounded once. 43 emitted rows: probe P20's 20 ties, 18 hand-built normalizations (the guard, overflowing ranges, infinite bounds, signed zeros), 5 heatmaps. Rust 1.2.0 was right on all 480 recorded normalizations but not in general, and wrong on 3 heatmaps (ADR 0002 #41). `heightfield_mesh`'s 7 rows wait for `terrain` (`rederive_module`'s `keep`), class E: `viz.e.tsv`, 5 rows |
-| `terrain` | M3 | 10 | `TerrainConfig::default`, `flat_heightmap` (A); six terrains from 0 × 5 to 32 × 32, one with a short height map and one with a NaN height (E). `terrain.e.tsv`: 5 rows |
+| `viz` | M3 | 654 | `unit_t`, `signed_t`, `magnitude_t` on a grid with NaN, ±∞, ±0 and empty ranges; `finite_min_max`, the grid checks, `with_alpha`, `heat_rgba`, `signed_rgba`; XZ heatmaps and height fields with non-finite heights, zero spacing and single rows; `lattice_indices`. **Re-derived (Part 0c, 2026-12-01)**: class A from `viz_reference`, each quotient exact and rounded once, `unit_t`'s guard on the exact range, the heatmap's edges o + i·d and UVs i/n rounded once, the height field's normals c/√(1 + s² + s'²) from the exact slopes (`heightfield_ref`). 55 emitted rows: probe P20's 20 ties, 18 hand-built normalizations (the guard, overflowing ranges, infinite bounds, signed zeros), 5 heatmaps, and 12 height fields (probe P21's normals near midpoints, overflowing slopes, negative and infinite spacings, the span guard, a midpoint edge). Rust 1.2.0 was right on all 480 recorded normalizations but not in general, and wrong on 3 heatmaps and 5 height fields (ADR 0002 #41, #42). `viz.e.tsv` is retired |
+| `terrain` | M3 | 17 | `TerrainConfig::default`, `flat_heightmap`; six terrains from 0 × 5 to 32 × 32, one with a short height map and one with a NaN height. **Re-derived (Part 0c, 2026-12-01)**: class A from `terrain_reference`, exact end to end (vertex i at −world/2 + i·world/cells, the heights h·scale exactly). 7 emitted rows: a 7-cell terrain, an exact midpoint vertex, an overflowing height, missing samples under a negative scale, zero and infinite world sizes, and probe P21's normal. Rust 1.2.0 was wrong on 5 of the 6 terrains (ADR 0002 #42). `terrain.e.tsv` is retired |
 | `shadow` | M4 | 6,972 | `directional_light_matrix(_at)` (directions across the 0.99 up switch, every guard on both sides), `compute_practical_splits` (sanitized and overflowing inputs), `PointShadowMap::new` (E); the atlas tile math at its zero and saturation edges, the uniforms' defaults (A). `shadow.e.tsv`: 1,539 rows |
 | `env` | M4 | 197 | environment's CPU half through the oracle hooks: `decode_face` (every byte, f16 specials; A), `encode_face` (linear values at every sRGB byte boundary ± 3 ulps, specials; C, `env.cr.tsv`), `downsample` (sizes 0 … 64, short input; B), `face_mip_chain` (both encodings, sizes 1 … 64; C/B), mabda's `mip_level_count` (A) |
 | `pbr_material` | M4 | 69 | `MaterialUniforms::default`, `dielectric`, `metal` (A) |
@@ -121,8 +121,7 @@ cosine whose precision grows with the argument (π to 90 + log10|x| digits), rou
 `rederive_module` does the writing for every re-derived module. `--write` rewrites the module's outputs (the inputs
 and notes kept), appends its **emitted rows** and removes its retired side tables. The check fails when a row differs
 from the reference. An emitted row is one whose inputs `validate.py` builds, for a case the recorded grid misses: a
-tie, a cancellation, a signed zero. Its note starts `ADR 0003:`, and every write replaces it. `keep` names functions
-whose rows wait for a later bite (`viz`'s `heightfield_mesh`): they stay as recorded, with their side table.
+tie, a cancellation, a signed zero. Its note starts `ADR 0003:`, and every write replaces it.
 `check_math` also reports where the port's method (f64, rounded once) misses the reference: 0 of 15,638 for `math`.
 
 **The modules not yet re-derived.** Python's floats are IEEE binary64, and an f64 `+ − × ÷ √` of two f32 values
@@ -135,12 +134,13 @@ rounded once to f32 **is** the f32 operation (f64 carries more than 2·24 + 2 bi
 It re-derives every module's rows but `layout`'s (gen_layout.py checks those), the glTF documents from their fixture
 bytes; checks `constants` against `rust-old/src`; and writes the side tables:
 - class E, Rust's formula in f64 rounded once where that differs from Rust's f32 outputs:
-  `viz.e.tsv`, `terrain.e.tsv`, `animation.e.tsv`, `shadow.e.tsv`, `acoustic_render.e.tsv`,
+  `animation.e.tsv`, `shadow.e.tsv`, `acoustic_render.e.tsv`,
   `thermo_render.e.tsv` and `fluid_render.e.tsv` (their exp, log10, sin, cos and acos correctly rounded by `decimal`),
   each a fresh token list, since an f32 overflow can change an output's length;
 - correctly rounded, where a glibc f32 function misrounds (ADR 0002 #16): `env.cr.tsv` (empty) and `gltf.cr.tsv` (a
   JSON decimal serde_json misreads, #14). The re-derived modules' (`lights`, `tables`, `sprite`, `debug`,
-  `debug_collider`) are folded into their rows (ADR 0003). `viz.e.tsv` holds only `heightfield_mesh`'s rows;
+  `debug_collider`) are folded into their rows (ADR 0003), and `primitives`', `viz`'s and `terrain`'s class-E rows
+  too;
 - adopted (class R, #27): `pbr_optics.r.tsv`, prakash 2.15.2's BRDF LUT.
 
 A row whose Rust outputs use a glibc f32 transcendental re-derives with that function correctly rounded or 1 ulp off

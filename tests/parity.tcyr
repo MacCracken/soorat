@@ -30,9 +30,8 @@
 # - M2 part b: `text` (glyph rectangles, text and UI batches) and `debug` (the line batch and wire shapes), both class
 #   A against the correct value since ADR 0003; debug.cr.tsv is folded in. `debug_collider` is
 #   tests/parity_features.tcyr's.
-# - M3 part a: `primitives` and `viz` (class A against the correct value since ADR 0003, but `heightfield_mesh`),
-#   `heightfield_mesh` and `terrain` (geometry class E against <module>.e.tsv); `constants`' MAX_QUADS, MAX_SEGMENTS,
-#   XZ_QUAD_INDICES.
+# - M3 part a: `primitives`, `viz` and `terrain`, class A against the correct value since ADR 0003; `constants`'
+#   MAX_QUADS, MAX_SEGMENTS, XZ_QUAD_INDICES.
 
 # The library first: a file that declares an `enum` (src/error.cyr) must be included before any top-level statement.
 include "tests/lib.cyr"

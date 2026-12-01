@@ -1,5 +1,5 @@
 # terrain.tcyr — the ported tests of Rust 1.2.0's src/terrain.rs (M3 part a), all 11. The golden rows
-# (tests/golden/terrain.tsv, its .e.tsv) are replayed by tests/parity.tcyr.
+# (tests/golden/terrain.tsv) are replayed by tests/parity.tcyr.
 
 include "tests/lib.cyr"
 include "tests/support.cyr"

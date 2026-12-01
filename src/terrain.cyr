@@ -2,9 +2,14 @@
 #
 # `SrTerrainConfig` (width, depth as u32; world_width, world_depth, height_scale as f32 at 16, 20, 24) is filled by
 # the caller, or by SrTerrainConfig_default. `SrTerrainData` is an SrMeshData (src/viz.cyr) without the material
-# index, as Rust's `TerrainData` is. The mesh is sr_heightfield_mesh's, so its geometry is class E (D4 rule b); the
-# HeightField's f32 fields (origin = −world · 0.5, d = world / cells) are Rust's f32 values. `create_terrain_mesh`
-# uploads to the GPU: M6.
+# index, as Rust's `TerrainData` is. `create_terrain_mesh` uploads to the GPU: M6.
+#
+# **Precision (ADR 0003, ADR 0002 #42).** Rust builds a HeightField with f32 fields (origin −world·0.5, spacing
+# world / cells) and an f32 height callback (h·scale). Those are the function's own intermediates, so the formula is
+# exact end to end: vertex i of an axis at −world/2 + i·world/cells, the heights h·scale exactly (f64 holds the product
+# of two f32), and the slopes over those heights and the span k·world/cells. Each output is rounded once; y is h·scale
+# rounded once, which overflows to ±∞ where the exact height passes the largest f32. The mesh is src/viz.cyr's
+# _sr_hf_build, with c = cells and d = world.
 
 struct SrTerrainConfig { width; depth; world_width: f32; world_depth: f32; height_scale: f32; }
 struct SrTerrainData { vertices; vertex_count; indices; index_count; }
@@ -19,17 +24,7 @@ fn SrTerrainConfig_default(out) {
     return out;
 }
 
-# The terrain's height-callback context: the heights, how many, the row length and the scale.
-struct _SrTerrainCtx { heights; n; cols; scale; }
-
-# heights[iz·cols + ix] · scale in f32, or 0 past the end of the heights (sr_heightfield_mesh's height_fn).
-fn _sr_terrain_height(ctx, ix, iz): i64 {
-    var i = iz * load64(ctx + 16) + ix;
-    if (i >= load64(ctx + 8)) { return 0; }
-    return _sr_f32_mul(load32(load64(ctx) + i * 4), load64(ctx + 24));
-}
-
-# White (sr_heightfield_mesh's color_fn).
+# White (_sr_hf_build's color_fn).
 fn _sr_terrain_white(ctx, ix, iz, y, out) {
     store64(out, 0x3F8000003F800000);
     store64(out + 8, 0x3F8000003F800000);
@@ -45,9 +40,62 @@ fn _sr_terrain_set(out, vb, nv, ib, ni) {
     return out;
 }
 
+# _sr_step32's comparator for _sr_tr_pos: the sign of world·m − mid·n. ctx holds mid, world, m, n (f64) and the
+# accumulator's address.
+#must_use
+fn _sr_tr_cmp(ctx): i64 {
+    var mid: f64 = load64(ctx);
+    var wv: f64 = load64(ctx + 8);
+    var mf: f64 = load64(ctx + 16);
+    var nf: f64 = load64(ctx + 24);
+    var acc = load64(ctx + 32);
+    _sr_xs_clear(acc);
+    _sr_xs_prod(acc, wv, mf, 0);
+    _sr_xs_prod(acc, mid, nf, 1);
+    return _sr_xs_sign(acc);
+}
+
+# Vertex i of an axis of `cells` cells over `world` (f32 bits): −world·0.5 + i·(world / cells) at its exact value,
+# world·(2i − cells) / (2·cells), rounded once (f32 bits). An exact zero is +0, as Rust's cancellation is. The f64
+# quotient q is within 2·2^-53 of it (one rounding of the product, one of the quotient): when q ± 2^-50·|q| narrow
+# alike, that is the answer, else src/crsum.cyr's _sr_step32 decides. With world not finite: Rust's operations in f64,
+# exact there.
+#must_use
+fn _sr_tr_pos(world, cells, i): i64 {
+    var wv: f64 = f32_to(world & 0xFFFFFFFF);
+    var cf: f64 = f64_from(cells);
+    if ((world & 0x7F800000) == 0x7F800000) {
+        var zero: f64 = 0.0;
+        var half: f64 = 0.5;
+        var o: f64 = (zero - wv) * half;
+        var dd: f64 = wv / cf;
+        var fi: f64 = f64_from(i);
+        var x: f64 = o + (fi * dd);
+        return f32_from(x);
+    }
+    var m = 2 * i - cells;
+    if ((world & 0x7FFFFFFF) == 0 || m == 0) { return 0; }
+    var mf: f64 = f64_from(m);
+    var nf: f64 = f64_from(2 * cells);
+    var q: f64 = (wv * mf) / nf;
+    var r = f32_from(q);
+    var e: f64 = _sr_abs64(q);
+    e = e * _SR_VIZ_SLACK;
+    var ql: f64 = q - e;
+    var qh: f64 = q + e;
+    if (f32_from(ql) == r && f32_from(qh) == r) { return r; }
+    var acc[1072];
+    var ctx[40];
+    store64(&ctx + 8, wv);
+    store64(&ctx + 16, mf);
+    store64(&ctx + 24, nf);
+    store64(&ctx + 32, &acc);
+    return _sr_step32(r, &_sr_tr_cmp, &ctx);
+}
+
 # The terrain mesh of config over the n heights at heights (row-major, (width + 1) × (depth + 1); a missing sample is 0,
 # with a DEBUG event), into out (an SrTerrainData) from the allocator a: out, or 0 when an allocation fails. Empty,
-# with a WARN event, when width or depth is 0. Mirrors `generate_terrain`.
+# with a WARN event, when width or depth is 0, or the vertex count passes u32::MAX. Mirrors `generate_terrain`.
 fn sr_generate_terrain(config, heights, n, a, out) {
     var w = load64(config) & 0xFFFFFFFF;
     var d = load64(config + 8) & 0xFFFFFFFF;
@@ -57,31 +105,64 @@ fn sr_generate_terrain(config, heights, n, a, out) {
     }
     var cols = w + 1;
     var rows = d + 1;
-    if (n < cols * rows) {
+    if (cols > 9223372036854775807 / rows) {
+        _sr_warn("soorat::terrain: generate_terrain: vertex count overflows");
+        return _sr_terrain_set(out, 0, 0, 0, 0);
+    }
+    var count = cols * rows;
+    if (n < count) {
         _sr_debug("soorat::terrain: generate_terrain: heightmap shorter than grid — missing samples are 0");
     }
-    var hf: SrHeightField;
-    hf.cols = cols;
-    hf.rows = rows;
-    var hp = &hf;
-    var ww = load32(config + 16);
-    var wd = load32(config + 20);
-    var half = 0x3F000000;
-    store32(hp + 16, _sr_f32_mul(ww ^ 0x80000000, half));
-    store32(hp + 20, _sr_f32_mul(wd ^ 0x80000000, half));
-    store32(hp + 24, _sr_f32_div(ww, _sr_i64_to_f32(w)));
-    store32(hp + 28, _sr_f32_div(wd, _sr_i64_to_f32(d)));
-    var ctx: _SrTerrainCtx;
-    ctx.heights = heights;
-    ctx.n = n;
-    ctx.cols = cols;
-    ctx.scale = load32(config + 24);
+    if (count > 4294967295) {
+        _sr_warn("soorat::viz: height field exceeds u32 index range — skipping");
+        return _sr_terrain_set(out, 0, 0, 0, 0);
+    }
+    var sc[32];
     var m: SrMeshData;
     var mp = &m;
-    if (sr_heightfield_mesh(hp, &_sr_terrain_height, &ctx, &_sr_terrain_white, 0, a, mp) == 0) {
+    if (_sr_hf_scratch(a, cols, rows, &sc) == 0 || _sr_mesh_alloc(a, mp, count, w * d * 6) == 0) {
         _sr_terrain_set(out, 0, 0, 0, 0);
         return 0;
     }
+    var hs = load64(&sc);
+    var hy = load64(&sc + 8);
+    var colx = load64(&sc + 16);
+    var rowz = load64(&sc + 24);
+    var sv: f64 = f32_to(load32(config + 24) & 0xFFFFFFFF);
+    var zero: f64 = 0.0;
+    var i = 0;
+    while (i < count) {
+        var p: f64 = zero;                         # a missing sample: Rust's literal 0.0
+        if (i < n) {
+            var hv: f64 = f32_to(load32(heights + i * 4) & 0xFFFFFFFF);
+            p = hv * sv;                           # exact: two f32
+            var fp: f64 = p - p;
+            if (fp != zero) { p = zero; }          # a non-finite height or scale
+        }
+        store64(hs + i * 8, p);
+        store32(hy + i * 4, f32_from(p));
+        i = i + 1;
+    }
+    var ww = load32(config + 16) & 0xFFFFFFFF;
+    var wd = load32(config + 20) & 0xFFFFFFFF;
+    var c = 0;
+    while (c < cols) {
+        store32(colx + c * 8, _sr_tr_pos(ww, w, c));
+        store32(colx + c * 8 + 4, _sr_uv_div(c, w));
+        c = c + 1;
+    }
+    var r = 0;
+    while (r < rows) {
+        store32(rowz + r * 8, _sr_tr_pos(wd, d, r));
+        store32(rowz + r * 8 + 4, _sr_uv_div(r, d));
+        r = r + 1;
+    }
+    var sp: f64[4];
+    sp[0] = f32_to(ww);
+    sp[1] = f64_from(w);
+    sp[2] = f32_to(wd);
+    sp[3] = f64_from(d);
+    _sr_hf_build(cols, rows, colx, rowz, hs, hy, &sp, &_sr_terrain_white, 0, load64(mp), load64(mp + 16));
     return _sr_terrain_set(out, load64(mp), load64(mp + 8), load64(mp + 16), load64(mp + 24));
 }
 
