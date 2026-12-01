@@ -169,6 +169,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     t never needs its clamp (P22).
     - Speed: `math/compose_trs` 49 → 180 ns (its bound check; no Rust bench), `animation/sample_rotation_64x32`
       37.8 → 40.2 µs.
+  - **`animation` re-derived from correctness, part 2 of 3** (Part 0c): `world_transforms(_resolved)` and
+    `compute_joint_matrices`. `validate.py`'s `world_out` multiplies the exact local matrices down each chain in dyadic
+    rationals and rounds once. 22 emitted rows.
+    - Rust 1.2.0 was wrong on 13 of 14 recorded rows of each function (ADR 0002 #44). The f64-once port was right on
+      them but not on a translation that cancels under a 2^-30 rotation, or a sum 2^-60 past a midpoint.
+  - **The port's joint chains are now correctly rounded, in three tiers** (`src/animation.cyr`): the f64 chain with
+    rigorous norm bounds per affine block and an exact-zero mask; a double-double chain; exact dyadic numbers
+    (`src/crsum.cyr`'s new `_sr_bn_*`, ±∞ and NaN by IEEE 754). The exact tier was the maintainer's choice over a
+    recorded gap. On random 64-joint chains the double-double tier decides everything the f64 one leaves.
+    - Speed: `animation/compute_joints_64` 17.6 → 41.5 µs (2.35×, about 36× Rust, outside plan §11's band).
   - `validate.py`'s decimal π stops its series once a term is below the working precision. The value is the same, and
     `validate.py` takes 22 s instead of 30.8 s.
 - **The Cyrius port begins** (2.0.0; plan `docs/development/soorat-port-plan.md`, ADRs 0001 and 0002).

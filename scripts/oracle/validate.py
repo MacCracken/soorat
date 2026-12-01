@@ -28,6 +28,7 @@ import itertools
 import math
 import os
 import re
+import random
 import struct
 import sys
 
@@ -3613,6 +3614,142 @@ def _gs_tokens(vals):
     return " ".join([f"v:{len(vals)}"] + [_gt(v) for v in vals])
 
 
+# ── animation's world transforms: the exact chain (ADR 0003) ──────────────────────────────────────
+# A world transform is the product of the exact local matrices along its chain, rounded once: Rust's f32 world[parent]
+# is the function's own intermediate. Values are dyadic rationals (m, e) = m·2^e, or a float ±∞ / NaN, with IEEE 754's
+# special-value rules on the exact values (∞·0 is NaN, ∞ − ∞ is NaN). A root's output is its local transform's (its
+# zeros signed as compose_trs's); every product's exact zero is +0, as mul_mat4's sum starts at +0.
+
+def _xr(x):
+    """An f32 (float) as an exact dyadic (m, e), or itself when not finite."""
+    if not math.isfinite(x):
+        return x
+    if x == 0.0:
+        return (0, 0)
+    m, e = math.frexp(x)
+    return (int(m * 2 ** 53), e - 53)
+
+
+def _xr_mul(a, b):
+    if isinstance(a, float) or isinstance(b, float):
+        if (isinstance(a, float) and math.isnan(a)) or (isinstance(b, float) and math.isnan(b)):
+            return math.nan
+        sa = (a < 0) if isinstance(a, float) else (a[0] < 0)
+        sb = (b < 0) if isinstance(b, float) else (b[0] < 0)
+        if (not isinstance(a, float) and a[0] == 0) or (not isinstance(b, float) and b[0] == 0):
+            return math.nan
+        return -math.inf if sa != sb else math.inf
+    return (a[0] * b[0], a[1] + b[1])
+
+
+def _xr_add(a, b):
+    if isinstance(a, float) or isinstance(b, float):
+        if isinstance(a, float) and isinstance(b, float):
+            return a + b                           # ∞ + ∞, ∞ − ∞ (NaN), NaN: IEEE 754's
+        return a if isinstance(a, float) else b
+    if a[0] == 0:
+        return b
+    if b[0] == 0:
+        return a
+    e = min(a[1], b[1])
+    return ((a[0] << (a[1] - e)) + (b[0] << (b[1] - e)), e)
+
+
+def _xr_round(v):
+    """v rounded once to f32: an exact zero is +0."""
+    if isinstance(v, float):
+        return v
+    return _rn32_q(_Q(v[0]) * _Q(2) ** v[1]) if v[0] != 0 else 0.0
+
+
+def _xr_local(j):
+    """local_transform's 16 entries exactly (compose_trs's formula), column-major."""
+    x, y, z, w = (_xr(v) for v in j["r"])
+    one, two = (1, 0), (2, 0)
+
+    def one_minus(p, q):
+        return _xr_add(one, _xr_mul((-2, 0), _xr_add(_xr_mul(p, p), _xr_mul(q, q))))
+
+    def twice(p, q, u, v, sub):
+        uv = _xr_mul(u, v)
+        if sub:
+            uv = _xr_mul((-1, 0), uv)
+        return _xr_mul(two, _xr_add(_xr_mul(p, q), uv))
+    rot = [one_minus(y, z), twice(x, y, w, z, 0), twice(x, z, w, y, 1),
+           twice(x, y, w, z, 1), one_minus(x, z), twice(y, z, w, x, 0),
+           twice(x, z, w, y, 0), twice(y, z, w, x, 1), one_minus(x, y)]
+    out = []
+    for c in range(3):
+        sc = _xr(j["s"][c])
+        out += [_xr_mul(sc, rot[3 * c + i]) for i in range(3)] + [(0, 0)]
+    return out + [_xr(v) for v in j["t"]] + [(1, 0)]
+
+
+def _xr_mul_mat4(a, b):
+    """mul_mat4 on exact matrices (column-major: entry col·4 + row = Σ_k a[k·4 + row]·b[col·4 + k])."""
+    out = []
+    for col in range(4):
+        for row in range(4):
+            acc = (0, 0)
+            for k in range(4):
+                acc = _xr_add(acc, _xr_mul(a[k * 4 + row], b[col * 4 + k]))
+            out.append(acc)
+    return out
+
+
+def world_exact(joints, resolve):
+    """The first MAX_JOINTS joints' world transforms: (exact matrices, the parent each was multiplied by, or −1)."""
+    js = joints[:128]
+    n = len(js)
+    world, via = [None] * n, [-1] * n
+    if not resolve and all(j["parent"] < 0 or j["parent"] < i for i, j in enumerate(js)):
+        for i, j in enumerate(js):
+            if j["parent"] >= 0:
+                world[i], via[i] = _xr_mul_mat4(world[j["parent"]], _xr_local(j)), j["parent"]
+            else:
+                world[i] = _xr_local(j)
+        return world, via
+
+    def parent_of(i):
+        p = js[i]["parent"]
+        return p if 0 <= p < n and p != i else None
+    state = [0] * n
+    for start in range(n):
+        if state[start] == 2:
+            continue
+        chain, k = [], start
+        while True:
+            state[k] = 1
+            chain.append(k)
+            p = parent_of(k)
+            if p is not None and state[p] == 0:
+                k = p
+            else:
+                break
+        for k in reversed(chain):
+            p = parent_of(k)
+            if p is not None and state[p] == 2:
+                world[k], via[k] = _xr_mul_mat4(world[p], _xr_local(js[k])), p
+            else:
+                world[k] = _xr_local(js[k])
+            state[k] = 2
+    return world, via
+
+
+def world_out(joints, resolve, joint_matrices):
+    """world_transforms(_resolved) or compute_joint_matrices, each entry rounded once."""
+    world, via = world_exact(joints, resolve)
+    out = []
+    for i, (m, j) in enumerate(zip(world, joints[:128])):
+        if joint_matrices:
+            out += [_xr_round(v) for v in _xr_mul_mat4(m, [_xr(v) for v in j["ib"]])]
+        elif via[i] < 0:
+            out += _local_exact(j)                 # a root: its local transform, zeros signed as compose_trs's
+        else:
+            out += [_xr_round(v) for v in m]
+    return out
+
+
 # Probe P22's brackets where Rust's f32 t is the wrong f32 (scripts/probes/math/p22_bracket_ties.py): (ta, tb, time) as
 # f32 bits, ta a hair below zero so Rust's subtractions round.
 P22_BRACKET_TIES = [(0xb519e47c, 0x4070c9a2, 0x40250091), (0xb561a14d, 0x40240f7d, 0x3f4be1ce),
@@ -3636,6 +3773,57 @@ def _track_tokens(keys, time):
 def _joint_tokens(t, r, sc, parent=-1, ib=None):
     ib = IDENT16 if ib is None else ib
     return " ".join([f"i:{parent}", _gs_tokens(ib), _gs_tokens(t), _gs_tokens(r), _gs_tokens(sc)])
+
+
+def _skel_tokens(joints):
+    """A skeleton's tokens: (parent, t, r, s[, ib]) per joint, the inverse bind the identity unless given."""
+    out = [f"i:{len(joints)}"]
+    for jt in joints:
+        parent, t, r, sc = jt[0:4]
+        ib = jt[4] if len(jt) > 4 else IDENT16
+        out.append(_joint_tokens(t, r, sc, parent, ib))
+    return " ".join(out)
+
+
+def world_extra_rows():
+    """Emitted world-transform rows (ADR 0003): chains whose f64 product can't decide an entry, so the port's exact
+    fallback does; exact zeros under the mask; an infinite translation."""
+    ident_q, one3 = [0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0]
+    rows = [
+        ([(-1, [1e6, 0.0, 0.0], [0.0, 0.0, 2.0 ** -30, 1.0], one3), (0, [-1e6, 0.0, 0.0], ident_q, one3)],
+         "the child's x is 10^6·(1 − (1 − 2^-59)) = 1.7·10^-12: its f64 product is 0"),
+        ([(-1, [1.0, 0.0, 0.0], ident_q, one3), (0, [2.0 ** -24, 0.0, 0.0], ident_q, one3),
+          (1, [2.0 ** -60, 0.0, 0.0], ident_q, one3)],
+         "x = 1 + 2^-24 + 2^-60, past a midpoint its f64 sum lands on"),
+        ([(-1, [1.0, 0.0, 0.0], ident_q, one3), (0, [2.0 ** -24, 0.0, 0.0], ident_q, one3)],
+         "x = 1 + 2^-24, an exact tie: to even"),
+        ([(-1, [0.0, 0.0, 0.0], [0.5, 0.5, 0.5, 0.5], [-1.0, 1.0, 1.0]), (0, [1.0, 2.0, 3.0], [0.5, 0.5, 0.5, 0.5], one3),
+          (1, [0.0, 0.0, 0.0], [0.5, 0.5, 0.5, 0.5], one3)],
+         "120° turns: exact zeros (masked), a −0 in the root, +0 in its children"),
+        ([(-1, [math.inf, 0.0, 0.0], ident_q, one3), (0, [1.0, 0.0, 0.0], ident_q, one3)],
+         "an infinite translation: ∞, and ∞·0 = NaN in the joint matrices"),
+        ([(-1, [1.0, 0.0, 0.0], [0.0, 0.0, 2.0 ** -30, 1.0], one3), (0, [2.0 ** -24, 0.0, 0.0], ident_q, one3),
+          (1, [2.0 ** -90, 0.0, 0.0], ident_q, one3)],
+         "x = 1 + 2^-24·(1 − 2^-59) + 2^-90, 2^-83 below a midpoint: the double-double tier's low parts decide"),
+    ]
+    out = []
+    for joints, what in rows:
+        for fn in ("world_transforms", "world_transforms_resolved", "Skeleton::compute_joint_matrices"):
+            out.append((fn, _skel_tokens(joints), "-", f"{EMITTED}{what}"))
+    rng = random.Random(23)                        # per-axis scales: the f64 bounds widen, the double-double tier decides
+    chain = []
+    for i in range(40):
+        q = [rng.uniform(-1.0, 1.0) for _ in range(4)]
+        nq = math.sqrt(sum(c * c for c in q))
+        chain.append((i - 1, [r32(rng.uniform(-100.0, 100.0)) for _ in range(3)], [r32(c / nq) for c in q],
+                      [r32(rng.uniform(0.8, 1.25)) for _ in range(3)]))
+    for fn in ("world_transforms", "world_transforms_resolved", "Skeleton::compute_joint_matrices"):
+        out.append((fn, _skel_tokens(chain), "-", f"{EMITTED}40 joints, per-axis scales 0.8–1.25 (seeded)"))
+    ib = [2.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -1e6, 3.0, 0.0, 1.0]
+    out.append(("Skeleton::compute_joint_matrices",
+                _skel_tokens([(-1, [1e6, 0.0, 0.0], [0.0, 0.0, 2.0 ** -30, 1.0], one3, ib)]), "-",
+                f"{EMITTED}an inverse bind that cancels the root's x: 10^6 − 10^6 + ..."))
+    return out
 
 
 def animation_extra_rows():
@@ -3676,11 +3864,10 @@ def check_animation():
         "animation", "each bracket's t, interpolated value and local-transform entry at its exact value rounded once "
         "(scripts/oracle/validate.py's animation_reference); slerp, interpolate_rotation, the world transforms, the "
         "joint matrices and AnimationClip::sample are still Rust 1.2.0's, class E against animation.e.tsv, until their "
-        "bites", animation_reference, animation_extra_rows(), keep=ANIM_KEEP)
+        "bites", animation_reference, animation_extra_rows() + world_extra_rows(), keep=ANIM_KEEP)
 
 
-ANIM_KEEP = ("interpolate_rotation", "slerp", "world_transforms", "world_transforms_resolved",
-             "Skeleton::compute_joint_matrices", "AnimationClip::sample")
+ANIM_KEEP = ("interpolate_rotation", "slerp", "AnimationClip::sample")
 
 
 def animation_reference(fn, ins, outs):
@@ -3700,6 +3887,9 @@ def animation_reference(fn, ins, outs):
         return "s:Between " + _gs_tokens(br[1]) + " " + _gs_tokens(br[2]) + " " + _gt(_t_out(br[3]))
     if fn == "local_transform":
         return _gs_tokens(_local_exact(rd.joint()))
+    if fn in ("world_transforms", "world_transforms_resolved", "Skeleton::compute_joint_matrices"):
+        return _gs_tokens(world_out(rd.skeleton(), fn == "world_transforms_resolved",
+                                    fn == "Skeleton::compute_joint_matrices"))
     raise KeyError(fn)
 
 

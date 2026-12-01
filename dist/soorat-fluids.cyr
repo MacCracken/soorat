@@ -3586,6 +3586,321 @@ fn _sr_step32(r, cmp, ctx): i64 {
     return r;
 }
 
+# ── exact dyadic numbers: the rare exact fallbacks (src/animation.cyr's joint chains) ─────────────────────
+# A big is a freelist block: its kind (0 finite, 1 +∞, 2 −∞, 3 NaN) at 0, its sign (0 or 1) at 8, the exponent e at 16,
+# the limb count n at 24 and n limbs of 26 bits at 32, least significant first: (−1)^sign · Σ limb_i·2^(26·i) · 2^e.
+# Zero is n = 0 (unsigned: its sign is the caller's rule). Every operation returns a new big, or 0 when an allocation
+# fails; _sr_bn_free releases one. Specials follow IEEE 754 on the exact values: ∞·0 and ∞ − ∞ are NaN.
+
+var _SR_BN_MASK = 0x3FFFFFF;
+
+# A new big of kind 0 with n zero limbs, or 0.
+fn _sr_bn_new(n): i64 {
+    var a = fl_alloc(32 + n * 8);
+    if (a == 0) { return 0; }
+    store64(a, 0);
+    store64(a + 8, 0);
+    store64(a + 16, 0);
+    store64(a + 24, n);
+    var i = 0;
+    while (i < n) {
+        store64(a + 32 + i * 8, 0);
+        i = i + 1;
+    }
+    return a;
+}
+
+# Releases a (0 is ignored).
+fn _sr_bn_free(a) {
+    if (a != 0) { fl_free(a); }
+    return 0;
+}
+
+# A special big: kind 1 (+∞), 2 (−∞) or 3 (NaN).
+fn _sr_bn_special(kind): i64 {
+    var a = _sr_bn_new(0);
+    if (a != 0) { store64(a, kind); }
+    return a;
+}
+
+# Drops a's leading zero limbs, and its trailing ones into the exponent, in place; returns a.
+fn _sr_bn_trim(a) {
+    var n = load64(a + 24);
+    while (n > 0 && load64(a + 32 + (n - 1) * 8) == 0) { n = n - 1; }
+    var lo = 0;
+    while (lo < n && load64(a + 32 + lo * 8) == 0) { lo = lo + 1; }
+    if (lo > 0) {
+        var i = 0;
+        while (i < n - lo) {
+            store64(a + 32 + i * 8, load64(a + 32 + (i + lo) * 8));
+            i = i + 1;
+        }
+        n = n - lo;
+        store64(a + 16, load64(a + 16) + 26 * lo);
+    }
+    store64(a + 24, n);
+    if (n == 0) {
+        store64(a + 8, 0);
+        store64(a + 16, 0);
+    }
+    return a;
+}
+
+# The f64 x as a big, exactly.
+fn _sr_bn_f64(x: f64): i64 {
+    var xv: f64 = x;
+    var b = load64(&xv);
+    var ex = (b >> 52) & 0x7FF;
+    var m = b & 0xFFFFFFFFFFFFF;
+    var sg = (b >> 63) & 1;
+    if (ex == 0x7FF) {
+        if (m != 0) { return _sr_bn_special(3); }
+        return _sr_bn_special(1 + sg);
+    }
+    if (ex == 0) {
+        ex = 1;
+    } else {
+        m = m | 0x10000000000000;
+    }
+    var a = _sr_bn_new(3);
+    if (a == 0) { return 0; }
+    store64(a + 8, sg);
+    store64(a + 16, ex - 1075);
+    store64(a + 32, m & _SR_BN_MASK);
+    store64(a + 40, (m >> 26) & _SR_BN_MASK);
+    store64(a + 48, m >> 52);
+    return _sr_bn_trim(a);
+}
+
+# The sign of a nonzero or infinite big as 0 or 1 (+∞ 0, −∞ 1).
+#must_use
+fn _sr_bn_sgn(a): i64 {
+    var k = load64(a);
+    if (k == 1) { return 0; }
+    if (k == 2) { return 1; }
+    return load64(a + 8);
+}
+
+# 1 when a is finite and zero.
+#must_use
+fn _sr_bn_is0(a): i64 {
+    if (load64(a) == 0 && load64(a + 24) == 0) { return 1; }
+    return 0;
+}
+
+# x·y exactly.
+fn _sr_bn_mul(x, y): i64 {
+    var kx = load64(x);
+    var ky = load64(y);
+    if (kx == 3 || ky == 3) { return _sr_bn_special(3); }
+    if (kx != 0 || ky != 0) {
+        if (_sr_bn_is0(x) == 1 || _sr_bn_is0(y) == 1) { return _sr_bn_special(3); }
+        return _sr_bn_special(1 + (_sr_bn_sgn(x) ^ _sr_bn_sgn(y)));
+    }
+    var nx = load64(x + 24);
+    var ny = load64(y + 24);
+    if (nx == 0 || ny == 0) { return _sr_bn_new(0); }
+    var r = _sr_bn_new(nx + ny);
+    if (r == 0) { return 0; }
+    var i = 0;
+    while (i < nx) {
+        var xi = load64(x + 32 + i * 8);
+        var carry = 0;
+        var j = 0;
+        while (j < ny) {
+            var p = r + 32 + (i + j) * 8;
+            var t = load64(p) + (xi * load64(y + 32 + j * 8)) + carry;
+            store64(p, t & _SR_BN_MASK);
+            carry = t >> 26;
+            j = j + 1;
+        }
+        store64(r + 32 + (i + ny) * 8, carry);
+        i = i + 1;
+    }
+    store64(r + 8, load64(x + 8) ^ load64(y + 8));
+    store64(r + 16, load64(x + 16) + load64(y + 16));
+    return _sr_bn_trim(r);
+}
+
+# Writes the limbs of a shifted left by d bits (d ≥ 0) into the m zeroed limbs at dst.
+fn _sr_bn_shl_into(a, d, dst, m) {
+    var q = d / 26;
+    var s = d - q * 26;
+    var n = load64(a + 24);
+    var i = 0;
+    while (i < n) {
+        var v = load64(a + 32 + i * 8) << s;
+        var lo = dst + (i + q) * 8;
+        store64(lo, load64(lo) + (v & _SR_BN_MASK));
+        if (i + q + 1 < m) { store64(lo + 8, load64(lo + 8) + (v >> 26)); }
+        i = i + 1;
+    }
+    return dst;
+}
+
+# x + y (neg 0) or x − y (neg 1), exactly.
+fn _sr_bn_add(x, y, neg): i64 {
+    var kx = load64(x);
+    var ky = load64(y);
+    if (kx == 3 || ky == 3) { return _sr_bn_special(3); }
+    var sy = load64(y + 8) ^ neg;
+    if (kx != 0 || ky != 0) {
+        if (kx != 0 && ky != 0) {
+            if (_sr_bn_sgn(x) == (_sr_bn_sgn(y) ^ neg)) { return _sr_bn_special(kx); }
+            return _sr_bn_special(3);
+        }
+        if (kx != 0) { return _sr_bn_special(kx); }
+        return _sr_bn_special(1 + (_sr_bn_sgn(y) ^ neg));
+    }
+    var nx = load64(x + 24);
+    var ny = load64(y + 24);
+    var ex = load64(x + 16);
+    var ey = load64(y + 16);
+    var e = ex;
+    if (ny > 0 && (nx == 0 || ey < e)) { e = ey; }
+    var dx = ex - e;
+    var dy = ey - e;
+    if (nx == 0) { dx = 0; }
+    if (ny == 0) { dy = 0; }
+    var mx = nx + dx / 26 + 2;
+    var my = ny + dy / 26 + 2;
+    var m = mx;
+    if (my > m) { m = my; }
+    var r = _sr_bn_new(m + 1);
+    var b = _sr_bn_new(m + 1);
+    if (r == 0 || b == 0) {
+        _sr_bn_free(r);
+        _sr_bn_free(b);
+        return 0;
+    }
+    _sr_bn_shl_into(x, dx, r + 32, m + 1);
+    _sr_bn_shl_into(y, dy, b + 32, m + 1);
+    var sx = load64(x + 8);
+    var sr = sx;
+    var i = 0;
+    if (nx == 0) { sr = sy; }
+    if (sx == sy || nx == 0 || ny == 0) {
+        var carry = 0;
+        while (i <= m) {
+            var t = load64(r + 32 + i * 8) + load64(b + 32 + i * 8) + carry;
+            store64(r + 32 + i * 8, t & _SR_BN_MASK);
+            carry = t >> 26;
+            i = i + 1;
+        }
+    } else {
+        var cmp = 0;
+        i = m;
+        while (cmp == 0 && i >= 0) {
+            var u = load64(r + 32 + i * 8);
+            var v = load64(b + 32 + i * 8);
+            if (u > v) { cmp = 1; }
+            if (u < v) { cmp = 0 - 1; }
+            i = i - 1;
+        }
+        var big = r;
+        var small = b;
+        if (cmp < 0) {
+            big = b;
+            small = r;
+            sr = sy;
+        }
+        var borrow = 0;
+        i = 0;
+        while (i <= m) {
+            var d = load64(big + 32 + i * 8) - load64(small + 32 + i * 8) - borrow;
+            borrow = 0;
+            if (d < 0) {
+                d = d + 0x4000000;
+                borrow = 1;
+            }
+            store64(r + 32 + i * 8, d);
+            i = i + 1;
+        }
+    }
+    _sr_bn_free(b);
+    store64(r + 8, sr);
+    store64(r + 16, e);
+    return _sr_bn_trim(r);
+}
+
+# cnt ≤ 30 bits of a's magnitude from bit pos up, as an integer.
+#must_use
+fn _sr_bn_bits(a, pos, cnt): i64 {
+    var n = load64(a + 24);
+    var li = pos / 26;
+    var off = pos - li * 26;
+    var v = 0;
+    var k = 0;
+    while (k < 3) {
+        if (li + k < n) {
+            var l = load64(a + 32 + (li + k) * 8);
+            var sh = 26 * k - off;
+            if (sh >= 0) {
+                v = v | (l << sh);
+            } else {
+                v = v | (l >> (0 - sh));
+            }
+        }
+        k = k + 1;
+    }
+    return v & ((1 << cnt) - 1);
+}
+
+# 1 when any bit of a's magnitude below bit pos is set.
+#must_use
+fn _sr_bn_sticky(a, pos): i64 {
+    var n = load64(a + 24);
+    var li = pos / 26;
+    var off = pos - li * 26;
+    var i = 0;
+    while (i < li && i < n) {
+        if (load64(a + 32 + i * 8) != 0) { return 1; }
+        i = i + 1;
+    }
+    if (li < n && (load64(a + 32 + li * 8) & ((1 << off) - 1)) != 0) { return 1; }
+    return 0;
+}
+
+# a rounded once to f32 (bits), ties to even: a finite zero is +0, a nonzero value that rounds to zero keeps its sign,
+# and one at or past the largest f32's rounding bound is ∞.
+#must_use
+fn _sr_bn_f32(a): i64 {
+    var k = load64(a);
+    if (k == 1) { return 0x7F800000; }
+    if (k == 2) { return 0xFF800000; }
+    if (k == 3) { return 0x7FC00000; }
+    var n = load64(a + 24);
+    if (n == 0) { return 0; }
+    var sg = load64(a + 8) << 31;
+    var top = load64(a + 32 + (n - 1) * 8);
+    var tb = 0;
+    while ((top >> tb) != 0) { tb = tb + 1; }
+    var nb = 26 * (n - 1) + tb;
+    var ea = load64(a + 16);
+    var e2 = ea + nb - 1;
+    if (e2 >= 128) { return sg | 0x7F800000; }
+    var q = e2 - 23;
+    if (q < 0 - 149) { q = 0 - 149; }
+    var drop = q - ea;
+    var kept = 0;
+    if (drop <= 0) {
+        kept = _sr_bn_bits(a, 0, nb) << (0 - drop);
+    } else {
+        var w = nb - drop;
+        if (w < 0) { w = 0; }
+        if (w > 0) { kept = _sr_bn_bits(a, drop, w); }
+        var half = _sr_bn_bits(a, drop - 1, 1);
+        if (drop - 1 >= nb) { half = 0; }
+        if (half == 1 && (_sr_bn_sticky(a, drop - 1) == 1 || (kept & 1) == 1)) { kept = kept + 1; }
+    }
+    if (kept == 0) { return sg; }
+    var kv: f64 = f64_from(kept);
+    var pw: f64 = 0.0;
+    store64(&pw, (q + 1023) << 52);
+    var v: f64 = kv * pw;
+    return sg | f32_from(v);
+}
+
 # --- crf32.cyr ---
 
 # crf32.cyr — correctly rounded f32 transcendentals (ADR 0003, Part 0c).
@@ -7804,14 +8119,15 @@ struct SrKeyframe { time: f32; _pad0: f32; value; len; in_tangent; out_tangent; 
 struct SrAnimationChannel { joint_index; property; keyframes; keyframe_count; interpolation; }
 struct SrAnimationClip { name; name_len; duration: f32; _pad0: f32; channels; channel_count; }
 
-# The joint-chain scratch, allocated once (17,536 bytes from the global allocator) on first use: the world transforms
-# (128 × 16 f64) at 0, the joint states (128 bytes) at 16384, the ancestor chain (128 indices) at 16512.
+# The joint-chain scratch, allocated once (25,728 bytes from the global allocator) on first use: the world transforms
+# (128 × 16 f64) at 0, the joint states (128 bytes) at 16384, the ancestor chain (128 indices) at 16512, and each
+# joint's bound record (128 × 64 bytes, _sr_rec_*) at 17536.
 var _sr_anim_scratch = 0;
 
 # The joint-chain scratch, or 0 when its one allocation fails.
 #must_use
 fn _sr_anim_scratch_get(): i64 {
-    if (_sr_anim_scratch == 0) { _sr_anim_scratch = alloc(17536); }
+    if (_sr_anim_scratch == 0) { _sr_anim_scratch = alloc(25728); }
     return _sr_anim_scratch;
 }
 
@@ -7872,51 +8188,1036 @@ fn sr_local_transform(joint, out) {
     return sr_compose_trs(joint + 72, joint + 84, joint + 100, out);
 }
 
-# The joint's local transform in f64 (16 f64 at m), unrounded: sr_compose_trs's formula.
-fn _sr_compose_trs64(j, m) {
+# ── world transforms, joint matrices ─────────────────────────────────────────────────
+# Each output is its exact value rounded once (ADR 0003, ADR 0002 #44): a world transform is the product of the exact
+# local transforms along its chain (Rust's f32 world[parent] is the function's own step), a joint matrix that times
+# the inverse bind. The chain runs in f64, and each joint carries rigorous bounds on its affine blocks, R (3 × 3) and
+# t (its translation), in its record (64 bytes): ‖R*‖₂ at 0, ‖R − R*‖₂ at 8, ‖t*‖₂ at 16, ‖t − t*‖₂ at 24 (R*, t*
+# exact), the mask of its exactly zero entries at 32 (bit col·4 + row), the parent it was multiplied by (or −1) at
+# 40, and 1 at 48 when a value or bound is not finite.
+# - A local transform's R is n·Rot(q) + (1 − n)·I scaled by s (n = |q|²: compose_trs's formula), so
+#   ‖R*‖₂ ≤ max(1, 2n − 1)·max|s|. Each f64 entry is within 2·2^-53·|s|·(1 + 2n) (s·(1 − 2(p² + q²)) rounds twice
+#   after its exact squares, s·2(pq ± uv) twice after its exact products, and 2(|pq| + |uv|) ≤ n), so by the Frobenius
+#   norm ‖R − R*‖₂ ≤ 6·2^-53·(1 + 2n)·max|s|, taken as 2^-50·(1 + 2n)·max|s|. Its t is exact.
+# - W = P·L: R = R_P·R_L and t = R_P·t_L + t_P, with errors ‖ΔR_P‖·‖R_L‖ + ‖R*_P‖·‖ΔR_L‖ and ‖ΔR_P‖·‖t_L‖ + ‖Δt_P‖,
+#   plus the sums' rounding, at most 2^-49 of ‖R_P‖·‖R_L‖ and of ‖R_P‖·‖t_L‖ + ‖t_P‖ (each entry's dot product rounds
+#   within 4·2^-53 of its terms' absolute sum, and ‖|A|‖₂ ≤ √3·‖A‖₂). ‖t*‖ is the smaller of its a-priori bound and
+#   the computed translation's norm plus its error. Each bound is then raised by 2^-44 of itself for its own rounding.
+# - An entry whose f64 value ± its block's bound narrows to one nonzero f32 is decided. An entry that is exactly zero
+#   (the mask: zero factors, or an exact zero in a local entry) is +0, as mul_mat4's sum, which starts at +0, gives.
+#   A root's world transform is its local transform, sr_compose_trs's. Row 3 is exact.
+# - Otherwise (an entry within its bound of a midpoint or of zero) the joint's chain is redone in double-doubles with
+#   bounds near 2^-100 (_sr_dd_world). Where that can't decide either, or a value is not finite, the joint falls back
+#   to the exact chain in src/crsum.cyr's dyadic numbers (_sr_bn_world), which follow IEEE 754 on the exact values.
+# - On random 64-joint chains, the f64 tier decides all but 0.03–0.08 % of joints with unit or uniform scales, and the
+#   double-double tier the rest; per-axis scales (0.8–1.25) leave 7 % of joints to it, (0.5–2) 53 %, because a norm
+#   bound multiplies by max|s| at every level while the matrix grows more slowly. None reached the exact tier.
+
+var _SR_RC_C1: f64 = 0x3CE0000000000000;          # 2^-49
+var _SR_RC_UP: f64 = 0x3FF0000000000100;          # 1 + 2^-44
+var _SR_RC_LOC: f64 = 0x3CD0000000000000;         # 2^-50
+
+# Joint i's parent when it is in range and not i itself, else −1 (a root).
+#must_use
+fn _sr_parent_of(joints, i, n): i64 {
+    var p = load64(joints + i * 112);
+    if (p >= 0 && p < n && p != i) { return p; }
+    return 0 - 1;
+}
+
+# The nonzero pattern of P·Q from P's and Q's nonzero patterns (bit col·4 + row): entry (r, c) may be nonzero when, for
+# some k, P(r, k) and Q(k, c) both may be. Column k of P (3 bits, rows 0–2) is ORed into each column c where Q(k, c)
+# may be nonzero; k runs over 0–3 (P's row-3 entries are no part of rows 0–2).
+#must_use
+fn _sr_nz_mul(np, nq): i64 {
+    var nz = 0;
+    var k = 0;
+    while (k < 4) {
+        var cp = (np >> (k * 4)) & 7;
+        if (cp != 0) {
+            if (((nq >> k) & 1) == 1) { nz = nz | cp; }
+            if (((nq >> (4 + k)) & 1) == 1) { nz = nz | (cp << 4); }
+            if (((nq >> (8 + k)) & 1) == 1) { nz = nz | (cp << 8); }
+            if (((nq >> (12 + k)) & 1) == 1) { nz = nz | (cp << 12); }
+        }
+        k = k + 1;
+    }
+    return nz;
+}
+
+# Joint j's local transform in f64 into l (16 f64: compose_trs's formula, unrounded) and its record into lr, sharing the
+# products: ‖R*‖₂ at 0, ‖R − R*‖₂ at 8, ‖t‖₂ at 16, 0 at 24, at 32 the mask of exactly zero entries (an entry
+# s·2(pq ± uv) whose f64 pq ± uv is zero, which is exact since the products are; s·(1 − 2(p² + q²)) with p² + q²
+# exactly ½ by TwoSum; any entry with s = 0; a zero translation component; row 3's zeros), and ‖R‖₂ of the f64
+# entries at 56.
+fn _sr_local64_rec(j, l, lr) {
     var x: f64 = f32_to(load32(j + 84));
     var y: f64 = f32_to(load32(j + 88));
     var z: f64 = f32_to(load32(j + 92));
     var w: f64 = f32_to(load32(j + 96));
-    var one: f64 = 1.0;
-    var two: f64 = 2.0;
-    var zero: f64 = 0.0;
-    var r00: f64 = one - (two * ((y * y) + (z * z)));
-    var r01: f64 = two * ((x * y) + (w * z));
-    var r02: f64 = two * ((x * z) - (w * y));
-    var r10: f64 = two * ((x * y) - (w * z));
-    var r11: f64 = one - (two * ((x * x) + (z * z)));
-    var r12: f64 = two * ((y * z) + (w * x));
-    var r20: f64 = two * ((x * z) + (w * y));
-    var r21: f64 = two * ((y * z) - (w * x));
-    var r22: f64 = one - (two * ((x * x) + (y * y)));
     var s0: f64 = f32_to(load32(j + 100));
     var s1: f64 = f32_to(load32(j + 104));
     var s2: f64 = f32_to(load32(j + 108));
     var t0: f64 = f32_to(load32(j + 72));
     var t1: f64 = f32_to(load32(j + 76));
     var t2: f64 = f32_to(load32(j + 80));
-    store64(m, s0 * r00);
-    store64(m + 8, s0 * r01);
-    store64(m + 16, s0 * r02);
-    store64(m + 24, zero);
-    store64(m + 32, s1 * r10);
-    store64(m + 40, s1 * r11);
-    store64(m + 48, s1 * r12);
-    store64(m + 56, zero);
-    store64(m + 64, s2 * r20);
-    store64(m + 72, s2 * r21);
-    store64(m + 80, s2 * r22);
-    store64(m + 88, zero);
-    store64(m + 96, t0);
-    store64(m + 104, t1);
-    store64(m + 112, t2);
-    store64(m + 120, one);
+    var one: f64 = 1.0;
+    var two: f64 = 2.0;
+    var zero: f64 = 0.0;
+    var half: f64 = 0.5;
+    var xx: f64 = x * x;
+    var yy: f64 = y * y;
+    var zz: f64 = z * z;
+    var ww: f64 = w * w;
+    var a0: f64 = yy + zz;
+    var a1: f64 = xx + zz;
+    var a2: f64 = xx + yy;
+    var p01: f64 = (x * y) + (w * z);
+    var p02: f64 = (x * z) - (w * y);
+    var p10: f64 = (x * y) - (w * z);
+    var p12: f64 = (y * z) + (w * x);
+    var p20: f64 = (x * z) + (w * y);
+    var p21: f64 = (y * z) - (w * x);
+    store64(l, s0 * (one - (two * a0)));
+    store64(l + 8, s0 * (two * p01));
+    store64(l + 16, s0 * (two * p02));
+    store64(l + 24, zero);
+    store64(l + 32, s1 * (two * p10));
+    store64(l + 40, s1 * (one - (two * a1)));
+    store64(l + 48, s1 * (two * p12));
+    store64(l + 56, zero);
+    store64(l + 64, s2 * (two * p20));
+    store64(l + 72, s2 * (two * p21));
+    store64(l + 80, s2 * (one - (two * a2)));
+    store64(l + 88, zero);
+    store64(l + 96, t0);
+    store64(l + 104, t1);
+    store64(l + 112, t2);
+    store64(l + 120, one);
+    var m = 0x888;
+    if (s0 == zero) { m = m | 7; }
+    if (s1 == zero) { m = m | 0x70; }
+    if (s2 == zero) { m = m | 0x700; }
+    if (t0 == zero) { m = m | 0x1000; }
+    if (t1 == zero) { m = m | 0x2000; }
+    if (t2 == zero) { m = m | 0x4000; }
+    if (p01 == zero) { m = m | 2; }
+    if (p02 == zero) { m = m | 4; }
+    if (p10 == zero) { m = m | 16; }
+    if (p12 == zero) { m = m | 64; }
+    if (p20 == zero) { m = m | 256; }
+    if (p21 == zero) { m = m | 512; }
+    if (a0 == half || a1 == half || a2 == half) {
+        var ts[16];
+        if (a0 == half) {
+            _sr_two_sum(yy, zz, &ts);
+            if ((load64(&ts + 8) << 1) == 0) { m = m | 1; }
+        }
+        if (a1 == half) {
+            _sr_two_sum(xx, zz, &ts);
+            if ((load64(&ts + 8) << 1) == 0) { m = m | 32; }
+        }
+        if (a2 == half) {
+            _sr_two_sum(xx, yy, &ts);
+            if ((load64(&ts + 8) << 1) == 0) { m = m | 1024; }
+        }
+    }
+    var n: f64 = ((a2 + zz) + ww) * _SR_RC_UP;
+    var fq: f64 = (two * n) - one;
+    if (fq < one) { fq = one; }
+    var as0: f64 = s0;
+    if (as0 < zero) { as0 = zero - as0; }
+    var as1: f64 = s1;
+    if (as1 < zero) { as1 = zero - as1; }
+    var as2: f64 = s2;
+    if (as2 < zero) { as2 = zero - as2; }
+    var smax: f64 = as0;
+    if (as1 > smax) { smax = as1; }
+    if (as2 > smax) { smax = as2; }
+    var nr: f64 = (fq * smax) * _SR_RC_UP;
+    var er: f64 = ((_SR_RC_LOC * (one + (two * n))) * smax) * _SR_RC_UP;
+    var nt: f64 = f64_sqrt(((t0 * t0) + (t1 * t1)) + (t2 * t2)) * _SR_RC_UP;
+    store64(lr, nr);
+    store64(lr + 8, er);
+    store64(lr + 16, nt);
+    store64(lr + 24, zero);
+    store64(lr + 32, m);
+    store64(lr + 40, 0 - 1);
+    store64(lr + 48, 0);
+    store64(lr + 56, nr + er);
+    return l;
+}
+
+# out = a · l for the affine f64 matrices a and l (16 f64 each; l's row 3 is 0, 0, 0, 1): mul_mat4's sums in its
+# order, the zero terms included, so its zeros are signed as Rust's.
+fn _sr_mul64_aff(a, l, out) {
+    var a00: f64 = load64(a + 0);
+    var a01: f64 = load64(a + 8);
+    var a02: f64 = load64(a + 16);
+    var a03: f64 = load64(a + 24);
+    var a10: f64 = load64(a + 32);
+    var a11: f64 = load64(a + 40);
+    var a12: f64 = load64(a + 48);
+    var a13: f64 = load64(a + 56);
+    var a20: f64 = load64(a + 64);
+    var a21: f64 = load64(a + 72);
+    var a22: f64 = load64(a + 80);
+    var a23: f64 = load64(a + 88);
+    var a30: f64 = load64(a + 96);
+    var a31: f64 = load64(a + 104);
+    var a32: f64 = load64(a + 112);
+    var a33: f64 = load64(a + 120);
+    var b00: f64 = load64(l + 0);
+    var b01: f64 = load64(l + 8);
+    var b02: f64 = load64(l + 16);
+    var b10: f64 = load64(l + 32);
+    var b11: f64 = load64(l + 40);
+    var b12: f64 = load64(l + 48);
+    var b20: f64 = load64(l + 64);
+    var b21: f64 = load64(l + 72);
+    var b22: f64 = load64(l + 80);
+    var b30: f64 = load64(l + 96);
+    var b31: f64 = load64(l + 104);
+    var b32: f64 = load64(l + 112);
+    var zero: f64 = 0.0;
+    var one: f64 = 1.0;
+    store64(out + 0, (((zero + (a00 * b00)) + (a10 * b01)) + (a20 * b02)) + (a30 * zero));
+    store64(out + 8, (((zero + (a01 * b00)) + (a11 * b01)) + (a21 * b02)) + (a31 * zero));
+    store64(out + 16, (((zero + (a02 * b00)) + (a12 * b01)) + (a22 * b02)) + (a32 * zero));
+    store64(out + 24, (((zero + (a03 * b00)) + (a13 * b01)) + (a23 * b02)) + (a33 * zero));
+    store64(out + 32, (((zero + (a00 * b10)) + (a10 * b11)) + (a20 * b12)) + (a30 * zero));
+    store64(out + 40, (((zero + (a01 * b10)) + (a11 * b11)) + (a21 * b12)) + (a31 * zero));
+    store64(out + 48, (((zero + (a02 * b10)) + (a12 * b11)) + (a22 * b12)) + (a32 * zero));
+    store64(out + 56, (((zero + (a03 * b10)) + (a13 * b11)) + (a23 * b12)) + (a33 * zero));
+    store64(out + 64, (((zero + (a00 * b20)) + (a10 * b21)) + (a20 * b22)) + (a30 * zero));
+    store64(out + 72, (((zero + (a01 * b20)) + (a11 * b21)) + (a21 * b22)) + (a31 * zero));
+    store64(out + 80, (((zero + (a02 * b20)) + (a12 * b21)) + (a22 * b22)) + (a32 * zero));
+    store64(out + 88, (((zero + (a03 * b20)) + (a13 * b21)) + (a23 * b22)) + (a33 * zero));
+    store64(out + 96, (((zero + (a00 * b30)) + (a10 * b31)) + (a20 * b32)) + (a30 * one));
+    store64(out + 104, (((zero + (a01 * b30)) + (a11 * b31)) + (a21 * b32)) + (a31 * one));
+    store64(out + 112, (((zero + (a02 * b30)) + (a12 * b31)) + (a22 * b32)) + (a32 * one));
+    store64(out + 120, (((zero + (a03 * b30)) + (a13 * b31)) + (a23 * b32)) + (a33 * one));
+    return out;
+}
+
+# The bounds of W = P·L into wr from P's record pr and L's local record lr (both as above); wm is W's f64 matrix, whose
+# translation's norm plus its error bound ‖t*‖ when that is below the a-priori bound.
+fn _sr_rec_step(pr, lr, wr, wm) {
+    var nrp: f64 = load64(pr);
+    var erp: f64 = load64(pr + 8);
+    var ntp: f64 = load64(pr + 16);
+    var etp: f64 = load64(pr + 24);
+    var nrl: f64 = load64(lr);
+    var erl: f64 = load64(lr + 8);
+    var ntl: f64 = load64(lr + 16);
+    var nrlc: f64 = load64(lr + 56);
+    var nrpc: f64 = nrp + erp;
+    var ntpc: f64 = ntp + etp;
+    var er: f64 = (((erp * nrlc) + (nrp * erl)) + ((_SR_RC_C1 * nrpc) * nrlc)) * _SR_RC_UP;
+    var et: f64 = (((erp * ntl) + etp) + (_SR_RC_C1 * ((nrpc * ntl) + ntpc))) * _SR_RC_UP;
+    var nr: f64 = (nrp * nrl) * _SR_RC_UP;
+    var nt: f64 = ((nrp * ntl) + ntp) * _SR_RC_UP;
+    var t0: f64 = load64(wm + 96);
+    var t1: f64 = load64(wm + 104);
+    var t2: f64 = load64(wm + 112);
+    var ntw: f64 = (f64_sqrt(((t0 * t0) + (t1 * t1)) + (t2 * t2)) * _SR_RC_UP) + et;
+    if (ntw < nt) { nt = ntw; }                    # the computed translation's norm, plus its error, when smaller
+    store64(wr, nr);
+    store64(wr + 8, er);
+    store64(wr + 16, nt);
+    store64(wr + 24, et);
+    var np = ~load64(pr + 32) & 0x7777;
+    var nq = (~load64(lr + 32) & 0x7777) | 0x8000;
+    var nz = 0;
+    var k = 0;
+    while (k < 4) {
+        var cp = (np >> (k * 4)) & 7;
+        if (cp != 0) {
+            if (((nq >> k) & 1) == 1) { nz = nz | cp; }
+            if (((nq >> (4 + k)) & 1) == 1) { nz = nz | (cp << 4); }
+            if (((nq >> (8 + k)) & 1) == 1) { nz = nz | (cp << 8); }
+            if (((nq >> (12 + k)) & 1) == 1) { nz = nz | (cp << 12); }
+        }
+        k = k + 1;
+    }
+    store64(wr + 32, (~nz & 0x7777) | 0x888);
+    store64(wr + 48, load64(pr + 48));
+    return wr;
+}
+
+# 1 when the 4 bounds at the record wr are finite. Then so is every entry: each lies within its bound of an exact value
+# whose block norm is bounded.
+#must_use
+fn _sr_rc_finite(wr): i64 {
+    var zero: f64 = 0.0;
+    var i = 0;
+    while (i < 4) {
+        var bv: f64 = load64(wr + i * 8);
+        var db: f64 = bv - bv;
+        if (db != zero) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# Fills the scratch world transforms (f64) and records of the n ≤ SR_MAX_JOINTS joints: one forward pass when every
+# parent precedes its child (and resolve is 0), else Rust's general walk (each unresolved ancestor chain climbed once,
+# then resolved top-down; a parent out of range, the joint itself, or closing a cycle makes a root). Returns n, or 0
+# when the scratch can't be allocated.
+fn _sr_world64(joints, n, resolve): i64 {
+    var w = _sr_anim_scratch_get();
+    if (w == 0) { return 0; }
+    var rec = w + 17536;
+    var lr[64];
+    var sorted = 1 - resolve;
+    var i = 0;
+    while (sorted == 1 && i < n) {
+        var p = load64(joints + i * 112);
+        if (p >= i) { sorted = 0; }
+        i = i + 1;
+    }
+    if (sorted == 1) {
+        i = 0;
+        while (i < n) {
+            _sr_world_one(joints, i, load64(joints + i * 112), w, &lr);
+            i = i + 1;
+        }
+        return n;
+    }
+    var st = w + 16384;
+    var ch = w + 16512;
+    i = 0;
+    while (i < n) {
+        store8(st + i, 0);
+        i = i + 1;
+    }
+    var start = 0;
+    while (start < n) {
+        if (load8(st + start) != 2) {
+            var len = 0;
+            var j = start;
+            var climbing = 1;
+            while (climbing == 1) {
+                store8(st + j, 1);
+                store64(ch + len * 8, j);
+                len = len + 1;
+                var up = _sr_parent_of(joints, j, n);
+                if (up >= 0 && load8(st + up) == 0) { j = up; } else { climbing = 0; }
+            }
+            while (len > 0) {
+                len = len - 1;
+                var k = load64(ch + len * 8);
+                var pk = _sr_parent_of(joints, k, n);
+                if (pk >= 0 && load8(st + pk) != 2) { pk = 0 - 1; }
+                _sr_world_one(joints, k, pk, w, &lr);
+                store8(st + k, 2);
+            }
+        }
+        start = start + 1;
+    }
+    return n;
+}
+
+# Joint i's f64 world transform and record in the scratch w: its parent's times its local transform (pk ≥ 0), or its
+# local transform (a root). lr is 64 bytes of scratch.
+fn _sr_world_one(joints, i, pk, w, lr) {
+    var j = joints + i * 112;
+    var rec = w + 17536;
+    var wr = rec + i * 64;
+    if (pk >= 0) {
+        var l[128];
+        _sr_local64_rec(j, &l, lr);
+        _sr_mul64_aff(w + pk * 128, &l, w + i * 128);
+        _sr_rec_step(rec + pk * 64, lr, wr, w + i * 128);
+    } else {
+        _sr_local64_rec(j, w + i * 128, wr);
+    }
+    store64(wr + 40, pk);
+    if (_sr_rc_finite(wr) == 0) { store64(wr + 48, 1); }
+    return wr;
+}
+
+# ── the double-double tier ────────────────────────────────────────────────────────────
+# Where the f64 chain can't decide an entry, the chain is redone in double-doubles (hi + lo, about 106 bits): the
+# records' norm bounds hold for it too, with its own rounding, at most 2^-100 of the local entries' magnitude and 2^-96
+# of each product's (generous: TwoSum and TwoProduct are exact, and only the low parts' products and sums round). That
+# decides nearly every entry the f64 bounds leave, at about ten times the f64 cost; what it leaves goes to the exact
+# fallback. Its memo holds, per joint, 16 (hi, lo) pairs at 0, its R and t error bounds at 256 and 264, and 1 at 272
+# once computed (288 bytes).
+
+var _SR_DD_LOC: f64 = 0x39B0000000000000;          # 2^-100
+var _SR_DD_C1: f64 = 0x39F0000000000000;           # 2^-96
+
+# The pair (hi, lo) at r: a + b for the pairs at a and b.
+fn _sr_dd_add(a, b, r) {
+    var ah: f64 = load64(a);
+    var al: f64 = load64(a + 8);
+    var bh: f64 = load64(b);
+    var bl: f64 = load64(b + 8);
+    var t[16];
+    _sr_two_sum(ah, bh, &t);
+    var sh: f64 = load64(&t);
+    var e: f64 = load64(&t + 8);
+    var e2: f64 = e + (al + bl);
+    _sr_two_sum(sh, e2, &t);
+    store64(r, load64(&t));
+    store64(r + 8, load64(&t + 8));
+    return r;
+}
+
+# The pair at r: a · b for the pairs at a and b (a·lo terms rounded; lo·lo dropped).
+fn _sr_dd_mul(a, b, r) {
+    var ah: f64 = load64(a);
+    var al: f64 = load64(a + 8);
+    var bh: f64 = load64(b);
+    var bl: f64 = load64(b + 8);
+    var p, e = _sr_km_two_prod(ah, bh);
+    var e2: f64 = e + ((ah * bl) + (al * bh));
+    var t[16];
+    _sr_two_sum(p, e2, &t);
+    store64(r, load64(&t));
+    store64(r + 8, load64(&t + 8));
+    return r;
+}
+
+# The pair at r: s·(1 − 2(p² + q²)) (kind 0), or s·2(pq ± uv) (kind 1, sub 1: minus), p² … uv exact in f64.
+fn _sr_dd_entry(s: f64, p: f64, q: f64, u: f64, v: f64, kind, sub, r) {
+    var t[16];
+    var a[16];
+    var b[16];
+    var one: f64 = 1.0;
+    var two: f64 = 2.0;
+    if (kind == 0) {
+        var pp: f64 = p * p;
+        var qq: f64 = q * q;
+        _sr_two_sum(pp, qq, &t);
+        var ah: f64 = load64(&t);
+        var al: f64 = load64(&t + 8);
+        var m2: f64 = 0.0 - (two * ah);
+        _sr_two_sum(one, m2, &t);
+        var bh: f64 = load64(&t);
+        var be: f64 = load64(&t + 8);
+        var bl: f64 = be - (two * al);
+        store64(&a, bh);
+        store64(&a + 8, bl);
+    } else {
+        var pq: f64 = p * q;
+        var uv: f64 = u * v;
+        if (sub == 1) { uv = 0.0 - uv; }
+        _sr_two_sum(pq, uv, &t);
+        var sh: f64 = load64(&t);
+        var se: f64 = load64(&t + 8);
+        var ph: f64 = two * sh;
+        var pl: f64 = two * se;
+        store64(&a, ph);
+        store64(&a + 8, pl);
+    }
+    store64(&b, s);
+    store64(&b + 8, 0);
+    return _sr_dd_mul(&b, &a, r);
+}
+
+# Joint j's local transform as 16 pairs at out (256 bytes).
+fn _sr_dd_local(j, out) {
+    var x: f64 = f32_to(load32(j + 84));
+    var y: f64 = f32_to(load32(j + 88));
+    var z: f64 = f32_to(load32(j + 92));
+    var w: f64 = f32_to(load32(j + 96));
+    var s0: f64 = f32_to(load32(j + 100));
+    var s1: f64 = f32_to(load32(j + 104));
+    var s2: f64 = f32_to(load32(j + 108));
+    var zero: f64 = 0.0;
+    _sr_dd_entry(s0, y, z, zero, zero, 0, 0, out);
+    _sr_dd_entry(s0, x, y, w, z, 1, 0, out + 16);
+    _sr_dd_entry(s0, x, z, w, y, 1, 1, out + 32);
+    _sr_dd_entry(s1, x, y, w, z, 1, 1, out + 64);
+    _sr_dd_entry(s1, x, z, zero, zero, 0, 0, out + 80);
+    _sr_dd_entry(s1, y, z, w, x, 1, 0, out + 96);
+    _sr_dd_entry(s2, x, z, w, y, 1, 0, out + 128);
+    _sr_dd_entry(s2, y, z, w, x, 1, 1, out + 144);
+    _sr_dd_entry(s2, x, y, zero, zero, 0, 0, out + 160);
+    var c = 0;
+    while (c < 3) {
+        store64(out + (c * 4 + 3) * 16, 0);
+        store64(out + (c * 4 + 3) * 16 + 8, 0);
+        var tv: f64 = f32_to(load32(j + 72 + c * 4));
+        store64(out + (12 + c) * 16, tv);
+        store64(out + (12 + c) * 16 + 8, 0);
+        c = c + 1;
+    }
+    var one: f64 = 1.0;
+    store64(out + 240, one);
+    store64(out + 248, 0);
+    return out;
+}
+
+# out = a · b for affine pair matrices (256 bytes each; b's row 3 is 0, 0, 0, 1).
+fn _sr_dd_mmul(a, b, out) {
+    var pr[16];
+    var acc[16];
+    var col = 0;
+    while (col < 4) {
+        var row = 0;
+        while (row < 3) {
+            store64(&acc, 0);
+            store64(&acc + 8, 0);
+            var k = 0;
+            while (k < 3) {
+                _sr_dd_mul(a + (k * 4 + row) * 16, b + (col * 4 + k) * 16, &pr);
+                _sr_dd_add(&acc, &pr, &acc);
+                k = k + 1;
+            }
+            if (col == 3) { _sr_dd_add(&acc, a + (12 + row) * 16, &acc); }
+            store64(out + (col * 4 + row) * 16, load64(&acc));
+            store64(out + (col * 4 + row) * 16 + 8, load64(&acc + 8));
+            row = row + 1;
+        }
+        store64(out + (col * 4 + 3) * 16, 0);
+        store64(out + (col * 4 + 3) * 16 + 8, 0);
+        col = col + 1;
+    }
+    var one: f64 = 1.0;
+    store64(out + 240, one);
+    return out;
+}
+
+# Joint i's pair matrix and its double-double error bounds, memoized in ddm (288 bytes a joint): the chain of parents
+# the records name is climbed to a computed or root joint, then multiplied down. Returns the joint's block.
+fn _sr_dd_world(joints, i, ddm): i64 {
+    var rec = _sr_anim_scratch + 17536;
+    var ch = _sr_anim_scratch + 16512;
+    var lr[64];
+    var lf[128];
+    var ld[256];
+    var len = 0;
+    var k = i;
+    var climbing = 1;
+    while (climbing == 1 && load64(ddm + k * 288 + 272) == 0) {
+        store64(ch + len * 8, k);
+        len = len + 1;
+        var p = load64(rec + k * 64 + 40);
+        if (p < 0) { climbing = 0; } else { k = p; }
+    }
+    var one: f64 = 1.0;
+    var two: f64 = 2.0;
+    while (len > 0) {
+        len = len - 1;
+        k = load64(ch + len * 8);
+        var j = joints + k * 112;
+        var blk = ddm + k * 288;
+        _sr_local64_rec(j, &lf, &lr);
+        var x: f64 = f32_to(load32(j + 84));
+        var y: f64 = f32_to(load32(j + 88));
+        var z: f64 = f32_to(load32(j + 92));
+        var w: f64 = f32_to(load32(j + 96));
+        var n: f64 = ((((x * x) + (y * y)) + (z * z)) + (w * w)) * _SR_RC_UP;
+        var smax: f64 = load64(&lr);                # ‖R*_L‖ ≥ max|s|: a bound on it serves
+        var erl: f64 = ((_SR_DD_LOC * (one + (two * n))) * smax) * _SR_RC_UP;
+        var p2 = load64(rec + k * 64 + 40);
+        if (p2 >= 0) {
+            _sr_dd_local(j, &ld);
+            var pb = ddm + p2 * 288;
+            _sr_dd_mmul(pb, &ld, blk);
+            var pr = rec + p2 * 64;
+            var nrp: f64 = load64(pr);
+            var erp0: f64 = load64(pr + 8);
+            var ntp0: f64 = load64(pr + 16);
+            var etp0: f64 = load64(pr + 24);
+            var nrpc: f64 = nrp + erp0;
+            var ntpc: f64 = ntp0 + etp0;
+            var nrlc: f64 = load64(&lr + 56);
+            var ntl: f64 = load64(&lr + 16);
+            var erp: f64 = load64(pb + 256);
+            var etp: f64 = load64(pb + 264);
+            var er: f64 = (((erp * nrlc) + (nrp * erl)) + ((_SR_DD_C1 * nrpc) * nrlc)) * _SR_RC_UP;
+            var et: f64 = (((erp * ntl) + etp) + (_SR_DD_C1 * ((nrpc * ntl) + ntpc))) * _SR_RC_UP;
+            store64(blk + 256, er);
+            store64(blk + 264, et);
+        } else {
+            _sr_dd_local(j, blk);
+            store64(blk + 256, erl);
+            store64(blk + 264, 0);
+        }
+        store64(blk + 272, 1);
+    }
+    return ddm + i * 288;
+}
+
+# The f32 (bits) of a pair value hi + lo within b of an exact one, or −1 when undecided. The candidate is hi's f32 r.
+# The value lies strictly between r's midpoints with its neighbours by more than b (a margin covers the f64
+# differences' rounding), or beyond one of them by more than b, which makes that neighbour the answer (|lo| + b is far
+# below its ulp). A zero, the largest f32 or a value not finite is undecided.
+#must_use
+fn _sr_dd_decide(hi: f64, lo: f64, b: f64): i64 {
+    var h: f64 = hi;
+    var r = f32_from(h);
+    var ra = r & 0x7FFFFFFF;
+    if (ra == 0 || ra >= 0x7F7FFFFF) { return 0 - 1; }
+    var o = _sr_f32_ord(r);
+    var rv: f64 = f32_to(r);
+    var uv: f64 = f32_to(_sr_f32_unord(o + 1));
+    var dv: f64 = f32_to(_sr_f32_unord(o - 1));
+    var half: f64 = 0.5;
+    var mu: f64 = (rv + uv) * half;
+    var md: f64 = (dv + rv) * half;
+    var zero: f64 = 0.0;
+    var ah: f64 = h;
+    if (ah < zero) { ah = zero - ah; }
+    var b2: f64 = (b * 2.0) + (ah * _SR_DD_LOC);
+    var du: f64 = (mu - h) - lo;                   # how far the value lies below the upper midpoint
+    var dl: f64 = (h - md) + lo;                   # how far above the lower one
+    var nb: f64 = zero - b2;
+    if (du > b2 && dl > b2) { return r; }
+    if (du < nb) {                                 # past the upper midpoint: the next f32 up (|lo| + b ≪ its ulp)
+        var up = _sr_f32_unord(o + 1);
+        if ((up & 0x7FFFFFFF) == 0 || (up & 0x7FFFFFFF) >= 0x7F7FFFFF) { return 0 - 1; }
+        return up;
+    }
+    if (dl < nb) {
+        var dn = _sr_f32_unord(o - 1);
+        if ((dn & 0x7FFFFFFF) == 0 || (dn & 0x7FFFFFFF) >= 0x7F7FFFFF) { return 0 - 1; }
+        return dn;
+    }
+    return 0 - 1;
+}
+
+# Joint i's world transform from the double-double chain (16 f32 at out): masked zeros +0, row 3 exact, the rest
+# decided (_sr_dd_decide). Returns 1, or 0 when an entry is undecided.
+fn _sr_dd_world_round(joints, i, ddm, out): i64 {
+    var blk = _sr_dd_world(joints, i, ddm);
+    var mask = load64(_sr_anim_scratch + 17536 + i * 64 + 32);
+    var er: f64 = load64(blk + 256);
+    var et: f64 = load64(blk + 264);
+    var k = 0;
+    while (k < 16) {
+        var hi: f64 = load64(blk + k * 16);
+        var lo: f64 = load64(blk + k * 16 + 8);
+        if ((k & 3) == 3) {
+            store32(out + k * 4, f32_from(hi));
+        } elif (((mask >> k) & 1) == 1) {
+            store32(out + k * 4, 0);
+        } else {
+            var b: f64 = er;
+            if (k >= 12) { b = et; }
+            var r = _sr_dd_decide(hi, lo, b);
+            if (r < 0) { return 0; }
+            store32(out + k * 4, r);
+        }
+        k = k + 1;
+    }
+    return 1;
+}
+
+# Joint i's joint matrix from the double-double chain times its inverse bind (16 f32 at out): row 3 exact, the rest
+# decided with each column's bound, or +0 where the zero pattern shows it exact. Returns 1, or 0 when undecided.
+fn _sr_dd_joint_round(joints, i, ddm, out): i64 {
+    var blk = _sr_dd_world(joints, i, ddm);
+    var wr = _sr_anim_scratch + 17536 + i * 64;
+    var ib = joints + i * 112 + 8;
+    var nr0: f64 = load64(wr);
+    var er0: f64 = load64(wr + 8);
+    var nt0: f64 = load64(wr + 16);
+    var et0: f64 = load64(wr + 24);
+    var nrc: f64 = nr0 + er0;
+    var ntc: f64 = nt0 + et0;
+    var er: f64 = load64(blk + 256);
+    var et: f64 = load64(blk + 264);
+    var nib = 0;
+    var k = 0;
+    while (k < 16) {
+        var eb = load32(ib + k * 4);
+        if ((eb & 0x7F800000) == 0x7F800000) { return 0; }
+        if ((eb & 0x7FFFFFFF) != 0) { nib = nib | (1 << k); }
+        k = k + 1;
+    }
+    var nz = _sr_nz_mul(~load64(wr + 32) & 0x7777, nib);
+    var zero: f64 = 0.0;
+    var pr[16];
+    var acc[16];
+    var bp[16];
+    var col = 0;
+    while (col < 4) {
+        var c4 = ib + col * 16;
+        var n3: f64 = zero;
+        var r3 = 0;
+        while (r3 < 3) {
+            var e: f64 = f32_to(load32(c4 + r3 * 4));
+            if (e < zero) { e = zero - e; }
+            n3 = n3 + e;
+            r3 = r3 + 1;
+        }
+        var i3: f64 = f32_to(load32(c4 + 12));
+        if (i3 < zero) { i3 = zero - i3; }
+        var b: f64 = (((er * n3) + (et * i3)) + (_SR_DD_C1 * ((nrc * n3) + (ntc * i3)))) * _SR_RC_UP;
+        var row = 0;
+        while (row < 3) {
+            var at = col * 4 + row;
+            if (((nz >> at) & 1) == 0) {
+                store32(out + at * 4, 0);
+            } else {
+                store64(&acc, 0);
+                store64(&acc + 8, 0);
+                k = 0;
+                while (k < 4) {
+                    var bv: f64 = f32_to(load32(c4 + k * 4));
+                    store64(&bp, bv);
+                    store64(&bp + 8, 0);
+                    _sr_dd_mul(blk + (k * 4 + row) * 16, &bp, &pr);
+                    _sr_dd_add(&acc, &pr, &acc);
+                    k = k + 1;
+                }
+                var r = _sr_dd_decide(load64(&acc), load64(&acc + 8), b);
+                if (r < 0) { return 0; }
+                store32(out + at * 4, r);
+            }
+            row = row + 1;
+        }
+        var v3: f64 = f32_to(load32(c4 + 12));
+        store32(out + (col * 4 + 3) * 4, f32_from(v3));       # the inverse bind's row 3: exact
+        col = col + 1;
+    }
+    return 1;
+}
+
+# A new double-double memo for n joints (none computed), or 0.
+fn _sr_dd_memo_new(n): i64 {
+    var m = fl_alloc(n * 288 + 8);
+    if (m == 0) { return 0; }
+    var i = 0;
+    while (i < n) {
+        store64(m + i * 288 + 272, 0);
+        i = i + 1;
+    }
     return m;
 }
 
-# a · b (a: 16 f64; b: 16 f32, widened) rounded once to 16 f32 at out: a joint matrix.
-fn _sr_mul64_round(a, b, out) {
+# ── the exact fallback ───────────────────────────────────────────────────────────────
+
+# Frees the 16 bigs at m (a block of 16 pointers) and the block.
+fn _sr_bn_free16(m) {
+    if (m == 0) { return 0; }
+    var i = 0;
+    while (i < 16) {
+        _sr_bn_free(load64(m + i * 8));
+        i = i + 1;
+    }
+    fl_free(m);
+    return 0;
+}
+
+# A new block of 16 big pointers, zeroed, or 0.
+fn _sr_bn_new16(): i64 {
+    var m = fl_alloc(128);
+    if (m == 0) { return 0; }
+    var i = 0;
+    while (i < 16) {
+        store64(m + i * 8, 0);
+        i = i + 1;
+    }
+    return m;
+}
+
+# 1 when every pointer of the block m is set.
+#must_use
+fn _sr_bn_ok16(m): i64 {
+    if (m == 0) { return 0; }
+    var i = 0;
+    while (i < 16) {
+        if (load64(m + i * 8) == 0) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# p·p·… exactly: s·(1 − 2(p² + q²)) as a big.
+fn _sr_bn_one_minus(s, p, q): i64 {
+    var pp = _sr_bn_mul(p, p);
+    var qq = _sr_bn_mul(q, q);
+    var sum = _sr_bn_add(pp, qq, 0);
+    var two: f64 = 2.0;
+    var tb = _sr_bn_f64(two);
+    var t2 = _sr_bn_mul(sum, tb);
+    var one: f64 = 1.0;
+    var ob = _sr_bn_f64(one);
+    var b = _sr_bn_add(ob, t2, 1);
+    var r = _sr_bn_mul(s, b);
+    _sr_bn_free(pp);
+    _sr_bn_free(qq);
+    _sr_bn_free(sum);
+    _sr_bn_free(tb);
+    _sr_bn_free(t2);
+    _sr_bn_free(ob);
+    _sr_bn_free(b);
+    return r;
+}
+
+# s·2(pq ± uv) (sub 1: minus) as a big.
+fn _sr_bn_twice(s, p, q, u, v, sub): i64 {
+    var pq = _sr_bn_mul(p, q);
+    var uv = _sr_bn_mul(u, v);
+    var sm = _sr_bn_add(pq, uv, sub);
+    var two: f64 = 2.0;
+    var tb = _sr_bn_f64(two);
+    var t2 = _sr_bn_mul(sm, tb);
+    var r = _sr_bn_mul(s, t2);
+    _sr_bn_free(pq);
+    _sr_bn_free(uv);
+    _sr_bn_free(sm);
+    _sr_bn_free(tb);
+    _sr_bn_free(t2);
+    return r;
+}
+
+# Joint j's local transform exactly (compose_trs's formula), as a new block of 16 bigs, or 0.
+fn _sr_bn_local(j): i64 {
+    var m = _sr_bn_new16();
+    if (m == 0) { return 0; }
+    var q[32];
+    var k = 0;
+    while (k < 4) {
+        var qv: f64 = f32_to(load32(j + 84 + k * 4));
+        store64(&q + k * 8, _sr_bn_f64(qv));
+        k = k + 1;
+    }
+    var x = load64(&q);
+    var y = load64(&q + 8);
+    var z = load64(&q + 16);
+    var w = load64(&q + 24);
+    var c = 0;
+    while (c < 3) {
+        var sv: f64 = f32_to(load32(j + 100 + c * 4));
+        var sb = _sr_bn_f64(sv);
+        if (c == 0) {
+            store64(m, _sr_bn_one_minus(sb, y, z));
+            store64(m + 8, _sr_bn_twice(sb, x, y, w, z, 0));
+            store64(m + 16, _sr_bn_twice(sb, x, z, w, y, 1));
+        } elif (c == 1) {
+            store64(m + 32, _sr_bn_twice(sb, x, y, w, z, 1));
+            store64(m + 40, _sr_bn_one_minus(sb, x, z));
+            store64(m + 48, _sr_bn_twice(sb, y, z, w, x, 0));
+        } else {
+            store64(m + 64, _sr_bn_twice(sb, x, z, w, y, 0));
+            store64(m + 72, _sr_bn_twice(sb, y, z, w, x, 1));
+            store64(m + 80, _sr_bn_one_minus(sb, x, y));
+        }
+        _sr_bn_free(sb);
+        var tv: f64 = f32_to(load32(j + 72 + c * 4));
+        store64(m + 96 + c * 8, _sr_bn_f64(tv));
+        store64(m + (c * 4 + 3) * 8, _sr_bn_new(0));
+        c = c + 1;
+    }
+    var one: f64 = 1.0;
+    store64(m + 120, _sr_bn_f64(one));
+    k = 0;
+    while (k < 4) {
+        _sr_bn_free(load64(&q + k * 8));
+        k = k + 1;
+    }
+    if (_sr_bn_ok16(m) == 0) {
+        _sr_bn_free16(m);
+        return 0;
+    }
+    return m;
+}
+
+# a·b (blocks of 16 bigs, column-major) exactly, mul_mat4's sum: a new block, or 0.
+fn _sr_bn_matmul(a, b): i64 {
+    var m = _sr_bn_new16();
+    if (m == 0) { return 0; }
+    var col = 0;
+    while (col < 4) {
+        var row = 0;
+        while (row < 4) {
+            var acc = _sr_bn_new(0);
+            var k = 0;
+            while (k < 4 && acc != 0) {
+                var pr = _sr_bn_mul(load64(a + (k * 4 + row) * 8), load64(b + (col * 4 + k) * 8));
+                var nx = 0;
+                if (pr != 0) { nx = _sr_bn_add(acc, pr, 0); }
+                _sr_bn_free(pr);
+                _sr_bn_free(acc);
+                acc = nx;
+                k = k + 1;
+            }
+            store64(m + (col * 4 + row) * 8, acc);
+            row = row + 1;
+        }
+        col = col + 1;
+    }
+    if (_sr_bn_ok16(m) == 0) {
+        _sr_bn_free16(m);
+        return 0;
+    }
+    return m;
+}
+
+# Joint i's exact world transform, memoized in memo (SR_MAX_JOINTS block pointers): the chain of parents the records
+# name (at 40) is climbed to a memoized or root joint, then multiplied down. Returns the block, or 0.
+fn _sr_bn_world(joints, i, memo): i64 {
+    var rec = _sr_anim_scratch + 17536;
+    var ch = _sr_anim_scratch + 16512;
+    var len = 0;
+    var k = i;
+    var climbing = 1;
+    while (climbing == 1 && load64(memo + k * 8) == 0) {
+        store64(ch + len * 8, k);
+        len = len + 1;
+        var p = load64(rec + k * 64 + 40);
+        if (p < 0) { climbing = 0; } else { k = p; }
+    }
+    while (len > 0) {
+        len = len - 1;
+        k = load64(ch + len * 8);
+        var lb = _sr_bn_local(joints + k * 112);
+        if (lb == 0) { return 0; }
+        var p2 = load64(rec + k * 64 + 40);
+        if (p2 >= 0) {
+            var wb = _sr_bn_matmul(load64(memo + p2 * 8), lb);
+            _sr_bn_free16(lb);
+            if (wb == 0) { return 0; }
+            store64(memo + k * 8, wb);
+        } else {
+            store64(memo + k * 8, lb);
+        }
+    }
+    return load64(memo + i * 8);
+}
+
+# Frees the memo's blocks and the memo.
+fn _sr_bn_memo_free(memo, n) {
+    if (memo == 0) { return 0; }
+    var i = 0;
+    while (i < n) {
+        _sr_bn_free16(load64(memo + i * 8));
+        i = i + 1;
+    }
+    fl_free(memo);
+    return 0;
+}
+
+# A new memo for n joints, zeroed, or 0.
+fn _sr_bn_memo_new(n): i64 {
+    var memo = fl_alloc(n * 8 + 8);
+    if (memo == 0) { return 0; }
+    var i = 0;
+    while (i < n) {
+        store64(memo + i * 8, 0);
+        i = i + 1;
+    }
+    return memo;
+}
+
+# Rounds the block of 16 bigs m into 16 f32 at out (exact zeros +0).
+fn _sr_bn_round16(m, out) {
+    var i = 0;
+    while (i < 16) {
+        store32(out + i * 4, _sr_bn_f32(load64(m + i * 8)));
+        i = i + 1;
+    }
+    return out;
+}
+
+# ── outputs ──────────────────────────────────────────────────────────────────────────
+
+# Joint i's world transform (16 f32 at out) from the scratch: a root's sr_compose_trs; else each entry decided from its
+# f64 value and its block's bound, or +0 from the mask. Returns 1, or 0 when an entry is undecided (out partly written).
+fn _sr_world_round(joints, i, out): i64 {
+    var w = _sr_anim_scratch;
+    var wr = w + 17536 + i * 64;
+    var j = joints + i * 112;
+    if (load64(wr + 40) < 0) {
+        sr_compose_trs(j + 72, j + 84, j + 100, out);
+        return 1;
+    }
+    if (load64(wr + 48) == 1) { return 0; }
+    var m = w + i * 128;
+    var mask = load64(wr + 32);
+    var er: f64 = load64(wr + 8);
+    var et: f64 = load64(wr + 24);
+    var k = 0;
+    while (k < 16) {
+        var v: f64 = load64(m + k * 8);
+        if ((k & 3) == 3) {
+            store32(out + k * 4, f32_from(v));                 # row 3: exact
+        } elif (((mask >> k) & 1) == 1) {
+            store32(out + k * 4, 0);
+        } else {
+            var b: f64 = er;
+            if (k >= 12) { b = et; }
+            var lo: f64 = v - b;
+            var hi: f64 = v + b;
+            var r = f32_from(lo);
+            if ((r & 0x7FFFFFFF) == 0 || f32_from(hi) != r) { return 0; }
+            store32(out + k * 4, r);
+        }
+        k = k + 1;
+    }
+    return 1;
+}
+
+# Joint i's joint matrix, world transform · inverse bind (16 f32 at out), from the scratch: each entry decided from its
+# f64 value and its column's bound, or +0 where the zero pattern of W·IB shows it exact (_sr_nz_mul). Returns 1, or 0
+# when an entry is undecided, or the inverse bind is not finite.
+fn _sr_joint_round(joints, i, out): i64 {
+    var w = _sr_anim_scratch;
+    var wr = w + 17536 + i * 64;
+    if (load64(wr + 48) == 1) { return 0; }
+    var ib = joints + i * 112 + 8;
+    var m[128];
+    _sr_mul64_f32(w + i * 128, ib, &m);
+    var nrp: f64 = load64(wr);
+    var erp: f64 = load64(wr + 8);
+    var ntp: f64 = load64(wr + 16);
+    var etp: f64 = load64(wr + 24);
+    var nrc: f64 = nrp + erp;
+    var ntc: f64 = ntp + etp;
+    var nib = 0;
+    var k = 0;
+    while (k < 16) {
+        var eb = load32(ib + k * 4);
+        if ((eb & 0x7F800000) == 0x7F800000) { return 0; }
+        if ((eb & 0x7FFFFFFF) != 0) { nib = nib | (1 << k); }
+        k = k + 1;
+    }
+    var nz = _sr_nz_mul(~load64(wr + 32) & 0x7777, nib);
+    var zero: f64 = 0.0;
+    var col = 0;
+    while (col < 4) {
+        var c4 = ib + col * 16;
+        var e0: f64 = f32_to(load32(c4));
+        var e1: f64 = f32_to(load32(c4 + 4));
+        var e2: f64 = f32_to(load32(c4 + 8));
+        var i3: f64 = f32_to(load32(c4 + 12));
+        if (e0 < zero) { e0 = zero - e0; }
+        if (e1 < zero) { e1 = zero - e1; }
+        if (e2 < zero) { e2 = zero - e2; }
+        if (i3 < zero) { i3 = zero - i3; }
+        var n3: f64 = (e0 + e1) + e2;
+        var b: f64 = (((erp * n3) + (etp * i3)) + (_SR_RC_C1 * ((nrc * n3) + (ntc * i3)))) * _SR_RC_UP;
+        var row = 0;
+        while (row < 3) {
+            var at = col * 4 + row;
+            if (((nz >> at) & 1) == 0) {
+                store32(out + at * 4, 0);
+            } else {
+                var v: f64 = load64(&m + at * 8);
+                var lo: f64 = v - b;
+                var hi: f64 = v + b;
+                var r = f32_from(lo);
+                if ((r & 0x7FFFFFFF) == 0 || f32_from(hi) != r) { return 0; }
+                store32(out + at * 4, r);
+            }
+            row = row + 1;
+        }
+        var v3: f64 = load64(&m + (col * 4 + 3) * 8);
+        store32(out + (col * 4 + 3) * 4, f32_from(v3));       # the inverse bind's row 3: exact
+        col = col + 1;
+    }
+    return 1;
+}
+
+# a · b (a: 16 f64; b: 16 f32, widened) in f64 into out (16 f64), mul_mat4's sums in its order.
+fn _sr_mul64_f32(a, b, out) {
     var a00: f64 = load64(a + 0);
     var a01: f64 = load64(a + 8);
     var a02: f64 = load64(a + 16);
@@ -7950,190 +9251,57 @@ fn _sr_mul64_round(a, b, out) {
     var b32: f64 = f32_to(load32(b + 56));
     var b33: f64 = f32_to(load32(b + 60));
     var z: f64 = 0.0;
-    var r00: f64 = (((z + (a00 * b00)) + (a10 * b01)) + (a20 * b02)) + (a30 * b03);
-    var r01: f64 = (((z + (a01 * b00)) + (a11 * b01)) + (a21 * b02)) + (a31 * b03);
-    var r02: f64 = (((z + (a02 * b00)) + (a12 * b01)) + (a22 * b02)) + (a32 * b03);
-    var r03: f64 = (((z + (a03 * b00)) + (a13 * b01)) + (a23 * b02)) + (a33 * b03);
-    var r10: f64 = (((z + (a00 * b10)) + (a10 * b11)) + (a20 * b12)) + (a30 * b13);
-    var r11: f64 = (((z + (a01 * b10)) + (a11 * b11)) + (a21 * b12)) + (a31 * b13);
-    var r12: f64 = (((z + (a02 * b10)) + (a12 * b11)) + (a22 * b12)) + (a32 * b13);
-    var r13: f64 = (((z + (a03 * b10)) + (a13 * b11)) + (a23 * b12)) + (a33 * b13);
-    var r20: f64 = (((z + (a00 * b20)) + (a10 * b21)) + (a20 * b22)) + (a30 * b23);
-    var r21: f64 = (((z + (a01 * b20)) + (a11 * b21)) + (a21 * b22)) + (a31 * b23);
-    var r22: f64 = (((z + (a02 * b20)) + (a12 * b21)) + (a22 * b22)) + (a32 * b23);
-    var r23: f64 = (((z + (a03 * b20)) + (a13 * b21)) + (a23 * b22)) + (a33 * b23);
-    var r30: f64 = (((z + (a00 * b30)) + (a10 * b31)) + (a20 * b32)) + (a30 * b33);
-    var r31: f64 = (((z + (a01 * b30)) + (a11 * b31)) + (a21 * b32)) + (a31 * b33);
-    var r32: f64 = (((z + (a02 * b30)) + (a12 * b31)) + (a22 * b32)) + (a32 * b33);
-    var r33: f64 = (((z + (a03 * b30)) + (a13 * b31)) + (a23 * b32)) + (a33 * b33);
-    store32(out + 0, f32_from(r00));
-    store32(out + 4, f32_from(r01));
-    store32(out + 8, f32_from(r02));
-    store32(out + 12, f32_from(r03));
-    store32(out + 16, f32_from(r10));
-    store32(out + 20, f32_from(r11));
-    store32(out + 24, f32_from(r12));
-    store32(out + 28, f32_from(r13));
-    store32(out + 32, f32_from(r20));
-    store32(out + 36, f32_from(r21));
-    store32(out + 40, f32_from(r22));
-    store32(out + 44, f32_from(r23));
-    store32(out + 48, f32_from(r30));
-    store32(out + 52, f32_from(r31));
-    store32(out + 56, f32_from(r32));
-    store32(out + 60, f32_from(r33));
+    store64(out + 0, (((z + (a00 * b00)) + (a10 * b01)) + (a20 * b02)) + (a30 * b03));
+    store64(out + 8, (((z + (a01 * b00)) + (a11 * b01)) + (a21 * b02)) + (a31 * b03));
+    store64(out + 16, (((z + (a02 * b00)) + (a12 * b01)) + (a22 * b02)) + (a32 * b03));
+    store64(out + 24, (((z + (a03 * b00)) + (a13 * b01)) + (a23 * b02)) + (a33 * b03));
+    store64(out + 32, (((z + (a00 * b10)) + (a10 * b11)) + (a20 * b12)) + (a30 * b13));
+    store64(out + 40, (((z + (a01 * b10)) + (a11 * b11)) + (a21 * b12)) + (a31 * b13));
+    store64(out + 48, (((z + (a02 * b10)) + (a12 * b11)) + (a22 * b12)) + (a32 * b13));
+    store64(out + 56, (((z + (a03 * b10)) + (a13 * b11)) + (a23 * b12)) + (a33 * b13));
+    store64(out + 64, (((z + (a00 * b20)) + (a10 * b21)) + (a20 * b22)) + (a30 * b23));
+    store64(out + 72, (((z + (a01 * b20)) + (a11 * b21)) + (a21 * b22)) + (a31 * b23));
+    store64(out + 80, (((z + (a02 * b20)) + (a12 * b21)) + (a22 * b22)) + (a32 * b23));
+    store64(out + 88, (((z + (a03 * b20)) + (a13 * b21)) + (a23 * b22)) + (a33 * b23));
+    store64(out + 96, (((z + (a00 * b30)) + (a10 * b31)) + (a20 * b32)) + (a30 * b33));
+    store64(out + 104, (((z + (a01 * b30)) + (a11 * b31)) + (a21 * b32)) + (a31 * b33));
+    store64(out + 112, (((z + (a02 * b30)) + (a12 * b31)) + (a22 * b32)) + (a32 * b33));
+    store64(out + 120, (((z + (a03 * b30)) + (a13 * b31)) + (a23 * b32)) + (a33 * b33));
     return out;
 }
 
-# out = a · TRS(joint j) in f64 (a: 16 f64; out: 16 f64): _sr_compose_trs64's matrix, kept in locals rather than
-# stored and reloaded, then sr_mul_mat4's sums in its order with no rounding.
-fn _sr_mul64_trs(a, j, out) {
-    var a00: f64 = load64(a + 0);
-    var a01: f64 = load64(a + 8);
-    var a02: f64 = load64(a + 16);
-    var a03: f64 = load64(a + 24);
-    var a10: f64 = load64(a + 32);
-    var a11: f64 = load64(a + 40);
-    var a12: f64 = load64(a + 48);
-    var a13: f64 = load64(a + 56);
-    var a20: f64 = load64(a + 64);
-    var a21: f64 = load64(a + 72);
-    var a22: f64 = load64(a + 80);
-    var a23: f64 = load64(a + 88);
-    var a30: f64 = load64(a + 96);
-    var a31: f64 = load64(a + 104);
-    var a32: f64 = load64(a + 112);
-    var a33: f64 = load64(a + 120);
-    var x: f64 = f32_to(load32(j + 84));
-    var y: f64 = f32_to(load32(j + 88));
-    var z: f64 = f32_to(load32(j + 92));
-    var w: f64 = f32_to(load32(j + 96));
-    var one: f64 = 1.0;
-    var two: f64 = 2.0;
-    var zero: f64 = 0.0;
-    var s0: f64 = f32_to(load32(j + 100));
-    var s1: f64 = f32_to(load32(j + 104));
-    var s2: f64 = f32_to(load32(j + 108));
-    var b00: f64 = s0 * (one - (two * ((y * y) + (z * z))));
-    var b01: f64 = s0 * (two * ((x * y) + (w * z)));
-    var b02: f64 = s0 * (two * ((x * z) - (w * y)));
-    var b10: f64 = s1 * (two * ((x * y) - (w * z)));
-    var b11: f64 = s1 * (one - (two * ((x * x) + (z * z))));
-    var b12: f64 = s1 * (two * ((y * z) + (w * x)));
-    var b20: f64 = s2 * (two * ((x * z) + (w * y)));
-    var b21: f64 = s2 * (two * ((y * z) - (w * x)));
-    var b22: f64 = s2 * (one - (two * ((x * x) + (y * y))));
-    var b30: f64 = f32_to(load32(j + 72));
-    var b31: f64 = f32_to(load32(j + 76));
-    var b32: f64 = f32_to(load32(j + 80));
-    store64(out + 0, (((zero + (a00 * b00)) + (a10 * b01)) + (a20 * b02)) + (a30 * zero));
-    store64(out + 8, (((zero + (a01 * b00)) + (a11 * b01)) + (a21 * b02)) + (a31 * zero));
-    store64(out + 16, (((zero + (a02 * b00)) + (a12 * b01)) + (a22 * b02)) + (a32 * zero));
-    store64(out + 24, (((zero + (a03 * b00)) + (a13 * b01)) + (a23 * b02)) + (a33 * zero));
-    store64(out + 32, (((zero + (a00 * b10)) + (a10 * b11)) + (a20 * b12)) + (a30 * zero));
-    store64(out + 40, (((zero + (a01 * b10)) + (a11 * b11)) + (a21 * b12)) + (a31 * zero));
-    store64(out + 48, (((zero + (a02 * b10)) + (a12 * b11)) + (a22 * b12)) + (a32 * zero));
-    store64(out + 56, (((zero + (a03 * b10)) + (a13 * b11)) + (a23 * b12)) + (a33 * zero));
-    store64(out + 64, (((zero + (a00 * b20)) + (a10 * b21)) + (a20 * b22)) + (a30 * zero));
-    store64(out + 72, (((zero + (a01 * b20)) + (a11 * b21)) + (a21 * b22)) + (a31 * zero));
-    store64(out + 80, (((zero + (a02 * b20)) + (a12 * b21)) + (a22 * b22)) + (a32 * zero));
-    store64(out + 88, (((zero + (a03 * b20)) + (a13 * b21)) + (a23 * b22)) + (a33 * zero));
-    store64(out + 96, (((zero + (a00 * b30)) + (a10 * b31)) + (a20 * b32)) + (a30 * one));
-    store64(out + 104, (((zero + (a01 * b30)) + (a11 * b31)) + (a21 * b32)) + (a31 * one));
-    store64(out + 112, (((zero + (a02 * b30)) + (a12 * b31)) + (a22 * b32)) + (a32 * one));
-    store64(out + 120, (((zero + (a03 * b30)) + (a13 * b31)) + (a23 * b32)) + (a33 * one));
-    return out;
-}
-
-# ── world transforms, joint matrices ─────────────────────────────────────────────────
-
-# Joint i's parent when it is in range and not i itself, else −1 (a root).
-#must_use
-fn _sr_parent_of(joints, i, n): i64 {
-    var p = load64(joints + i * 112);
-    if (p >= 0 && p < n && p != i) { return p; }
-    return 0 - 1;
-}
-
-# Fills the scratch world transforms (f64) of the n ≤ SR_MAX_JOINTS joints: one forward pass when every parent
-# precedes its child (and resolve is 0), else Rust's general walk (each unresolved ancestor chain climbed once, then
-# resolved top-down; a parent out of range, the joint itself, or closing a cycle makes a root). Returns n, or 0 when
-# the scratch can't be allocated.
-fn _sr_world64(joints, n, resolve): i64 {
-    var w = _sr_anim_scratch_get();
-    if (w == 0) { return 0; }
-    var sorted = 1 - resolve;
-    var i = 0;
-    while (sorted == 1 && i < n) {
-        var p = load64(joints + i * 112);
-        if (p >= i) { sorted = 0; }
-        i = i + 1;
-    }
-    if (sorted == 1) {
-        i = 0;
-        while (i < n) {
-            var pj = load64(joints + i * 112);
-            if (pj >= 0) {
-                _sr_mul64_trs(w + pj * 128, joints + i * 112, w + i * 128);
-            } else {
-                _sr_compose_trs64(joints + i * 112, w + i * 128);
-            }
-            i = i + 1;
-        }
-        return n;
-    }
-    var st = w + 16384;
-    var ch = w + 16512;
-    i = 0;
-    while (i < n) {
-        store8(st + i, 0);
-        i = i + 1;
-    }
-    var start = 0;
-    while (start < n) {
-        if (load8(st + start) != 2) {
-            var len = 0;
-            var j = start;
-            var climbing = 1;
-            while (climbing == 1) {
-                store8(st + j, 1);
-                store64(ch + len * 8, j);
-                len = len + 1;
-                var up = _sr_parent_of(joints, j, n);
-                if (up >= 0 && load8(st + up) == 0) { j = up; } else { climbing = 0; }
-            }
-            while (len > 0) {
-                len = len - 1;
-                var k = load64(ch + len * 8);
-                var pk = _sr_parent_of(joints, k, n);
-                if (pk >= 0 && load8(st + pk) == 2) {
-                    _sr_mul64_trs(w + pk * 128, joints + k * 112, w + k * 128);
-                } else {
-                    _sr_compose_trs64(joints + k * 112, w + k * 128);
-                }
-                store8(st + k, 2);
-            }
-        }
-        start = start + 1;
-    }
-    return n;
-}
-
-# The world transforms (16 f32 each, rounded once from f64) of the first min(n, SR_MAX_JOINTS) of the n joints, into
-# out; returns how many (0 when the scratch can't be allocated). resolve 1 forces the general walk. The oracle hooks
-# `world_transforms(_resolved)`.
+# The world transforms of the first min(n, SR_MAX_JOINTS) of the n joints (16 f32 each, each entry its exact value
+# rounded once), into out; returns how many (0 when the scratch can't be allocated, or an exact fallback can't). resolve
+# 1 forces the general walk. The oracle hooks `world_transforms(_resolved)`.
 fn _sr_world_out(joints, n, out, resolve): i64 {
     var c = n;
     if (c > SR_MAX_JOINTS) { c = SR_MAX_JOINTS; }
     if (c < 0) { c = 0; }
     c = _sr_world64(joints, c, resolve);
-    var w = _sr_anim_scratch;
+    var memo = 0;
+    var ddm = 0;
     var i = 0;
-    while (i < c * 16) {
-        var x: f64 = load64(w + i * 8);
-        store32(out + i * 4, f32_from(x));
+    while (i < c) {
+        var done = _sr_world_round(joints, i, out + i * 64);
+        if (done == 0 && load64(_sr_anim_scratch + 17536 + i * 64 + 48) == 0) {
+            if (ddm == 0) { ddm = _sr_dd_memo_new(c); }
+            if (ddm != 0) { done = _sr_dd_world_round(joints, i, ddm, out + i * 64); }
+        }
+        if (done == 0) {
+            if (memo == 0) { memo = _sr_bn_memo_new(c); }
+            var wb = 0;
+            if (memo != 0) { wb = _sr_bn_world(joints, i, memo); }
+            if (wb == 0) {
+                _sr_bn_memo_free(memo, c);
+                if (ddm != 0) { fl_free(ddm); }
+                return 0;
+            }
+            _sr_bn_round16(wb, out + i * 64);
+        }
         i = i + 1;
     }
+    _sr_bn_memo_free(memo, c);
+    if (ddm != 0) { fl_free(ddm); }
     return c;
 }
 
@@ -8144,20 +9312,55 @@ fn sr_world_transforms(joints, n, out): i64 { return _sr_world_out(joints, n, ou
 fn sr_world_transforms_resolved(joints, n, out): i64 { return _sr_world_out(joints, n, out, 1); }
 
 # The skeleton's joint matrices, world transform · inverse bind for each of its first SR_MAX_JOINTS joints (16 f32
-# each, rounded once from f64), into out (room for SR_MAX_JOINTS matrices: an SrJointUniforms' joints will do); returns
-# how many (0 when the one-time scratch allocation fails). Mirrors `Skeleton::compute_joint_matrices`.
+# each, each entry its exact value rounded once), into out (room for SR_MAX_JOINTS matrices: an SrJointUniforms'
+# joints will do); returns how many (0 when the one-time scratch allocation, or an exact fallback's, fails). Mirrors
+# `Skeleton::compute_joint_matrices`.
 fn SrSkeleton_compute_joint_matrices(sk, out): i64 {
     var joints = load64(sk);
     var c = load64(sk + 8);
     if (c > SR_MAX_JOINTS) { c = SR_MAX_JOINTS; }
     if (c < 0) { c = 0; }
     c = _sr_world64(joints, c, 0);
-    var w = _sr_anim_scratch;
+    var memo = 0;
+    var ddm = 0;
     var i = 0;
     while (i < c) {
-        _sr_mul64_round(w + i * 128, joints + i * 112 + 8, out + i * 64);
+        var done = _sr_joint_round(joints, i, out + i * 64);
+        if (done == 0 && load64(_sr_anim_scratch + 17536 + i * 64 + 48) == 0) {
+            if (ddm == 0) { ddm = _sr_dd_memo_new(c); }
+            if (ddm != 0) { done = _sr_dd_joint_round(joints, i, ddm, out + i * 64); }
+        }
+        if (done == 0) {
+            if (memo == 0) { memo = _sr_bn_memo_new(c); }
+            var wb = 0;
+            if (memo != 0) { wb = _sr_bn_world(joints, i, memo); }
+            var ibb = _sr_bn_new16();
+            if (wb == 0 || ibb == 0) {
+                _sr_bn_free(ibb);
+                _sr_bn_memo_free(memo, c);
+                if (ddm != 0) { fl_free(ddm); }
+                return 0;
+            }
+            var k = 0;
+            while (k < 16) {
+                var iv: f64 = f32_to(load32(joints + i * 112 + 8 + k * 4));
+                store64(ibb + k * 8, _sr_bn_f64(iv));
+                k = k + 1;
+            }
+            var jb = _sr_bn_matmul(wb, ibb);
+            _sr_bn_free16(ibb);
+            if (jb == 0) {
+                _sr_bn_memo_free(memo, c);
+                if (ddm != 0) { fl_free(ddm); }
+                return 0;
+            }
+            _sr_bn_round16(jb, out + i * 64);
+            _sr_bn_free16(jb);
+        }
         i = i + 1;
     }
+    _sr_bn_memo_free(memo, c);
+    if (ddm != 0) { fl_free(ddm); }
     return c;
 }
 

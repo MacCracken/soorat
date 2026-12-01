@@ -24,9 +24,9 @@ We are porting **away from Rust to Cyrius**.
 - **Rust 1.2.0** (tag `1.2.0`) is frozen in `rust-old/` as the functionality reference.
 - **The Cyrius port (2.0.0) has M0–M5 ported: the whole CPU track** (last commit `3fee87b`, "handoff").
   - **What "passing" means today is not yet correctness.** The corpus (29 golden modules) holds 26,975 rows
-    recorded from Rust by a Rust generator, plus 281 that Part 0 emitted. After 0c's `color`, `lights`, `tables`,
-    `color_optics`, `sprite`, `text`, `debug`, `primitives`, `viz` and `terrain` bites, and `animation`'s first,
-    8,392 of its 27,256 rows still expect **Rust's outputs**. The other 18,864 expect the correct value:
+    recorded from Rust by a Rust generator, plus 303 that Part 0 emitted. After 0c's `color`, `lights`, `tables`,
+    `color_optics`, `sprite`, `text`, `debug`, `primitives`, `viz` and `terrain` bites, and `animation`'s first two,
+    8,386 of its 27,278 rows still expect **Rust's outputs**. The other 18,892 expect the correct value:
     - the 1,436 `math` rows, re-derived (0b);
     - the 3,439 `color` rows, re-derived (0c), 42 of them emitted;
     - the 1,077 `lights` rows, re-derived (0c), 11 of them emitted;
@@ -38,8 +38,9 @@ We are porting **away from Rust to Cyrius**.
     - the 35 `primitives` rows, re-derived (0c), 7 of them emitted;
     - the 654 `viz` rows, re-derived (0c), 55 of them emitted;
     - the 17 `terrain` rows, re-derived (0c), 7 of them emitted;
-    - 860 of the 1,794 `animation` rows (brackets, lerps, local transforms, copies), re-derived (0c), 17 emitted;
-    - 2,957 swapped in from side tables: 2,882 class E, 1 correctly rounded, 49 adopted (R) and 25 under ADR 0002
+    - 924 of the 1,816 `animation` rows (brackets, lerps, local and world transforms, joint matrices, copies),
+      re-derived (0c), 39 emitted;
+    - 2,921 swapped in from side tables: 2,846 class E, 1 correctly rounded, 49 adopted (R) and 25 under ADR 0002
       #14. (Class E is Rust's formula in f64 with Rust's f32 constants: not yet the correct value.)
     - So "all pass" means that the port reproduces Rust where no side table overrides it.
     - Probe P2 found Rust's f32 matrix math correctly rounded on only 37–78 % of its outputs.
@@ -61,22 +62,20 @@ We are porting **away from Rust to Cyrius**.
   is not recorded yet. That measurement is step 2 of M6.
 - **Committed by the maintainer:** Part 0a and 0b (`c137b6f`, `9b95cb5`), and 0c's `color` (`413a573`), `lights`
   (`2aab2ef`), `tables` (`358e5b5`), `color_optics` (`0d64c7e`), `sprite` (`73ee854`), `text` (`2500ba5`), `debug`
-  (`556a4f7`), `primitives` (`70f4573`), `viz` (`2528699`) and `terrain` (`d1cd765`).
-- **Uncommitted in this tree:** the first of 0c's three `animation` bites (brackets, linear interpolation, local
-  transforms):
-  - `src/math.cyr`: `sr_compose_trs` exact (the f64 value with its bound inline, else `_sr_trs_one` or `_sr_trs_two`,
-    exact TwoProduct terms through `_sr_cr_sum_f32`);
-  - `src/animation.cyr`: `sr_bracket` with the exact t (its kind and the time at `out + 24` and `out + 32`, so `br` is
-    40 bytes), `_sr_lerp1`, `_sr_lerp_inside` and `_sr_lerp_cmp` for the exact lerp;
-  - `validate.py`'s `animation_reference`, `_bracket_exact`, `_lerp_exact`, `_local_exact`, `animation_extra_rows`,
-    `check_animation`, `P22_*` and `ANIM_KEEP`; `rederive_module`'s `keep` again; `check_anim`'s `only`, with
-    `rotation_keys_interim` and `sample_interim` as the kept rows' class-E model;
-  - `tests/golden/animation.tsv` (1,794 rows) and `animation.e.tsv` (473); `tests/parity.tcyr`'s bracket buffer
-    (40 bytes) and header;
-  - probe P22 (`scripts/probes/math/p22_bracket_ties.py`);
-  - ADR 0002 #43 (and #4), port-parity §1.17, §2 (`compose_trs` proven), §4.4 and §4.6, `state.md`, `CHANGELOG.md`,
-    the oracle README, this file, `bench-history.csv` with `docs/benchmarks-rust-v-cyrius.md`, and the regenerated
-    `dist/` bundles.
+  (`556a4f7`), `primitives` (`70f4573`), `viz` (`2528699`), `terrain` (`d1cd765`) and `animation`'s first bite
+  (`2023aa4`: brackets, linear interpolation, local transforms).
+- **Uncommitted in this tree:** `animation`'s second bite (world transforms, joint matrices; ADR 0002 #44):
+  - `src/crsum.cyr`: exact dyadic numbers (`_sr_bn_*`: 26-bit limbs and an exponent, ±∞ and NaN);
+  - `src/animation.cyr`: the bounded f64 chain (`_sr_local64_rec`, `_sr_mul64_aff`, `_sr_rec_step`, `_sr_nz_mul`,
+    `_sr_world_round`, `_sr_joint_round`, `_sr_mul64_f32`), the double-double tier (`_sr_dd_*`) and the exact one
+    (`_sr_bn_world`, `_sr_bn_local`, `_sr_bn_matmul`, …); the old `_sr_compose_trs64`, `_sr_mul64_trs` and
+    `_sr_mul64_round` are gone, and the scratch is 25,728 bytes;
+  - `validate.py`'s `world_exact`, `world_out`, `_xr_*`, `_skel_tokens` and `world_extra_rows`; the world functions
+    left `ANIM_KEEP`;
+  - `tests/animation.tcyr`'s dyadic-number and chain-tier tests;
+  - ADR 0002 #44 (and #4), plan §5, port-parity §4.4 and §4.6;
+  - `tests/golden/animation.tsv` (1,816 rows) and `animation.e.tsv` (437), `CHANGELOG.md`, `state.md`, the oracle
+    README, `tests/parity.tcyr`'s header, this file, and the regenerated `dist/` bundles.
 
 ## Part 0: correctness becomes the oracle (before M6)
 
@@ -326,15 +325,27 @@ This is large, so take small bites (CLAUDE.md, *Task Sizing*), each gated.
       and lerp, slerp in f64), via `check_anim`'s `only`.
     - **Speed:** `math/compose_trs` 49 → 180 ns (its bound check), `sample_rotation_64x32` 37.8 → 40.2 µs. Recorded
       (`d1cd765+wip`).
-  - **Next: `animation`, part 2: the world transforms and joint matrices.** The exact value is the product of the
-    exact local matrices along the chain (up to 128 deep; entries of thousands of bits), rounded once. Validate.py
-    can take it in Fractions. The port's f64 chain needs a rigorous running error bound per entry, then a fallback
-    where it can't decide: either an exact one (a small big-number dyadic product of the chain) or a double-double
-    chain with its gap recorded in plan §5. The choice is open.
-  - **Then part 3:** slerp (transcendental: θ = acos(c), sin((1 − t)θ)/sin θ; exact zeros at t = 0, ½, 1), the
+  - **`animation`, part 2 of 3: done 2026-12-01** (world transforms, joint matrices; the maintainer chose the exact
+    fallback over a recorded gap).
+    - **The reference** (`world_out`) multiplies the exact local matrices down each chain in dyadic rationals (Rust's
+      f32 world[parent] is the function's own step) and rounds once.
+    - **Rust was wrong** on 13 of 14 recorded rows of each function (ADR 0002 #44). The f64-once port was right on
+      them, but not where a translation cancels under a 2^-30 rotation or a sum passes a midpoint by 2^-60.
+    - **The port decides in three tiers.** First the f64 chain with rigorous norm bounds on each affine block (‖R‖₂
+      from compose_trs's n·Rot(q) + (1 − n)·I) and an exact-zero mask. Entrywise absolute bounds were tried and
+      rejected: they grow like √3^depth. Then double-doubles (bounds near 2^-100). Then exact dyadic numbers in
+      `src/crsum.cyr`.
+    - **Measured:** on random 64-joint chains, the f64 tier leaves 0.03–0.08 % of joints with unit or uniform scales
+      and 7–53 % with per-axis scales; the double-double tier decides them all. The exact tier alone cost 9.5 ms per
+      per-axis call, the double-double one 252 µs.
+    - **22 emitted rows** and mutation checks, plus `tests/animation.tcyr`'s 12-chain comparison with the exact tier.
+    - **Speed:** `compute_joints_64` 17.6 → 41.5 µs (2.35×, about 36× Rust, outside plan §11's 5–15×: a decision
+      for the maintainer). No full run is recorded: the machine was loaded.
+  - **Next: `animation`, part 3:** slerp (θ = acos(c), sin((1 − t)θ)/sin θ; exact zeros at t = 0, ½, 1), the
     rotation tracks (slerp with the exact t), and `sample` (the exact wrapped time, which is not always an f32:
-    x − ⌊x/d⌋·d). Then M4's `shadow`, `env` and `pbr_material`, and M5's renderers. `gltf`, `json`, `lod` and
-    `render_graph` belong to 0e.
+    x − ⌊x/d⌋·d).
+  - **Then** M4's `shadow`, `env` and `pbr_material`, and M5's renderers. `gltf`, `json`, `lod` and `render_graph`
+    belong to 0e.
   - Class C rows (`.cr.tsv`) become ordinary rows whose value is correctly rounded.
   - Class R (`pbr_optics.r.tsv`, prakash 2.15.2's LUT) is checked against the LUT integral, not against either
     implementation.

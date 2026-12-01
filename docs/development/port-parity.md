@@ -1257,8 +1257,57 @@ zeros, and a −0 entry. Mutation checks:
 - with Rust's f32 t, 3 brackets fail; with Rust's f32 lerp, 109 rows (87 lerps, 8 rotations, 14 samples);
 - with `compose_trs` in f64 once, 1 local transform fails.
 
-`slerp`, `interpolate_rotation`, the world transforms, the joint matrices and `AnimationClip::sample` stay class E
-until their bites. Their class-E model is now the port's interim method: the exact bracket and lerp, slerp in f64.
+`slerp`, `interpolate_rotation` and `AnimationClip::sample` stay class E until their bite. Their class-E model is now
+the port's interim method: the exact bracket and lerp, slerp in f64.
+
+**World transforms and joint matrices against the correct value (ADR 0003, 2026-12-01).** `validate.py`'s
+`world_out` multiplies the exact local matrices down each chain in dyadic rationals (Rust's f32 world[parent] is
+the function's own step) and rounds once. A root keeps its local transform's zero signs, and every product's exact
+zero is +0, as `mul_mat4`'s sum, which starts at +0, gives. Rust 1.2.0 (ADR 0002 #44):
+
+| Function | Rows | Rust wrong | The previous port wrong |
+|---|---|---|---|
+| `world_transforms`, `_resolved` | 21 each | 13 of 14 recorded (3,486 of 5,456 outputs), 3 of 7 emitted | 0 recorded, 2 emitted |
+| `compute_joint_matrices` | 22 | 13 of 14 recorded (3,536 of 5,456), 4 of 8 emitted | 0 recorded, 3 emitted |
+
+The port decides each entry in three tiers:
+1. **f64, with rigorous bounds.** Each joint carries bounds on its affine blocks:
+   - ‖R*‖₂, from compose_trs's R = n·Rot(q) + (1 − n)·I, so ‖R‖₂ ≤ max(1, 2n − 1)·max|s|;
+   - ‖R − R*‖₂, from the local entries (2^-50·(1 + 2n)·max|s|) and each product's rounding (2^-49);
+   - ‖t*‖ and ‖t − t*‖, the norm taken from the computed translation where that is smaller;
+   - an exact-zero mask.
+
+   Entrywise absolute bounds were tried first and rejected: they grow like √3^depth on rotation chains.
+2. **Double-double.** Where f64 can't decide, the joint's chain is redone in double-doubles (bounds near 2^-100).
+3. **Exact.** Where that can't either, or a value is not finite, the chain runs in `src/crsum.cyr`'s dyadic numbers.
+
+On 100 random 64-joint chains per case, the f64 tier left this many joints:
+
+| Scales | Joints left | Average per call |
+|---|---|---|
+| 1 | 4 of 12,800 (with translations ±1), 10 (±100) | 51.8 µs (44.3 µs f64 alone) |
+| uniform 0.5–2 | 8 of 12,800 | — |
+| per-axis 0.8–1.25 | 856 of 12,800 | 252 µs (9.5 ms with the exact tier alone) |
+| per-axis 0.5–2 | 6,798 of 12,800 | 362 µs |
+
+The double-double tier decided every one; the exact tier never ran. Per-axis scales defeat a norm bound: it multiplies
+by max|s| at each level while the matrix grows more slowly.
+
+The 22 emitted rows:
+- a translation that cancels to 1.7·10^-12 under a 2^-30 rotation;
+- a sum 2^-60 past a midpoint, and an exact tie;
+- 120° turns, whose exact zeros the mask keeps, with a −0 root;
+- an infinite translation, and a cancelling inverse bind;
+- a seeded 40-joint per-axis chain;
+- a value 2^-83 below a midpoint, which only the double-double tier's low parts decide.
+
+Mutation checks:
+- without the exact fallback, 2–3 rows fail; with a wrong mask bit, 9; without the products' rounding term, 3;
+- with a wrong exact local entry, 13; with a wrong double-double entry, 13; with its decision unchecked, 4;
+- without its products' cross terms or a local low part, 2 and 3.
+
+`tests/animation.tcyr` checks the dyadic numbers (ties, subnormals, overflow, ∞·0) and compares 12 seeded 32-joint
+per-axis chains with the exact tier, entry by entry.
 
 ### 4.5 Correctly rounded `acos` and `sin` (ledger L1)
 
@@ -1314,6 +1363,12 @@ Over the 65,537 points k/65536 of [0, 1], against glibc 2.44:
   of a bound on each of 9 entries in a compiler that keeps every f64 in memory: a first cut with a helper call per
   entry took 695 ns, the bound inline 181 ns. The joint chains keep their own f64 TRS until their bite (unchanged).
   The recorded run (`d1cd765+wip`, 2026-12-01T21:08Z) agrees within 5 % with a second.
+- **Part 0c (2026-12-01), the exact joint chains** (§4.4), interleaved with the previous port: `compute_joints_16`
+  4.40 → 10.3 µs, `_64` 17.6 → 41.5 µs, `_64_unsorted` 18.7 → 43.1 µs (2.35×; about 36× Rust, outside plan §11's
+  5–15×). The bench's chains are identity joints, nearly all exact zeros. A first cut with a bit loop per mask entry
+  and a looped joint product took 85 µs; whole-word masks, a fused local-and-record pass and an unrolled product
+  halved it. The remaining cost is the per-entry decisions and the bound records. No full run is recorded for this
+  step: the machine was loaded (load average 5–7), and both full runs had 45 benches 5 % apart.
 
 ### 4.7 What part b taught
 

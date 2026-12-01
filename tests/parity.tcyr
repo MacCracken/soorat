@@ -32,9 +32,9 @@
 #   tests/parity_features.tcyr's.
 # - M3 part a: `primitives`, `viz` and `terrain`, class A against the correct value since ADR 0003; `constants`'
 #   MAX_QUADS, MAX_SEGMENTS, XZ_QUAD_INDICES.
-# - M3 part b: `animation`, its brackets, linear interpolation, local transforms and copies class A against the
-#   correct value since ADR 0003; slerp, the world transforms, the joint matrices and sampling class E against
-#   animation.e.tsv until their bites.
+# - M3 part b: `animation`, its brackets, linear interpolation, local and world transforms, joint matrices and copies
+#   class A against the correct value since ADR 0003; slerp and sampling class E against animation.e.tsv until their
+#   bite.
 
 # The library first: a file that declares an `enum` (src/error.cyr) must be included before any top-level statement.
 include "tests/lib.cyr"

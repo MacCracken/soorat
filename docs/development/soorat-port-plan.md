@@ -492,6 +492,8 @@ Rules:
     §4.1).
   - Nor do the height fields and terrain (Part 0c). Each normal component's exact path signs a polynomial with
     `_sr_xs_prodn`, and no component is a midpoint itself (port-parity §4.1).
+  - Nor do `animation`'s brackets, lerps, local transforms, world transforms and joint matrices (Part 0c). The joint
+    chains fall back from f64 to double-doubles to exact dyadic numbers (port-parity §4.4).
 - **Class G belongs to one machine.** The render corpus is recorded on the dev box and replayed there. CI runs classes A–E and R, and the GPU smoke tests skip without an adapter. Class G is gated per milestone locally, as mabda's HW gates are.
 - **D4(a) wins ties.** If a value is both bound for the GPU and quantized (for example a u8 vertex colour), it is quantized from Rust's f32 sequence.
 
