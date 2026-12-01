@@ -461,6 +461,22 @@ a z column, and the second x pair a 1 × 1 terrain.
 
 `validate.py`'s `P22_*` constants keep all of these as emitted rows.
 
+### 1.18 P23: slerps whose f64 evaluation narrows wrong (`math/p23_slerp_ties.py`, Part 0c)
+
+- **Cancellations.** For random unit a and b, Newton on b_j (θ following it through c) finds the root of
+  q_j = sin((1 − t)θ)·a_j + sin(tθ)·b_j; its f32 neighbours cancel q_j to about 2^-24 of its terms. The f64 terms'
+  roundings then move x_j by about 2^-29 relatively, and the f64 evaluation (Rust's formula in f64, correctly rounded
+  `acos` and `sin`: the previous port) narrows wrong on some draws: 5 slerps (t = 0.3, 0.7, 0.45, 10^6 and
+  −3·10^12, where the f64 argument is useless) and 2 rotation tracks with keys at 0 and 3 (t = time/3).
+- **nlerp cancellations.** Above c = 0.9995f32, b_j = −(1 − t)·a_j/t (a_j small, so c stays above the switch) cancels
+  q_j. For t near 0.0123 with a full 24-bit significand, 1 − t has about 30 bits and the f64 product rounds: 1 slerp
+  and 1 rotation track. For t = 0.3 the products are exact and only their sum rounds, once: none.
+- **Three squares.** A rational output (nlerp; t = 0, ½, 1) is never an f32 midpoint: q_j/|q| = M/2^E (M odd, E ≥ 2;
+  every midpoint below 1 has E ≥ 25) with integer q_k needs Σ_{k≠j} q_k² = 4^i·(8l + 7), which no three squares sum
+  to. A brute force over q in [−12, 12]^4 finds none of that shape.
+
+`validate.py`'s `P23_*` constants keep the 10 draws as emitted rows.
+
 ### 1.5 P6, P7 and P8: the GPU path (`scripts/probes/gpu/`)
 
 **Setup.**
@@ -1257,8 +1273,8 @@ zeros, and a −0 entry. Mutation checks:
 - with Rust's f32 t, 3 brackets fail; with Rust's f32 lerp, 109 rows (87 lerps, 8 rotations, 14 samples);
 - with `compose_trs` in f64 once, 1 local transform fails.
 
-`slerp`, `interpolate_rotation` and `AnimationClip::sample` stay class E until their bite. Their class-E model is now
-the port's interim method: the exact bracket and lerp, slerp in f64.
+`AnimationClip::sample` stays class E until its bite. Its class-E model is the port's interim method: Rust's f32
+time wrap, then the exact bracket, lerp and slerp.
 
 **World transforms and joint matrices against the correct value (ADR 0003, 2026-12-01).** `validate.py`'s
 `world_out` multiplies the exact local matrices down each chain in dyadic rationals (Rust's f32 world[parent] is
@@ -1308,6 +1324,53 @@ Mutation checks:
 
 `tests/animation.tcyr` checks the dyadic numbers (ties, subnormals, overflow, ∞·0) and compares 12 seeded 32-joint
 per-axis chains with the exact tier, entry by entry.
+
+**slerp and rotation tracks against the correct value (ADR 0003, 2026-12-01).** `validate.py`'s `slerp_exact` takes
+the formula on exact values: c = a·b, b and c negated when c < 0, the nlerp weights above 0.9995f32, else
+sin((1 − t)θ)/sin θ and sin(tθ)/sin θ with θ = acos(c), and q/|q| when |q| > 1e-12f32. t is exact: an f32, or
+`interpolate_rotation`'s (time − ta)/(tb − ta) (bracket is its own step). Normalizing cancels a positive common
+factor of the weights, so where their ratio is rational the output is (αa + βb)/|αa + βb|:
+- the nlerp branch, and t = 0, ½ or 1 (at ½ the weights are equal, and len² = |a + b|²/(2(1 + c)));
+- c = 0 or ½ (θ = π/2, π/3) with 2t an integer, where both sines are 0, ±½, ±√2/2, ±√3/2 or ±1 (Niven). An exact zero
+  weight sin(kπ), k ≠ 0, is +0.
+
+Those rows are Fractions. Elsewhere the reference evaluates in decimal at 30, 60, … digits plus t's, until every
+output rounds the same across its error bound. A non-finite input gives the identity: c or q is then ±∞ or NaN.
+
+Rust 1.2.0 (ADR 0002 #45):
+
+| Function | Rows | Rust wrong | The previous port wrong |
+|---|---|---|---|
+| `slerp` | 471 | 283 of 451 recorded (529 outputs) | 0 recorded, 8 of 20 emitted |
+| `interpolate_rotation` | 385 | 129 of 380 recorded (294 outputs) | 21 recorded (bracket's rounded t), 4 of 5 emitted |
+
+The port:
+1. **Rational branches** (`_sr_slerp_rat64`): q_j = α·a_j + β·b_j in f64 with a bound, then `_sr_slerp_out64`, which
+   decides the guard and each output across |q|'s and x_j's bounds. Otherwise the exact tier compares each output
+   with its candidate's midpoints in dyadics (x_j > m ⇔ q_j²(1 − m²) > m²·Σ_{k≠j} q_k²).
+2. **Transcendental, f64** (`_sr_slerp_far64`): θ = acos(ch) − cl/√(1 − ch²) from c's exact TwoSum parts, u and v
+   correctly rounded, each with a bound carried from t's and θ's errors; q_j = u·a_j + v·b_j (1/sin θ cancels), len =
+   |q|/√(1 − c²).
+3. **Transcendental, arbitrary precision** (`_sr_slerp_bn`, `src/crsum.cyr`'s `_sr_mp_*`): at 128, 320 and 1100 bits,
+   from the f64 tier's candidates. Past 1100 bits an undecided output is taken as its tie (plan §5): exact ties (a
+   rational weight ratio, a zero weight) come out right; c = ½ with t = 1.5 or 2 and c = 0 with t = 3 reach it.
+
+On 100,000 random slerps (58,857 transcendental, 41,143 nlerp; t in [0, 1]) the f64 tiers decided every one. The 25
+emitted rows cover P23 (§1.18), exact zeros from a cancellation (t = ½, nlerp, c = ½ with t = 2) and from a zero
+weight (c = 0 with t = 3: (−0) + (−0) = −0), signed zeros (t = −0, u·(−0) + v·(−0)), the guard at and one ulp past
+1e-12f32 (t = 0 and t = ½), a subnormal output, t = 10^6, and t = 1/3 and ½ from brackets. Mutation checks:
+- with the f64 tiers' bounds at 0: 1 row (rational), 6 (transcendental); with θ's correction negated or t's bound
+  dropped, the unit test's bound check;
+- with the arbitrary-precision quadrant wrong, the reciprocal diverging or acos stopping early: 5–6 rows; without its
+  upward midpoint steps, 2;
+- with the exact guard at t = ½ wrong, the exact zeros' sign rule or the cap's zero signs: 1 row each;
+- with c's sign or the switch taken as ≥ in the exact tests: 14 and 10 rows; with `_sr_sum_b`'s bound at 0, the unit
+  test.
+
+The even choice at a tie is never reached: no rational output is a midpoint, and no transcendental one is known.
+`tests/animation.tcyr` checks π/2, sin, cos, acos and 1/d at 2^-300 against identities and crmath's correctly rounded
+f64, `_sr_sum_b`'s bound on 200 wide sums, and 240 seeded slerps (unit or not, t up to 10^7 or from a bracket): θ, u
+and v within their bounds, and the 200-bit tier (nlerp: the exact one) agreeing with every output.
 
 ### 4.5 Correctly rounded `acos` and `sin` (ledger L1)
 
@@ -1369,6 +1432,13 @@ Over the 65,537 points k/65536 of [0, 1], against glibc 2.44:
   and a looped joint product took 85 µs; whole-word masks, a fused local-and-record pass and an unrolled product
   halved it. The remaining cost is the per-entry decisions and the bound records. No full run is recorded for this
   step: the machine was loaded (load average 5–7), and both full runs had 45 benches 5 % apart.
+
+- **Part 0c (2026-12-01), slerp and rotation tracks** (§4.4): `sample_rotation_64x32` 39.8 → 54.5 µs (about 16×
+  Rust; the bench has no plan §11 band). Per slerp that is about 0.2 µs of bound arithmetic: c's TwoSum parts, the
+  θ correction, the t division, the bounds and the normalization's interval, in a compiler that keeps each f64 in
+  memory. Folding the weights' helper into its caller (one call less) changed nothing measurable; inlining TwoSum and
+  the absolute values took 58.7 → 53.3 µs. No full run is recorded: at load average 4 the two runs differed by more
+  than 5 % on 8 unrelated benches (the animation ones agreed).
 
 ### 4.7 What part b taught
 

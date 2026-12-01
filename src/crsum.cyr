@@ -748,3 +748,336 @@ fn _sr_bn_f32(a): i64 {
     var v: f64 = kv * pw;
     return sg | f32_from(v);
 }
+
+# ── arbitrary precision: π/2, sin, cos, acos, 1/d (src/animation.cyr's slerp) ─────────────────────────
+# For the rare values whose f64 bounds can't decide them (Ziv's strategy). A precision q is an absolute one: a result
+# within 2^q of the exact value. Products and quotients are truncated toward zero to a multiple of 2^w after each step
+# (each such step errs by under 2^w), and an error bound 2^k is carried as its exponent k.
+
+var _SR_BN_NONE = 0 - 0x4000000000000;          # _sr_bn_top of zero: below any precision
+
+# The k with 2^(k−1) ≤ |a| < 2^k for a finite nonzero a; _SR_BN_NONE for zero.
+#must_use
+fn _sr_bn_top(a): i64 {
+    var n = load64(a + 24);
+    if (n == 0) { return _SR_BN_NONE; }
+    var top = load64(a + 32 + (n - 1) * 8);
+    var tb = 0;
+    while ((top >> tb) != 0) { tb = tb + 1; }
+    return load64(a + 16) + 26 * (n - 1) + tb;
+}
+
+# A copy of the finite a, or 0.
+fn _sr_bn_copy(a): i64 {
+    var n = load64(a + 24);
+    var r = _sr_bn_new(n);
+    if (r == 0) { return 0; }
+    var i = 0;
+    while (i < 4 + n) {
+        store64(r + i * 8, load64(a + i * 8));
+        i = i + 1;
+    }
+    return r;
+}
+
+# a·2^k (finite a), or 0.
+fn _sr_bn_ldexp(a, k): i64 {
+    var r = _sr_bn_copy(a);
+    if (r != 0 && load64(r + 24) != 0) { store64(r + 16, load64(r + 16) + k); }
+    return r;
+}
+
+# ±2^k (neg 1: negative), or 0.
+fn _sr_bn_pow2(k, neg): i64 {
+    var a = _sr_bn_new(1);
+    if (a == 0) { return 0; }
+    store64(a + 8, neg);
+    store64(a + 16, k);
+    store64(a + 32, 1);
+    return a;
+}
+
+# cnt ≤ 30 bits of a's magnitude from bit pos up; bits below bit 0 (pos < 0) are zeros.
+#must_use
+fn _sr_bn_bitsx(a, pos, cnt): i64 {
+    if (pos >= 0) { return _sr_bn_bits(a, pos, cnt); }
+    if (pos + cnt <= 0) { return 0; }
+    return _sr_bn_bits(a, 0, cnt + pos) << (0 - pos);
+}
+
+# ⌊|a| / 2^q⌋ as an untrimmed big of exponent q and sign 0 (finite a), or 0.
+fn _sr_bn_fix(a, q): i64 {
+    var top = _sr_bn_top(a);
+    if (top <= q) { return _sr_bn_new(0); }
+    var nb = top - q;
+    var m = (nb + 25) / 26;
+    var r = _sr_bn_new(m);
+    if (r == 0) { return 0; }
+    var base = q - load64(a + 16);
+    var i = 0;
+    while (i < m) {
+        var cnt = nb - 26 * i;
+        if (cnt > 26) { cnt = 26; }
+        store64(r + 32 + i * 8, _sr_bn_bitsx(a, base + 26 * i, cnt));
+        i = i + 1;
+    }
+    store64(r + 16, q);
+    return r;
+}
+
+# a truncated toward zero to a multiple of 2^q (finite a), or 0.
+fn _sr_bn_trunc(a, q): i64 {
+    if (load64(a + 24) == 0 || load64(a + 16) >= q) { return _sr_bn_copy(a); }
+    var r = _sr_bn_fix(a, q);
+    if (r == 0) { return 0; }
+    store64(r + 8, load64(a + 8));
+    return _sr_bn_trim(r);
+}
+
+# a / m for an integer 0 < m < 2^26, truncated toward zero to a multiple of 2^q (finite a), or 0.
+fn _sr_bn_divs(a, m, q): i64 {
+    var r = _sr_bn_fix(a, q);
+    if (r == 0) { return 0; }
+    var rem = 0;
+    var i = load64(r + 24) - 1;
+    while (i >= 0) {
+        var cur = (rem << 26) + load64(r + 32 + i * 8);
+        var d = cur / m;
+        store64(r + 32 + i * 8, d);
+        rem = cur - d * m;
+        i = i - 1;
+    }
+    store64(r + 8, load64(a + 8));
+    return _sr_bn_trim(r);
+}
+
+# x·y truncated toward zero to a multiple of 2^q (finite x, y), or 0.
+fn _sr_bn_mulq(x, y, q): i64 {
+    var p = _sr_bn_mul(x, y);
+    if (p == 0) { return 0; }
+    var r = _sr_bn_trunc(p, q);
+    _sr_bn_free(p);
+    return r;
+}
+
+# a as an f64 from its top 53 bits (truncated): an estimate; ±0 for zero, its scale clamped to [2^-1022, 2^1000].
+#must_use
+fn _sr_bn_to64(a): f64 {
+    var r: f64 = 0.0;
+    if (load64(a + 24) == 0) { return r; }
+    var top = _sr_bn_top(a);
+    var base = top - 53 - load64(a + 16);
+    var m = (_sr_bn_bitsx(a, base + 26, 27) << 26) | _sr_bn_bitsx(a, base, 26);
+    var e = top - 53;
+    if (e > 947) { e = 947; }
+    if (e < 0 - 1022) { e = 0 - 1022; }
+    var mv: f64 = f64_from(m);
+    var pw: f64 = 0.0;
+    store64(&pw, (e + 1023) << 52);
+    r = mv * pw;
+    if (load64(a + 8) == 1) { r = 0.0 - r; }
+    return r;
+}
+
+# Frees the bigs a, b and c (0s ignored); returns 0.
+fn _sr_bn_free3(a, b, c) {
+    _sr_bn_free(a);
+    _sr_bn_free(b);
+    _sr_bn_free(c);
+    return 0;
+}
+
+# atan(1/m) = Σ (−1)^k m^-(2k+1)/(2k+1) for an integer 1 < m < 2^13, each power and term truncated to a multiple of
+# 2^w: within 2.1·K·2^w for K terms (a power's error stays under 1.05·2^w, its term's under 2.1·2^w). Or 0.
+fn _sr_mp_atan_inv(m, w): i64 {
+    var one = _sr_bn_pow2(0, 0);
+    if (one == 0) { return 0; }
+    var p = _sr_bn_divs(one, m, w);
+    _sr_bn_free(one);
+    if (p == 0) { return 0; }
+    var s = _sr_bn_copy(p);
+    var k = 1;
+    while (s != 0 && load64(p + 24) != 0) {
+        var np = _sr_bn_divs(p, m * m, w);
+        _sr_bn_free(p);
+        p = np;
+        if (p == 0) { return _sr_bn_free(s); }
+        var term = _sr_bn_divs(p, 2 * k + 1, w);
+        if (term == 0) { return _sr_bn_free3(s, p, 0); }
+        var ns = _sr_bn_add(s, term, k & 1);
+        _sr_bn_free3(s, term, 0);
+        s = ns;
+        k = k + 1;
+    }
+    _sr_bn_free(p);
+    return s;
+}
+
+# π/2 within 2^q for q ≥ −4000: 8·atan(1/5) − 2·atan(1/239) (Machin), the series at 2^(q−16): at most 870 and 250
+# terms, so within (8·2.1·870 + 2·2.1·250)·2^(q−16) < 2^(q−1). Or 0.
+fn _sr_mp_pi2(q): i64 {
+    var a = _sr_mp_atan_inv(5, q - 16);
+    var b = _sr_mp_atan_inv(239, q - 16);
+    if (a == 0 || b == 0) { return _sr_bn_free3(a, b, 0); }
+    var a8 = _sr_bn_ldexp(a, 3);
+    var b2 = _sr_bn_ldexp(b, 1);
+    _sr_bn_free3(a, b, 0);
+    if (a8 == 0 || b2 == 0) { return _sr_bn_free3(a8, b2, 0); }
+    var r = _sr_bn_add(a8, b2, 1);
+    _sr_bn_free3(a8, b2, 0);
+    return r;
+}
+
+# sin x (which 0) or cos x (which 1) within 2^q, for a finite x with |x| < 2^200 and q ≥ −3000. x is reduced by
+# multiples k of π/2 (π/2 within 2^(q − top(x) − 12), so Σk·π/2 errs by under 2^(q−11)), to |r| ≤ 0.8, then the Taylor
+# series, each product and quotient truncated at 2^(q−14): under 2.3·2^(q−14) a term over at most 600 terms, so the
+# result is within 2^q. Or 0.
+fn _sr_mp_sc(x, q, which): i64 {
+    var tx = _sr_bn_top(x);
+    if (tx < 0) { tx = 0; }
+    var h = _sr_mp_pi2(q - tx - 12);
+    var r = _sr_bn_copy(x);
+    if (h == 0 || r == 0) { return _sr_bn_free3(h, r, 0); }
+    var k4 = 0;
+    var it = 0;
+    var lim: f64 = 0.8;
+    var hv: f64 = 1.5707963267948966;
+    var half: f64 = 0.5;
+    var four: f64 = 4.0;
+    var quarter: f64 = 0.25;
+    var zero: f64 = 0.0;
+    while (it < 8) {
+        var xf: f64 = _sr_bn_to64(r);
+        var ax: f64 = xf;
+        if (ax < zero) { ax = zero - ax; }
+        if (ax <= lim) { break; }
+        var kf: f64 = f64_floor((xf / hv) + half);
+        var m4: f64 = kf - (four * f64_floor(kf * quarter));
+        k4 = k4 + f64_to(m4);
+        var kb = _sr_bn_f64(kf);
+        if (kb == 0) { return _sr_bn_free3(h, r, 0); }
+        var kh = _sr_bn_mul(kb, h);
+        _sr_bn_free(kb);
+        if (kh == 0) { return _sr_bn_free3(h, r, 0); }
+        var nr = _sr_bn_add(r, kh, 1);
+        _sr_bn_free3(r, kh, 0);
+        r = nr;
+        if (r == 0) { return _sr_bn_free(h); }
+        it = it + 1;
+    }
+    _sr_bn_free(h);
+    var w = q - 14;
+    var rt = _sr_bn_trunc(r, w);
+    _sr_bn_free(r);
+    if (rt == 0) { return 0; }
+    var r2 = _sr_bn_mulq(rt, rt, w);
+    var idx = (k4 + which) & 3;
+    var cosr = idx & 1;
+    var term = rt;
+    if (cosr == 1) {
+        _sr_bn_free(rt);
+        term = _sr_bn_pow2(0, 0);
+    }
+    var sum = 0;
+    if (term != 0) { sum = _sr_bn_copy(term); }
+    if (r2 == 0 || sum == 0) { return _sr_bn_free3(r2, term, sum); }
+    var i = 1;
+    while (load64(term + 24) != 0 && i < 600) {
+        var t1 = _sr_bn_mulq(term, r2, w);
+        _sr_bn_free(term);
+        term = 0;
+        if (t1 == 0) { return _sr_bn_free3(r2, sum, 0); }
+        var dv = (2 * i) * (2 * i + 1);
+        if (cosr == 1) { dv = (2 * i - 1) * (2 * i); }
+        term = _sr_bn_divs(t1, dv, w);
+        _sr_bn_free(t1);
+        if (term == 0) { return _sr_bn_free3(r2, sum, 0); }
+        var ns = _sr_bn_add(sum, term, i & 1);
+        _sr_bn_free(sum);
+        sum = ns;
+        if (sum == 0) { return _sr_bn_free3(r2, term, 0); }
+        i = i + 1;
+    }
+    _sr_bn_free3(r2, term, 0);
+    if (idx >= 2 && load64(sum + 24) != 0) { store64(sum + 8, 1 - load64(sum + 8)); }
+    return sum;
+}
+
+# 1/d within 2^q for d > 0 (a finite big within f64's range): Newton, y ← y + y(1 − dy), from the f64 reciprocal,
+# each y truncated at 2^(q−6), until |1 − dy| ≤ ½ and 2|1 − dy|·|y| ≤ 2^q, which bounds |1/d − y| = |1 − dy|/d. Or 0.
+fn _sr_mp_recip(d, q): i64 {
+    var one: f64 = 1.0;
+    var df: f64 = _sr_bn_to64(d);
+    var y = _sr_bn_f64(one / df);
+    var bone = _sr_bn_pow2(0, 0);
+    if (y == 0 || bone == 0) { return _sr_bn_free3(y, bone, 0); }
+    var it = 0;
+    while (it < 40) {
+        var dy = _sr_bn_mul(d, y);
+        if (dy == 0) { return _sr_bn_free3(y, bone, 0); }
+        var r = _sr_bn_add(bone, dy, 1);
+        _sr_bn_free(dy);
+        if (r == 0) { return _sr_bn_free3(y, bone, 0); }
+        var tr = _sr_bn_top(r);
+        if (tr <= 0 - 1 && tr + _sr_bn_top(y) + 1 <= q) {
+            _sr_bn_free3(r, bone, 0);
+            return y;
+        }
+        var yr = _sr_bn_mulq(y, r, q - 6);
+        _sr_bn_free(r);
+        if (yr == 0) { return _sr_bn_free3(y, bone, 0); }
+        var ny = _sr_bn_add(y, yr, 0);
+        _sr_bn_free3(y, yr, 0);
+        if (ny == 0) { return _sr_bn_free(bone); }
+        y = _sr_bn_trunc(ny, q - 6);
+        _sr_bn_free(ny);
+        if (y == 0) { return _sr_bn_free(bone); }
+        it = it + 1;
+    }
+    return _sr_bn_free3(y, bone, 0);
+}
+
+# acos c within 2^q (q ≥ −3000) for a big c in [0, 0.9995f32], where acos c ≥ 0.0316: Newton on cos θ = c from the f64
+# acos, each step at about twice the last one's precision. It stops when the residual bounds the error: while
+# |θ − acos c| < 0.001, sin lies above 0.0305 between them, so |θ − acos c| ≤ 33·|cos θ − c|, and cos θ is within 2^w.
+# Or 0.
+fn _sr_mp_acos(c, q): i64 {
+    var th = _sr_bn_f64(_sr_km_cr_acos(_sr_bn_to64(c)));
+    if (th == 0) { return 0; }
+    var e = 0 - 40;
+    var it = 0;
+    while (it < 24) {
+        var w = 2 * e - 8;
+        if (w < q - 10) { w = q - 10; }
+        var co = _sr_mp_sc(th, w, 1);
+        if (co == 0) { return _sr_bn_free(th); }
+        var rr = _sr_bn_add(co, c, 1);
+        _sr_bn_free(co);
+        if (rr == 0) { return _sr_bn_free(th); }
+        var tr = _sr_bn_top(rr);
+        var bnd = tr;
+        if (w > bnd) { bnd = w; }
+        if (tr < 0 - 16 && bnd + 7 <= q) {
+            _sr_bn_free(rr);
+            return th;
+        }
+        var si = _sr_mp_sc(th, w, 0);
+        var ri = 0;
+        if (si != 0) { ri = _sr_mp_recip(si, w - tr - 4); }
+        _sr_bn_free(si);
+        if (ri == 0) { return _sr_bn_free3(rr, th, 0); }
+        var dl = _sr_bn_mulq(rr, ri, w);
+        _sr_bn_free3(rr, ri, 0);
+        if (dl == 0) { return _sr_bn_free(th); }
+        var nt = _sr_bn_add(th, dl, 0);
+        _sr_bn_free(th);
+        th = 0;
+        if (nt != 0) { th = _sr_bn_trunc(nt, w); }
+        e = 2 * _sr_bn_top(dl) + 5;
+        if (e < w + 2) { e = w + 2; }
+        _sr_bn_free3(dl, nt, 0);
+        if (th == 0) { return 0; }
+        it = it + 1;
+    }
+    return _sr_bn_free(th);
+}

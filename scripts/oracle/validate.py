@@ -3610,6 +3610,200 @@ def _local_exact(j):
     return out + list(t) + [1.0]
 
 
+
+# ── slerp's reference (Part 0c, ADR 0002 #45) ────────────────────────────────────────────────────
+# slerp is its formula on exact values: c = a·b; b and c negated when c < 0; the nlerp weights (1 − t, t) when
+# c > 0.9995f32, else sin((1 − t)θ)/sin θ and sin(tθ)/sin θ with θ = acos(c) (c then lies in [0, 0.9995f32], so the
+# clamp never acts); q = wa·a + wb·b; q/|q| rounded once when |q| > 1e-12f32, else the identity. t is exact: an f32
+# (slerp) or interpolate_rotation's exact quotient (bracket's t is its own step). Normalizing cancels a positive common
+# factor of the weights, so where their ratio is rational the output is (αa + βb)/|αa + βb| for exact α, β, with
+# |q|² = κ·|αa + βb|² for a rational κ: the nlerp branch; t = 0, ½ or 1; and θ = π/2 or π/3 (c = 0 or ½) with 2t an
+# integer, where sin((1 − t)θ) and sin(tθ) are 0, ±½, ±√2/2, ±√3/2 or ±1 (Niven). Those rows are exact (Fractions).
+# Elsewhere the weights are evaluated in decimal at increasing precision until each output rounds the same across
+# its error bound (_slerp_ziv). Zeros are signed as Rust's operations sign them on the exact values; an exact zero
+# weight sin(kπ), k ≠ 0, is +0. A non-finite input gives the identity: Rust's operations in f64 (exact there) then
+# put ±∞ or NaN in c or in q.
+
+_Q_9995 = _Q(F32_9995)
+_Q_L2 = _Q(F32_1E_12) ** 2
+_DPI = {}
+_SIN_PI4 = (0, 1, 1, 1, 0, -1, -1, -1)            # sin(kπ/4), divided by √2/2 for an odd k
+_SIN_PI6 = (0, _Q(1, 2), 1, 1, 1, _Q(1, 2), 0, _Q(-1, 2), -1, -1, -1, _Q(-1, 2))   # sin(kπ/6), by √3/2 for an even k
+
+
+def _dpi(prec):
+    """π as a Decimal to prec digits (Machin's formula), cached."""
+    if prec not in _DPI:
+        with decimal.localcontext() as ctx:
+            ctx.prec = prec + 10
+            eps = decimal.Decimal(10) ** -(prec + 8)
+
+            def atan_inv(n):
+                x = decimal.Decimal(1) / n
+                x2, s, p, k = x * x, decimal.Decimal(0), x, 0
+                while p > eps:
+                    s += p / (2 * k + 1) if k % 2 == 0 else -p / (2 * k + 1)
+                    p *= x2
+                    k += 1
+                return s
+            _DPI[prec] = 4 * (4 * atan_inv(5) - atan_inv(239))
+    return _DPI[prec]
+
+
+def _dsc(x):
+    """(sin x, cos x) for the Decimal x to the current context's precision: x reduced by π/2 (with π carried to the
+    digits of x beyond it), then Taylor series."""
+    D = decimal.Decimal
+    prec = decimal.getcontext().prec
+    mag = max(0, x.adjusted())
+    with decimal.localcontext() as ctx:
+        ctx.prec = prec + mag + 10
+        h = _dpi(prec + mag + 10) / 2
+        k = int((x / h).to_integral_value(rounding=decimal.ROUND_HALF_EVEN))
+        r = x - k * h
+        eps = D(10) ** -(prec + 5)
+        s, c = D(0), D(0)
+        term, n = r, 1
+        while abs(term) > eps:
+            s += term
+            term = -term * r * r / ((n + 1) * (n + 2))
+            n += 2
+        term, n = D(1), 0
+        while abs(term) > eps:
+            c += term
+            term = -term * r * r / ((n + 1) * (n + 2))
+            n += 2
+    s, c = ((s, c), (c, -s), (-s, -c), (-c, s))[k % 4]
+    return +s, +c
+
+
+def _dacos(c):
+    """acos c for the Decimal c in [0, 1), to the current context's precision: Newton on cos θ = c from the f64 acos."""
+    th = decimal.Decimal(math.acos(float(c)))
+    eps = decimal.Decimal(10) ** -(decimal.getcontext().prec - 2)
+    for _ in range(64):
+        s, co = _dsc(th)
+        d = (co - c) / s
+        th += d
+        if abs(d) < eps:
+            break
+    return th
+
+
+def _dq(q):
+    return decimal.Decimal(q.numerator) / decimal.Decimal(q.denominator)
+
+
+def _slerp_nonfinite(a, b, t):
+    """A non-finite input: Rust's operations in f64 (exact there). c is then ±∞ or NaN (a non-finite a or b), or t
+    is, so a weight or a component of q is not finite, and the result is the identity."""
+    c = ((a[0] * b[0] + a[1] * b[1]) + a[2] * b[2]) + a[3] * b[3]
+    if c < 0.0:
+        b, c = [-y for y in b], -c
+    if c > F32_9995:
+        wa, wb = 1.0 - t, t
+    elif _finite(c, t):
+        raise ValueError("slerp reference: finite inputs taken as non-finite")
+    else:
+        wa = wb = math.nan                             # acos(NaN), or sin(±∞)
+    if _finite(*[wa * x + wb * y for x, y in zip(a, b)]):
+        raise ValueError("slerp reference: a non-finite input gave a finite q")
+    return list(IDENT4)
+
+
+def _slerp_ziv(A, B, c, t):
+    """slerp's outputs where its weights are transcendental: q = sin((1 − t)θ)·a + sin(tθ)·b (the common 1/sin θ
+    dropped) in decimal at p digits plus the digits of t; each q_j within δ(|a_j| + |b_j|) of its exact value,
+    δ = 10^(10 − p), so each output within (E_j + |x_j|·ΣE)/(|q| − ΣE). p grows until every output, and the guard
+    |q|² > (1e-12f32)²·(1 − c²) (|q|/sin θ > 1e-12f32, sin θ = √(1 − c²)), is decided."""
+    T = t[0]
+    extra = len(str(abs(T.numerator) // T.denominator)) + 10
+    s2 = 1 - c * c
+    for p in (30, 60, 120, 240, 480, 960, 1920):
+        with decimal.localcontext() as ctx:
+            ctx.prec = p + extra
+            th = _dacos(_dq(c))
+            dt = _dq(T)
+            u = _dsc((1 - dt) * th)[0]
+            v = _dsc(dt * th)[0]
+            q = [u * _dq(x[0]) + v * _dq(y[0]) for x, y in zip(A, B)]
+            n = sum(x * x for x in q).sqrt()
+        dl = _Q(1, 10 ** (p - 10))
+        e = [dl * (abs(x[0]) + abs(y[0])) for x, y in zip(A, B)]
+        es, nq = sum(e), _Q(n)
+        if nq - es <= 0:
+            continue
+        lo2, hi2 = (nq - es) ** 2, (nq + es) ** 2
+        if lo2 > _Q_L2 * s2:
+            pass
+        elif hi2 <= _Q_L2 * s2:
+            return list(IDENT4)
+        else:
+            continue
+        out = []
+        for j in range(4):
+            if A[j][0] == 0 and B[j][0] == 0:
+                if abs(_Q(u)) <= dl or abs(_Q(v)) <= dl:
+                    break
+                neg = (int(u < 0) ^ A[j][1]) & (int(v < 0) ^ B[j][1])
+                out.append(-0.0 if neg else 0.0)
+                continue
+            x = _Q(q[j]) / nq
+            b = (e[j] + abs(x) * es) / (nq - es) * (1 + _Q(1, 10 ** (p - 12)))
+            r0, r1 = _rn32_q(x - b), _rn32_q(x + b)
+            if bits(r0) != bits(r1):
+                break
+            out.append(r0)
+        if len(out) == 4:
+            return out
+    raise ValueError("slerp reference: undecided at 1920 digits")
+
+
+def slerp_exact(a, b, t):
+    """slerp's correct outputs (ADR 0003) for the f32 quaternions a and b at t: an f32 (float) or an exact z-value."""
+    if isinstance(t, float):
+        if not math.isfinite(t):
+            return _slerp_nonfinite(a, b, t)
+        t = _z(t)
+    if not _finite(*a, *b):
+        return _slerp_nonfinite(a, b, float(t[0]))
+    A, B = [_z(x) for x in a], [_z(y) for y in b]
+    c = sum(x[0] * y[0] for x, y in zip(A, B))
+    if c < 0:
+        B, c = [_zneg(y) for y in B], -c
+    T, t2 = t[0], 2 * t[0]
+    if c > _Q_9995:
+        al, be, kappa = _zsub(_Z1, t), t, _Q(1)
+    elif T == 0:
+        al, be, kappa = _Z1, t, _Q(1)
+    elif T == 1:
+        al, be, kappa = _Z0, _Z1, _Q(1)
+    elif t2 == 1:
+        al, be, kappa = _Z1, _Z1, 1 / (2 * (1 + c))
+    elif c in (0, _Q(1, 2)) and t2.denominator == 1:
+        ku, kv = int(2 - t2), int(t2)
+        tab, n = (_SIN_PI4, 8) if c == 0 else (_SIN_PI6, 12)
+        kappa = _Q(1) if kv % 2 == 0 else _Q(1, 2) if c == 0 else _Q(4, 3)
+        al, be = (_Q(tab[ku % n]), 0), (_Q(tab[kv % n]), 0)
+        al, be = (al[0], int(al[0] < 0)), (be[0], int(be[0] < 0))
+    else:
+        return _slerp_ziv(A, B, c, t)
+    q = [_zadd(_zmul(al, x), _zmul(be, y)) for x, y in zip(A, B)]
+    s = sum(v[0] * v[0] for v in q)
+    if not kappa * s > _Q_L2:
+        return list(IDENT4)
+    return [_out(v, s) for v in q]
+
+
+def rotation_keys_exact(keys, time):
+    """interpolate_rotation's correct values: slerp at the bracket's exact t when both keys have 4 components, else
+    the exact lerp."""
+    br = _bracket_exact(keys, time)
+    if br is not None and br[0] == "Between" and len(br[1]) >= 4 and len(br[2]) >= 4:
+        t = br[3]
+        return slerp_exact(br[1][0:4], br[2][0:4], t[1] if t[0] == "f" else t)
+    return _lerp_exact(br)
+
 def _gs_tokens(vals):
     return " ".join([f"v:{len(vals)}"] + [_gt(v) for v in vals])
 
@@ -3857,17 +4051,86 @@ def animation_extra_rows():
     return out
 
 
+# Probe P23 (scripts/probes/math/p23_slerp_ties.py): slerps (a, b, t as f32 bits) and rotation tracks (a, b at key
+# times 0 and 3, the time) where a component cancels and the f64 evaluation narrows to the wrong f32; the _NLERP ones
+# above c = 0.9995f32.
+P23_SLERP_CANCEL = [
+    ((0x3f04bc23, 0xbdd48739, 0x3f5686de, 0xbe09fb4a), (0x3e060267, 0xbe6dd851, 0xbf700650, 0x3dccdc4d), 0x3e99999a),
+    ((0x3e08ddca, 0x3e966008, 0xbed7b0d6, 0x3f58fb89), (0x3e94f2c4, 0x3f515d8a, 0x3e494121, 0x3e939c9b), 0x3f333333),
+    ((0xbeb9239b, 0x3eb48ba3, 0x3f444f4b, 0x3ecac85e), (0x3edc895a, 0x3f679568, 0x3e8bd8de, 0xbdb3febc), 0x3ee66666),
+    ((0xbf340c0a, 0xbe8513bd, 0xbe7701a6, 0xbf1dba9d), (0x3d8a7ebb, 0x3f72194c, 0x3e25c8b6, 0x3e8c13af), 0x49742400),
+    ((0xbea9a6e4, 0xbeff16ad, 0x3ed0a26e, 0x3f309c0a), (0x3d850a13, 0xbe268b1b, 0x3f745d64, 0xbe76f4fb), 0xd42e9f7c),
+]
+P23_NLERP_CANCEL = [
+    ((0x3a1da277, 0xbd3eff52, 0xbf30b352, 0x3f38d6b7), (0xbd45c8c1, 0xbd3effa7, 0xbf30b327, 0x3f38d62a), 0x3c4985f1),
+]
+P23_ROT_NLERP = [
+    ((0x3bfea01e, 0xbe18fca3, 0xbce53d08, 0xbf7cfa24), (0xbc267c64, 0xbe18fac0, 0xbce53148, 0xbf7cfa97), 0x3fa66666),
+]
+P23_ROT_CANCEL = [
+    ((0xbee5f8bb, 0xbe0821a2, 0xbe88afc5, 0x3f579ab5), (0xbf220e25, 0x3e99450c, 0xbdfe3abb, 0x3f0ec52d), 0x3f666666),
+    ((0xbe807734, 0x3e2a426e, 0x3e95a412, 0x3f68612d), (0xbf181519, 0xbf127e7a, 0xbdee39cf, 0x3f03166d), 0x400ccccd),
+]
+
+
+def _slerp_tokens(a, b, t):
+    return " ".join([f"v:4"] + [_gt(x) for x in a] + ["v:4"] + [_gt(y) for y in b] + [_gt(t)])
+
+
+def slerp_extra_rows():
+    """Emitted `slerp` and `interpolate_rotation` rows (ADR 0003): probe P23's cancellations, the exact zeros (a
+    cancellation, a zero weight, signed zeros), the guard at and just past its edge, and t far outside [0, 1]."""
+    f = from_bits
+    out = []
+    for a, b, t in P23_SLERP_CANCEL:
+        out.append(("slerp", _slerp_tokens([f(x) for x in a], [f(y) for y in b], f(t)), "-",
+                    f"{EMITTED}probe P23: a component cancels; the f64 evaluation narrows to the wrong f32"))
+    for a, b, t in P23_NLERP_CANCEL:
+        out.append(("slerp", _slerp_tokens([f(x) for x in a], [f(y) for y in b], f(t)), "-",
+                    f"{EMITTED}probe P23: nlerp; x cancels; the f64 evaluation narrows to the wrong f32"))
+    for a, b, time in P23_ROT_CANCEL + P23_ROT_NLERP:
+        keys = [(0.0, [f(x) for x in a]), (3.0, [f(y) for y in b])]
+        out.append(("interpolate_rotation", _track_tokens(keys, f(time)), "-",
+                    f"{EMITTED}probe P23: t = time/3 exactly; a component cancels"))
+    s6, s8, lv = r32(0.6), r32(0.8), F32_1E_12
+    rows = [
+        ([s6, 0.0, 0.0, s8], [-s6, 0.0, 0.0, s8], 0.5, "t = ½: x cancels exactly to +0"),
+        ([s6, -0.0, 0.0, s8], [-s6, -0.0, 0.0, s8], 0.5, "t = ½: y is (−0) + (−0) = −0"),
+        ([2.0 ** -10, 0.0, 0.0, 1.0], [-3 * 2.0 ** -10, 0.0, 0.0, 1.0], 0.25, "nlerp: ¾·2^-10 − ¾·2^-10 = +0"),
+        ([0.5, 0.5, 0.5, 0.5], [0.5, 0.5, 0.5, -0.5], 2.0, "c = ½, t = 2: q ∝ b − a, x, y, z cancel to +0"),
+        ([-s6, 0.0, 0.0, s8], [0.0, s6, s8, 0.0], 3.0, "c = 0, t = 3: sin(−π) = +0, so x = (−0) + (−0) = −0"),
+        ([-0.0, 0.0, s6, s8], [-0.0, 0.0, -s6, s8], 0.3, "x = u·(−0) + v·(−0) = −0"),
+        ([-0.0, 0.0, s6, s8], [-0.0, 0.0, -s6, s8], -0.5, "v < 0: x = (−0) + (+0) = +0"),
+        ([0.0, -0.0, s6, s8], [1.0, 0.0, 0.0, 0.0], -0.0, "t = −0: x = (+0) + (−0) = +0, y = (−0) + (−0) = −0"),
+        ([lv, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], 0.0, "t = 0: |q| = 1e-12f32 exactly, not above it: identity"),
+        ([_next32(lv), 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], 0.0, "t = 0: |q| one ulp above 1e-12f32"),
+        ([lv, 0.0, 0.0, 0.0], [0.0, lv, 0.0, 0.0], 0.5, "t = ½, c = 0: len = |a + b|/√2 = 1e-12f32 exactly: identity"),
+        ([lv, 0.0, 0.0, 0.0], [0.0, _next32(lv), 0.0, 0.0], 0.5, "t = ½, c = 0: len just above 1e-12f32"),
+        ([2.0 ** -140, 0.0, 0.0, 1.0], [2.0 ** -140, 0.0, s6, s8], 0.3, "x subnormal"),
+        ([0.0, 0.0, 0.0, 1.0], [0.0, 0.0, s6, s8], 1e6, "t = 10^6: arguments reduced by multiples of π/2"),
+    ]
+    for a, b, t, what in rows:
+        out.append(("slerp", _slerp_tokens(a, b, r32(t)), "-", f"{EMITTED}{what}"))
+    keys = [(0.0, [2.0 ** -10, 0.0, 0.0, 1.0]), (3.0, [-(2.0 ** -9), 0.0, 0.0, 1.0])]
+    out.append(("interpolate_rotation", _track_tokens(keys, 1.0), "-",
+                f"{EMITTED}nlerp at t = 1/3: ⅔·2^-10 − ⅓·2^-9 = +0"))
+    keys = [(0.0, [0.0, 0.0, 0.0, 1.0]), (2.0, [0.0, 0.0, s6, s8])]
+    out.append(("interpolate_rotation", _track_tokens(keys, 1.0), "-", f"{EMITTED}t = 1/2 from keys at 0 and 2"))
+    return out
+
+
 def check_animation():
-    """tests/golden/animation.tsv against animation_reference (rederive_module): brackets, linear interpolation,
-    local transforms and the copies. ANIM_KEEP's rows wait for later bites (check_anim's class E)."""
+    """tests/golden/animation.tsv against animation_reference (rederive_module): brackets, interpolation, slerp,
+    local and world transforms, joint matrices and the copies. ANIM_KEEP's rows wait for a later bite (check_anim's
+    class E)."""
     return rederive_module(
-        "animation", "each bracket's t, interpolated value and local-transform entry at its exact value rounded once "
-        "(scripts/oracle/validate.py's animation_reference); slerp, interpolate_rotation, the world transforms, the "
-        "joint matrices and AnimationClip::sample are still Rust 1.2.0's, class E against animation.e.tsv, until their "
-        "bites", animation_reference, animation_extra_rows() + world_extra_rows(), keep=ANIM_KEEP)
+        "animation", "each bracket's t, interpolated value, slerp, local and world transform and joint matrix at its "
+        "exact value rounded once (scripts/oracle/validate.py's animation_reference); AnimationClip::sample is still "
+        "Rust 1.2.0's, class E against animation.e.tsv, until its bite", animation_reference,
+        animation_extra_rows() + world_extra_rows() + slerp_extra_rows(), keep=ANIM_KEEP)
 
 
-ANIM_KEEP = ("interpolate_rotation", "slerp", "AnimationClip::sample")
+ANIM_KEEP = ("AnimationClip::sample",)
 
 
 def animation_reference(fn, ins, outs):
@@ -3887,30 +4150,27 @@ def animation_reference(fn, ins, outs):
         return "s:Between " + _gs_tokens(br[1]) + " " + _gs_tokens(br[2]) + " " + _gt(_t_out(br[3]))
     if fn == "local_transform":
         return _gs_tokens(_local_exact(rd.joint()))
+    if fn == "slerp":
+        a, b, t = rd.gs(), rd.gs(), rd.g()
+        return _gs_tokens(slerp_exact(a, b, t))
+    if fn == "interpolate_rotation":
+        keys, time = rd.track(), rd.g()
+        return _gs_tokens(rotation_keys_exact(keys, time))
     if fn in ("world_transforms", "world_transforms_resolved", "Skeleton::compute_joint_matrices"):
         return _gs_tokens(world_out(rd.skeleton(), fn == "world_transforms_resolved",
                                     fn == "Skeleton::compute_joint_matrices"))
     raise KeyError(fn)
 
 
-def rotation_keys_interim(keys, time):
-    """The port's interpolate_rotation until Part 0c's slerp bite: slerp64 (Rust's formula in f64) with the bracket's
-    exactly rounded t, or the exact lerp."""
-    br = _bracket_exact(keys, time)
-    if br is not None and br[0] == "Between" and len(br[1]) >= 4 and len(br[2]) >= 4:
-        return slerp64(br[1][0:4], br[2][0:4], _t_out(br[3]))
-    return _lerp_exact(br)
-
-
 def sample_interim(dur, channels, joints, time):
-    """The port's AnimationClip::sample until Part 0c's slerp bite: Rust's f32 time wrap, then the interim
-    interpolation."""
+    """The port's AnimationClip::sample until its bite: Rust's f32 time wrap, then the exact interpolation and slerp
+    at that time."""
     t = rem_euclid32(time, dur) if dur > 0.0 and math.isfinite(time) else 0.0
     pose = [[list(j["t"]), list(j["r"]), list(j["s"])] for j in joints]
     for ji, prop, keys in channels:
         if ji >= len(joints):
             continue
-        v = rotation_keys_interim(keys, t) if prop == 1 else _lerp_exact(_bracket_exact(keys, t))
+        v = rotation_keys_exact(keys, t) if prop == 1 else _lerp_exact(_bracket_exact(keys, t))
         if len(v) >= (4 if prop == 1 else 3):
             if prop == 1:
                 pose[ji][1] = v[0:4]
@@ -3922,8 +4182,7 @@ def sample_interim(dur, channels, joints, time):
 def check_anim(plat, only=None):
     """Re-derives the `animation` rows still recorded from Rust (`only` names their functions: animation_reference
     re-derives the rest); returns (rows that differ, its class-E rows, {fn: (rows, differing)}). The class-E outputs
-    are the port's interim method (rotation_keys_interim, sample_interim): the lerp and bracket exact, slerp Rust's
-    formula in f64."""
+    are the port's interim method (sample_interim: Rust's f32 time wrap, then the exact bracket, lerp and slerp)."""
     path = os.path.join(GOLDEN, "animation.tsv")
     if not os.path.exists(path):
         return 0, [], {}
@@ -3965,7 +4224,7 @@ def check_anim(plat, only=None):
                 got = want.gs()
                 v, alt = rotation_keys(keys, time, False)
                 ok = same(v, got) or (alt is not None and any(same(x, got) for x in alt()))
-                once = rotation_keys_interim(keys, time)
+                once = rotation_keys_exact(keys, time)
         elif fn == "build_keyframes":
             mode, times, width, vals = rd.i(), rd.gs(), rd.i(), rd.gs()
             got = want.track()
@@ -5758,8 +6017,8 @@ def main():
     sides_e.append(("acoustic_render.e.tsv", "class-E rows (ADR 0002 #4, #29, D4 rule b): Rust's formula in f64 from "
                     "goonj's f64 inputs (exp and log10 correctly rounded), rounded once to f32, where that differs from "
                     "Rust's f32 outputs", acerows))
-    sides_e.append(("animation.e.tsv", "class-E rows (ADR 0002 #4, D4 rule b): the port's interim method (the lerp "
-                    "and bracket exact, slerp Rust's formula in f64, rounded once), where that differs from Rust's f32 "
+    sides_e.append(("animation.e.tsv", "class-E rows (ADR 0002 #4, D4 rule b): the port's interim method (Rust's "
+                    "f32 time wrap, then the exact bracket, lerp and slerp), where that differs from Rust's f32 "
                     "outputs", aerows))
     sides = sides_e + [
         ("env.cr.tsv", "correctly rounded rows (ADR 0002 #16): Rust 1.2.0's sRGB face encoding with powf correctly "

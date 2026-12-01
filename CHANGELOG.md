@@ -179,6 +179,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     (`src/crsum.cyr`'s new `_sr_bn_*`, ±∞ and NaN by IEEE 754). The exact tier was the maintainer's choice over a
     recorded gap. On random 64-joint chains the double-double tier decides everything the f64 one leaves.
     - Speed: `animation/compute_joints_64` 17.6 → 41.5 µs (2.35×, about 36× Rust, outside plan §11's band).
+  - **`animation` re-derived from correctness, part 3** (Part 0c): `slerp` and `interpolate_rotation`. `validate.py`'s
+    `slerp_exact` takes the formula on exact values, with bracket's exact t for rotation tracks (its own step):
+    Fractions where the weights' ratio is rational (nlerp; t = 0, ½, 1; c = 0 or ½ with 2t an integer), decimal at
+    growing precision elsewhere. All 471 `slerp` and 385 `interpolate_rotation` rows are class A, with 25 emitted rows
+    (probe P23's cancellations, exact and signed zeros, the guard's edge, t = 10^6). Clip sampling waits for part 4.
+    Rust 1.2.0 was wrong on 283 slerps and 129 rotation tracks (ADR 0002 #45).
+  - **The port's slerp is now correctly rounded** (`src/animation.cyr`; plan §5 for the transcendental branch):
+    - the rational branches in f64 with a bound, then exact dyadic midpoint comparisons;
+    - the transcendental branch in f64 with correctly rounded `acos` and `sin` and rigorous bounds, then the new
+      arbitrary precision in `src/crsum.cyr` (`_sr_mp_*`: π/2, sin, cos, acos, 1/d) at 128, 320 and 1100 bits; past
+      that an undecided output is taken as its tie, which is right for every exact tie;
+    - rotation tracks take bracket's exact t.
+    - Speed: `animation/sample_rotation_64x32` 39.8 → 54.5 µs (about 16× Rust).
   - `validate.py`'s decimal π stops its series once a term is below the working precision. The value is the same, and
     `validate.py` takes 22 s instead of 30.8 s.
 - **The Cyrius port begins** (2.0.0; plan `docs/development/soorat-port-plan.md`, ADRs 0001 and 0002).

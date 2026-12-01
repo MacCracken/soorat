@@ -3910,6 +3910,339 @@ fn _sr_bn_f32(a): i64 {
     return sg | f32_from(v);
 }
 
+# ── arbitrary precision: π/2, sin, cos, acos, 1/d (src/animation.cyr's slerp) ─────────────────────────
+# For the rare values whose f64 bounds can't decide them (Ziv's strategy). A precision q is an absolute one: a result
+# within 2^q of the exact value. Products and quotients are truncated toward zero to a multiple of 2^w after each step
+# (each such step errs by under 2^w), and an error bound 2^k is carried as its exponent k.
+
+var _SR_BN_NONE = 0 - 0x4000000000000;          # _sr_bn_top of zero: below any precision
+
+# The k with 2^(k−1) ≤ |a| < 2^k for a finite nonzero a; _SR_BN_NONE for zero.
+#must_use
+fn _sr_bn_top(a): i64 {
+    var n = load64(a + 24);
+    if (n == 0) { return _SR_BN_NONE; }
+    var top = load64(a + 32 + (n - 1) * 8);
+    var tb = 0;
+    while ((top >> tb) != 0) { tb = tb + 1; }
+    return load64(a + 16) + 26 * (n - 1) + tb;
+}
+
+# A copy of the finite a, or 0.
+fn _sr_bn_copy(a): i64 {
+    var n = load64(a + 24);
+    var r = _sr_bn_new(n);
+    if (r == 0) { return 0; }
+    var i = 0;
+    while (i < 4 + n) {
+        store64(r + i * 8, load64(a + i * 8));
+        i = i + 1;
+    }
+    return r;
+}
+
+# a·2^k (finite a), or 0.
+fn _sr_bn_ldexp(a, k): i64 {
+    var r = _sr_bn_copy(a);
+    if (r != 0 && load64(r + 24) != 0) { store64(r + 16, load64(r + 16) + k); }
+    return r;
+}
+
+# ±2^k (neg 1: negative), or 0.
+fn _sr_bn_pow2(k, neg): i64 {
+    var a = _sr_bn_new(1);
+    if (a == 0) { return 0; }
+    store64(a + 8, neg);
+    store64(a + 16, k);
+    store64(a + 32, 1);
+    return a;
+}
+
+# cnt ≤ 30 bits of a's magnitude from bit pos up; bits below bit 0 (pos < 0) are zeros.
+#must_use
+fn _sr_bn_bitsx(a, pos, cnt): i64 {
+    if (pos >= 0) { return _sr_bn_bits(a, pos, cnt); }
+    if (pos + cnt <= 0) { return 0; }
+    return _sr_bn_bits(a, 0, cnt + pos) << (0 - pos);
+}
+
+# ⌊|a| / 2^q⌋ as an untrimmed big of exponent q and sign 0 (finite a), or 0.
+fn _sr_bn_fix(a, q): i64 {
+    var top = _sr_bn_top(a);
+    if (top <= q) { return _sr_bn_new(0); }
+    var nb = top - q;
+    var m = (nb + 25) / 26;
+    var r = _sr_bn_new(m);
+    if (r == 0) { return 0; }
+    var base = q - load64(a + 16);
+    var i = 0;
+    while (i < m) {
+        var cnt = nb - 26 * i;
+        if (cnt > 26) { cnt = 26; }
+        store64(r + 32 + i * 8, _sr_bn_bitsx(a, base + 26 * i, cnt));
+        i = i + 1;
+    }
+    store64(r + 16, q);
+    return r;
+}
+
+# a truncated toward zero to a multiple of 2^q (finite a), or 0.
+fn _sr_bn_trunc(a, q): i64 {
+    if (load64(a + 24) == 0 || load64(a + 16) >= q) { return _sr_bn_copy(a); }
+    var r = _sr_bn_fix(a, q);
+    if (r == 0) { return 0; }
+    store64(r + 8, load64(a + 8));
+    return _sr_bn_trim(r);
+}
+
+# a / m for an integer 0 < m < 2^26, truncated toward zero to a multiple of 2^q (finite a), or 0.
+fn _sr_bn_divs(a, m, q): i64 {
+    var r = _sr_bn_fix(a, q);
+    if (r == 0) { return 0; }
+    var rem = 0;
+    var i = load64(r + 24) - 1;
+    while (i >= 0) {
+        var cur = (rem << 26) + load64(r + 32 + i * 8);
+        var d = cur / m;
+        store64(r + 32 + i * 8, d);
+        rem = cur - d * m;
+        i = i - 1;
+    }
+    store64(r + 8, load64(a + 8));
+    return _sr_bn_trim(r);
+}
+
+# x·y truncated toward zero to a multiple of 2^q (finite x, y), or 0.
+fn _sr_bn_mulq(x, y, q): i64 {
+    var p = _sr_bn_mul(x, y);
+    if (p == 0) { return 0; }
+    var r = _sr_bn_trunc(p, q);
+    _sr_bn_free(p);
+    return r;
+}
+
+# a as an f64 from its top 53 bits (truncated): an estimate; ±0 for zero, its scale clamped to [2^-1022, 2^1000].
+#must_use
+fn _sr_bn_to64(a): f64 {
+    var r: f64 = 0.0;
+    if (load64(a + 24) == 0) { return r; }
+    var top = _sr_bn_top(a);
+    var base = top - 53 - load64(a + 16);
+    var m = (_sr_bn_bitsx(a, base + 26, 27) << 26) | _sr_bn_bitsx(a, base, 26);
+    var e = top - 53;
+    if (e > 947) { e = 947; }
+    if (e < 0 - 1022) { e = 0 - 1022; }
+    var mv: f64 = f64_from(m);
+    var pw: f64 = 0.0;
+    store64(&pw, (e + 1023) << 52);
+    r = mv * pw;
+    if (load64(a + 8) == 1) { r = 0.0 - r; }
+    return r;
+}
+
+# Frees the bigs a, b and c (0s ignored); returns 0.
+fn _sr_bn_free3(a, b, c) {
+    _sr_bn_free(a);
+    _sr_bn_free(b);
+    _sr_bn_free(c);
+    return 0;
+}
+
+# atan(1/m) = Σ (−1)^k m^-(2k+1)/(2k+1) for an integer 1 < m < 2^13, each power and term truncated to a multiple of
+# 2^w: within 2.1·K·2^w for K terms (a power's error stays under 1.05·2^w, its term's under 2.1·2^w). Or 0.
+fn _sr_mp_atan_inv(m, w): i64 {
+    var one = _sr_bn_pow2(0, 0);
+    if (one == 0) { return 0; }
+    var p = _sr_bn_divs(one, m, w);
+    _sr_bn_free(one);
+    if (p == 0) { return 0; }
+    var s = _sr_bn_copy(p);
+    var k = 1;
+    while (s != 0 && load64(p + 24) != 0) {
+        var np = _sr_bn_divs(p, m * m, w);
+        _sr_bn_free(p);
+        p = np;
+        if (p == 0) { return _sr_bn_free(s); }
+        var term = _sr_bn_divs(p, 2 * k + 1, w);
+        if (term == 0) { return _sr_bn_free3(s, p, 0); }
+        var ns = _sr_bn_add(s, term, k & 1);
+        _sr_bn_free3(s, term, 0);
+        s = ns;
+        k = k + 1;
+    }
+    _sr_bn_free(p);
+    return s;
+}
+
+# π/2 within 2^q for q ≥ −4000: 8·atan(1/5) − 2·atan(1/239) (Machin), the series at 2^(q−16): at most 870 and 250
+# terms, so within (8·2.1·870 + 2·2.1·250)·2^(q−16) < 2^(q−1). Or 0.
+fn _sr_mp_pi2(q): i64 {
+    var a = _sr_mp_atan_inv(5, q - 16);
+    var b = _sr_mp_atan_inv(239, q - 16);
+    if (a == 0 || b == 0) { return _sr_bn_free3(a, b, 0); }
+    var a8 = _sr_bn_ldexp(a, 3);
+    var b2 = _sr_bn_ldexp(b, 1);
+    _sr_bn_free3(a, b, 0);
+    if (a8 == 0 || b2 == 0) { return _sr_bn_free3(a8, b2, 0); }
+    var r = _sr_bn_add(a8, b2, 1);
+    _sr_bn_free3(a8, b2, 0);
+    return r;
+}
+
+# sin x (which 0) or cos x (which 1) within 2^q, for a finite x with |x| < 2^200 and q ≥ −3000. x is reduced by
+# multiples k of π/2 (π/2 within 2^(q − top(x) − 12), so Σk·π/2 errs by under 2^(q−11)), to |r| ≤ 0.8, then the Taylor
+# series, each product and quotient truncated at 2^(q−14): under 2.3·2^(q−14) a term over at most 600 terms, so the
+# result is within 2^q. Or 0.
+fn _sr_mp_sc(x, q, which): i64 {
+    var tx = _sr_bn_top(x);
+    if (tx < 0) { tx = 0; }
+    var h = _sr_mp_pi2(q - tx - 12);
+    var r = _sr_bn_copy(x);
+    if (h == 0 || r == 0) { return _sr_bn_free3(h, r, 0); }
+    var k4 = 0;
+    var it = 0;
+    var lim: f64 = 0.8;
+    var hv: f64 = 1.5707963267948966;
+    var half: f64 = 0.5;
+    var four: f64 = 4.0;
+    var quarter: f64 = 0.25;
+    var zero: f64 = 0.0;
+    while (it < 8) {
+        var xf: f64 = _sr_bn_to64(r);
+        var ax: f64 = xf;
+        if (ax < zero) { ax = zero - ax; }
+        if (ax <= lim) { break; }
+        var kf: f64 = f64_floor((xf / hv) + half);
+        var m4: f64 = kf - (four * f64_floor(kf * quarter));
+        k4 = k4 + f64_to(m4);
+        var kb = _sr_bn_f64(kf);
+        if (kb == 0) { return _sr_bn_free3(h, r, 0); }
+        var kh = _sr_bn_mul(kb, h);
+        _sr_bn_free(kb);
+        if (kh == 0) { return _sr_bn_free3(h, r, 0); }
+        var nr = _sr_bn_add(r, kh, 1);
+        _sr_bn_free3(r, kh, 0);
+        r = nr;
+        if (r == 0) { return _sr_bn_free(h); }
+        it = it + 1;
+    }
+    _sr_bn_free(h);
+    var w = q - 14;
+    var rt = _sr_bn_trunc(r, w);
+    _sr_bn_free(r);
+    if (rt == 0) { return 0; }
+    var r2 = _sr_bn_mulq(rt, rt, w);
+    var idx = (k4 + which) & 3;
+    var cosr = idx & 1;
+    var term = rt;
+    if (cosr == 1) {
+        _sr_bn_free(rt);
+        term = _sr_bn_pow2(0, 0);
+    }
+    var sum = 0;
+    if (term != 0) { sum = _sr_bn_copy(term); }
+    if (r2 == 0 || sum == 0) { return _sr_bn_free3(r2, term, sum); }
+    var i = 1;
+    while (load64(term + 24) != 0 && i < 600) {
+        var t1 = _sr_bn_mulq(term, r2, w);
+        _sr_bn_free(term);
+        term = 0;
+        if (t1 == 0) { return _sr_bn_free3(r2, sum, 0); }
+        var dv = (2 * i) * (2 * i + 1);
+        if (cosr == 1) { dv = (2 * i - 1) * (2 * i); }
+        term = _sr_bn_divs(t1, dv, w);
+        _sr_bn_free(t1);
+        if (term == 0) { return _sr_bn_free3(r2, sum, 0); }
+        var ns = _sr_bn_add(sum, term, i & 1);
+        _sr_bn_free(sum);
+        sum = ns;
+        if (sum == 0) { return _sr_bn_free3(r2, term, 0); }
+        i = i + 1;
+    }
+    _sr_bn_free3(r2, term, 0);
+    if (idx >= 2 && load64(sum + 24) != 0) { store64(sum + 8, 1 - load64(sum + 8)); }
+    return sum;
+}
+
+# 1/d within 2^q for d > 0 (a finite big within f64's range): Newton, y ← y + y(1 − dy), from the f64 reciprocal,
+# each y truncated at 2^(q−6), until |1 − dy| ≤ ½ and 2|1 − dy|·|y| ≤ 2^q, which bounds |1/d − y| = |1 − dy|/d. Or 0.
+fn _sr_mp_recip(d, q): i64 {
+    var one: f64 = 1.0;
+    var df: f64 = _sr_bn_to64(d);
+    var y = _sr_bn_f64(one / df);
+    var bone = _sr_bn_pow2(0, 0);
+    if (y == 0 || bone == 0) { return _sr_bn_free3(y, bone, 0); }
+    var it = 0;
+    while (it < 40) {
+        var dy = _sr_bn_mul(d, y);
+        if (dy == 0) { return _sr_bn_free3(y, bone, 0); }
+        var r = _sr_bn_add(bone, dy, 1);
+        _sr_bn_free(dy);
+        if (r == 0) { return _sr_bn_free3(y, bone, 0); }
+        var tr = _sr_bn_top(r);
+        if (tr <= 0 - 1 && tr + _sr_bn_top(y) + 1 <= q) {
+            _sr_bn_free3(r, bone, 0);
+            return y;
+        }
+        var yr = _sr_bn_mulq(y, r, q - 6);
+        _sr_bn_free(r);
+        if (yr == 0) { return _sr_bn_free3(y, bone, 0); }
+        var ny = _sr_bn_add(y, yr, 0);
+        _sr_bn_free3(y, yr, 0);
+        if (ny == 0) { return _sr_bn_free(bone); }
+        y = _sr_bn_trunc(ny, q - 6);
+        _sr_bn_free(ny);
+        if (y == 0) { return _sr_bn_free(bone); }
+        it = it + 1;
+    }
+    return _sr_bn_free3(y, bone, 0);
+}
+
+# acos c within 2^q (q ≥ −3000) for a big c in [0, 0.9995f32], where acos c ≥ 0.0316: Newton on cos θ = c from the f64
+# acos, each step at about twice the last one's precision. It stops when the residual bounds the error: while
+# |θ − acos c| < 0.001, sin lies above 0.0305 between them, so |θ − acos c| ≤ 33·|cos θ − c|, and cos θ is within 2^w.
+# Or 0.
+fn _sr_mp_acos(c, q): i64 {
+    var th = _sr_bn_f64(_sr_km_cr_acos(_sr_bn_to64(c)));
+    if (th == 0) { return 0; }
+    var e = 0 - 40;
+    var it = 0;
+    while (it < 24) {
+        var w = 2 * e - 8;
+        if (w < q - 10) { w = q - 10; }
+        var co = _sr_mp_sc(th, w, 1);
+        if (co == 0) { return _sr_bn_free(th); }
+        var rr = _sr_bn_add(co, c, 1);
+        _sr_bn_free(co);
+        if (rr == 0) { return _sr_bn_free(th); }
+        var tr = _sr_bn_top(rr);
+        var bnd = tr;
+        if (w > bnd) { bnd = w; }
+        if (tr < 0 - 16 && bnd + 7 <= q) {
+            _sr_bn_free(rr);
+            return th;
+        }
+        var si = _sr_mp_sc(th, w, 0);
+        var ri = 0;
+        if (si != 0) { ri = _sr_mp_recip(si, w - tr - 4); }
+        _sr_bn_free(si);
+        if (ri == 0) { return _sr_bn_free3(rr, th, 0); }
+        var dl = _sr_bn_mulq(rr, ri, w);
+        _sr_bn_free3(rr, ri, 0);
+        if (dl == 0) { return _sr_bn_free(th); }
+        var nt = _sr_bn_add(th, dl, 0);
+        _sr_bn_free(th);
+        th = 0;
+        if (nt != 0) { th = _sr_bn_trunc(nt, w); }
+        e = 2 * _sr_bn_top(dl) + 5;
+        if (e < w + 2) { e = w + 2; }
+        _sr_bn_free3(dl, nt, 0);
+        if (th == 0) { return 0; }
+        it = it + 1;
+    }
+    return _sr_bn_free(th);
+}
+
 # --- crf32.cyr ---
 
 # crf32.cyr — correctly rounded f32 transcendentals (ADR 0003, Part 0c).
@@ -8081,11 +8414,10 @@ fn sr_flat_heightmap(width, depth, a): i64 {
 #   interpolation (SR_INTERPOLATION_*; Rust drops it).
 # - `SrAnimationClip` (40 bytes): name and name_len, duration (f32), channels and channel_count.
 #
-# **Precision** (D4, plan §7). Brackets, linear interpolation and the time wrap are Rust's f32 sequence: class A.
-# Joint chains, local transforms and slerp are class E: Rust's formula in f64 from the f32 inputs, rounded once. A
-# chain accumulates its world transforms in f64 and rounds each joint's matrix once, so the leaf of a 64-joint chain
-# carries one rounding, not 64 levels of them. slerp's acos and sin are correctly rounded (src/crmath.cyr).
-# CUBICSPLINE channels play back as the glTF cubic Hermite spline, in f64 rounded once (class R, ADR 0002 #13).
+# **Precision** (ADR 0003, Part 0c). Each output is its formula's exact value rounded once: bracket's t, linear
+# interpolation, local and world transforms, joint matrices, slerp and rotation tracks (with bracket's exact t, its
+# own step). Each section says how. The time wrap is still Rust's f32 sequence until its bite. CUBICSPLINE channels
+# play back as the glTF cubic Hermite spline, in f64 rounded once (class R, ADR 0002 #13).
 #
 # **Scratch.** The world transforms (128 × 16 f64), the joint states and the ancestor chain live in module state,
 # allocated once on first use (as debug_geom's trig cache is module state): joint matrices allocate nothing per call,
@@ -9374,9 +9706,45 @@ fn SrSkeleton_compute_joint_matrices(sk, out): i64 {
 }
 
 # ── slerp ────────────────────────────────────────────────────────────────────────────
+# slerp's outputs are its formula's exact values rounded once (ADR 0003, ADR 0002 #45): c = a·b; b and c negated when
+# c < 0; the nlerp weights (1 − t, t) when c > 0.9995f32, else sin((1 − t)θ)/sin θ and sin(tθ)/sin θ with θ = acos(c)
+# (c then lies in [0, 0.9995f32], so the clamp never acts); q = wa·a + wb·b; q/|q| when |q| > 1e-12f32, else the
+# identity. t is an exact rational n/d: sr_slerp's f32 t, or interpolate_rotation's exact quotient. A non-finite input
+# gives the identity (Rust's operations then put ±∞ or NaN in c or in q). Normalizing cancels a positive common factor
+# of the weights, so:
+# - **Rational** (the nlerp branch; t = 0, ½ or 1): the output is (αa + βb)/|αa + βb| with exact α and β (d − n and n;
+#   1 and t; +0 and 1; 1 and 1), and len² = κ·|αa + βb|² (κ = 1/d², 1, 1, 1/(2(1 + c))). Its f64 evaluation carries a
+#   bound; the exact fallback compares each output with its candidate's midpoints: x_j > m ⇔ q_j²(1 − m²) >
+#   m²·Σ_{k≠j} q_k². A rational output is never an f32 midpoint: x_j = m would need Σ_{k≠j} Q_k² = 4^i·(8l + 7) for
+#   integers Q_k, which Legendre's three-square theorem rules out.
+# - **Transcendental** (elsewhere): q = sin((1 − t)θ)·a + sin(tθ)·b (1/sin θ cancels; len = |q|/√(1 − c²)), in f64 with
+#   correctly rounded acos and sin (src/crmath.cyr) and rigorous bounds, else in src/crsum.cyr's arbitrary precision at
+#   128, 320 and 1100 bits (Ziv). Past 1100 bits an undecided output is taken as its tie: a midpoint's even neighbour;
+#   a zero, signed as an exact cancellation (+0) or, where a weight is within its bound of 0, as that weight's exact
+#   zero (sin(kπ) is +0); the identity for the guard. That is right for exact ties (where sin(tθ)/sin((1 − t)θ) is
+#   rational or a weight is 0, as for c = 0 or ½ with 2t an integer) and assumes no other value lies within 2^-1100 of
+#   a tie.
+# Zeros are signed as Rust's operations sign them on the exact values. If the arbitrary-precision tier can't allocate,
+# the f64 evaluation's rounding stands.
+#
+# The context cx (336 bytes): a_k (f64) at 0; b_k at 32 and p_k = a_k·b_k (exact) at 64, both negated with c; t's
+# n0, n1, n2 at 96 and d0, d1 at 120 (exact sums, d > 0); c ≈ ch + cl at 136 and 144, |c − ch| ≤ dc at 152, Σ|p_k| at
+# 160; q̃_j at 168, its bound e_j at 200 and zs_j at 232 (−1, or the sign of an exact zero); t = 0 at 264 and t = 1 at
+# 272; the transcendental path's θ, u, v and their bounds at 288 to 328.
+
+var _SR_SL_T: f64 = f32_to(0x3F7FDF3B);          # 0.9995f32
+var _SR_SL_L: f64 = f32_to(0x2B8CBCCC);          # 1e-12f32
+var _SR_SL_U53: f64 = 0x3CA0000000000000;        # 2^-53
+var _SR_SL_U52: f64 = 0x3CB0000000000000;        # 2^-52
+var _SR_SL_U51: f64 = 0x3CC0000000000000;        # 2^-51
+var _SR_SL_U49: f64 = 0x3CE0000000000000;        # 2^-49
+var _SR_SL_U40: f64 = 0x3D70000000000000;        # 2^-40
+var _SR_SL_U86: f64 = 0x3A90000000000000;        # 2^-86
+var _SR_SL_TINY: f64 = 0x0170000000000000;       # 2^-1000
+var _SR_SL_SIGN = 1 << 63;                       # an f64's sign bit
 
 # (q0, q1, q2, q3) / its length, rounded once to 4 f32 at out; the identity (0, 0, 0, 1) when the length is not finite
-# or ≤ 1e-12f32. The length is √(((q0² + q1²) + q2²) + q3²) in f64.
+# or ≤ 1e-12f32. The length is √(((q0² + q1²) + q2²) + q3²) in f64 (sr_interpolate_cubic's rotations, class R).
 fn _sr_quat_unit(q0: f64, q1: f64, q2: f64, q3: f64, out) {
     var ss: f64 = (((q0 * q0) + (q1 * q1)) + (q2 * q2)) + (q3 * q3);
     var ln: f64 = f64_sqrt(ss);
@@ -9388,64 +9756,802 @@ fn _sr_quat_unit(q0: f64, q1: f64, q2: f64, q3: f64, out) {
         store32(out + 12, f32_from(q3 / ln));
         return out;
     }
+    return _sr_quat_ident(out);
+}
+
+# The identity quaternion (0, 0, 0, 1) at out; returns out.
+fn _sr_quat_ident(out) {
     store64(out, 0);
     store64(out + 8, 0x3F80000000000000);
     return out;
 }
 
+# (h, b): h near the exact sum of the n ≤ 5 f64 at p, and b ≥ |h − the sum|: TwoSum's errors summed (within
+# n²·2^-106·Σ|p_i|), then h = s + their sum rounded once.
+fn _sr_sum_b(p, n): (f64, f64) {
+    var s: f64 = load64(p);
+    var ab: f64 = _sr_abs64(s);
+    var ee: f64 = 0.0;
+    var i = 1;
+    while (i < n) {
+        var x: f64 = load64(p + i * 8);
+        var ax: f64 = _sr_abs64(x);
+        ab = ab + ax;
+        var s2, e = _sr_km_two_sum(s, x);
+        s = s2;
+        ee = ee + e;
+        i = i + 1;
+    }
+    var h: f64 = s + ee;
+    var ah: f64 = _sr_abs64(h);
+    var b: f64 = (_SR_SL_U53 * ah) + (_SR_DD_LOC * ab);
+    return (h, b);
+}
+
 # The shortest-path slerp of the quaternions a and b (x, y, z, w; 4 f32 each) at t (f32 bits), normalized (the identity
-# when degenerate), into out. Rust's formula in f64, rounded once (class E): cos = ((a0b0 + a1b1) + a2b2) + a3b3; b and
-# cos negated when cos < 0; weights (1 − t, t) when cos > 0.9995f32, else sin((1 − t)θ) / sin θ and sin(tθ) / sin θ with
-# θ = acos(clamp(cos, −1, 1)). acos and sin are correctly rounded (src/crmath.cyr): with ganita's, a 1-ulp difference
-# survives the final rounding wherever the weights cancel. Mirrors `slerp`.
-#
-# UPSTREAM(L1): ganita:docs/development/issues/2026-11-09-correctly-rounded-exp-sin-cos-hypot.md
-#   call ganita's f64 acos and sin once they are correctly rounded, and drop src/crmath.cyr's vendored copies;
-#   parity: the slerp, interpolate_rotation and AnimationClip::sample rows of tests/golden/animation.tsv (class E).
+# when degenerate), into out: its exact value rounded once (see above). Mirrors `slerp`.
 fn sr_slerp(a, b, t, out) {
-    var a0: f64 = f32_to(load32(a));
-    var a1: f64 = f32_to(load32(a + 4));
-    var a2: f64 = f32_to(load32(a + 8));
-    var a3: f64 = f32_to(load32(a + 12));
-    var bb0 = load32(b);
-    var bb1 = load32(b + 4);
-    var bb2 = load32(b + 8);
-    var bb3 = load32(b + 12);
-    var b0: f64 = f32_to(bb0);
-    var b1: f64 = f32_to(bb1);
-    var b2: f64 = f32_to(bb2);
-    var b3: f64 = f32_to(bb3);
-    var c: f64 = (((a0 * b0) + (a1 * b1)) + (a2 * b2)) + (a3 * b3);
-    var zero: f64 = 0.0;
-    if (c < zero) {
-        b0 = f32_to(bb0 ^ 0x80000000);
-        b1 = f32_to(bb1 ^ 0x80000000);
-        b2 = f32_to(bb2 ^ 0x80000000);
-        b3 = f32_to(bb3 ^ 0x80000000);
-        c = zero - c;
-    }
-    var tt: f64 = f32_to(t & 0xFFFFFFFF);
+    var cx[336];
+    var tv: f64 = f32_to(t & 0xFFFFFFFF);
     var one: f64 = 1.0;
-    var wa: f64 = one - tt;
-    var wb: f64 = tt;
-    var sw: f64 = f32_to(0x3F7FDF3B);
-    var near = 0;
-    if (c > sw) { near = 1; }
-    if (near == 0) {
-        var m1: f64 = zero - one;
-        var cc: f64 = c;
-        if (cc < m1) { cc = m1; }
-        if (cc > one) { cc = one; }
-        var th: f64 = _sr_km_cr_acos(cc);
-        var sn: f64 = _sr_km_cr_sin(th);
-        wa = _sr_km_cr_sin(wa * th) / sn;
-        wb = _sr_km_cr_sin(tt * th) / sn;
+    store64(&cx + 96, tv);
+    store64(&cx + 104, 0);
+    store64(&cx + 112, 0);
+    store64(&cx + 120, one);
+    store64(&cx + 128, 0);
+    if ((t & 0x7F800000) == 0x7F800000) { return _sr_quat_ident(out); }
+    return _sr_slerp_core(a, b, &cx, out);
+}
+
+# slerp of a and b at t = n/d (n and d at cx + 96 as above; cx is 336 bytes) into out; returns out.
+fn _sr_slerp_core(a, b, cx, out) {
+    var k = 0;
+    while (k < 4) {
+        var abits = load32(a + k * 4) & 0xFFFFFFFF;
+        var bbits = load32(b + k * 4) & 0xFFFFFFFF;
+        if ((abits & 0x7F800000) == 0x7F800000 || (bbits & 0x7F800000) == 0x7F800000) { return _sr_quat_ident(out); }
+        var av: f64 = f32_to(abits);
+        var bv: f64 = f32_to(bbits);
+        var pv: f64 = av * bv;
+        store64(cx + k * 8, av);
+        store64(cx + 32 + k * 8, bv);
+        store64(cx + 64 + k * 8, pv);
+        k = k + 1;
     }
-    var q0: f64 = (wa * a0) + (wb * b0);
-    var q1: f64 = (wa * a1) + (wb * b1);
-    var q2: f64 = (wa * a2) + (wb * b2);
-    var q3: f64 = (wa * a3) + (wb * b3);
-    return _sr_quat_unit(q0, q1, q2, q3, out);
+    var zero: f64 = 0.0;
+    var p0: f64 = load64(cx + 64);
+    var p1: f64 = load64(cx + 72);
+    var p2: f64 = load64(cx + 80);
+    var p3: f64 = load64(cx + 88);
+    var sp: f64 = zero;
+    k = 0;
+    while (k < 4) {
+        var ax: f64 = load64(cx + 64 + k * 8);
+        if (ax < zero) { ax = zero - ax; }
+        sp = sp + ax;
+        k = k + 1;
+    }
+    var s1: f64 = p0 + p1;                         # c = Σp_k by TwoSum, inline: s3 + e1 + e2 + e3 exactly
+    var b1: f64 = s1 - p0;
+    var e1: f64 = (p0 - (s1 - b1)) + (p1 - b1);
+    var s2: f64 = s1 + p2;
+    var b2: f64 = s2 - s1;
+    var e2: f64 = (s1 - (s2 - b2)) + (p2 - b2);
+    var s3: f64 = s2 + p3;
+    var b3: f64 = s3 - s2;
+    var e3: f64 = (s2 - (s3 - b3)) + (p3 - b3);
+    var ee: f64 = (e1 + e2) + e3;
+    var ch: f64 = s3 + ee;
+    var b4: f64 = ch - s3;
+    var cl: f64 = (s3 - (ch - b4)) + (ee - b4);
+    var acl: f64 = cl;
+    if (acl < zero) { acl = zero - acl; }
+    var dc: f64 = acl + (_SR_DD_LOC * sp);
+    var ndc: f64 = zero - dc;
+    var neg = 0;
+    if (ch < ndc) {
+        neg = 1;
+    } elif (ch <= dc) {
+        var sc[40];
+        _sr_copy_words(&sc, cx + 64, 32);
+        if (_sr_exact_sign(&sc, 4) < 0) { neg = 1; }
+    }
+    if (neg == 1) {
+        k = 0;
+        while (k < 8) {
+            store64(cx + 32 + k * 8, load64(cx + 32 + k * 8) ^ _SR_SL_SIGN);
+            k = k + 1;
+        }
+        ch = zero - ch;
+        cl = zero - cl;
+    }
+    var near = 0;
+    var dt: f64 = ch - _SR_SL_T;
+    if (dt > dc) {
+        near = 1;
+    } elif (dt >= ndc) {
+        var st[48];
+        _sr_copy_words(&st, cx + 64, 32);
+        var mt: f64 = zero - _SR_SL_T;
+        store64(&st + 32, mt);
+        if (_sr_exact_sign(&st, 5) > 0) { near = 1; }
+    }
+    var n0: f64 = load64(cx + 96);
+    var d0: f64 = load64(cx + 120);
+    var tz = 0;
+    var t1 = 0;
+    var th = 0;
+    if (n0 == zero) {
+        tz = 1;
+    } else {
+        var rt: f64 = n0 / d0;
+        var one: f64 = 1.0;
+        var half: f64 = 0.5;
+        var g1: f64 = rt - one;
+        var g2: f64 = rt - half;
+        var a1: f64 = g1;
+        if (a1 < zero) { a1 = zero - a1; }
+        var a2: f64 = g2;
+        if (a2 < zero) { a2 = zero - a2; }
+        if (a1 <= _SR_SL_U40 || a2 <= _SR_SL_U40) {
+            var sv[48];
+            _sr_copy_words(&sv, cx + 96, 24);
+            store64(&sv + 24, load64(cx + 120) ^ _SR_SL_SIGN);
+            store64(&sv + 32, load64(cx + 128) ^ _SR_SL_SIGN);
+            if (a2 <= _SR_SL_U40) {
+                var two: f64 = 2.0;
+                k = 0;
+                while (k < 3) {
+                    var nk: f64 = load64(&sv + k * 8);
+                    var n2: f64 = two * nk;
+                    store64(&sv + k * 8, n2);
+                    k = k + 1;
+                }
+                if (_sr_exact_sign(&sv, 5) == 0) { th = 1; }
+            } elif (_sr_exact_sign(&sv, 5) == 0) {
+                t1 = 1;
+            }
+        }
+    }
+    store64(cx + 136, ch);
+    store64(cx + 144, cl);
+    store64(cx + 152, dc);
+    store64(cx + 160, sp);
+    store64(cx + 264, tz);
+    store64(cx + 272, t1);
+    var kind = 4;
+    if (near == 1) {
+        kind = 0;
+    } elif (tz == 1) {
+        kind = 1;
+    } elif (t1 == 1) {
+        kind = 2;
+    } elif (th == 1) {
+        kind = 3;
+    }
+    if (kind < 4) {
+        if (_sr_slerp_rat64(cx, kind, out) == 0) { _sr_slerp_bn(cx, kind, 0, 1, out); }
+        return out;
+    }
+    if (_sr_slerp_far64(cx, out) == 1) { return out; }
+    if (_sr_slerp_bn(cx, 4, 128, 0, out) != 0) { return out; }
+    if (_sr_slerp_bn(cx, 4, 320, 0, out) != 0) { return out; }
+    _sr_slerp_bn(cx, 4, 1100, 1, out);
+    return out;
+}
+
+# The rational path in f64 (kind 0: nlerp, α = d − n, β = n, κ = 1/d²; 1: t = 0, α = 1, β = t; 2: t = 1, α = +0,
+# β = 1; 3: t = ½, α = β = 1, κ = 1/(2(1 + c))): each q_j = α·a_j + β·b_j with its bound (α and β within their sums'
+# bounds, each product and the sum rounded once), an exact zero where both terms are, then _sr_slerp_out64 with √κ's
+# bounds. 1 when decided (out written); else 0, out holding the f64 candidates.
+fn _sr_slerp_rat64(cx, kind, out): i64 {
+    var zero: f64 = 0.0;
+    var one: f64 = 1.0;
+    var al: f64 = one;
+    var dal: f64 = zero;
+    var be: f64 = one;
+    var dbe: f64 = zero;
+    var az = load64(cx + 272);
+    var bz = load64(cx + 264);
+    if (kind == 0) {
+        var parts[40];
+        store64(&parts, load64(cx + 120));
+        store64(&parts + 8, load64(cx + 128));
+        store64(&parts + 16, load64(cx + 96) ^ _SR_SL_SIGN);
+        store64(&parts + 24, load64(cx + 104) ^ _SR_SL_SIGN);
+        store64(&parts + 32, load64(cx + 112) ^ _SR_SL_SIGN);
+        var h1, b1 = _sr_sum_b(&parts, 5);
+        var h2, b2 = _sr_sum_b(cx + 96, 3);
+        al = h1;
+        dal = b1;
+        be = h2;
+        dbe = b2;
+    } elif (kind == 1) {
+        az = 0;
+    } elif (kind == 2) {
+        bz = 0;
+    } else {
+        az = 0;
+        bz = 0;
+    }
+    if (az == 1) {
+        al = zero;
+        dal = zero;
+    }
+    if (bz == 1) {
+        be = load64(cx + 96);
+        dbe = zero;
+    }
+    var aal: f64 = al;
+    if (aal < zero) { aal = zero - aal; }
+    var abe: f64 = be;
+    if (abe < zero) { abe = zero - abe; }
+    if ((az == 0 && aal <= dal) || (bz == 0 && abe <= dbe)) { return 0; }
+    var sa = (load64(&al) >> 63) & 1;
+    var sb = (load64(&be) >> 63) & 1;
+    var j = 0;
+    while (j < 4) {
+        var xb = load64(cx + j * 8);
+        var yb = load64(cx + 32 + j * 8);
+        var x: f64 = xb;
+        var y: f64 = yb;
+        if ((az == 1 || (xb << 1) == 0) && (bz == 1 || (yb << 1) == 0)) {
+            store64(cx + 168 + j * 8, 0);
+            store64(cx + 200 + j * 8, 0);
+            store64(cx + 232 + j * 8, (sa ^ ((xb >> 63) & 1)) & (sb ^ ((yb >> 63) & 1)));
+        } else {
+            var pu: f64 = al * x;
+            var pv: f64 = be * y;
+            var qj: f64 = pu + pv;
+            var ax: f64 = x;
+            if (ax < zero) { ax = zero - ax; }
+            var ay: f64 = y;
+            if (ay < zero) { ay = zero - ay; }
+            var apu: f64 = pu;
+            if (apu < zero) { apu = zero - apu; }
+            var apv: f64 = pv;
+            if (apv < zero) { apv = zero - apv; }
+            var ej: f64 = ((dal * ax) + (dbe * ay)) + (_SR_SL_U52 * (apu + apv));
+            var eu: f64 = ej * _SR_RC_UP;
+            store64(cx + 168 + j * 8, qj);
+            store64(cx + 200 + j * 8, eu);
+            store64(cx + 232 + j * 8, 0 - 1);
+        }
+        j = j + 1;
+    }
+    var klo: f64 = one;
+    var khi: f64 = one;
+    var lo1: f64 = one - _SR_SL_U49;
+    var hi1: f64 = one + _SR_SL_U49;
+    if (kind == 0) {
+        var dd: f64 = load64(cx + 120);
+        var rd: f64 = one / dd;
+        klo = rd * lo1;
+        khi = rd * hi1;
+    } elif (kind == 3) {
+        var ch: f64 = load64(cx + 136);
+        var dc: f64 = load64(cx + 152);
+        var two: f64 = 2.0;
+        var cu: f64 = (one + ch) + dc;
+        var cd: f64 = (one + ch) - dc;
+        var su: f64 = f64_sqrt(two * cu);
+        var sd: f64 = f64_sqrt(two * cd);
+        klo = (one / su) * lo1;
+        khi = (one / sd) * hi1;
+    }
+    return _sr_slerp_out64(cx, klo, khi, out);
+}
+
+# The transcendental path in f64. θ = acos(ch) − cl/√(1 − ch²), within 2^-52·θ for its two roundings, 32·2^-100·Σ|p|
+# for cl's own error, and 2^-86 for the correction's error and its second-order term (acos'' ≤ 2^15 below 0.9995f32);
+# u = sin((1 − t)θ) and v = sin(tθ), correctly rounded from their f64 arguments, each within its rounding plus t = n/d's
+# and θ's errors carried through its argument (sin is 1-Lipschitz), raised by 2^-44. θ, u, v and their bounds are kept
+# at cx + 288 to 328. q_j = u·a_j + v·b_j within du·|a_j| + dv·|b_j| and its two roundings; len = |q|/s for
+# s = √(1 − c²) within 2^-40 relatively and 32·dc. An exact zero where a_j and b_j are both zero, signed by u's and
+# v's signs (undecided while either is within its bound of 0). 1 when decided (out written); else 0, out holding the
+# f64 candidates.
+fn _sr_slerp_far64(cx, out): i64 {
+    var zero: f64 = 0.0;
+    var one: f64 = 1.0;
+    var ch: f64 = load64(cx + 136);
+    var cl: f64 = load64(cx + 144);
+    var sp: f64 = load64(cx + 160);
+    var c2: f64 = ch * ch;
+    var w2: f64 = one - c2;
+    var sq: f64 = f64_sqrt(w2);
+    var th0: f64 = _sr_km_cr_acos(ch);
+    var corr: f64 = cl / sq;
+    var th: f64 = th0 - corr;
+    var k32: f64 = 32.0;
+    var dth: f64 = ((_SR_SL_U52 * th) + (k32 * (_SR_DD_LOC * sp))) + _SR_SL_U86;
+    var tt: f64 = load64(cx + 96);
+    var n0: f64 = tt;
+    var dtt: f64 = zero;
+    var d0: f64 = load64(cx + 120);
+    var d1: f64 = load64(cx + 128);
+    var n1: f64 = load64(cx + 104);
+    var n2: f64 = load64(cx + 112);
+    if (n2 == zero && (d0 != one || d1 != zero || n1 != zero)) {
+        var nh2: f64 = n0 + n1;                    # each exact sum rounded once; then the quotient: 2^-51 in all
+        var dh2: f64 = d0 + d1;
+        tt = nh2 / dh2;
+        var at2: f64 = tt;
+        if (at2 < zero) { at2 = zero - at2; }
+        dtt = (at2 * _SR_SL_U51) * _SR_RC_UP;
+    } elif (n2 != zero) {
+        var nh, dn = _sr_sum_b(cx + 96, 3);
+        var dh, dd = _sr_sum_b(cx + 120, 2);
+        tt = nh / dh;
+        var at: f64 = tt;
+        if (at < zero) { at = zero - at; }
+        var anh: f64 = nh;
+        if (anh < zero) { anh = zero - anh; }
+        var rel: f64 = ((dn / anh) + (dd / dh)) + _SR_SL_U52;
+        dtt = (at * rel) * _SR_RC_UP;
+    }
+    var wh: f64 = one - tt;
+    var bv: f64 = wh - one;
+    var wl: f64 = (one - (wh - bv)) - (tt + bv);
+    if (wl < zero) { wl = zero - wl; }
+    var dw: f64 = dtt + wl;
+    var au: f64 = wh * th;
+    var av: f64 = tt * th;
+    var awh: f64 = wh;
+    if (awh < zero) { awh = zero - awh; }
+    var att: f64 = tt;
+    if (att < zero) { att = zero - att; }
+    var aau: f64 = au;
+    if (aau < zero) { aau = zero - aau; }
+    var aav: f64 = av;
+    if (aav < zero) { aav = zero - aav; }
+    var thp: f64 = th + dth;
+    var dau: f64 = ((_SR_SL_U53 * aau) + (awh * dth)) + (dw * thp);
+    var dav: f64 = ((_SR_SL_U53 * aav) + (att * dth)) + (dtt * thp);
+    var u: f64 = _sr_km_cr_sin(au);
+    var v: f64 = _sr_km_cr_sin(av);
+    var aun: f64 = u;
+    if (aun < zero) { aun = zero - aun; }
+    var avn: f64 = v;
+    if (avn < zero) { avn = zero - avn; }
+    var du0: f64 = ((_SR_SL_U53 * aun) + dau) + _SR_SL_TINY;
+    var dv0: f64 = ((_SR_SL_U53 * avn) + dav) + _SR_SL_TINY;
+    var du: f64 = du0 * _SR_RC_UP;
+    var dv: f64 = dv0 * _SR_RC_UP;
+    store64(cx + 288, th);
+    store64(cx + 296, dth);
+    store64(cx + 304, u);
+    store64(cx + 312, du);
+    store64(cx + 320, v);
+    store64(cx + 328, dv);
+    var dc: f64 = load64(cx + 152);
+    var su = load64(cx + 304) >> 63;
+    var sv = load64(cx + 320) >> 63;
+    var fail = 0;
+    var j = 0;
+    while (j < 4) {
+        var xb = load64(cx + j * 8);
+        var yb = load64(cx + 32 + j * 8);
+        if ((xb << 1) == 0 && (yb << 1) == 0) {
+            if (aun <= du || avn <= dv) { fail = 1; }
+            store64(cx + 168 + j * 8, 0);
+            store64(cx + 200 + j * 8, 0);
+            store64(cx + 232 + j * 8, (su ^ (xb >> 63)) & (sv ^ (yb >> 63)));
+        } else {
+            var x: f64 = xb;
+            var y: f64 = yb;
+            var pu: f64 = u * x;
+            var pv: f64 = v * y;
+            var qj: f64 = pu + pv;
+            var ax: f64 = x;
+            if (ax < zero) { ax = zero - ax; }
+            var ay: f64 = y;
+            if (ay < zero) { ay = zero - ay; }
+            var apu: f64 = pu;
+            if (apu < zero) { apu = zero - apu; }
+            var apv: f64 = pv;
+            if (apv < zero) { apv = zero - apv; }
+            var ej: f64 = ((du * ax) + (dv * ay)) + (_SR_SL_U52 * (apu + apv));
+            var eu: f64 = ej * _SR_RC_UP;
+            store64(cx + 168 + j * 8, qj);
+            store64(cx + 200 + j * 8, eu);
+            store64(cx + 232 + j * 8, 0 - 1);
+        }
+        j = j + 1;
+    }
+    var dsq: f64 = k32 * dc;
+    var slo: f64 = (sq * (one - _SR_SL_U40)) - dsq;
+    var shi: f64 = (sq * (one + _SR_SL_U40)) + dsq;
+    var klo: f64 = (one / shi) * (one - _SR_SL_U49);
+    var khi: f64 = (one / slo) * (one + _SR_SL_U49);
+    var r = _sr_slerp_out64(cx, klo, khi, out);
+    if (fail == 1) { return 0; }
+    return r;
+}
+
+# Decides slerp's outputs from cx's f64 q̃_j, bounds e_j and zero signs zs_j, with len = k·|q| for k in [klo, khi]:
+# |q| lies within Σe_j (and 2^-49 of |q̃| for its own evaluation) of |q̃|; the guard len > 1e-12f32 holds or fails
+# across it, or is undecided; each x_j = q_j/|q| lies within 2^-49·|x̃_j| (x̃_j = q̃_j·(1/|q̃|): 5 roundings after the
+# squares') plus (e_j + |x̃_j|·Σe)/(|q̃| − Σe), raised by 2^-44 and 2^-1000. An output is decided when both ends of its
+# interval round to one f32 (bits: a zero's sign too). Writes every candidate; 1 when all are decided.
+fn _sr_slerp_out64(cx, klo: f64, khi: f64, out): i64 {
+    var zero: f64 = 0.0;
+    var one: f64 = 1.0;
+    var ss: f64 = zero;
+    var es: f64 = zero;
+    var j = 0;
+    while (j < 4) {
+        var q: f64 = load64(cx + 168 + j * 8);
+        var e: f64 = load64(cx + 200 + j * 8);
+        ss = ss + (q * q);
+        es = es + e;
+        j = j + 1;
+    }
+    var nn: f64 = f64_sqrt(ss);
+    var rn: f64 = one / nn;
+    var nlo: f64 = (nn * (one - _SR_SL_U49)) - es;
+    var nhi: f64 = (nn * (one + _SR_SL_U49)) + es;
+    var lup: f64 = _SR_SL_L * (one + _SR_SL_U49);
+    var ldn: f64 = _SR_SL_L * (one - _SR_SL_U49);
+    var g1: f64 = klo * nlo;
+    var g2: f64 = khi * nhi;
+    if (g2 < ldn) {
+        _sr_quat_ident(out);
+        return 1;
+    }
+    var ok = 0;
+    if (g1 > lup && nn > zero) { ok = 1; }
+    j = 0;
+    while (j < 4) {
+        var zs = load64(cx + 232 + j * 8);
+        if (zs >= 0) {
+            store32(out + j * 4, zs << 31);
+        } elif (nn > zero) {
+            var qq: f64 = load64(cx + 168 + j * 8);
+            var ej: f64 = load64(cx + 200 + j * 8);
+            var x: f64 = qq * rn;
+            var ax: f64 = x;
+            if (ax < zero) { ax = zero - ax; }
+            store32(out + j * 4, f32_from(x));
+            if (nlo > zero) {
+                var b0: f64 = (_SR_SL_U49 * ax) + ((ej + (ax * es)) / nlo);
+                var b: f64 = (b0 * _SR_RC_UP) + _SR_SL_TINY;
+                var lo: f64 = x - b;
+                var hi: f64 = x + b;
+                if (f32_from(lo) != f32_from(hi)) { ok = 0; }
+            } else {
+                ok = 0;
+            }
+        } else {
+            store32(out + j * 4, 0);
+            ok = 0;
+        }
+        j = j + 1;
+    }
+    return ok;
+}
+
+# Keeps the big a in the pool (a count at 0, up to 192 pointers from 8, a failure flag at 1544: 1552 bytes), or marks
+# the pool failed when a is 0 or the pool is full (freeing a). Returns a, or 0.
+fn _sr_bp(pool, a): i64 {
+    var n = load64(pool);
+    if (a == 0 || n >= 192) {
+        store64(pool + 1544, 1);
+        if (a != 0) { _sr_bn_free(a); }
+        return 0;
+    }
+    store64(pool + 8 + n * 8, a);
+    store64(pool, n + 1);
+    return a;
+}
+
+# x + y (neg 0) or x − y (neg 1) kept in the pool; 0 (the pool failed) when x or y is 0.
+fn _sr_bpa(pool, x, y, neg): i64 {
+    if (x == 0 || y == 0) { return _sr_bp(pool, 0); }
+    return _sr_bp(pool, _sr_bn_add(x, y, neg));
+}
+
+# x·y kept in the pool; 0 (the pool failed) when x or y is 0.
+fn _sr_bpm(pool, x, y): i64 {
+    if (x == 0 || y == 0) { return _sr_bp(pool, 0); }
+    return _sr_bp(pool, _sr_bn_mul(x, y));
+}
+
+# The f64 v (bits) as a big kept in the pool.
+fn _sr_bpf(pool, v): i64 {
+    var x: f64 = v;
+    return _sr_bp(pool, _sr_bn_f64(x));
+}
+
+# |a| kept in the pool (0 when a is 0).
+fn _sr_bpabs(pool, a): i64 {
+    if (a == 0) { return _sr_bp(pool, 0); }
+    var r = _sr_bp(pool, _sr_bn_copy(a));
+    if (r != 0) { store64(r + 8, 0); }
+    return r;
+}
+
+# Frees the pool's bigs; returns r.
+fn _sr_bp_free(pool, r): i64 {
+    var n = load64(pool);
+    var i = 0;
+    while (i < n) {
+        _sr_bn_free(load64(pool + 8 + i * 8));
+        i = i + 1;
+    }
+    store64(pool, 0);
+    return r;
+}
+
+# slerp's arbitrary-precision tier: mode 0–3 the rational path's kinds, exact (P unused); 4 the transcendental path at
+# P bits: t = n/d within 2^(8−P) (1/d by Newton), θ within 2^(−P−10−m) for m = max(0, top(t), top(1 − t)), the
+# arguments within 2^(6−P), so u and v within 2^(5−P) and q_j within 2^(5−P)·(|a_j| + |b_j|). Builds each q_j (and its
+# bound), the guard's threshold G (len > 1e-12f32 ⇔ |q|² > G: L²/κ, or L²·(1 − c²)) and the exact zeros' signs (an
+# exact cancellation is +0), with each output's sign if it is a zero past the cap (a weight within its bound of 0 taken
+# as +0), then decides them (_sr_slerp_outbn; cap 1 takes an undecided output as its tie). Returns 1 when decided (out
+# written), 0 when undecided, −1 when an allocation failed (out kept).
+fn _sr_slerp_bn(cx, mode, P, cap, out): i64 {
+    var pool[1552];
+    store64(&pool, 0);
+    store64(&pool + 1544, 0);
+    var qv[32];
+    var ev[32];
+    var zs[32];
+    var zc[32];
+    var cb = _sr_bpf(&pool, load64(cx + 64));
+    var k = 1;
+    while (k < 4) {
+        cb = _sr_bpa(&pool, cb, _sr_bpf(&pool, load64(cx + 64 + k * 8)), 0);
+        k = k + 1;
+    }
+    var nb = _sr_bpa(&pool, _sr_bpa(&pool, _sr_bpf(&pool, load64(cx + 96)), _sr_bpf(&pool, load64(cx + 104)), 0),
+      _sr_bpf(&pool, load64(cx + 112)), 0);
+    var db = _sr_bpa(&pool, _sr_bpf(&pool, load64(cx + 120)), _sr_bpf(&pool, load64(cx + 128)), 0);
+    var lb = _sr_bpf(&pool, _SR_SL_L);
+    var l2 = _sr_bpm(&pool, lb, lb);
+    var one: f64 = 1.0;
+    var bone = _sr_bpf(&pool, one);
+    if (load64(&pool + 1544) == 1) { return _sr_bp_free(&pool, 0 - 1); }
+    var wa = bone;
+    var wb = bone;
+    var g = l2;
+    var eu = _SR_BN_NONE;
+    var az = load64(cx + 272);
+    var bz = load64(cx + 264);
+    var sa = 0;
+    var sb = 0;
+    if (mode == 4) {
+        var q = 0 - P;
+        var tb = nb;
+        var d0: f64 = load64(cx + 120);
+        var d1: f64 = load64(cx + 128);
+        var zero: f64 = 0.0;
+        if (d0 != one || d1 != zero) {
+            var tn = _sr_bn_top(nb);
+            if (tn < 0) { tn = 0; }
+            var rb = _sr_bp(&pool, _sr_mp_recip(db, q - tn - 10));
+            if (rb == 0) { return _sr_bp_free(&pool, 0 - 1); }
+            tb = _sr_bp(&pool, _sr_bn_mulq(nb, rb, q - 10));
+        }
+        var wt = _sr_bpa(&pool, bone, tb, 1);
+        if (wt == 0) { return _sr_bp_free(&pool, 0 - 1); }
+        var mt = _sr_bn_top(tb);
+        if (_sr_bn_top(wt) > mt) { mt = _sr_bn_top(wt); }
+        if (mt < 0) { mt = 0; }
+        var thb = _sr_bp(&pool, _sr_mp_acos(cb, q - mt - 10));
+        if (thb == 0) { return _sr_bp_free(&pool, 0 - 1); }
+        var aub = _sr_bp(&pool, _sr_bn_mulq(wt, thb, q - 8));
+        var avb = _sr_bp(&pool, _sr_bn_mulq(tb, thb, q - 8));
+        if (aub == 0 || avb == 0) { return _sr_bp_free(&pool, 0 - 1); }
+        wa = _sr_bp(&pool, _sr_mp_sc(aub, q - 6, 0));
+        wb = _sr_bp(&pool, _sr_mp_sc(avb, q - 6, 0));
+        eu = q - 5;
+        var c2 = _sr_bpm(&pool, cb, cb);
+        g = _sr_bpm(&pool, l2, _sr_bpa(&pool, bone, c2, 1));
+        az = 0;
+        bz = 0;
+    } elif (mode == 0) {
+        wa = _sr_bpa(&pool, db, nb, 1);
+        wb = nb;
+        g = _sr_bpm(&pool, l2, _sr_bpm(&pool, db, db));
+    } elif (mode == 1) {
+        wb = nb;
+    } elif (mode == 2) {
+        wa = _sr_bp(&pool, _sr_bn_new(0));
+    } else {
+        var c1 = _sr_bpa(&pool, bone, cb, 0);
+        g = _sr_bpm(&pool, l2, _sr_bpa(&pool, c1, c1, 0));
+    }
+    if (load64(&pool + 1544) == 1) { return _sr_bp_free(&pool, 0 - 1); }
+    if (_sr_bn_is0(wa) == 0) { sa = load64(wa + 8); }
+    if (_sr_bn_is0(wb) == 0) { sb = load64(wb + 8); }
+    if (bz == 1) { sb = (load64(cx + 96) >> 63) & 1; }
+    var uz = 0;
+    var vz = 0;
+    if (mode == 4) {
+        if (_sr_bn_top(wa) <= eu + 1) { uz = 1; }
+        if (_sr_bn_top(wb) <= eu + 1) { vz = 1; }
+    }
+    var sa0 = sa;
+    var sb0 = sb;
+    if (uz == 1) { sa0 = 0; }
+    if (vz == 1) { sb0 = 0; }
+    var j = 0;
+    while (j < 4) {
+        var xb = load64(cx + j * 8);
+        var yb = load64(cx + 32 + j * 8);
+        var ab = _sr_bpf(&pool, xb);
+        var bb = _sr_bpf(&pool, yb);
+        var qj = _sr_bpa(&pool, _sr_bpm(&pool, wa, ab), _sr_bpm(&pool, wb, bb), 0);
+        if (qj == 0) { return _sr_bp_free(&pool, 0 - 1); }
+        store64(&qv + j * 8, qj);
+        store64(&ev + j * 8, 0);
+        store64(&zs + j * 8, 0 - 1);
+        store64(&zc + j * 8, 0);
+        if ((uz == 1 || (xb << 1) == 0) && (vz == 1 || (yb << 1) == 0)) {
+            store64(&zc + j * 8, (sa0 ^ ((xb >> 63) & 1)) & (sb0 ^ ((yb >> 63) & 1)));
+        }
+        var t1z = 0;
+        var t2z = 0;
+        if (_sr_bn_is0(wa) == 1 || (xb << 1) == 0) { t1z = 1; }
+        if (_sr_bn_is0(wb) == 1 || (yb << 1) == 0) { t2z = 1; }
+        if (mode == 4) {
+            var sab = _sr_bpa(&pool, _sr_bpabs(&pool, ab), _sr_bpabs(&pool, bb), 0);
+            if (sab == 0) { return _sr_bp_free(&pool, 0 - 1); }
+            store64(&ev + j * 8, _sr_bp(&pool, _sr_bn_ldexp(sab, eu)));
+            if ((xb << 1) == 0 && (yb << 1) == 0) {
+                var zj = (sa ^ ((xb >> 63) & 1)) & (sb ^ ((yb >> 63) & 1));
+                if (uz == 1 || vz == 1) { zj = 2; }
+                store64(&zs + j * 8, zj);
+            }
+        } elif (_sr_bn_is0(qj) == 1) {
+            var zr = 0;
+            if (t1z == 1 && t2z == 1) { zr = (sa ^ ((xb >> 63) & 1)) & (sb ^ ((yb >> 63) & 1)); }
+            store64(&zs + j * 8, zr);
+        }
+        j = j + 1;
+    }
+    if (load64(&pool + 1544) == 1) { return _sr_bp_free(&pool, 0 - 1); }
+    var iv = 0;
+    if (mode == 4) { iv = 1; }
+    var r = _sr_slerp_outbn(&pool, &qv, &ev, g, &zs, &zc, iv, cap, out);
+    return _sr_bp_free(&pool, r);
+}
+
+# The order of x_j = |q_j|/|q| against the midpoint m (an f64), from the squares' bounds lsq_j ≤ q_j² ≤ hsq_j and their
+# sums slo, shi: 1 when x_j > m throughout (q_j²(1 − m²) > m²·Σ_{k≠j} q_k² with q_j's lower bound against the others'
+# upper ones), −1 when x_j < m throughout, 0 when undecided (or equal), 2 when an allocation failed.
+fn _sr_slerp_mcmp(j, m: f64, lsq, hsq, slo, shi): i64 {
+    var one: f64 = 1.0;
+    if (m >= one) { return 0 - 1; }
+    var pool[1552];
+    store64(&pool, 0);
+    store64(&pool + 1544, 0);
+    var mb = _sr_bpf(&pool, m);
+    var m2 = _sr_bpm(&pool, mb, mb);
+    var om = _sr_bpa(&pool, _sr_bpf(&pool, one), m2, 1);
+    var lj = load64(lsq + j * 8);
+    var hj = load64(hsq + j * 8);
+    var d1 = _sr_bpa(&pool, _sr_bpm(&pool, lj, om), _sr_bpm(&pool, m2, _sr_bpa(&pool, shi, hj, 1)), 1);
+    var d2 = _sr_bpa(&pool, _sr_bpm(&pool, hj, om), _sr_bpm(&pool, m2, _sr_bpa(&pool, slo, lj, 1)), 1);
+    if (load64(&pool + 1544) == 1) { return _sr_bp_free(&pool, 2); }
+    var r = 0;
+    if (_sr_bn_is0(d1) == 0 && load64(d1 + 8) == 0) {
+        r = 1;
+    } elif (_sr_bn_is0(d2) == 0 && load64(d2 + 8) == 1) {
+        r = 0 - 1;
+    }
+    return _sr_bp_free(&pool, r);
+}
+
+# Decides slerp's outputs from the bigs q_j at qv, their error bounds at ev (iv 1; exact when iv is 0), the guard's
+# threshold g and the zero signs at zs (−1 none, 0/1 the sign of an exact zero, 2 a zero whose sign is undecided):
+# the guard |q|² > g, then each output from its candidate (the f64 tier's at out, or the bigs' own estimate when that
+# is more than 2 ulps away), stepped to a neighbour while a midpoint is decided past (_sr_slerp_mcmp). cap 1 takes an
+# undecided output as its tie: the even neighbour, the zero signed at zc, the identity. Returns 1 when decided (out
+# written), 0 when undecided, −1 when an allocation failed. The bigs live in the pool.
+fn _sr_slerp_outbn(pool, qv, ev, g, zs, zc, iv, cap, out): i64 {
+    var lsq[32];
+    var hsq[32];
+    var lok[32];
+    var slo = _sr_bp(pool, _sr_bn_new(0));
+    var shi = slo;
+    var zero: f64 = 0.0;
+    var sf: f64 = zero;
+    var j = 0;
+    while (j < 4) {
+        var q = load64(qv + j * 8);
+        var qf: f64 = _sr_bn_to64(q);
+        sf = sf + (qf * qf);
+        var aq = _sr_bpabs(pool, q);
+        var l = aq;
+        var h = aq;
+        var ok = 1;
+        if (_sr_bn_is0(q) == 1) { ok = 0; }
+        if (iv == 1 && aq != 0) {
+            var e = load64(ev + j * 8);
+            l = _sr_bpa(pool, aq, e, 1);
+            h = _sr_bpa(pool, aq, e, 0);
+            if (l != 0 && (_sr_bn_is0(l) == 1 || load64(l + 8) == 1)) {
+                l = _sr_bp(pool, _sr_bn_new(0));
+                ok = 0;
+            }
+        }
+        store64(&lsq + j * 8, _sr_bpm(pool, l, l));
+        store64(&hsq + j * 8, _sr_bpm(pool, h, h));
+        store64(&lok + j * 8, ok);
+        slo = _sr_bpa(pool, slo, load64(&lsq + j * 8), 0);
+        shi = _sr_bpa(pool, shi, load64(&hsq + j * 8), 0);
+        j = j + 1;
+    }
+    if (load64(pool + 1544) == 1) { return 0 - 1; }
+    var gd = _sr_bpa(pool, slo, g, 1);
+    var gu = _sr_bpa(pool, shi, g, 1);
+    if (gd == 0 || gu == 0) { return 0 - 1; }
+    if (_sr_bn_is0(gd) == 1 || load64(gd + 8) == 1) {
+        if (_sr_bn_is0(gu) == 1 || load64(gu + 8) == 1 || cap == 1) {
+            _sr_quat_ident(out);
+            return 1;
+        }
+        return 0;
+    }
+    var nf: f64 = f64_sqrt(sf);
+    var half: f64 = 0.5;
+    j = 0;
+    while (j < 4) {
+        var zj = load64(zs + j * 8);
+        if (zj == 0 || zj == 1) {
+            store32(out + j * 4, zj << 31);
+        } elif (zj == 2 || load64(&lok + j * 8) == 0) {
+            if (cap == 0) { return 0; }
+            store32(out + j * 4, load64(zc + j * 8) << 31);
+        } else {
+            var qb = load64(qv + j * 8);
+            var qbf: f64 = _sr_bn_to64(qb);
+            var x: f64 = qbf / nf;
+            var r = f32_from(x) & 0x7FFFFFFF;
+            var r0 = load32(out + j * 4) & 0x7FFFFFFF;
+            if (r0 - r <= 2 && r - r0 <= 2) { r = r0; }
+            var it = 0;
+            var go = 1;
+            while (go == 1 && it < 8) {
+                var up = r + 1;
+                var rv: f64 = f32_to(r);
+                var uv: f64 = f32_to(up);
+                var mh: f64 = (rv + uv) * half;
+                var c1 = _sr_slerp_mcmp(j, mh, &lsq, &hsq, slo, shi);
+                if (c1 == 2) { return 0 - 1; }
+                if (c1 > 0) {
+                    r = up;
+                } elif (c1 == 0) {
+                    if (cap == 0) { return 0; }
+                    if ((r & 1) == 1) { r = up; }
+                    go = 0;
+                } elif (r == 0) {
+                    go = 0;
+                } else {
+                    var dn = r - 1;
+                    var dv: f64 = f32_to(dn);
+                    var ml: f64 = (dv + rv) * half;
+                    var c2 = _sr_slerp_mcmp(j, ml, &lsq, &hsq, slo, shi);
+                    if (c2 == 2) { return 0 - 1; }
+                    if (c2 < 0) {
+                        r = dn;
+                    } elif (c2 == 0) {
+                        if (cap == 0) { return 0; }
+                        if ((r & 1) == 1) { r = dn; }
+                        go = 0;
+                    } else {
+                        go = 0;
+                    }
+                }
+                it = it + 1;
+            }
+            if (go == 1 && cap == 0) { return 0; }
+            store32(out + j * 4, (load64(qb + 8) << 31) | r);
+        }
+        j = j + 1;
+    }
+    return 1;
 }
 
 # ── brackets, interpolation ──────────────────────────────────────────────────────────
@@ -9695,8 +10801,8 @@ fn sr_interpolate_keyframes(keys, n, time, out, cap): i64 {
     return _sr_lerp_bracket(keys, kind, &br, out, cap);
 }
 
-# A rotation track at time: the slerp of the two keys around it when both have ≥ 4 components (4 components),
-# otherwise linear interpolation. Its first cap components into out; returns how many it has. Mirrors
+# A rotation track at time: the slerp of the two keys around it at bracket's exact t when both have ≥ 4 components (4
+# components), otherwise linear interpolation. Its first cap components into out; returns how many it has. Mirrors
 # `interpolate_rotation`.
 fn sr_interpolate_rotation(keys, n, time, out, cap): i64 {
     var br[40];
@@ -9706,7 +10812,7 @@ fn sr_interpolate_rotation(keys, n, time, out, cap): i64 {
         var kb = keys + load64(&br + 8) * 40;
         if (load64(ka + 16) >= 4 && load64(kb + 16) >= 4) {
             var q[16];
-            sr_slerp(load64(ka + 8), load64(kb + 8), load64(&br + 16), &q);
+            _sr_slerp_br(load64(ka + 8), load64(kb + 8), keys, &br, &q);
             var i = 0;
             while (i < 4 && i < cap) {
                 store32(out + i * 4, load32(&q + i * 4));
@@ -9716,6 +10822,36 @@ fn sr_interpolate_rotation(keys, n, time, out, cap): i64 {
         }
     }
     return _sr_lerp_bracket(keys, kind, &br, out, cap);
+}
+
+# slerp of the quaternions a and b at the bracket br's t (sr_bracket's, on the n keys) into out: the exact quotient
+# (time − ta)/(tb − ta) inside (0, 1) (bracket's t is interpolate_rotation's own step, ADR 0003), else its t itself.
+fn _sr_slerp_br(a, b, keys, br, out) {
+    if (load64(br + 24) != _SR_T_INSIDE) { return sr_slerp(a, b, load64(br + 16), out); }
+    var cx[336];
+    var tv: f64 = f32_to(load64(br + 32) & 0xFFFFFFFF);
+    var ta: f64 = f32_to(load32(keys + load64(br) * 40));
+    var tb: f64 = f32_to(load32(keys + load64(br + 8) * 40));
+    var zero: f64 = 0.0;
+    var nta: f64 = zero - ta;
+    var n0: f64 = tv + nta;                       # n = time − ta and d = tb − ta, exactly (TwoSum)
+    var bn: f64 = n0 - tv;
+    var n1: f64 = (tv - (n0 - bn)) + (nta - bn);
+    var d0: f64 = tb + nta;
+    var bd: f64 = d0 - tb;
+    var d1: f64 = (tb - (d0 - bd)) + (nta - bd);
+    if (d0 < zero) {
+        n0 = zero - n0;
+        n1 = zero - n1;
+        d0 = zero - d0;
+        d1 = zero - d1;
+    }
+    store64(&cx + 96, n0);
+    store64(&cx + 104, n1);
+    store64(&cx + 112, 0);
+    store64(&cx + 120, d0);
+    store64(&cx + 128, d1);
+    return _sr_slerp_core(a, b, &cx, out);
 }
 
 # Component i of the f32 array p as f64, or 0 when p is 0 (a missing tangent).

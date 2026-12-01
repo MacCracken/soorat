@@ -40,7 +40,7 @@ Decisions: [ADR 0001](../adr/0001-cyrius-port-with-rust-oracle.md),
 | M5 part d: fluid renderers (`fluids`, pravash) | ✅ 2026-11-15 (below) |
 | M5 close: the gate on three targets; `em_render` to 2.1.0 (D7) | ✅ 2026-11-15: **M5 complete**, the CPU track done |
 | MB1–MB5 (mabda) | ✅ 2026-11-16 in mabda 4.3.0 and 4.3.1 |
-| Part 0 (ADR 0003): the corpus re-derived from correctness | 0a ✅ (Rust out of the test path), 0b ✅ (`math`), 0c: `color`, `lights`, `tables`, `color_optics` ✅ 2026-11-18/19, `sprite` ✅ 2026-11-20, `text` and `debug` ✅ 2026-12-01 (M2 done), `primitives`, `viz` and `terrain` ✅ 2026-12-01 (M3 part a done), `animation`'s brackets, lerps, local transforms, world transforms and joint matrices ✅ 2026-12-01; the rest of 0c, 0d–0f ☐ |
+| Part 0 (ADR 0003): the corpus re-derived from correctness | 0a ✅ (Rust out of the test path), 0b ✅ (`math`), 0c: `color`, `lights`, `tables`, `color_optics` ✅ 2026-11-18/19, `sprite` ✅ 2026-11-20, `text` and `debug` ✅ 2026-12-01 (M2 done), `primitives`, `viz` and `terrain` ✅ 2026-12-01 (M3 part a done), `animation`'s brackets, lerps, local transforms, world transforms, joint matrices, slerp and rotation tracks ✅ 2026-12-01; the rest of 0c (`animation`'s clip sampling next), 0d–0f ☐ |
 | M6–M10 | ☐ (after Part 0: see [handoff.md](handoff.md)) |
 
 **M1.** 13,793 golden rows over nine modules pass:
@@ -73,9 +73,11 @@ holding the correct value since ADR 0003 (Part 0c, 2026-12-01). Rust 1.2.0 was w
 (#40), on the normalizations' midpoints, overflowing ranges and its heatmaps (#41), and on most height fields and
 terrains (#42). All 37 Rust tests are ported; the 4 bench twins run 5.1–8.4× Rust. `create_terrain_mesh` uploads to the GPU, so it moved to M6. Measurements: `port-parity.md` §4.
 
-**M3 part b.** `src/animation.cyr` (ADR 0002 #24): 1,816 golden rows pass, 437 of them class E. The brackets, linear
-interpolation, local transforms, world transforms and joint matrices hold the correct value since ADR 0003 (Part 0c,
-2026-12-01; #43, #44): the joint chains run in f64 with rigorous bounds, then double-doubles, then exact dyadic numbers.
+**M3 part b.** `src/animation.cyr` (ADR 0002 #24): 1,841 golden rows pass, 23 of them class E (clip sampling). The
+brackets, linear interpolation, local transforms, world transforms, joint matrices, slerp and rotation tracks hold the
+correct value since ADR 0003 (Part 0c, 2026-12-01; #43, #44, #45): the joint chains run in f64 with rigorous bounds,
+then double-doubles, then exact dyadic numbers; slerp runs in f64 with bounds, then exact dyadics (its rational
+branches) or arbitrary precision up to 1100 bits (plan §5).
 Before that, joint chains accumulated
 in f64 (the 64-joint leaf: Rust's f32 is 183 ulp off). slerp's `acos` and `sin` are correctly rounded by
 `src/crmath.cyr`, vendored from kimiya 2.0.1 by `scripts/vendor_crmath.py` (ledger L1). It costs every binary that
