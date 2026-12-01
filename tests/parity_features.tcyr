@@ -2,9 +2,9 @@
 # `optics` feature, prakash; M1 part b2), `debug_collider` (src/debug_collider.cyr, `physics-debug`, impetus;
 # M2 part b) and `pbr_optics` (src/pbr_optics.cyr, `optics`; M4 part b). pbr_optics's LUTs are prakash 2.15.2's: the
 # rows whose bytes differ from Rust 1.2.0's are compared against tests/golden/pbr_optics.r.tsv (class R, ADR 0002 #27).
-# color_optics holds the correct value (ADR 0003, #36). Its `Color::from_temperature_prakash` and
-# `Color::from_wavelength_prakash` rows have no dispatcher, so they stay pending until prakash changes (ledger L26,
-# L27), as tests/parity.tcyr's json bayan rows do.
+# color_optics and debug_collider hold the correct value (ADR 0003, #36, #39). color_optics's
+# `Color::from_temperature_prakash` and `Color::from_wavelength_prakash` rows have no dispatcher, so they stay pending
+# until prakash changes (ledger L26, L27), as tests/parity.tcyr's json bayan rows do.
 #
 # Their code includes optional dependencies (cyrius.cyml `[features]`), so they have this harness of their own:
 # tests/parity.tcyr replays every other module without them in the compile, as a consumer without the features
@@ -147,10 +147,9 @@ fn _par_dispatch(mp, ml, fp, fl): i64 {
     return 0;
 }
 
-# The collider outlines' circles are correctly rounded (ADR 0002 #16): 0 ulp against debug_collider.cr.tsv.
+# No class C rows: the collider outlines hold the correct value since ADR 0003 (#39), debug_collider.cr.tsv folded in.
 #must_use
 fn _par_c_bound(fp, fl): i64 {
-    if (_par_eq(fp, fl, "LineBatch::collider") == 1) { return 0; }
     return 0 - 1;
 }
 

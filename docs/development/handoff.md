@@ -24,9 +24,9 @@ We are porting **away from Rust to Cyrius**.
 - **Rust 1.2.0** (tag `1.2.0`) is frozen in `rust-old/` as the functionality reference.
 - **The Cyrius port (2.0.0) has M0–M5 ported: the whole CPU track** (last commit `3fee87b`, "handoff").
   - **What "passing" means today is not yet correctness.** The corpus (29 golden modules) holds 26,975 rows
-    recorded from Rust by a Rust generator, plus 183 that Part 0 emitted. After 0c's `color`, `lights`, `tables`,
-    `color_optics`, `sprite` and `text` bites, 9,999 of its 27,158 rows still expect **Rust's outputs**. The other
-    17,159 expect the correct value:
+    recorded from Rust by a Rust generator, plus 195 that Part 0 emitted. After 0c's `color`, `lights`, `tables`,
+    `color_optics`, `sprite`, `text` and `debug` bites, 9,789 of its 27,170 rows still expect **Rust's outputs**. The
+    other 17,381 expect the correct value:
     - the 1,436 `math` rows, re-derived (0b);
     - the 3,439 `color` rows, re-derived (0c), 42 of them emitted;
     - the 1,077 `lights` rows, re-derived (0c), 11 of them emitted;
@@ -34,7 +34,8 @@ We are porting **away from Rust to Cyrius**.
     - the 1,762 `color_optics` rows, re-derived (0c), 58 of them emitted, and 7 of them pending on prakash;
     - the 653 `sprite` rows, re-derived (0c), 15 of them emitted;
     - the 492 `text` rows, re-derived (0c), 13 of them emitted;
-    - 3,041 swapped in from side tables: 2,965 class E, 2 correctly rounded, 49 adopted (R) and 25 under ADR 0002
+    - the 163 `debug` and 60 `debug_collider` rows, re-derived (0c), 12 of them emitted;
+    - 3,040 swapped in from side tables: 2,965 class E, 1 correctly rounded, 49 adopted (R) and 25 under ADR 0002
       #14.
     - So "all pass" means that the port reproduces Rust where no side table overrides it.
     - Probe P2 found Rust's f32 matrix math correctly rounded on only 37–78 % of its outputs.
@@ -55,15 +56,19 @@ We are porting **away from Rust to Cyrius**.
   dependency). It has its consumer, `tests/p12_mabda.tcyr`, committed in `c137b6f`. Its binary and static-data cost
   is not recorded yet. That measurement is step 2 of M6.
 - **Committed by the maintainer:** Part 0a and 0b (`c137b6f`, `9b95cb5`), and 0c's `color` (`413a573`), `lights`
-  (`2aab2ef`), `tables` (`358e5b5`), `color_optics` (`0d64c7e`) and `sprite` (`73ee854`).
-- **Uncommitted in this tree:** 0c's `text` bite:
-  - `src/text.cyr`'s `_sr_text_pos` (exact glyph positions and sizes; `_sr_f32_madd` removed);
-  - `validate.py`'s `text_reference`, `text_pos`, `text_size`, `text_extra_rows` and `_text_limb_ties`;
-  - `tests/golden/text.tsv`, and `tests/parity.tcyr`'s header;
-  - the new extra bench `tests/text.bcyr` (`text/draw_text_40`), registered in `scripts/bench_record.py`; the
-    2026-12-01 run in `bench-history.csv`, and the regenerated bench record;
-  - ADR 0002 #38, port-parity §3.1, `state.md`, `CHANGELOG.md`, the oracle README, this file and the regenerated
-    `dist/` bundles.
+  (`2aab2ef`), `tables` (`358e5b5`), `color_optics` (`0d64c7e`), `sprite` (`73ee854`) and `text` (`2500ba5`).
+- **Uncommitted in this tree:** 0c's `debug` bite:
+  - `src/debug_geom.cyr`'s correctly rounded circles (`_sr_circ_angle`, `_sr_circ_angle_acc`, `_sr_circ_pos`, the
+    inline fast path and the angle table), exact grid counts (`_sr_grid_count`) and positions, and exact capsule sums
+    (`_sr_dg_sum`); `src/debug_collider.cyr` on impetus's f64 dimensions; `src/batch.cyr`'s kernel factored out as
+    `_sr_sc_kernel`;
+  - `validate.py`'s `debug_reference`, `circle_ref`, `capsule_ref`, `grid_ref`, `collider_ref`, `_sincos_2pi`,
+    `_NIVEN_COS`/`_NIVEN_SIN`, `debug_extra_rows` and `P18_CIRCLE_TIES`;
+  - `tests/golden/debug.tsv` and `debug_collider.tsv`, with both `.cr.tsv` deleted;
+  - probe P18 (`scripts/probes/math/p18_circle_ties.py`);
+  - ADR 0002 #39 (and #16's and #22's comparisons), port-parity §1.13 and §3.1–3.2, `state.md`, `CHANGELOG.md`, the
+    oracle README, this file, `tests/parity.tcyr`'s and `tests/parity_features.tcyr`'s stale class-C bounds, the
+    regenerated `dist/` bundles, and the 2026-12-01 bench run with the regenerated bench record.
 
 ## Part 0: correctness becomes the oracle (before M6)
 
@@ -146,10 +151,9 @@ This is large, so take small bites (CLAUDE.md, *Task Sizing*), each gated.
     - 0d's `tables_data.cyr` is done too: it is regenerated from the corrected row.
     - `env` keeps Rust's table and encoder: `_sr_srgb8_decode_f32seq` and `_sr_linear_to_srgb_f32seq`, both
       `PART0`, with `validate.py`'s `_srgb8_table` to match.
-  - **The f32 transcendentals still on `ganita_f32_*`** (measured, not proven: ganita narrows an f64 that is only
-    within 1 ulp) switch in their modules' bites: `debug_geom`'s circles, spheres and capsules, and the collider
-    outlines. A correctly rounded `sinf` is not the method there. Under ADR 0003 a vertex is its whole formula rounded
-    once, as the `sprite` bite found (below).
+  - **No module calls ganita's f32 sin or cos any more** (`sprite` and `debug` replaced them; see below). Under ADR
+    0003 a vertex is its whole formula rounded once, so a correctly rounded `sinf` alone is not the method.
+    `tables.cyr`'s ganita `pow` rests on probe P14.
   - **`color_optics`: done 2026-11-19.**
     - The port calls prakash, so ADR 0003 gained the **composition rule**. A function that passes another library's
       typed result through soorat's own step is correct when that step is applied to the library's correct result.
@@ -217,10 +221,30 @@ This is large, so take small bites (CLAUDE.md, *Task Sizing*), each gated.
     - **Bench record:** the full suite ran clean twice on core 4 (within 5.5 % of each other, and outside the changed
       benches within 7 % of the last record but two). That run, 2026-12-01 at `73ee854+wip`, is in
       `bench-history.csv` and covers the `sprite` bite too.
-  - **Next, in M2 order:** `debug`.
-    - `debug`'s circles take angle = step·i, with step = TAU/n. Under the constants rule its exact value is 2πi/n,
-      and a vertex is c + r·cos(angle) rounded once.
-    - So the batch's two-phase method carries over, with a triple-double argument in place of an f32 one.
+  - **`debug` and `debug_collider`: done 2026-12-01.**
+    - **The reference** (`debug_reference`) takes circle angle i of n as exactly 2πi/n (TAU is 2π, the constants
+      rule). A vertex c + r·cos or c + r·sin is rounded once: rational at the angles Niven's theorem allows (0, ±1/2,
+      ±1; an exact zero is +0, as Rust's `sin 0 = 0.0`), decimal elsewhere. A grid's count is the exact ceiling of
+      half_extent / spacing. The collider's f64 dimensions combine with the position exactly.
+    - **Rust was wrong** on 36 of 118 circle, sphere and capsule rows (1,065 outputs) and on 17 of 60 collider rows
+      (ADR 0002 #39). Its circles never close: sin of f32 2π is 1.7·10^-7, not 0. On emitted grids its count is
+      short: 0.3 / 0.1 gives 3 lines a side, not 4.
+    - **The port changed.**
+      - Circles are two-phase, as the quads are. The fast path takes the angle (π/2)·m/n as a double-double and
+        `_sr_sc_kernel`, now shared with `batch.cyr`. The accurate path is crmath's triple-double. Niven angles are
+        exact, through `crsum`.
+      - The grid count is the exact ceiling (TwoProduct), and i·spacing is rounded once.
+      - Capsule and collider sums are exact (`_sr_dg_sum`).
+    - **Probe P18** found circle vertices 2^-34 to 2^-37 ulp from a midpoint. On 3 of the 4 kept, narrowing the
+      correctly rounded f64 product is wrong (port-parity §1.13).
+    - **12 emitted rows**, with a mutation check. Without the accurate path, 2 near-tie rows fail. Without the exact
+      path, the 2 opposite-parity Niven rows fail. With Rust's count, 2 grid rows fail.
+    - **Speed:** `wire_sphere_100` 152 → 207 µs (8.6× Rust), `grid_10x10` 931 → 886 ns, `wire_box_100` unchanged.
+      The angle table moved from static data to the freelist: at 6 KB it took one harness past the 128 KiB advisory.
+      The full suite ran clean twice (within 5 %) and is recorded in `bench-history.csv` (2026-12-01, `2500ba5+wip`).
+  - **Next, in milestone order:** M3's `primitives`, `viz` and `terrain`, which are class E against `.e.tsv` today,
+    then `animation`. After that come M4's `shadow`, `env` and `pbr_material`, and M5's renderers. `gltf`, `json`,
+    `lod` and `render_graph` belong to 0e.
   - Class C rows (`.cr.tsv`) become ordinary rows whose value is correctly rounded.
   - Class R (`pbr_optics.r.tsv`, prakash 2.15.2's LUT) is checked against the LUT integral, not against either
     implementation.

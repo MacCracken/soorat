@@ -405,6 +405,14 @@ There were no sign mismatches. `_sr_quad_pos` assumes 8·2^-53 per factor, and s
 magnitudes as its bound, above the 1.75·2^-50 the analysis needs. A first, Taylor-only kernel (to x^17) measured
 1 ulp and 2.0·2^-53, but cost 1.6 times as much.
 
+### 1.13 P18: debug circle vertices near midpoints (`math/p18_circle_ties.py`, Part 0c)
+
+A circle about (0, 5, 0) of radius W·2^-20 has the vertex x_i = r·cos(2πi/n). For each of the 3,769 distinct angles
+2πi/n with n from 5 to 160 and an irrational cosine, P16a's lattice search finds the W nearest a midpoint. The closest
+lies 2^-36.8 ulp from one. At 2^-31.5 to 2^-35 ulp, r times the correctly rounded f64 cosine, narrowed, is the wrong
+f32. `validate.py`'s `P18_CIRCLE_TIES` keeps 4 as emitted rows: the closest, and 3 of the wrong ones. Without
+`src/debug_geom.cyr`'s accurate path, 2 of them fail; the other 2 the port's own f64 happens to round right.
+
 ### 1.5 P6, P7 and P8: the GPU path (`scripts/probes/gpu/`)
 
 **Setup.**
@@ -825,8 +833,8 @@ These run at setup, not per frame. The first full run of the three read slow aga
 |---|---|---|---|
 | `sprite` | 653 | A | **against the correct value since ADR 0003 (Part 0c, 2026-11-20; below)**: all 653 identical. At M2 the 638 Rust rows were identical but for one rotated batch where glibc's `sinf`/`cosf` misround (`sprite.cr.tsv`, now folded in). Batches of 16,382, 16,383, 16,384 and 16,483 sprites (u16) and 16,384 and 70,000 (u32) match as FNV-1a digests of the vertex and index bytes, so the truncation at 16,383 is Rust's |
 | `text` | 492 | A | **against the correct value since ADR 0003 (Part 0c, 2026-12-01; below)**: glyph rectangles for every code point 0–300 and unusual fonts (zero atlas, zero columns, saturating cells), the sprites of 48 text batches (ASCII, spaces, empty, multi-byte UTF-8, control characters; scales including NaN) and 30 UI panels, and 13 emitted rows: all identical |
-| `debug` | 151 | A, C | lines, boxes, grids (NaN and −0 edges), circles, spheres and capsules from 0 to 100 segments: all identical but one circle, where glibc's `sinf`/`cosf` misround and the port gives the correctly rounded vertices (`debug.cr.tsv`; `validate.py` explains every difference as glibc 1 ulp off on that angle) |
-| `debug_collider` | 60 | C | each impetus shape kind, with f64 dimensions that don't fit f32: all identical (Rust impetus 1.4.0 against Cyrius impetus 2.0.0), replayed by `tests/parity_features.tcyr` |
+| `debug` | 163 | A | **against the correct value since ADR 0003 (Part 0c, 2026-12-01; below)**: lines, boxes, grids (NaN and −0 edges), circles, spheres and capsules from 0 to 100 segments, and 12 emitted rows: all identical. At M2 the Rust rows were identical but for one circle where glibc's `sinf`/`cosf` misround (`debug.cr.tsv`, now folded in) |
+| `debug_collider` | 60 | A | each impetus shape kind, with f64 dimensions that don't fit f32, **against the correct value since ADR 0003 (below)**: all identical, replayed by `tests/parity_features.tcyr` |
 | `json` | + 117 | A | `UvRect` and `Sprite`: serde_json's documents, and hand-written ones for serde's u64 / i32 rules (negative, float and out-of-range integers), the array forms and nested arrays; one bayan row pending (a `texture_id` above i64::MAX) |
 
 **`sprite` against the correct value (ADR 0003, 2026-11-20).** `validate.py`'s `sprite_reference` gives every
@@ -873,6 +881,30 @@ limbs above 2^29. It is identical on all 492 rows. With Rust's f32 sequence put 
 product in place of the limbs, the 2 limb rows fail. Laying out a 40-character line costs 4.25 → 5.38 µs (the new extra
 `text/draw_text_40`; Rust has no text bench). The difference is the exact sum, about 28 ns a glyph.
 
+**`debug` and `debug_collider` against the correct value (ADR 0003, 2026-12-01).** `validate.py`'s `debug_reference`
+takes circle angle i of n as exactly 2πi/n: TAU is 2π, by the constants rule. A vertex is c + r·cos or c + r·sin,
+rounded once:
+- rational where Niven's theorem allows (0, ±1/2, ±1, an exact zero as +0);
+- elsewhere from decimal, at a precision raised until the rounding is decided.
+
+A grid's count is the exact ceil(half_extent / spacing). The collider's f64 dimensions combine with the position
+exactly. Rust 1.2.0 (ADR 0002 #39):
+
+| Function | Rows | Rust wrong | Worst |
+|---|---|---|---|
+| `wire_circle`, `wire_sphere`, `wire_capsule` | 118 | 36 rows, 1,065 outputs | 901 differences of 1 ulp in both modules; its circles never close (sin of f32 2π is 1.7·10^-7), 1.7·10^23 off at radius 10^30 |
+| `collider` | 60 | 17 rows, 295 outputs | 18 ulp: the f64 dimension narrowed before the sum |
+| `line`, `wire_box`, `grid` | 33 | 0 | — |
+
+The 12 emitted rows add:
+- probe P18's 4 near-ties (§1.13);
+- 5 circles and a sphere whose Niven vertices fall exactly on f32 midpoints, with the even neighbour on either side;
+- 3 grids: 0.3 / 0.1 and 0.6 / 0.2, where Rust's f32 quotient rounds onto 3 and the exact count is 4, and an exact 3.
+
+Rust's f32 sequence gets 1,220 of the emitted circle outputs wrong. The port is identical on all 223 rows. A mutation
+check fails 2 near-tie rows without the accurate path, the 2 opposite-parity Niven rows without the exact path, and
+both grid rows with Rust's count.
+
 ### 3.2 Speed (`taskset -c 2 cyrius bench`; two runs agreed)
 
 | Bench | Rust | Cyrius | Ratio | Plan §11 |
@@ -908,6 +940,11 @@ product in place of the limbs, the 2 limb rows fail. Laying out a 40-character l
   count (the values it would compute; module state, as the JSON arena), plus one typed call for a segment's 8 points:
   `wire_sphere_100` 566 → 153 µs. Every row stays identical.
 - A rotated sprite costs about 83 ns more than an unrotated one: correctly rounded `sin` and `cos`, about 40 ns each.
+- **Part 0c (2026-12-01), the correctly rounded debug geometry** (§3.1, ADR 0002 #39), `taskset -c 6 cyrius bench`:
+  `wire_sphere_100` 152 → 207 µs (8.6× Rust), `grid_10x10` 931 → 886 ns (10.7×; it was 10.9×), `wire_box_100`
+  unchanged. Each angle's two products and error bounds are shared by its coordinates, the fast check is inline, and
+  the angle table (sin, cos and Niven flags) is cached for the segment count, as before. A grid's i·spacing is exact in
+  f64 below 2^29, so one narrowing places it.
 - **Part 0c (2026-11-20), the correctly rounded quads** (§3.1, ADR 0002 #37). `taskset -c 4 cyrius bench`. These
   benches agreed within 1.3 % across every run and core (4, 6, 10, 14). The full suite was first recorded clean on
   2026-12-01 (`73ee854+wip`, with the `text` bite): 5.64, 57.2, 16.83 and 58.1 µs.

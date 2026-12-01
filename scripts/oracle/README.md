@@ -48,8 +48,8 @@ turn.
 | `lod` | M1 | 770 | `LodChain` and `TerrainLod`: every threshold ± 1 ulp, NaN, ±∞, empty chains, mismatched lengths (`E:Pipeline`) (A) |
 | `sprite` | M2 | 653 | `UvRect`, `Sprite`, `sort_by_z`'s permutation, `batch_to_vertices`, and the limit batches as FNV-1a digests. **Re-derived (Part 0c, 2026-11-20)**: class A from `sprite_reference`. Every coordinate, UV and quad position is its exact value rounded once; the quads' sin and cos are decimal, at a precision raised until each rounding is decided (`quad_positions_ref`). `sprite.cr.tsv` is folded in. 15 emitted rows: double-rounding quotients, subnormal ties, rotation-0 sums, cancellations, huge and special rotations, extreme sizes, and probe P16a's near-ties. Rust 1.2.0 was wrong on 649 positions in 50 of its 60 batches, and on 1 `center` row (ADR 0002 #37) |
 | `text` | M2 | 492 | glyph rectangles, and the sprites of text and UI batches. **Re-derived (Part 0c, 2026-12-01)**: class A from `text_reference`, every UV, glyph position and size at its exact value rounded once. 13 emitted rows: lines Rust's f32 sequence misrounds, overflowing widths, limb-path midpoints, signed zeros and midpoint UV quotients. Rust 1.2.0 was right on all 479 recorded rows, but not on the emitted ones (ADR 0002 #38) |
-| `debug` | M2 | 151 | `LineBatch`'s lines and wire shapes (A; circles C, `debug.cr.tsv`) |
-| `debug_collider` | M2 | 60 | `LineBatch::collider` over impetus 1.4.0's shapes (the oracle turns on `physics-debug`), C. Replayed by tests/parity_features.tcyr |
+| `debug` | M2 | 163 | `LineBatch`'s lines and wire shapes. **Re-derived (Part 0c, 2026-12-01)**: class A from `debug_reference`, circle angles exactly 2πi/n, their sin and cos rational at Niven angles and decimal elsewhere, each coordinate rounded once; the grid's count the exact ceiling. 12 emitted rows: probe P18's near-ties, Niven midpoints, and grid counts Rust's f32 quotient gets wrong. Rust 1.2.0 was wrong on 36 of the 118 circle, sphere and capsule rows (ADR 0002 #39) |
+| `debug_collider` | M2 | 60 | `LineBatch::collider` over impetus's shapes (the oracle turned on `physics-debug`). Replayed by tests/parity_features.tcyr. **Re-derived (Part 0c, 2026-12-01)**: class A from `debug_reference`, the f64 dimensions combined with the position exactly. Rust 1.2.0 was wrong on 17 rows (ADR 0002 #39) |
 | `primitives` | M3 | 28 | the cube (A); spheres from 0 × 0 (clamped) to 32 × 16, planes and cylinders up to 100 segments (E). `primitives.e.tsv`: 23 rows where f64-once differs |
 | `viz` | M3 | 599 | `unit_t`, `signed_t`, `magnitude_t` on a grid with NaN, ±∞, ±0 and empty ranges; `finite_min_max`, the grid checks, `with_alpha` (A); `heat_rgba`, `signed_rgba` (B); XZ heatmaps and height fields with non-finite heights, zero spacing and single rows (E); `lattice_indices` (A). `viz.e.tsv`: 8 rows |
 | `terrain` | M3 | 10 | `TerrainConfig::default`, `flat_heightmap` (A); six terrains from 0 × 5 to 32 × 32, one with a short height map and one with a NaN height (E). `terrain.e.tsv`: 5 rows |
@@ -137,9 +137,9 @@ bytes; checks `constants` against `rust-old/src`; and writes the side tables:
   `primitives.e.tsv`, `viz.e.tsv`, `terrain.e.tsv`, `animation.e.tsv`, `shadow.e.tsv`, `acoustic_render.e.tsv`,
   `thermo_render.e.tsv` and `fluid_render.e.tsv` (their exp, log10, sin, cos and acos correctly rounded by `decimal`),
   each a fresh token list, since an f32 overflow can change an output's length;
-- correctly rounded, where a glibc f32 function misrounds (ADR 0002 #16): `lights.cr.tsv` (cone cosines), `tables.cr.tsv`
-  (sRGB `powf`), `debug.cr.tsv` and `debug_collider.cr.tsv` (`sinf`/`cosf`), `env.cr.tsv` (empty), and
-  `gltf.cr.tsv` (a JSON decimal serde_json misreads, #14);
+- correctly rounded, where a glibc f32 function misrounds (ADR 0002 #16): `env.cr.tsv` (empty) and `gltf.cr.tsv` (a
+  JSON decimal serde_json misreads, #14). The re-derived modules' (`lights`, `tables`, `sprite`, `debug`,
+  `debug_collider`) are folded into their rows (ADR 0003);
 - adopted (class R, #27): `pbr_optics.r.tsv`, prakash 2.15.2's BRDF LUT.
 
 A row whose Rust outputs use a glibc f32 transcendental re-derives with that function correctly rounded or 1 ulp off

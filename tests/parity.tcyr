@@ -27,8 +27,8 @@
 #   prakash and is replayed by tests/parity_features.tcyr.
 # - M2 part a: `sprite` (UvRect, Sprite, sort_by_z, batch_to_vertices; the limit batches as FNV-1a digests), class
 #   A against the correct value since ADR 0003 (Part 0c); sprite.cr.tsv is folded in.
-# - M2 part b: `text` (glyph rectangles, text and UI batches; class A against the correct value since ADR 0003) and
-#   `debug` (the line batch; circles class C at 0 ulp against debug.cr.tsv). `debug_collider` is
+# - M2 part b: `text` (glyph rectangles, text and UI batches) and `debug` (the line batch and wire shapes), both class
+#   A against the correct value since ADR 0003; debug.cr.tsv is folded in. `debug_collider` is
 #   tests/parity_features.tcyr's.
 # - M3 part a: `primitives`, `viz`, `terrain` (geometry class E against <module>.e.tsv); `constants`' MAX_QUADS,
 #   MAX_SEGMENTS, XZ_QUAD_INDICES.
@@ -1664,8 +1664,6 @@ fn _par_dispatch(mp, ml, fp, fl): i64 {
 fn _par_c_bound(fp, fl): i64 {
     if (_par_eq(fp, fl, "GpuLight::spot") == 1) { return 0; }
     if (_par_eq(fp, fl, "srgb_to_linear") == 1 || _par_eq(fp, fl, "linear_to_srgb") == 1) { return 0; }
-    if (_par_eq(fp, fl, "LineBatch::wire_circle") == 1 || _par_eq(fp, fl, "LineBatch::wire_sphere") == 1) { return 0; }
-    if (_par_eq(fp, fl, "LineBatch::wire_capsule") == 1) { return 0; }
     if (_par_eq(fp, fl, "encode_face") == 1 || _par_eq(fp, fl, "face_mip_chain") == 1) { return 0; }
     return 0 - 1;
 }

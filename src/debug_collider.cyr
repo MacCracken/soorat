@@ -6,9 +6,10 @@
 # `physics-debug`.
 #
 # Rust's `ColliderShape` is impetus's `ImColliderShape` here (its `kind` and fields). Each shape is drawn as Rust draws
-# it, its f64 dimensions narrowed once to f32 (`as f32`):
+# it. Its f64 dimensions are impetus's values, so each coordinate combines them with the f32 position exactly and
+# rounds once (ADR 0003's composition rule; Rust narrows them to f32 first, `as f32`, and rounds twice: ADR 0002 #39):
 # - a box is a wire box from position − half_extents to position + half_extents;
-# - a ball is a wire sphere, and a capsule a wire capsule, each of 16 segments;
+# - a ball is a wire sphere, and a capsule a wire capsule, each of 16 segments, of the f64 radius and half-height;
 # - a segment is a line from a + position to b + position;
 # - a convex hull, a triangle mesh or a height field draws nothing, as in Rust.
 
@@ -18,37 +19,44 @@ include "lib/impetus-3d.cyr"
 # allocation fails. Mirrors `LineBatch::collider`.
 fn SrLineBatch_collider(b, shape: *ImColliderShape, position, color): i64 {
     var k = shape.kind;
-    var px = load32(position);
-    var py = load32(position + 4);
-    var pz = load32(position + 8);
+    var px: f64 = f32_to(load32(position));
+    var py: f64 = f32_to(load32(position + 4));
+    var pz: f64 = f32_to(load32(position + 8));
     if (k == IM_SHAPE_BOX) {
-        var hx = f32_from(shape.half_extents.x);
-        var hy = f32_from(shape.half_extents.y);
-        var hz = f32_from(shape.half_extents.z);
+        var hx: f64 = shape.half_extents.x;
+        var hy: f64 = shape.half_extents.y;
+        var hz: f64 = shape.half_extents.z;
+        var nx: f64 = load64(&hx) ^ 0x8000000000000000;
+        var ny: f64 = load64(&hy) ^ 0x8000000000000000;
+        var nz: f64 = load64(&hz) ^ 0x8000000000000000;
         var lo[12];
         var hi[12];
-        store32(&lo, _sr_f32_sub(px, hx));
-        store32(&lo + 4, _sr_f32_sub(py, hy));
-        store32(&lo + 8, _sr_f32_sub(pz, hz));
-        store32(&hi, _sr_f32_add(px, hx));
-        store32(&hi + 4, _sr_f32_add(py, hy));
-        store32(&hi + 8, _sr_f32_add(pz, hz));
+        store32(&lo, _sr_dg_sum(px, nx));
+        store32(&lo + 4, _sr_dg_sum(py, ny));
+        store32(&lo + 8, _sr_dg_sum(pz, nz));
+        store32(&hi, _sr_dg_sum(px, hx));
+        store32(&hi + 4, _sr_dg_sum(py, hy));
+        store32(&hi + 8, _sr_dg_sum(pz, hz));
         return SrLineBatch_wire_box(b, &lo, &hi, color);
     }
     if (k == IM_SHAPE_BALL) {
-        return SrLineBatch_wire_sphere(b, position, f32_from(shape.radius), 16, color);
+        var r: f64 = shape.radius;
+        return _sr_dg_circle(b, load32(position), load32(position + 4), load32(position + 8), r, 16, color, 1);
     }
     if (k == IM_SHAPE_CAPSULE) {
-        return SrLineBatch_wire_capsule(b, position, f32_from(shape.half_height), f32_from(shape.radius), 16, color);
+        var hh: f64 = shape.half_height;
+        var rc: f64 = shape.radius;
+        return _sr_dg_capsule(b, load32(position), load32(position + 4), load32(position + 8), hh, rc, 16, color);
     }
     if (k == IM_SHAPE_SEGMENT) {
-        var ax = _sr_f32_add(f32_from(shape.a.x), px);
-        var ay = _sr_f32_add(f32_from(shape.a.y), py);
-        var az = _sr_f32_add(f32_from(shape.a.z), pz);
-        var bx = _sr_f32_add(f32_from(shape.b.x), px);
-        var by = _sr_f32_add(f32_from(shape.b.y), py);
-        var bz = _sr_f32_add(f32_from(shape.b.z), pz);
-        return _sr_line6(b, ax, ay, az, bx, by, bz, color);
+        var a0: f64 = shape.a.x;
+        var a1: f64 = shape.a.y;
+        var a2: f64 = shape.a.z;
+        var b0: f64 = shape.b.x;
+        var b1: f64 = shape.b.y;
+        var b2: f64 = shape.b.z;
+        return _sr_line6(b, _sr_dg_sum(a0, px), _sr_dg_sum(a1, py), _sr_dg_sum(a2, pz), _sr_dg_sum(b0, px),
+          _sr_dg_sum(b1, py), _sr_dg_sum(b2, pz), color);
     }
     return 1;
 }

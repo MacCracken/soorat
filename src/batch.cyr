@@ -60,15 +60,63 @@ var _SR_QD_S2 = 0x3F81111111111111;
 var _SR_QD_C1 = 0xBFE0000000000000;
 var _SR_QD_C2 = 0x3FA5555555555555;
 
+# sin and cos of k·π/2 + r, for r = rh + rl (|rh| ≤ π/4 + 2^-30, |rl| ≤ 2^-53·|rh|) and q = k & 3, as f64 at out
+# (sin) and out + 8 (cos), in plain f64 (IEEE + − × only, so the same bits on every target). rh = i/256 + t0
+# exactly, as crmath's fast path splits it, and t = t0 + rl. Then sin r = S·cos t + C·sin t and
+# cos r = C·cos t − S·sin t: S and C are crmath's table values (A + B, to 2^-78) rounded, sin t and cos t two-term
+# Taylor polynomials (the first dropped terms below 2^-66 and 2^-63). Each result is within 11.2·2^-53 of
+# sin(rh + rl) and cos(rh + rl) by analysis (S·cos t + C·sin t cancelling near i = 1 is the worst); probe P17 measured
+# at most 5·2^-53 over every f32 argument (port-parity §1.12). The quadrant is exact: sin, cos, −sin, −cos of r.
+fn _sr_sc_kernel(rh: f64, rl: f64, q, out) {
+    var cc: f64 = rh + 26388279066624.0;          # 1.5·2^44: rounds rh to a multiple of 2^-8
+    var ad: f64 = cc - 26388279066624.0;
+    var i = load64(&cc) - 0x42B8000000000000;
+    var t0: f64 = rh - ad;                        # exact, |t0| ≤ 2^-9
+    var t: f64 = t0 + rl;
+    var ai = i;
+    if (i < 0) { ai = 0 - i; }
+    var off = ai * 64;                            # sin(i/256) then cos(i/256), eight words per i
+    var sa: f64 = load64(&_SR_KM_CR_SC_T + off);
+    var sb: f64 = load64(&_SR_KM_CR_SC_T + off + 8);
+    var ca: f64 = load64(&_SR_KM_CR_SC_T + off + 32);
+    var cb: f64 = load64(&_SR_KM_CR_SC_T + off + 40);
+    var si: f64 = sa + sb;
+    var ci: f64 = ca + cb;
+    if (i < 0) { store64(&si, load64(&si) ^ 0x8000000000000000); }
+    var z: f64 = t * t;
+    var s1: f64 = _SR_QD_S1;
+    var s2: f64 = _SR_QD_S2;
+    var c1: f64 = _SR_QD_C1;
+    var c2: f64 = _SR_QD_C2;
+    var one: f64 = 1.0;
+    var st: f64 = t + (t * (z * (s1 + (z * s2))));   # sin t
+    var ct: f64 = one + (z * (c1 + (z * c2)));       # cos t
+    var sr: f64 = (si * ct) + (ci * st);          # sin(rh + rl)
+    var cr: f64 = (ci * ct) - (si * st);          # cos(rh + rl)
+    var sv: f64 = sr;
+    var cv: f64 = cr;
+    if (q == 1) {
+        sv = cr;
+        store64(&cv, load64(&sr) ^ 0x8000000000000000);
+    } elif (q == 2) {
+        store64(&sv, load64(&sr) ^ 0x8000000000000000);
+        store64(&cv, load64(&cr) ^ 0x8000000000000000);
+    } elif (q == 3) {
+        store64(&sv, load64(&cr) ^ 0x8000000000000000);
+        cv = sr;
+    }
+    store64(out, load64(&sv));
+    store64(out + 8, load64(&cv));
+    return out;
+}
+
 # The fast sin and cos of the finite, nonzero f32 rotation r (bits): sin at tr[8], cos at tr[9], and at tr[7] the
 # absolute part of their error bound. Each is within 2^-50 of its value plus that absolute part:
 # - below 2^-27, sin r = r and cos r = 1, within 2^-56.6 and 2^-55;
 # - below 2^20, crmath's Cody–Waite reduction gives rh + rl, |rl| ≤ 2^-53·|rh|, with absolute error dr = k·2^-119
-#   (crmath's bound). rh = i/256 + t0 exactly, as crmath's fast path splits it, and t = t0 + rl. Then
-#   sin(i/256 + t) = S·cos t + C·sin t and cos(i/256 + t) = C·cos t − S·sin t, in plain f64: S and C are crmath's
-#   table values (A + B, to 2^-78) rounded, and sin t, cos t short Taylor polynomials. Probe P17 checked every f32
-#   there against crmath's correctly rounded sin and cos: at most 3 and 2 ulps, and 4·2^-53 of the value, off them, so
-#   within 5·2^-53 of the exact value (port-parity §1.12). The worst is S·cos t + C·sin t cancelling, near i = 1;
+#   (crmath's bound), and _sr_sc_kernel evaluates. Probe P17 checked every f32 there against crmath's correctly
+#   rounded sin and cos: at most 3 and 2 ulps, and 4·2^-53 of the value, off them, so within 5·2^-53 of the exact
+#   value (port-parity §1.12);
 # - from 2^20, crmath's Payne–Hanek core: hi + lo rounded, within half an ulp plus its bound err.
 fn _sr_quad_sincos(r, tr) {
     var x: f64 = f32_to(r & 0xFFFFFFFF);
@@ -105,44 +153,10 @@ fn _sr_quad_sincos(r, tr) {
         var rl: f64 = wv - (rh - su);
         var k119: f64 = 0x3880000000000000;
         var dr: f64 = kd * k119;
-        var cc: f64 = rh + 26388279066624.0;      # 1.5·2^44: rounds rh to a multiple of 2^-8
-        var ad: f64 = cc - 26388279066624.0;
-        var i = load64(&cc) - 0x42B8000000000000;
-        var t0: f64 = rh - ad;                    # exact, |t0| ≤ 2^-9
-        var t: f64 = t0 + rl;
-        var ai = i;
-        if (i < 0) { ai = 0 - i; }
-        var off = ai * 64;                        # sin(i/256) then cos(i/256), eight words per i
-        var sa: f64 = load64(&_SR_KM_CR_SC_T + off);
-        var sb: f64 = load64(&_SR_KM_CR_SC_T + off + 8);
-        var ca: f64 = load64(&_SR_KM_CR_SC_T + off + 32);
-        var cb: f64 = load64(&_SR_KM_CR_SC_T + off + 40);
-        var si: f64 = sa + sb;
-        var ci: f64 = ca + cb;
-        if (i < 0) { store64(&si, load64(&si) ^ 0x8000000000000000); }
-        var z: f64 = t * t;
-        var s1: f64 = _SR_QD_S1;
-        var s2: f64 = _SR_QD_S2;
-        var c1: f64 = _SR_QD_C1;
-        var c2: f64 = _SR_QD_C2;
-        var one: f64 = 1.0;
-        var st: f64 = t + (t * (z * (s1 + (z * s2))));   # sin t
-        var ct: f64 = one + (z * (c1 + (z * c2)));       # cos t
-        var sr: f64 = (si * ct) + (ci * st);      # sin(rh + rl)
-        var cr: f64 = (ci * ct) - (si * st);      # cos(rh + rl)
-        var q = k & 3;                            # r = |x| − k·π/2: sin |x| = sin r, cos r, −sin r, −cos r
-        sv = sr;
-        cv = cr;
-        if (q == 1) {
-            sv = cr;
-            store64(&cv, load64(&sr) ^ 0x8000000000000000);
-        } elif (q == 2) {
-            store64(&sv, load64(&sr) ^ 0x8000000000000000);
-            store64(&cv, load64(&cr) ^ 0x8000000000000000);
-        } elif (q == 3) {
-            store64(&sv, load64(&cr) ^ 0x8000000000000000);
-            cv = sr;
-        }
+        var kb: f64[2];
+        _sr_sc_kernel(rh, rl, k & 3, &kb);
+        store64(&sv, load64(&kb));
+        store64(&cv, load64(&kb + 8));
         ek = dr;
     }
     if ((r & 0x80000000) != 0) { store64(&sv, load64(&sv) ^ 0x8000000000000000); }

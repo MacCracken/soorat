@@ -4370,15 +4370,63 @@ var _SR_QD_S2 = 0x3F81111111111111;
 var _SR_QD_C1 = 0xBFE0000000000000;
 var _SR_QD_C2 = 0x3FA5555555555555;
 
+# sin and cos of k·π/2 + r, for r = rh + rl (|rh| ≤ π/4 + 2^-30, |rl| ≤ 2^-53·|rh|) and q = k & 3, as f64 at out
+# (sin) and out + 8 (cos), in plain f64 (IEEE + − × only, so the same bits on every target). rh = i/256 + t0
+# exactly, as crmath's fast path splits it, and t = t0 + rl. Then sin r = S·cos t + C·sin t and
+# cos r = C·cos t − S·sin t: S and C are crmath's table values (A + B, to 2^-78) rounded, sin t and cos t two-term
+# Taylor polynomials (the first dropped terms below 2^-66 and 2^-63). Each result is within 11.2·2^-53 of
+# sin(rh + rl) and cos(rh + rl) by analysis (S·cos t + C·sin t cancelling near i = 1 is the worst); probe P17 measured
+# at most 5·2^-53 over every f32 argument (port-parity §1.12). The quadrant is exact: sin, cos, −sin, −cos of r.
+fn _sr_sc_kernel(rh: f64, rl: f64, q, out) {
+    var cc: f64 = rh + 26388279066624.0;          # 1.5·2^44: rounds rh to a multiple of 2^-8
+    var ad: f64 = cc - 26388279066624.0;
+    var i = load64(&cc) - 0x42B8000000000000;
+    var t0: f64 = rh - ad;                        # exact, |t0| ≤ 2^-9
+    var t: f64 = t0 + rl;
+    var ai = i;
+    if (i < 0) { ai = 0 - i; }
+    var off = ai * 64;                            # sin(i/256) then cos(i/256), eight words per i
+    var sa: f64 = load64(&_SR_KM_CR_SC_T + off);
+    var sb: f64 = load64(&_SR_KM_CR_SC_T + off + 8);
+    var ca: f64 = load64(&_SR_KM_CR_SC_T + off + 32);
+    var cb: f64 = load64(&_SR_KM_CR_SC_T + off + 40);
+    var si: f64 = sa + sb;
+    var ci: f64 = ca + cb;
+    if (i < 0) { store64(&si, load64(&si) ^ 0x8000000000000000); }
+    var z: f64 = t * t;
+    var s1: f64 = _SR_QD_S1;
+    var s2: f64 = _SR_QD_S2;
+    var c1: f64 = _SR_QD_C1;
+    var c2: f64 = _SR_QD_C2;
+    var one: f64 = 1.0;
+    var st: f64 = t + (t * (z * (s1 + (z * s2))));   # sin t
+    var ct: f64 = one + (z * (c1 + (z * c2)));       # cos t
+    var sr: f64 = (si * ct) + (ci * st);          # sin(rh + rl)
+    var cr: f64 = (ci * ct) - (si * st);          # cos(rh + rl)
+    var sv: f64 = sr;
+    var cv: f64 = cr;
+    if (q == 1) {
+        sv = cr;
+        store64(&cv, load64(&sr) ^ 0x8000000000000000);
+    } elif (q == 2) {
+        store64(&sv, load64(&sr) ^ 0x8000000000000000);
+        store64(&cv, load64(&cr) ^ 0x8000000000000000);
+    } elif (q == 3) {
+        store64(&sv, load64(&cr) ^ 0x8000000000000000);
+        cv = sr;
+    }
+    store64(out, load64(&sv));
+    store64(out + 8, load64(&cv));
+    return out;
+}
+
 # The fast sin and cos of the finite, nonzero f32 rotation r (bits): sin at tr[8], cos at tr[9], and at tr[7] the
 # absolute part of their error bound. Each is within 2^-50 of its value plus that absolute part:
 # - below 2^-27, sin r = r and cos r = 1, within 2^-56.6 and 2^-55;
 # - below 2^20, crmath's Cody–Waite reduction gives rh + rl, |rl| ≤ 2^-53·|rh|, with absolute error dr = k·2^-119
-#   (crmath's bound). rh = i/256 + t0 exactly, as crmath's fast path splits it, and t = t0 + rl. Then
-#   sin(i/256 + t) = S·cos t + C·sin t and cos(i/256 + t) = C·cos t − S·sin t, in plain f64: S and C are crmath's
-#   table values (A + B, to 2^-78) rounded, and sin t, cos t short Taylor polynomials. Probe P17 checked every f32
-#   there against crmath's correctly rounded sin and cos: at most 3 and 2 ulps, and 4·2^-53 of the value, off them, so
-#   within 5·2^-53 of the exact value (port-parity §1.12). The worst is S·cos t + C·sin t cancelling, near i = 1;
+#   (crmath's bound), and _sr_sc_kernel evaluates. Probe P17 checked every f32 there against crmath's correctly
+#   rounded sin and cos: at most 3 and 2 ulps, and 4·2^-53 of the value, off them, so within 5·2^-53 of the exact
+#   value (port-parity §1.12);
 # - from 2^20, crmath's Payne–Hanek core: hi + lo rounded, within half an ulp plus its bound err.
 fn _sr_quad_sincos(r, tr) {
     var x: f64 = f32_to(r & 0xFFFFFFFF);
@@ -4415,44 +4463,10 @@ fn _sr_quad_sincos(r, tr) {
         var rl: f64 = wv - (rh - su);
         var k119: f64 = 0x3880000000000000;
         var dr: f64 = kd * k119;
-        var cc: f64 = rh + 26388279066624.0;      # 1.5·2^44: rounds rh to a multiple of 2^-8
-        var ad: f64 = cc - 26388279066624.0;
-        var i = load64(&cc) - 0x42B8000000000000;
-        var t0: f64 = rh - ad;                    # exact, |t0| ≤ 2^-9
-        var t: f64 = t0 + rl;
-        var ai = i;
-        if (i < 0) { ai = 0 - i; }
-        var off = ai * 64;                        # sin(i/256) then cos(i/256), eight words per i
-        var sa: f64 = load64(&_SR_KM_CR_SC_T + off);
-        var sb: f64 = load64(&_SR_KM_CR_SC_T + off + 8);
-        var ca: f64 = load64(&_SR_KM_CR_SC_T + off + 32);
-        var cb: f64 = load64(&_SR_KM_CR_SC_T + off + 40);
-        var si: f64 = sa + sb;
-        var ci: f64 = ca + cb;
-        if (i < 0) { store64(&si, load64(&si) ^ 0x8000000000000000); }
-        var z: f64 = t * t;
-        var s1: f64 = _SR_QD_S1;
-        var s2: f64 = _SR_QD_S2;
-        var c1: f64 = _SR_QD_C1;
-        var c2: f64 = _SR_QD_C2;
-        var one: f64 = 1.0;
-        var st: f64 = t + (t * (z * (s1 + (z * s2))));   # sin t
-        var ct: f64 = one + (z * (c1 + (z * c2)));       # cos t
-        var sr: f64 = (si * ct) + (ci * st);      # sin(rh + rl)
-        var cr: f64 = (ci * ct) - (si * st);      # cos(rh + rl)
-        var q = k & 3;                            # r = |x| − k·π/2: sin |x| = sin r, cos r, −sin r, −cos r
-        sv = sr;
-        cv = cr;
-        if (q == 1) {
-            sv = cr;
-            store64(&cv, load64(&sr) ^ 0x8000000000000000);
-        } elif (q == 2) {
-            store64(&sv, load64(&sr) ^ 0x8000000000000000);
-            store64(&cv, load64(&cr) ^ 0x8000000000000000);
-        } elif (q == 3) {
-            store64(&sv, load64(&cr) ^ 0x8000000000000000);
-            cv = sr;
-        }
+        var kb: f64[2];
+        _sr_sc_kernel(rh, rl, k & 3, &kb);
+        store64(&sv, load64(&kb));
+        store64(&cv, load64(&kb + 8));
         ek = dr;
     }
     if ((r & 0x80000000) != 0) { store64(&sv, load64(&sv) ^ 0x8000000000000000); }
@@ -5240,9 +5254,16 @@ fn SrUiBatch_is_empty(u): i64 {
 # allocates nothing (as SrSpriteBatch). Points are 3 f32 and colours SrColor, by pointer. The line pipeline that draws
 # them is M6 (MB1). `collider` (Rust's `physics-debug` feature, impetus) is src/debug_collider.cyr, its own profile.
 #
-# **Precision (D4 rule a).** Every coordinate is Rust's f32 sequence: c + r·cos, the step τ / segments and the angle
-# step · i in f32. The angles' sin and cos are correctly rounded (ganita's f32 tier) where Rust's are host glibc's, so
-# rows where glibc misrounds are class C against tests/golden/debug.cr.tsv (ADR 0002 #16).
+# **Precision (ADR 0003).** Every coordinate is its exact value rounded once to f32 (tests/golden/debug.tsv, class A,
+# from scripts/oracle/validate.py's debug_reference):
+# - A circle's angle i of n is exactly 2πi/n: TAU is 2π, by the constants rule. A vertex is c + r·cos(2πi/n) or
+#   c + r·sin(2πi/n) (_sr_circ_pos). At the angles where cos or sin is rational (Niven's theorem: 0, ±1/2, ±1) it is
+#   exact, an exact zero taken as +0, as Rust's sin 0 = 0.0. Elsewhere it is two-phase, as src/batch.cyr's quads are.
+# - A grid's count is the exact ceil(half_extent / spacing), and line i sits at i·spacing (_sr_grid_count,
+#   _sr_text_pos).
+# - A capsule's ends are c ± half_height, and its lines c + r·(±1, +0), each one exact sum.
+# Rust 1.2.0 takes the angle step·i and its sin and cos in f32, so its circles miss by ulps and do not close: at angle
+# 2π its sine is 1.7·10^-7, not 0 (ADR 0002 #39).
 
 struct SrLineBatch { vertices; len; cap; }
 
@@ -5368,154 +5389,292 @@ fn SrLineBatch_wire_box(b, min, max, color): i64 {
     return ok;
 }
 
-# c + r·k in native f32.
+# 2^-46 (f64 bits): a circle position's fast-path bound per unit of |c| + |r·v|; 2^-100: the absolute bound on the
+# reduced angle's error.
+var _SR_DG_ERR = 0x3D10000000000000;
+var _SR_DG_ABS = 0x39B0000000000000;
+
+# a + b for the f64 a and b, at its exact value rounded once to f32 (bits), IEEE 754's zero signs: the f64 sum when
+# an input is not finite or both are zero (exact there), else src/crsum.cyr (+0 for a cancellation).
 #must_use
-fn _sr_f32_cpr(c: f32, r: f32, k: f32): i64 {
-    var v: f32 = c + (r * k);
-    return v;
+fn _sr_dg_sum(a: f64, b: f64): i64 {
+    var e: f64 = a + b;
+    var ba = load64(&a);
+    var bb = load64(&b);
+    if ((ba & 0x7FF0000000000000) == 0x7FF0000000000000 || (bb & 0x7FF0000000000000) == 0x7FF0000000000000) {
+        return f32_from(e);
+    }
+    if ((ba << 1) == 0 && (bb << 1) == 0) { return f32_from(e); }
+    var zero: f64 = 0.0;
+    var one: f64 = 1.0;
+    return _sr_cr_sum3_f32(a, b, zero, one, 0);
 }
 
-# τ / segments in native f32 (segments a u32, converted as Rust's `as f32`).
-#must_use
-fn _sr_circle_step(segments): i64 {
-    return _sr_f32_div(_SR_DTAU, _sr_i64_to_f32(segments & 0xFFFFFFFF));
+# Angle i of a circle of n segments, 2πi/n = k·π/2 + r with k = round(4i/n) and r = (π/2)·m/n, m = 4i − k·n
+# (|r| ≤ π/4): its fast sin and cos as f64 at out[0] and out[1], and at out[2] a flag word, bit 0 for an exact sin
+# and bit 1 for an exact cos.
+# - **Exact.** sin r is rational at m = 0 (0) and 3m = ±n (±1/2), cos r at m = 0 (1): the only rational values at a
+#   rational multiple of π (Niven). They map to sin and cos of the angle with the quadrant; an exact zero is +0.
+# - **Fast.** r as a double-double: m/n = q0 + q1 (q1 from the exact residual m − q0·n), times crmath's π/2 parts,
+#   within 2^-104 of r. Then _sr_sc_kernel, within 11.2·2^-53 of the value (src/batch.cyr).
+fn _sr_circ_angle(i, n, out) {
+    var k = (8 * i + n) / (2 * n);
+    var m = 4 * i - k * n;
+    var q = k & 3;
+    var sr: f64 = 0.0;
+    var cr: f64 = 1.0;
+    var fs = 1;
+    var fc = 1;
+    if (m != 0) {
+        fs = 0;
+        fc = 0;
+        var mf: f64 = f64_from(m);
+        var nf: f64 = f64_from(n);
+        var q0: f64 = mf / nf;
+        var pp, pe = _sr_km_two_prod(q0, nf);
+        var rho: f64 = (mf - pp) - pe;            # m − pp exact (pp is within 2^-53 of m)
+        var q1: f64 = rho / nf;
+        var h: f64 = _SR_KM_CR_SC_PIO2H;
+        var hm: f64 = _SR_KM_CR_SC_PIO2M;
+        var ph, pl = _sr_km_two_prod(h, q0);
+        var low: f64 = pl + ((h * q1) + (hm * q0));
+        var rh, rl = _sr_km_fast_two_sum(ph, low);
+        var kb: f64[2];
+        _sr_sc_kernel(rh, rl, 0, &kb);
+        store64(&sr, load64(&kb));
+        store64(&cr, load64(&kb + 8));
+        if (3 * m == n) {
+            sr = 0.5;
+            fs = 1;
+        } elif (3 * m == 0 - n) {
+            sr = -0.5;
+            fs = 1;
+        }
+    }
+    var sv: f64 = sr;                             # sin and cos of k·π/2 + r: (sin r, cos r), (cos r, −sin r), …
+    var cv: f64 = cr;
+    var es = fs;
+    var ec = fc;
+    if (q == 1) {
+        sv = cr;
+        store64(&cv, load64(&sr) ^ 0x8000000000000000);
+        es = fc;
+        ec = fs;
+    } elif (q == 2) {
+        store64(&sv, load64(&sr) ^ 0x8000000000000000);
+        store64(&cv, load64(&cr) ^ 0x8000000000000000);
+    } elif (q == 3) {
+        store64(&sv, load64(&cr) ^ 0x8000000000000000);
+        cv = sr;
+        es = fc;
+        ec = fs;
+    }
+    if (es == 1 && (load64(&sv) << 1) == 0) { store64(&sv, 0); }
+    if (ec == 1 && (load64(&cv) << 1) == 0) { store64(&cv, 0); }
+    store64(out, load64(&sv));
+    store64(out + 8, load64(&cv));
+    store64(out + 16, es | (ec << 1));
+    return out;
 }
 
-# The (sin, cos) table of the angles step · i, i = 0 … segments, for the last segment count used up to
+# The accurate sin and cos of angle i of n (not exact): triple-doubles at out[0..2] (sin) and out[3..5] (cos), by
+# crmath's accurate path on r = (π/2)·(m/n), m/n by crmath's triple-double division (2^-151) times its π/2 (2^-153).
+fn _sr_circ_angle_acc(i, n, out) {
+    var k = (8 * i + n) / (2 * n);
+    var m = 4 * i - k * n;
+    var mf: f64 = f64_from(m);
+    var nf: f64 = f64_from(n);
+    var zero: f64 = 0.0;
+    var qb: f64[3];
+    _sr_km_td_div(mf, zero, zero, nf, zero, zero, &qb);
+    var h: f64 = _SR_KM_CR_SC_PIO2H;
+    var hm: f64 = _SR_KM_CR_SC_PIO2M;
+    var hl: f64 = _SR_KM_CR_SC_PIO2L;
+    var r0, r1, r2 = _sr_km_td_mul(h, hm, hl, qb[0], qb[1], qb[2]);
+    _sr_km_sc_acc_td(k & 3, r0, r1, r2, 1, out);
+    return out;
+}
+
+# c + r·v rounded once to f32 (bits), v the sin (which 0) or cos (which 1) of angle i of n, its fast value with the
+# exact flag ex (_sr_circ_angle). c is an f32 and r an f32 or f64, as f64.
+# - **Exact** v (0, ±1/2, ±1): r·v is exact, and crsum rounds c + r·v once.
+# - **Fast.** The f64 c + r·v: v is within 2^-49 of its value (11.2·2^-53 and the angle's 2^-100), so r·v within
+#   17·2^-53 of itself, and the result within 20·2^-53 of |c| + |r·v| with the narrowings of e ± err. The bound
+#   taken is 2^-46 of it plus |r|·2^-100. When e − err and e + err narrow to one f32, that f32 is the answer.
+# - **Accurate.** The exact sum of c and r times the triple-double v, plus and minus the bound on their error (2^-130
+#   of r·v, 2^-150 of r). Both sides narrowing to one f32 decides it; otherwise the f32 nearest the sum is returned,
+#   at most 1 ulp off (plan §5, as the quads). c + r·v is irrational there, never on a midpoint.
+# - **Specials.** An input that is not finite returns the f64 evaluation (an infinity or NaN). All-zero terms give the
+#   exact IEEE zero.
+fn _sr_circ_pos(c: f64, r: f64, v: f64, ex, i, n, which): i64 {
+    var p: f64 = r * v;
+    var e: f64 = c + p;
+    var ac: f64 = load64(&c) & 0x7FFFFFFFFFFFFFFF;
+    var ap: f64 = load64(&p) & 0x7FFFFFFFFFFFFFFF;
+    var mag: f64 = ac + ap;
+    var mb = load64(&mag);
+    if ((mb & 0x7FF0000000000000) == 0x7FF0000000000000) { return f32_from(e); }
+    if (mb == 0) { return f32_from(e); }
+    var zero: f64 = 0.0;
+    var one: f64 = 1.0;
+    if (ex == 1) { return _sr_cr_sum3_f32(c, p, zero, one, 0); }
+    var ke: f64 = _SR_DG_ERR;
+    var ka: f64 = _SR_DG_ABS;
+    var ar: f64 = load64(&r) & 0x7FFFFFFFFFFFFFFF;
+    var err: f64 = (mag * ke) + (ar * ka);
+    var lo = f32_from(e - err);
+    if (lo == f32_from(e + err)) { return lo; }
+    var tb: f64[6];
+    _sr_circ_angle_acc(i, n, &tb);
+    var ts: f64[16];
+    store64(&ts, load64(&c));
+    var nt = _sr_qd_terms(&ts, 1, r, &tb + which * 24);
+    var kr: f64 = _SR_QD_REL;
+    var kq: f64 = _SR_QD_ABS;
+    var dl: f64 = (ap * kr) + (ar * kq);
+    var ndl: f64 = load64(&dl) ^ 0x8000000000000000;
+    var rlo = _sr_qd_sum(&ts, nt, ndl, 0);
+    if (rlo == _sr_qd_sum(&ts, nt, dl, 0)) { return rlo; }
+    return _sr_qd_sum(&ts, nt, zero, 0);
+}
+
+# The angle data (3 words: sin, cos, flags) of the angles i = 0 … segments, for the last segment count used up to
 # _SR_TRIG_MAX: a circle or sphere drawn again with the same count reuses it (the values are the ones it would
-# compute). Not thread-safe: module state, as src/json.cyr's arena.
+# compute). 6,168 bytes from the freelist on first use, not static data (the compiler's 128 KiB advisory). Not
+# thread-safe: module state, as src/json.cyr's arena.
 var _SR_TRIG_MAX = 256;
-var _sr_trig_data: u8[4112];
+var _sr_trig_data = 0;
 var _sr_trig_n = 0 - 1;
 
-# The angle step · i in native f32, and its correctly rounded sin and cos, into the 2 words at out (sin, cos).
-fn _sr_circle_sc_compute(step, i, out) {
-    var a = _sr_f32_mul(step, _sr_i64_to_f32(i));
-    store64(out, ganita_f32_sin(a));
-    store64(out + 8, ganita_f32_cos(a));
-    return out;
-}
-
-# A pointer to the (sin, cos) pairs (2 words each) of the angles step · i for i = 0 … segments: the cached table when
-# segments ≤ _SR_TRIG_MAX (filled now if it holds another count), else 0 (the caller computes each angle).
-fn _sr_trig_table(segments, step): i64 {
-    if (segments > _SR_TRIG_MAX) { return 0; }
-    var t = &_sr_trig_data;
-    if (_sr_trig_n != segments) {
-        store64(t, 0);
-        store64(t + 8, 0x3F800000);
-        var i = 1;
-        while (i <= segments) {
-            _sr_circle_sc_compute(step, i, t + i * 16);
-            i = i + 1;
+# A pointer to angle i's data, from the table when segments ≤ _SR_TRIG_MAX (filled for this count first), else
+# computed into scratch, as it is when the table can't be allocated.
+fn _sr_trig_at(n, i, scratch): i64 {
+    if (n > _SR_TRIG_MAX) { return _sr_circ_angle(i, n, scratch); }
+    if (_sr_trig_data == 0) {
+        _sr_trig_data = fl_alloc((_SR_TRIG_MAX + 1) * 24);
+        if (_sr_trig_data == 0) { return _sr_circ_angle(i, n, scratch); }
+    }
+    var t = _sr_trig_data;
+    if (_sr_trig_n != n) {
+        var j = 0;
+        while (j <= n) {
+            _sr_circ_angle(j, n, t + j * 24);
+            j = j + 1;
         }
-        _sr_trig_n = segments;
+        _sr_trig_n = n;
     }
-    return t;
+    return t + i * 24;
 }
 
-# The (sin, cos) of angle i into out, from the table tab when there is one.
-fn _sr_circle_sc(tab, step, i, out) {
-    if (tab != 0) {
-        store64(out, load64(tab + i * 16));
-        store64(out + 8, load64(tab + i * 16 + 8));
-        return out;
-    }
-    return _sr_circle_sc_compute(step, i, out);
+# 1 when the f64 m is finite and nonzero: a coordinate's |c| + |r·v| the inline fast path may take.
+#must_use
+fn _sr_dg_ok(m: f64): i64 {
+    var b = load64(&m);
+    if ((b & 0x7FF0000000000000) == 0x7FF0000000000000 || b == 0) { return 0; }
+    return 1;
 }
 
-# The 8 values c + r·k a circle segment needs, in native f32, at out (8 words): x·pc, x·nc, y·pc, y·nc, y·ps, y·ns,
-# z·ps, z·ns, where x, y, z are the centre's coordinates.
-fn _sr_circle_pts(out, x: f32, y: f32, z: f32, r: f32, pc: f32, ps: f32, nc: f32, ns: f32) {
-    var a: f32 = x + (r * pc);
-    var b: f32 = x + (r * nc);
-    var c: f32 = y + (r * pc);
-    var d: f32 = y + (r * nc);
-    var e: f32 = y + (r * ps);
-    var f: f32 = y + (r * ns);
-    var g: f32 = z + (r * ps);
-    var h: f32 = z + (r * ns);
-    store64(out, a);
-    store64(out + 8, b);
-    store64(out + 16, c);
-    store64(out + 24, d);
-    store64(out + 32, e);
-    store64(out + 40, f);
-    store64(out + 48, g);
-    store64(out + 56, h);
-    return out;
+# Appends a circle (sphere 0: the XZ plane) or a sphere's three great circles (sphere 1: XZ, XY and YZ, interleaved
+# per segment, as Rust does) of radius r (an f64) about the centre (c0, c1, c2) (f32 bits), n segments from angle 0:
+# 1, or 0 when an allocation fails. Each angle's coordinates are computed once and reused by the next segment.
+fn _sr_dg_circle(b, c0, c1, c2, r: f64, n, color, sphere): i64 {
+    if (n == 0) { return 1; }
+    var x: f64 = f32_to(c0);
+    var y: f64 = f32_to(c1);
+    var z: f64 = f32_to(c2);
+    var sc[24];
+    var ok = 1;
+    var pxc = 0;
+    var pzs = 0;
+    var pys = 0;
+    var pyc = 0;
+    var i = 0;
+    # _sr_circ_pos's fast path inline: r·sin and r·cos are shared by the coordinates, and so is |r|·2^-100. A
+    # coordinate the fast path leaves undecided, zero, not finite or (when undecided) exact goes to _sr_circ_pos.
+    var ke: f64 = _SR_DG_ERR;
+    var ka: f64 = _SR_DG_ABS;
+    var ar: f64 = load64(&r) & 0x7FFFFFFFFFFFFFFF;
+    var arka: f64 = ar * ka;
+    var ax: f64 = load64(&x) & 0x7FFFFFFFFFFFFFFF;
+    var ay: f64 = load64(&y) & 0x7FFFFFFFFFFFFFFF;
+    var az: f64 = load64(&z) & 0x7FFFFFFFFFFFFFFF;
+    while (i <= n) {
+        var t = _sr_trig_at(n, i, &sc);
+        var sv: f64 = load64(t);
+        var cv: f64 = load64(t + 8);
+        var fl = load64(t + 16);
+        var pcv: f64 = r * cv;
+        var psv: f64 = r * sv;
+        var apc: f64 = load64(&pcv) & 0x7FFFFFFFFFFFFFFF;
+        var aps: f64 = load64(&psv) & 0x7FFFFFFFFFFFFFFF;
+        var xc = 0 - 1;
+        var m1: f64 = ax + apc;
+        if (_sr_dg_ok(m1) == 1) {
+            var e1: f64 = x + pcv;
+            var r1: f64 = (m1 * ke) + arka;
+            var l1 = f32_from(e1 - r1);
+            if (l1 == f32_from(e1 + r1)) { xc = l1; }
+        }
+        if (xc < 0) { xc = _sr_circ_pos(x, r, cv, (fl >> 1) & 1, i, n, 1); }
+        var zs = 0 - 1;
+        var m2: f64 = az + aps;
+        if (_sr_dg_ok(m2) == 1) {
+            var e2: f64 = z + psv;
+            var r2: f64 = (m2 * ke) + arka;
+            var l2 = f32_from(e2 - r2);
+            if (l2 == f32_from(e2 + r2)) { zs = l2; }
+        }
+        if (zs < 0) { zs = _sr_circ_pos(z, r, sv, fl & 1, i, n, 0); }
+        var ys = 0;
+        var yc = 0;
+        if (sphere == 1) {
+            ys = 0 - 1;
+            var m3: f64 = ay + aps;
+            if (_sr_dg_ok(m3) == 1) {
+                var e3: f64 = y + psv;
+                var r3: f64 = (m3 * ke) + arka;
+                var l3 = f32_from(e3 - r3);
+                if (l3 == f32_from(e3 + r3)) { ys = l3; }
+            }
+            if (ys < 0) { ys = _sr_circ_pos(y, r, sv, fl & 1, i, n, 0); }
+            yc = 0 - 1;
+            var m4: f64 = ay + apc;
+            if (_sr_dg_ok(m4) == 1) {
+                var e4: f64 = y + pcv;
+                var r4: f64 = (m4 * ke) + arka;
+                var l4 = f32_from(e4 - r4);
+                if (l4 == f32_from(e4 + r4)) { yc = l4; }
+            }
+            if (yc < 0) { yc = _sr_circ_pos(y, r, cv, (fl >> 1) & 1, i, n, 1); }
+        }
+        if (i > 0) {
+            ok = ok & _sr_line6(b, pxc, c1, pzs, xc, c1, zs, color);
+            if (sphere == 1) {
+                ok = ok & _sr_line6(b, pxc, pys, c2, xc, ys, c2, color);
+                ok = ok & _sr_line6(b, c0, pyc, pzs, c0, yc, zs, color);
+            }
+        }
+        pxc = xc;
+        pzs = zs;
+        pys = ys;
+        pyc = yc;
+        i = i + 1;
+    }
+    return ok;
 }
 
 # Appends a circle of radius r about center in the XZ plane as segments lines, starting at angle 0: 1, or 0. Nothing
 # when segments is 0. Mirrors `LineBatch::wire_circle`.
 fn SrLineBatch_wire_circle(b, center, radius, segments, color): i64 {
-    if ((segments & 0xFFFFFFFF) == 0) { return 1; }
-    var c0 = load32(center);
-    var c1 = load32(center + 4);
-    var c2 = load32(center + 8);
-    var n = segments & 0xFFFFFFFF;
-    var step = _sr_circle_step(n);
-    var tab = _sr_trig_table(n, step);
-    var ps = _SR_D0;
-    var pc = _SR_D1;
-    var sc[16];
-    var q[64];
-    var ok = 1;
-    var i = 1;
-    while (i <= n) {
-        _sr_circle_sc(tab, step, i, &sc);
-        var ns = load64(&sc) & 0xFFFFFFFF;
-        var nc = load64(&sc + 8) & 0xFFFFFFFF;
-        _sr_circle_pts(&q, c0, c1, c2, radius, pc, ps, nc, ns);
-        var ax = load64(&q) & 0xFFFFFFFF;
-        var bx = load64(&q + 8) & 0xFFFFFFFF;
-        var az = load64(&q + 48) & 0xFFFFFFFF;
-        var bz = load64(&q + 56) & 0xFFFFFFFF;
-        ok = ok & _sr_line6(b, ax, c1, az, bx, c1, bz, color);
-        ps = ns;
-        pc = nc;
-        i = i + 1;
-    }
-    return ok;
+    var r: f64 = f32_to(radius & 0xFFFFFFFF);
+    return _sr_dg_circle(b, load32(center), load32(center + 4), load32(center + 8), r, segments & 0xFFFFFFFF, color, 0);
 }
 
 # Appends three great circles of radius r about center (XZ, XY and YZ planes), segments lines each, interleaved per
 # segment as Rust does: 1, or 0. Nothing when segments is 0. Mirrors `LineBatch::wire_sphere`.
 fn SrLineBatch_wire_sphere(b, center, radius, segments, color): i64 {
-    if ((segments & 0xFFFFFFFF) == 0) { return 1; }
-    var c0 = load32(center);
-    var c1 = load32(center + 4);
-    var c2 = load32(center + 8);
-    var n = segments & 0xFFFFFFFF;
-    var step = _sr_circle_step(n);
-    var tab = _sr_trig_table(n, step);
-    var ps = _SR_D0;
-    var pc = _SR_D1;
-    var sc[16];
-    var q[64];
-    var ok = 1;
-    var i = 1;
-    while (i <= n) {
-        _sr_circle_sc(tab, step, i, &sc);
-        var ns = load64(&sc) & 0xFFFFFFFF;
-        var nc = load64(&sc + 8) & 0xFFFFFFFF;
-        _sr_circle_pts(&q, c0, c1, c2, radius, pc, ps, nc, ns);
-        var xpc = load64(&q) & 0xFFFFFFFF;
-        var xnc = load64(&q + 8) & 0xFFFFFFFF;
-        var ypc = load64(&q + 16) & 0xFFFFFFFF;
-        var ync = load64(&q + 24) & 0xFFFFFFFF;
-        var yps = load64(&q + 32) & 0xFFFFFFFF;
-        var yns = load64(&q + 40) & 0xFFFFFFFF;
-        var zps = load64(&q + 48) & 0xFFFFFFFF;
-        var zns = load64(&q + 56) & 0xFFFFFFFF;
-        ok = ok & _sr_line6(b, xpc, c1, zps, xnc, c1, zns, color);
-        ok = ok & _sr_line6(b, xpc, yps, c2, xnc, yns, c2, color);
-        ok = ok & _sr_line6(b, c0, ypc, zps, c0, ync, zns, color);
-        ps = ns;
-        pc = nc;
-        i = i + 1;
-    }
-    return ok;
+    var r: f64 = f32_to(radius & 0xFFFFFFFF);
+    return _sr_dg_circle(b, load32(center), load32(center + 4), load32(center + 8), r, segments & 0xFFFFFFFF, color, 1);
 }
 
 # ceil(x) for an f32 x, as f32 bits (NaN and ±∞ unchanged; −0 kept).
@@ -5548,17 +5707,68 @@ fn _sr_f32_le0(x): i64 {
     return _sr_f32_le(x, 0);
 }
 
+# 1 when c·s ≥ h exactly, for the integer 0 ≤ c < 2^32 and the f64 s, h > 0 (f32 values): c·s = p + e exactly
+# (TwoProduct), and p − h + e has the sign of the exact difference (p − h is exact when they are within a factor 2,
+# and otherwise outweighs e).
+#must_use
+fn _sr_grid_covers(c, s: f64, h: f64): i64 {
+    if (c <= 0) { return 0; }
+    var cf: f64 = f64_from(c);
+    var p, e = _sr_km_two_prod(cf, s);
+    var d: f64 = (p - h) + e;
+    var zero: f64 = 0.0;
+    if (d >= zero) { return 1; }
+    return 0;
+}
+
+# A grid's count, Rust's `(half_extent / spacing).ceil() as i32` with the quotient exact: the least c with
+# c·spacing ≥ half_extent, saturating at i32::MAX, 0 for a NaN. h and s are positive or NaN (f32 bits). With an
+# infinity, Rust's f32 quotient (its ceiling saturates). Otherwise the f64 quotient is within 2^-22 of the exact one,
+# so the answer is its ceiling k or a neighbour, which the exact test settles.
+#must_use
+fn _sr_grid_count(h, s): i64 {
+    if (_sr_f32_is_nan(h) == 1 || _sr_f32_is_nan(s) == 1) { return 0; }
+    if ((h & 0x7F800000) == 0x7F800000 || (s & 0x7F800000) == 0x7F800000) {
+        return _sr_f32_to_i32(_sr_ceil32(_sr_f32_div(h, s)));
+    }
+    var hd: f64 = f32_to(h);
+    var sd: f64 = f32_to(s);
+    var q: f64 = hd / sd;
+    var lim: f64 = 2147483648.0;
+    if (q > lim) { return 2147483647; }
+    var k = f64_to(f64_ceil(q));
+    var c = k + 1;
+    if (_sr_grid_covers(k - 1, sd, hd) == 1) {
+        c = k - 1;
+    } elif (_sr_grid_covers(k, sd, hd) == 1) {
+        c = k;
+    }
+    if (c > 2147483647) { return 2147483647; }
+    return c;
+}
+
 # Appends a grid on the XZ plane (y = 0) from −half_extent to half_extent, a line along Z and one along X at each
-# multiple of spacing, i·spacing for i in −count … count, count = ceil(half_extent / spacing) as i32: 1, or 0. Nothing
+# multiple of spacing, i·spacing (rounded once: exact in f64 below 2^29, else _sr_text_pos's limbs) for i in
+# −count … count, count = _sr_grid_count: 1, or 0. Nothing
 # when spacing ≤ 0 or half_extent ≤ 0 (a NaN passes, as in Rust: count 0). Mirrors `LineBatch::grid`.
 fn SrLineBatch_grid(b, half_extent, spacing, color): i64 {
     if (_sr_f32_le0(spacing) == 1 || _sr_f32_le0(half_extent) == 1) { return 1; }
-    var count = _sr_f32_to_i32(_sr_ceil32(_sr_f32_div(half_extent, spacing)));
+    var count = _sr_grid_count(half_extent & 0xFFFFFFFF, spacing & 0xFFFFFFFF);
     var nh = half_extent ^ 0x80000000;
+    var sd: f64 = f32_to(spacing & 0xFFFFFFFF);
     var ok = 1;
     var i = 0 - count;
     while (i <= count) {
-        var pos = _sr_f32_mul(_sr_i64_to_f32(i), spacing);
+        var pos = 0;
+        if (i > 0 - 0x20000000 && i < 0x20000000) {
+            var fi: f64 = f64_from(i);
+            var pv: f64 = fi * sd;               # exact: 29 + 24 bits; the sign of a zero is +0·spacing's
+            pos = f32_from(pv);
+        } elif (i < 0) {
+            pos = _sr_text_pos(0x80000000, 0 - i, spacing) ^ 0x80000000;
+        } else {
+            pos = _sr_text_pos(0x80000000, i, spacing);
+        }
         ok = ok & _sr_line6(b, pos, _SR_D0, nh, pos, _SR_D0, half_extent, color);
         ok = ok & _sr_line6(b, nh, _SR_D0, pos, half_extent, _SR_D0, pos, color);
         i = i + 1;
@@ -5573,40 +5783,41 @@ fn _sr_f32_sub(p: f32, q: f32): i64 {
     return r;
 }
 
+# Appends a capsule about the centre (c0, c1, c2) (f32 bits) of half-height hh and radius r (f64): circles at
+# c1 ± hh (XZ plane, each y rounded once), and four vertical lines at c + r·(±1, +0) and c + r·(+0, ±1), each an exact
+# sum: 1, or 0. Rust's `top[0] + radius * dx`, with its literal 0.0 as +0.
+fn _sr_dg_capsule(b, c0, c1, c2, hh: f64, r: f64, segments, color): i64 {
+    var x: f64 = f32_to(c0);
+    var y: f64 = f32_to(c1);
+    var z: f64 = f32_to(c2);
+    var nhh: f64 = load64(&hh) ^ 0x8000000000000000;
+    var ty = _sr_dg_sum(y, hh);
+    var by = _sr_dg_sum(y, nhh);
+    var n = segments & 0xFFFFFFFF;
+    var ok = _sr_dg_circle(b, c0, ty, c2, r, n, color, 0);
+    ok = ok & _sr_dg_circle(b, c0, by, c2, r, n, color, 0);
+    var nr: f64 = load64(&r) ^ 0x8000000000000000;
+    var pz: f64 = 0.0;
+    var rz: f64 = r * pz;                         # r·(+0): a zero of r's sign
+    var xr = _sr_dg_sum(x, r);
+    var xn = _sr_dg_sum(x, nr);
+    var x0 = _sr_dg_sum(x, rz);
+    var zr = _sr_dg_sum(z, r);
+    var zn = _sr_dg_sum(z, nr);
+    var z0 = _sr_dg_sum(z, rz);
+    ok = ok & _sr_line6(b, xr, ty, z0, xr, by, z0, color);
+    ok = ok & _sr_line6(b, xn, ty, z0, xn, by, z0, color);
+    ok = ok & _sr_line6(b, x0, ty, zr, x0, by, zr, color);
+    ok = ok & _sr_line6(b, x0, ty, zn, x0, by, zn, color);
+    return ok;
+}
+
 # Appends a capsule about center: circles at ± half_height (XZ plane), and four vertical lines at (±r, 0) and
 # (0, ±r): 1, or 0. Mirrors `LineBatch::wire_capsule`.
 fn SrLineBatch_wire_capsule(b, center, half_height, radius, segments, color): i64 {
-    var top[12];
-    var bot[12];
-    store32(&top, load32(center));
-    store32(&top + 4, _sr_f32_add(load32(center + 4), half_height));
-    store32(&top + 8, load32(center + 8));
-    store32(&bot, load32(center));
-    store32(&bot + 4, _sr_f32_sub(load32(center + 4), half_height));
-    store32(&bot + 8, load32(center + 8));
-    var ok = SrLineBatch_wire_circle(b, &top, radius, segments, color);
-    ok = ok & SrLineBatch_wire_circle(b, &bot, radius, segments, color);
-    var dirs[64];
-    store64(&dirs, _SR_D1);
-    store64(&dirs + 8, _SR_D0);
-    store64(&dirs + 16, _SR_DM1);
-    store64(&dirs + 24, _SR_D0);
-    store64(&dirs + 32, _SR_D0);
-    store64(&dirs + 40, _SR_D1);
-    store64(&dirs + 48, _SR_D0);
-    store64(&dirs + 56, _SR_DM1);
-    var k = 0;
-    while (k < 4) {
-        var dx = load64(&dirs + k * 16);
-        var dz = load64(&dirs + k * 16 + 8);
-        var tx = _sr_f32_cpr(load32(&top), radius, dx);
-        var tz = _sr_f32_cpr(load32(&top + 8), radius, dz);
-        var bx2 = _sr_f32_cpr(load32(&bot), radius, dx);
-        var bz2 = _sr_f32_cpr(load32(&bot + 8), radius, dz);
-        ok = ok & _sr_line6(b, tx, load32(&top + 4), tz, bx2, load32(&bot + 4), bz2, color);
-        k = k + 1;
-    }
-    return ok;
+    var hh: f64 = f32_to(half_height & 0xFFFFFFFF);
+    var r: f64 = f32_to(radius & 0xFFFFFFFF);
+    return _sr_dg_capsule(b, load32(center), load32(center + 4), load32(center + 8), hh, r, segments, color);
 }
 
 # Empties b, keeping its capacity. Mirrors `LineBatch::clear`.

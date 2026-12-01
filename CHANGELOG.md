@@ -96,6 +96,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     once through `crsum`, n = i·glyph_width split into 29-bit limbs above 2^29.
     - A new extra bench, `text/draw_text_40` (`tests/text.bcyr`; Rust has none): a 40-character line 4.25 → 5.38 µs
       (+27 %), the exact sum's cost.
+  - **`debug` and `debug_collider` re-derived from correctness** (Part 0c). `validate.py`'s `debug_reference` takes a
+    circle's angle i of n as exactly 2πi/n (TAU is 2π) and rounds each vertex c + r·cos or c + r·sin once: rational at
+    Niven angles (0, ±1/2, ±1), decimal elsewhere. A grid's count is the exact ceiling, and impetus's f64 dimensions
+    combine with the position exactly. 12 emitted rows; both `.cr.tsv` files are folded in.
+    - Rust 1.2.0 was wrong on 36 of 118 circle, sphere and capsule rows and 17 of 60 collider rows (ADR 0002 #39).
+      Its circles do not close (the sine of f32 2π is 1.7·10^-7). On emitted rows its grid count is short.
+  - **The port's debug geometry is now correctly rounded** (`src/debug_geom.cyr`, `src/debug_collider.cyr`). Circle
+    vertices are two-phase, as the quads are, with the table kernel now shared as `_sr_sc_kernel`. Niven angles go
+    through `crsum`, the grid count is an exact ceiling, and capsule and collider sums are exact. Probe P18
+    (`scripts/probes/math/p18_circle_ties.py`) found vertices 2^-34 to 2^-37 ulp from a midpoint, kept as emitted
+    rows.
+    - Speed: `debug_draw/wire_sphere_100` 152 → 207 µs (+36 %, 8.6× Rust), `grid_10x10` 931 → 886 ns (−5 %),
+      `wire_box_100` unchanged.
   - `validate.py`'s decimal π stops its series once a term is below the working precision. The value is the same, and
     `validate.py` takes 22 s instead of 30.8 s.
 - **The Cyrius port begins** (2.0.0; plan `docs/development/soorat-port-plan.md`, ADRs 0001 and 0002).

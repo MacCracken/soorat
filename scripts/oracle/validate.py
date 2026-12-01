@@ -2233,13 +2233,9 @@ def check_text():
         "once to f32 (scripts/oracle/validate.py's text_reference)", text_reference, text_extra_rows())
 
 
-# ── debug: LineBatch geometry (f32 sin/cos correctly rounded, ADR 0002 #16) ───────────
+# ── debug (ADR 0003): LineBatch geometry, each coordinate its exact value rounded once ─────────────────────────
 
 TAU32 = from_bits(0x40C90FDB)
-
-
-def cpr(c, r, k):
-    return r32(c + r32(r * k))
 
 
 def seg_lines(line_list, color):
@@ -2259,120 +2255,242 @@ def box_lines(lo, hi):
     return pts
 
 
-def circle_step(c, r, prev, nxt, sphere):
-    (ps, pc), (ns, nc) = prev, nxt
-    lines = [((cpr(c[0], r, pc), c[1], cpr(c[2], r, ps)), (cpr(c[0], r, nc), c[1], cpr(c[2], r, ns)))]
-    if sphere:
-        lines.append(((cpr(c[0], r, pc), cpr(c[1], r, ps), c[2]), (cpr(c[0], r, nc), cpr(c[1], r, ns), c[2])))
-        lines.append(((c[0], cpr(c[1], r, pc), cpr(c[2], r, ps)), (c[0], cpr(c[1], r, nc), cpr(c[2], r, ns))))
-    return lines
+# cos and sin of 2π·t, t in [0, 1), where they are rational (Niven's theorem: 0, ±1/2 and ±1 are the only rational
+# values at a rational multiple of π). An exact zero is +0.
+_NIVEN_COS = {_Q(0): _Q(1), _Q(1, 2): _Q(-1), _Q(1, 4): _Q(0), _Q(3, 4): _Q(0), _Q(1, 3): _Q(-1, 2),
+              _Q(2, 3): _Q(-1, 2), _Q(1, 6): _Q(1, 2), _Q(5, 6): _Q(1, 2)}
+_NIVEN_SIN = {_Q(0): _Q(0), _Q(1, 2): _Q(0), _Q(1, 4): _Q(1), _Q(3, 4): _Q(-1), _Q(1, 12): _Q(1, 2),
+              _Q(5, 12): _Q(1, 2), _Q(7, 12): _Q(-1, 2), _Q(11, 12): _Q(-1, 2)}
 
 
-def explain_circle(c, r, n, color, sphere, rust):
-    """(the correctly rounded vertices, whether Rust's are those with each angle's sin/cos at most 1 ulp off)."""
+def _dec_taylor(r, lim):
+    """(sin r, cos r) of the Decimal r by Taylor's series, until a term is below lim (the current context's precision)."""
+    s, term, k = decimal.Decimal(0), r, 1
+    while abs(term) > lim:
+        s += term
+        term = -term * r * r / ((2 * k) * (2 * k + 1))
+        k += 1
+    c, term, k = decimal.Decimal(0), decimal.Decimal(1), 1
+    while abs(term) > lim:
+        c += term
+        term = -term * r * r / ((2 * k - 1) * (2 * k))
+        k += 1
+    return s, c
+
+
+def _sincos_2pi(t, digits):
+    """(sin 2πt, cos 2πt, err) for the Fraction t in [0, 1), as Fractions within err = 10^-digits: the angle is taken in
+    (−π, π], with π to digits + 20 digits, and both series run at digits + 10 (no libm)."""
+    if t > _Q(1, 2):
+        t -= 1
+    with decimal.localcontext() as ctx:
+        ctx.prec = digits + 10
+        th = 2 * _dec_pi_at(digits + 10) * decimal.Decimal(t.numerator) / decimal.Decimal(t.denominator)
+        s, c = _dec_taylor(th, decimal.Decimal(10) ** -(digits + 8))
+    return _Q(s), _Q(c), _Q(1, 10 ** digits)
+
+
+def _zq(v):
+    """An exact rational as a z-value: its sign bit is its sign, and a zero is +0."""
+    return (v, 1 if v < 0 else 0)
+
+
+def _circ_coord(c, r, exact, which, trig):
+    """c + r·v at its exact value rounded once, IEEE 754's zero signs: v = sin (which 0) or cos (which 1) of the angle.
+    `exact` is v as a Fraction where it is rational, else None, and then trig(digits) gives (sin, cos, err) at a
+    precision raised until the rounding is decided (c + r·v is then irrational, so the loop ends). c is an f32 and r an
+    f32 or f64. An input that is not finite takes the f64 evaluation (an infinity or NaN)."""
+    if not _finite(c, r):
+        vf = float(exact) if exact is not None else float(trig(40)[which])
+        v = r32(c + r * vf)
+        if not (math.isnan(v) or math.isinf(v)):
+            raise ValueError("debug reference: a non-finite input gave a finite coordinate")
+        return v
+    if exact is not None:
+        return _out(_zadd(_z(c), _zmul(_z(r), _zq(exact))))
+    if r == 0.0:
+        v, err = trig(40)[which], trig(40)[2]
+        assert abs(v) > err
+        return _out(_zadd(_z(c), _zmul(_z(r), _zq(v))))
+    digits = 40
+    while True:
+        v, err = trig(digits)[which], trig(digits)[2]
+        val = _Q(c) + _Q(r) * v
+        bound = abs(_Q(r)) * err
+        lo, hi = val - bound, val + bound
+        if lo > 0 or hi < 0:
+            a, b = _rn32_q(lo), _rn32_q(hi)
+            if bits(a) == bits(b):
+                return a
+        digits *= 2
+
+
+def circle_ref(c, r, n, color, sphere):
+    """`wire_circle` (XZ) or `wire_sphere` (XZ, XY and YZ, interleaved per segment): angle i is exactly 2πi/n (TAU is
+    2π, ADR 0003's constants rule), and each coordinate c + r·cos or c + r·sin is rounded once (_circ_coord)."""
     if n == 0:
-        return [], rust == []
-    step = r32(TAU32 / int_to_f32(n))
-    cr = [(0.0, 1.0)] + [(trig_cr(math.sin, a), trig_cr(math.cos, a))
-                         for a in (r32(step * int_to_f32(i)) for i in range(1, n + 1))]
-    per = 14 * (3 if sphere else 1)
-    correct = []
+        return []
+    pts = []
+    for i in range(n + 1):
+        t = _Q(i, n) % 1
+        cache = {}
+
+        def trig(d, t=t, cache=cache):
+            if d not in cache:
+                cache[d] = _sincos_2pi(t, d)
+            return cache[d]
+        ec, es = _NIVEN_COS.get(t), _NIVEN_SIN.get(t)
+        xc = _circ_coord(c[0], r, ec, 1, trig)
+        zs = _circ_coord(c[2], r, es, 0, trig)
+        if sphere:
+            pts.append((xc, zs, _circ_coord(c[1], r, es, 0, trig), _circ_coord(c[1], r, ec, 1, trig)))
+        else:
+            pts.append((xc, zs))
+    lines = []
     for i in range(1, n + 1):
-        correct += seg_lines(circle_step(c, r, cr[i - 1], cr[i], sphere), color)
-    if len(rust) != len(correct):
-        return correct, False
-    trig = [(0.0, 1.0)]
-    for i in range(1, n + 1):
-        want = rust[per * (i - 1):per * i]
-        found = None
-        for ds in (0, -1, 1):
-            for dc in (0, -1, 1):
-                cand = (ulp_step(cr[i][0], ds), ulp_step(cr[i][1], dc))
-                if same(seg_lines(circle_step(c, r, trig[i - 1], cand, sphere), color), want):
-                    found = cand
-                    break
-            if found:
-                break
-        if found is None:
-            return correct, False
-        trig.append(found)
-    return correct, True
+        p, q = pts[i - 1], pts[i]
+        lines.append(((p[0], c[1], p[1]), (q[0], c[1], q[1])))
+        if sphere:
+            lines.append(((p[0], p[2], c[2]), (q[0], q[2], c[2])))
+            lines.append(((c[0], p[3], p[1]), (c[0], q[3], q[1])))
+    return seg_lines(lines, color)
 
 
-def capsule(c, hh, r, n, color, rust):
-    top = (c[0], r32(c[1] + hh), c[2])
-    bot = (c[0], r32(c[1] - hh), c[2])
-    k = 14 * n if n else 0
-    t, et = explain_circle(top, r, n, color, False, rust[0:k])
-    b, eb = explain_circle(bot, r, n, color, False, rust[k:2 * k])
-    lines = [((cpr(top[0], r, dx), top[1], cpr(top[2], r, dz)), (cpr(bot[0], r, dx), bot[1], cpr(bot[2], r, dz)))
-             for dx, dz in ((1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0))]
-    tail = seg_lines(lines, color)
-    return t + b + tail, et and eb and same(tail, rust[2 * k:])
+def _sum_ref2(a, b, sub):
+    """a + b (a − b when sub) at its exact value rounded once, IEEE 754's zero signs; f64 when not finite."""
+    if not _finite(a, b):
+        return r32(a - b if sub else a + b)
+    return _out(_zsub(_z(a), _z(b)) if sub else _zadd(_z(a), _z(b)))
 
 
-def grid_vertices(h, sp, color):
+def capsule_ref(c, hh, r, n, color):
+    """`wire_capsule`: circles about (c0, c1 ± hh, c2), each y rounded once, then the four vertical lines at the
+    cardinal points c + r·(±1, +0) and c + r·(+0, ±1)."""
+    ty, by = _sum_ref2(c[1], hh, False), _sum_ref2(c[1], hh, True)
+    out = circle_ref((c[0], ty, c[2]), r, n, color, False) + circle_ref((c[0], by, c[2]), r, n, color, False)
+    lines = []
+    for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+        x = _circ_coord(c[0], r, _Q(dx), 1, None)
+        z = _circ_coord(c[2], r, _Q(dz), 1, None)
+        lines.append(((x, ty, z), (x, by, z)))
+    return out + seg_lines(lines, color)
+
+
+def grid_ref(h, sp, color):
+    """`grid`: count = ceil(h / sp) exactly (Rust's `as i32`: saturating, NaN 0), and line i at i·sp rounded once."""
     if sp <= 0.0 or h <= 0.0:
         return []
-    q = r32(h / sp)
-    count = 0 if math.isnan(q) else max(-2 ** 31, min(2 ** 31 - 1, math.ceil(q)))
+    if math.isnan(h) or math.isnan(sp):
+        count = 0
+    elif not _finite(h, sp):
+        q = h / sp
+        count = 0 if math.isnan(q) else max(-2 ** 31, min(2 ** 31 - 1, math.ceil(q) if math.isfinite(q) else 2 ** 31))
+    else:
+        count = max(-2 ** 31, min(2 ** 31 - 1, math.ceil(_Q(h) / _Q(sp))))
     lines = []
     for i in range(-count, count + 1):
-        pos = r32(int_to_f32(i) * sp)
+        pos = _out(_zmul(_zq(_Q(i)), _z(sp))) if _finite(sp) else r32(float(i) * sp)
         lines.append(((pos, 0.0, -h), (pos, 0.0, h)))
         lines.append(((-h, 0.0, pos), (h, 0.0, pos)))
     return seg_lines(lines, color)
 
 
+def collider_ref(kind, dims, pos, color):
+    """`collider` over impetus's shapes: its f64 dimensions combined with the f32 position exactly, rounded once (the
+    composition rule: they are impetus's values, not soorat's to round first)."""
+    if kind == 0:
+        lo = [_sum_ref2(p, h, True) for p, h in zip(pos, dims)]
+        hi = [_sum_ref2(p, h, False) for p, h in zip(pos, dims)]
+        return seg_lines(box_lines(lo, hi), color)
+    if kind == 1:
+        return circle_ref(pos, dims[0], 16, color, True)
+    if kind == 2:
+        return capsule_ref(pos, dims[0], dims[1], 16, color)
+    if kind == 6:
+        a = [_sum_ref2(v, p, False) for v, p in zip(dims[0:3], pos)]
+        b = [_sum_ref2(v, p, False) for v, p in zip(dims[3:6], pos)]
+        return seg_lines([(a, b)], color)
+    return []
+
+
+def debug_reference(fn, ins, outs):
+    """The correct outputs of one `debug` or `debug_collider` row (ADR 0003): a fresh vertex list."""
+    x = g_values(ins)
+    if fn == "LineBatch::line":
+        v = seg_lines([(x[0:3], x[3:6])], x[6:10])
+    elif fn == "LineBatch::wire_box":
+        v = seg_lines(box_lines(x[0:3], x[3:6]), x[6:10])
+    elif fn == "LineBatch::grid":
+        v = grid_ref(x[0], x[1], x[2:6])
+    elif fn in ("LineBatch::wire_circle", "LineBatch::wire_sphere"):
+        v = circle_ref(x[0:3], x[3], i_values(ins)[0], x[4:8], fn.endswith("sphere"))
+    elif fn == "LineBatch::wire_capsule":
+        v = capsule_ref(x[0:3], x[3], x[4], i_values(ins)[0], x[5:9])
+    elif fn == "LineBatch::collider":
+        v = collider_ref(i_values(ins)[0], f64_tok_values(ins), x[0:3], x[3:7])
+    else:
+        raise KeyError(fn)
+    return " ".join([f"v:{len(v)}"] + [_gt(c) for c in v])
+
+
+# Probe P18's circle vertices within 2^-34 ulp of an f32 midpoint (scripts/probes/math/p18_circle_ties.py): (n, i, W,
+# whether r times the correctly rounded f64 cosine narrows to the wrong f32). Each is a circle of n segments about
+# (0, 5, 0), radius W·2^-20, whose vertex i has x = r·cos(2πi/n) near the midpoint.
+P18_CIRCLE_TIES = [(159, 1, 11905484, False), (97, 26, 16770362, True), (99, 34, 9952070, True),
+                   (107, 44, 10072597, True)]
+
+
+def _debug_row(fn, ins, what):
+    return (fn, ins, "-", f"{EMITTED}{what}")
+
+
+def _circle_ins(c, r, n, color=(1.0, 1.0, 1.0, 1.0)):
+    return f"v:3 {' '.join(_gt(v) for v in c)} {_gt(r)} i:{n} v:4 {' '.join(_gt(v) for v in color)}"
+
+
+def debug_extra_rows():
+    """Emitted `debug` rows (ADR 0003) for what the recorded grid misses:
+    - probe P18's near-ties (P18_CIRCLE_TIES), which the port's accurate path decides;
+    - exact midpoints at Niven angles: c + r·(±1/2) on an f32 midpoint, as a circle and a sphere, which ties to even,
+      each with its even neighbour above and below;
+    - grids whose exact ceil(half_extent / spacing) is one more than Rust's f32 quotient's ceiling (0.3 / 0.1 and
+      0.6 / 0.2: the quotient is just above an integer and rounds onto it), and one exact quotient."""
+    out = []
+    for n, i, w, f64_wrong in P18_CIRCLE_TIES:
+        r = w * 2.0 ** -20
+        want = circle_ref((0.0, 5.0, 0.0), r, n, [1.0, 1.0, 1.0, 1.0], False)[14 * (i - 1) + 7]
+        got = r32(r * float(_sincos_2pi(_Q(i, n), 40)[1]))
+        if (bits(got) != bits(want)) != f64_wrong:
+            raise ValueError(f"P18_CIRCLE_TIES: ({n}, {i})'s f64 vertex no longer narrows as recorded")
+        out.append(_debug_row("LineBatch::wire_circle", _circle_ins((0.0, 5.0, 0.0), r, n),
+                              f"probe P18: vertex {i} of {n} within 2^-34 ulp of an f32 midpoint"))
+    e24 = 2.0 ** 24
+    out.append(_debug_row("LineBatch::wire_circle", _circle_ins((e24 + 2.0, 1.0, e24 + 2.0), 2.0, 12),
+                          "12 segments: c + 2·(1/2) = 2^24 + 3, an f32 midpoint, at 30° and 60°"))
+    out.append(_debug_row("LineBatch::wire_sphere", _circle_ins((e24 + 2.0, e24 + 6.0, -(e24 + 2.0)), 2.0, 12),
+                          "12 segments: the three planes' Niven midpoints"))
+    out.append(_debug_row("LineBatch::wire_circle", _circle_ins((-(e24 + 2.0), 0.0, e24 - 1.0), -2.0, 6),
+                          "6 segments, negative radius: cos = ±1/2 onto midpoints"))
+    # The same ties with the even neighbour on the other side, so that a value a hair off the midpoint, either way,
+    # misrounds one of each pair: only the exact path rounds both.
+    out.append(_debug_row("LineBatch::wire_circle", _circle_ins((e24 + 4.0, 1.0, e24 + 4.0), 2.0, 12),
+                          "12 segments: c + 2·(1/2) = 2^24 + 5, the midpoint below an odd neighbour"))
+    out.append(_debug_row("LineBatch::wire_circle", _circle_ins((-(e24 + 4.0), 0.0, e24 + 1.0), -2.0, 6),
+                          "6 segments, negative radius: the other parity"))
+    for h, sp in ((r32(0.3), r32(0.1)), (r32(0.6), r32(0.2)), (0.75, 0.25)):
+        out.append(_debug_row("LineBatch::grid", f"{_gt(h)} {_gt(sp)} v:4 g:3f800000 g:3f800000 g:3f800000 g:3f800000",
+                              f"grid {h!r} / {sp!r}: count ceil({float(_Q(h) / _Q(sp))!r})"))
+    return out
+
+
 def check_debug(name):
-    """Re-derives every row of `name` (debug or debug_collider); returns (rows that differ, its .cr.tsv rows)."""
-    path = os.path.join(GOLDEN, name + ".tsv")
-    if not os.path.exists(path):
-        return 0, []
-    _, body = rows(path)
-    bad, cr = 0, []
-    for fn, _cls, ins, outs, note in body:
-        x = g_values(ins)
-        rust = g_values(outs)
-        explained = True
-        if fn == "LineBatch::line":
-            mine = seg_lines([(x[0:3], x[3:6])], x[6:10])
-        elif fn == "LineBatch::wire_box":
-            mine = seg_lines(box_lines(x[0:3], x[3:6]), x[6:10])
-        elif fn == "LineBatch::grid":
-            mine = grid_vertices(x[0], x[1], x[2:6])
-        elif fn in ("LineBatch::wire_circle", "LineBatch::wire_sphere"):
-            n = i_values(ins)[0]
-            mine, explained = explain_circle(x[0:3], x[3], n, x[4:8], fn.endswith("sphere"), rust)
-        elif fn == "LineBatch::wire_capsule":
-            n = i_values(ins)[0]
-            mine, explained = capsule(x[0:3], x[3], x[4], n, x[5:9], rust)
-        elif fn == "LineBatch::collider":
-            kind = i_values(ins)[0]
-            dims = f64_tok_values(ins)
-            pos, color = x[0:3], x[3:7]
-            if kind == 0:
-                he = [r32(v) for v in dims]
-                mine = seg_lines(box_lines([r32(p - h) for p, h in zip(pos, he)], [r32(p + h) for p, h in zip(pos, he)]), color)
-            elif kind == 1:
-                mine, explained = explain_circle(pos, r32(dims[0]), 16, color, True, rust)
-            elif kind == 2:
-                mine, explained = capsule(pos, r32(dims[0]), r32(dims[1]), 16, color, rust)
-            elif kind == 6:
-                a = [r32(r32(v) + p) for v, p in zip(dims[0:3], pos)]
-                b = [r32(r32(v) + p) for v, p in zip(dims[3:6], pos)]
-                mine = seg_lines([(a, b)], color)
-            else:
-                mine = []
-        else:
-            mine, explained = None, False
-            print(f"{name}: {fn}: no re-derivation in validate.py")
-        if mine is None or (not same(mine, rust) and not explained):
-            bad += 1
-            print(f"{name}: {fn} {note}: re-derived outputs differ from the corpus")
-        elif not same(mine, rust):
-            cr.append(f"{fn}\t{ins}\t{g_tokens(outs, mine)}\t{note}: glibc's sinf/cosf misround")
-    return bad, cr
+    """tests/golden/<name>.tsv (`debug` or `debug_collider`) against debug_reference (rederive_module); its .cr.tsv
+    is folded in."""
+    return rederive_module(
+        name, "copies, the grid's count as the exact ceiling, and every coordinate at its exact value rounded once to "
+        "f32: circle angles exactly 2πi/n, their sin and cos rational where Niven's theorem allows and decimal at a "
+        "precision raised until the rounding is decided elsewhere (scripts/oracle/validate.py's debug_reference)",
+        debug_reference, debug_extra_rows() if name == "debug" else [])
 
 
 # ── primitives, viz, terrain: geometry in two paths (Rust's f32 sequence; f64 once for class E) ─────────────
@@ -4816,8 +4934,8 @@ def main():
     lbad = check_lights()
     tbad = check_tables_ref()
     sbad = check_sprite()
-    dbad, dcr = check_debug("debug")
-    cbad, ccr = check_debug("debug_collider")
+    dbad = check_debug("debug")
+    cbad = check_debug("debug_collider")
     failures += lbad + tbad + sbad + dbad + cbad
     for gname in ("primitives", "viz", "terrain"):
         gbad, gerows = check_geom(gname, plat)
@@ -4852,10 +4970,6 @@ def main():
     sides_e.append(("animation.e.tsv", "class-E rows (ADR 0002 #4, D4 rule b): Rust's formula in f64, rounded once to "
                     "f32, where that differs from Rust's f32 outputs", aerows))
     sides = sides_e + [
-        ("debug.cr.tsv", "correctly rounded rows (ADR 0002 #16): Rust 1.2.0's debug circles with each angle's sinf and "
-         "cosf correctly rounded (glibc's f64 sin/cos, rounded once), where glibc's differ by 1 ulp", dcr),
-        ("debug_collider.cr.tsv", "correctly rounded rows (ADR 0002 #16): Rust 1.2.0's collider outlines with each "
-         "angle's sinf and cosf correctly rounded, where glibc's differ by 1 ulp", ccr),
         ("env.cr.tsv", "correctly rounded rows (ADR 0002 #16): Rust 1.2.0's sRGB face encoding with powf correctly "
          "rounded (glibc's f64 pow, rounded once), where glibc's is 1 ulp off and a byte changes", envcr),
         ("gltf.cr.tsv", "correctly rounded rows (ADR 0002 #14): Rust 1.2.0's glTF animations with each JSON decimal read "
