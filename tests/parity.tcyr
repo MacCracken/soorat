@@ -32,6 +32,9 @@
 #   tests/parity_features.tcyr's.
 # - M3 part a: `primitives`, `viz` and `terrain`, class A against the correct value since ADR 0003; `constants`'
 #   MAX_QUADS, MAX_SEGMENTS, XZ_QUAD_INDICES.
+# - M3 part b: `animation`, its brackets, linear interpolation, local transforms and copies class A against the
+#   correct value since ADR 0003; slerp, the world transforms, the joint matrices and sampling class E against
+#   animation.e.tsv until their bites.
 
 # The library first: a file that declares an `enum` (src/error.cyr) must be included before any top-level statement.
 include "tests/lib.cyr"
@@ -985,7 +988,7 @@ fn _par_anim(fp, fl): i64 {
     if (_par_eq(fp, fl, "bracket") == 1) {
         var keys = _par_track();
         var nk = _par_tn;
-        var br[24];
+        var br[40];
         var kind = sr_bracket(keys, nk, _par_next(), &br);
         if (kind == SR_BRACKET_NONE) {
             _par_got_none();

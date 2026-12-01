@@ -47,6 +47,12 @@ enum SrBracketKind {
     SR_BRACKET_BETWEEN = 2;
 }
 
+# What sr_bracket's t is, at out + 24 (_sr_lerp1 reads it): exact as given (±0 or NaN), 1 by the clamp, or the exact
+# quotient inside (0, 1).
+var _SR_T_EXACT = 0;
+var _SR_T_ONE = 1;
+var _SR_T_INSIDE = 2;
+
 struct SrJoint { parent; inverse_bind: SrM4; translation: SrV3; rotation: SrV4; scale: SrV3; }
 struct SrSkeleton { joints; joint_count; }
 struct SrKeyframe { time: f32; _pad0: f32; value; len; in_tangent; out_tangent; }
@@ -503,8 +509,11 @@ fn _sr_partition_point(keys, n, time): i64 {
 
 # Where time (f32 bits) falls in the n keys (time-sorted): SR_BRACKET_NONE for no keys; SR_BRACKET_AT with the key's
 # index at out (the first key for one key, a NaN time or a time ≤ the first key's; the last for one ≥ the last key's);
-# SR_BRACKET_BETWEEN with the two keys' indices and t ∈ [0, 1] (f32: (time − a) / (b − a), clamped; 0 when
-# |b − a| ≤ f32::EPSILON) at out, out + 8, out + 16. Rust's f32 sequence (class A). Mirrors `bracket`.
+# SR_BRACKET_BETWEEN with the two keys' indices at out and out + 8, and at out + 16 t = (time − ta) / (tb − ta) at its
+# exact value rounded once, clamped to [0, 1] (a −0 kept), 0 where the exact |tb − ta| ≤ f32::EPSILON (ADR 0003). out
+# needs 40 bytes: out + 24 says what the exact t is, for _sr_lerp_bracket (_SR_T_EXACT: t itself, ±0 or NaN; _SR_T_ONE:
+# 1, clamped; _SR_T_INSIDE: the quotient, in (0, 1)), and out + 32 holds time. With a key time or time not finite:
+# Rust's operations in f64, exact there. Mirrors `bracket`.
 fn sr_bracket(keys, n, time, out): i64 {
     if (n <= 0) { return SR_BRACKET_NONE; }
     var tb = time & 0xFFFFFFFF;
@@ -519,21 +528,185 @@ fn sr_bracket(keys, n, time, out): i64 {
     var hi = _sr_partition_point(keys, n, tb);
     if (hi < 1) { hi = 1; }
     if (hi > n - 1) { hi = n - 1; }
-    var ta = load32(keys + (hi - 1) * 40);
-    var dt = _sr_f32_sub(load32(keys + hi * 40), ta) & 0xFFFFFFFF;
-    var t = 0;
-    if (_sr_f32_lt(0x34000000, dt & 0x7FFFFFFF) == 1) {
-        t = _sr_clamp32(_sr_f32_div(_sr_f32_sub(tb, ta), dt), 0, 0x3F800000);
-    }
+    var ta = load32(keys + (hi - 1) * 40) & 0xFFFFFFFF;
+    var tk = load32(keys + hi * 40) & 0xFFFFFFFF;
     store64(out, hi - 1);
     store64(out + 8, hi);
+    store64(out + 24, _SR_T_EXACT);
+    store64(out + 32, tb);
+    var tv: f64 = f32_to(tb);
+    var av: f64 = f32_to(ta);
+    var bv: f64 = f32_to(tk);
+    var eps: f64 = f32_to(0x34000000);
+    var zero: f64 = 0.0;
+    var t = 0;
+    if ((ta & 0x7F800000) == 0x7F800000 || (tk & 0x7F800000) == 0x7F800000 || (tb & 0x7F800000) == 0x7F800000) {
+        var dt: f64 = bv - av;
+        var adt: f64 = _sr_abs64(dt);
+        if (adt > eps) {
+            var q: f64 = (tv - av) / dt;           # ±0 or NaN: a non-finite term
+            t = _sr_clamp32(f32_from(q), 0, 0x3F800000);
+        }
+        store64(out + 16, t);
+        return SR_BRACKET_BETWEEN;
+    }
+    var ts[16];
+    var na: f64 = zero - av;
+    _sr_two_sum(bv, na, &ts);
+    var ds: f64 = load64(&ts);
+    var de: f64 = load64(&ts + 8);
+    var ads: f64 = _sr_abs64(ds);
+    var guard = 0;
+    if (ads < eps) { guard = 1; }
+    if (ads == eps) {
+        if (ds > zero && de <= zero) { guard = 1; }
+        if (ds < zero && de >= zero) { guard = 1; }
+    }
+    if (guard == 0) {
+        if (tv == av) {
+            var nz: f64 = tv - av;                 # an exact zero, signed as Rust's subtraction
+            var qz: f64 = nz / ds;
+            t = _sr_clamp32(f32_from(qz), 0, 0x3F800000);
+        } elif ((tv > av) != (ds > zero)) {
+            t = 0;                                 # below 0: clamped
+        } elif ((ds > zero && tv >= bv) || (ds < zero && tv <= bv)) {
+            t = 0x3F800000;                        # 1 or more: clamped
+            store64(out + 24, _SR_T_ONE);
+        } else {
+            if (ds > zero) {
+                t = _sr_viz_t(tv, av, bv, 0, 0x3F800000);
+            } else {
+                var ntv: f64 = zero - tv;
+                var nbv: f64 = zero - bv;
+                t = _sr_viz_t(ntv, na, nbv, 0, 0x3F800000);
+            }
+            store64(out + 24, _SR_T_INSIDE);
+        }
+    }
     store64(out + 16, t & 0xFFFFFFFF);
     return SR_BRACKET_BETWEEN;
 }
 
+# _sr_step32's comparator for _sr_lerp_inside: the sign of S − m·D times D's, S the four exact products at ctx + 8 and D
+# = d1 + d2 at ctx + 40 (exactly; D's sign at ctx + 56).
+#must_use
+fn _sr_lerp_cmp(ctx): i64 {
+    var m: f64 = load64(ctx);
+    var t: f64[8];
+    var k = 0;
+    while (k < 4) {
+        store64(&t + k * 8, load64(ctx + 8 + k * 8));
+        k = k + 1;
+    }
+    var d1: f64 = load64(ctx + 40);
+    var d2: f64 = load64(ctx + 48);
+    var h1, l1 = _sr_km_two_prod(m, d1);
+    var h2, l2 = _sr_km_two_prod(m, d2);
+    t[4] = 0.0 - h1;
+    t[5] = 0.0 - l1;
+    t[6] = 0.0 - h2;
+    t[7] = 0.0 - l2;
+    return _sr_exact_sign(&t, 8) * load64(ctx + 56);
+}
+
+# va + (vb − va)·t for t = (tv − ta) / (tb − ta) in (0, 1), all f32 values (as f64) and finite: its exact value
+# (va·(tb − tv) + vb·(tv − ta)) / (tb − ta) rounded once (f32 bits). The four products are exact in f64.
+# - **Fast path.** Their f64 sum is within 3·2^-53 of their absolute sum, the difference tb − ta within 2^-53, so the
+#   quotient q is within 2^-50·(Σ|p| / |D| + |q|): when that interval narrows to one nonzero f32, it is the answer.
+# - **Exact path.** A zero sum is Rust's +0 (va and vb not both zero) or its zeros' sign. Otherwise the candidate is
+#   the quotient of the sum distilled to 2^-39 (src/crsum.cyr), and _sr_step32 decides each midpoint m by the exact
+#   sign of S − m·D (_sr_lerp_cmp).
+#must_use
+fn _sr_lerp_inside(va: f64, vb: f64, tv: f64, ta: f64, tb: f64): i64 {
+    var p1: f64 = va * tb;
+    var p2: f64 = va * tv;
+    var p3: f64 = vb * tv;
+    var p4: f64 = vb * ta;
+    var sf: f64 = ((p1 - p2) + p3) - p4;
+    var df: f64 = tb - ta;
+    var q: f64 = sf / df;
+    var r = f32_from(q);
+    var ap: f64 = ((_sr_abs64(p1) + _sr_abs64(p2)) + _sr_abs64(p3)) + _sr_abs64(p4);
+    var adf: f64 = _sr_abs64(df);
+    var aq: f64 = _sr_abs64(q);
+    var e: f64 = ((ap / adf) + aq) * _SR_VIZ_SLACK;
+    var ql: f64 = q - e;
+    var qh: f64 = q + e;
+    if ((r & 0x7FFFFFFF) != 0 && f32_from(ql) == r && f32_from(qh) == r) { return r; }
+    var ctx[64];
+    store64(&ctx + 8, p1);
+    store64(&ctx + 16, 0.0 - p2);
+    store64(&ctx + 24, p3);
+    store64(&ctx + 32, 0.0 - p4);
+    var w: f64[4];
+    var k = 0;
+    while (k < 4) {
+        store64(&w + k * 8, load64(&ctx + 8 + k * 8));
+        k = k + 1;
+    }
+    var zero: f64 = 0.0;
+    var half: f64 = 0.5;
+    var sg = _sr_exact_sign(&w, 4);
+    if (sg == 0) {
+        var xa: f64 = va;
+        var xb: f64 = vb;
+        if ((load64(&xa) << 1) == 0 && (load64(&xb) << 1) == 0) {
+            var zz: f64 = xa + ((xb - xa) * half);     # zeros: exact, Rust's signs
+            return f32_from(zz);
+        }
+        return 0;
+    }
+    k = 0;
+    while (k < 4) {
+        store64(&w + k * 8, load64(&ctx + 8 + k * 8));
+        k = k + 1;
+    }
+    _sr_distill_tight(&w, 4);
+    var st: f64 = load64(&w + 24);
+    var ts[16];
+    var na: f64 = zero - ta;
+    _sr_two_sum(tb, na, &ts);
+    var d1: f64 = load64(&ts);
+    store64(&ctx + 40, d1);
+    store64(&ctx + 48, load64(&ts + 8));
+    var dsg = 1;
+    if (d1 < zero) { dsg = 0 - 1; }
+    store64(&ctx + 56, dsg);
+    var q2: f64 = st / d1;
+    var r2 = _sr_step32(f32_from(q2), &_sr_lerp_cmp, &ctx);
+    if ((r2 & 0x7FFFFFFF) == 0 && sg * dsg < 0) { r2 = 0x80000000; }
+    return r2;
+}
+
+# One component of a bracket's linear interpolation, va + (vb − va)·t (f32 bits), at its exact value rounded once
+# (ADR 0003), by the kind of t at br + 24. An exact t (±0 or NaN), or a value not finite: f64, exact there. t = 1
+# gives vb (a zero signed as Rust's sum). A t inside (0, 1) is the exact quotient (_sr_lerp_inside).
+#must_use
+fn _sr_lerp1(keys, br, xa, xb): i64 {
+    var tk = load64(br + 24);
+    var x: f64 = f32_to(xa & 0xFFFFFFFF);
+    var y: f64 = f32_to(xb & 0xFFFFFFFF);
+    var fin = 1;
+    if ((xa & 0x7F800000) == 0x7F800000 || (xb & 0x7F800000) == 0x7F800000) { fin = 0; }
+    var ta: f64 = f32_to(load32(keys + load64(br) * 40));
+    var tb: f64 = f32_to(load32(keys + load64(br + 8) * 40));
+    var tv: f64 = f32_to(load64(br + 32) & 0xFFFFFFFF);
+    var t: f64 = f32_to(load64(br + 16) & 0xFFFFFFFF);
+    if (tk == _SR_T_INSIDE) {
+        if (fin == 1) { return _sr_lerp_inside(x, y, tv, ta, tb); }
+        t = (tv - ta) / (tb - ta);                 # positive: only its sign meets an infinity
+    }
+    if (tk == _SR_T_ONE && fin == 1) {
+        if ((xb & 0x7FFFFFFF) != 0) { return xb & 0xFFFFFFFF; }
+        if ((xa & 0x7FFFFFFF) != 0) { return 0; }  # a cancellation: +0
+    }
+    var v: f64 = x + ((y - x) * t);
+    return f32_from(v);
+}
+
 # The value of a bracket (kind, br from sr_bracket) by linear interpolation: the key's own for SR_BRACKET_AT,
-# a + (b − a)·t per component in f32 (as many as the shorter key has) for SR_BRACKET_BETWEEN. Writes the first cap
-# components to out; returns how many there are (0 for SR_BRACKET_NONE).
+# va + (vb − va)·t per component (_sr_lerp1; as many as the shorter key has) for SR_BRACKET_BETWEEN. Writes the first
+# cap components to out; returns how many there are (0 for SR_BRACKET_NONE).
 fn _sr_lerp_bracket(keys, kind, br, out, cap): i64 {
     if (kind == SR_BRACKET_NONE) { return 0; }
     var ka = keys + load64(br) * 40;
@@ -550,9 +723,8 @@ fn _sr_lerp_bracket(keys, kind, br, out, cap): i64 {
     var kb = keys + load64(br + 8) * 40;
     var vb = load64(kb + 8);
     if (load64(kb + 16) < m) { m = load64(kb + 16); }
-    var t = load64(br + 16);
     while (i < m && i < cap) {
-        store32(out + i * 4, _sr_f32_lerp(load32(va + i * 4), load32(vb + i * 4), t));
+        store32(out + i * 4, _sr_lerp1(keys, br, load32(va + i * 4) & 0xFFFFFFFF, load32(vb + i * 4) & 0xFFFFFFFF));
         i = i + 1;
     }
     return m;
@@ -561,7 +733,7 @@ fn _sr_lerp_bracket(keys, kind, br, out, cap): i64 {
 # The n keys' linear interpolation at time (f32 bits): its first cap components into out; returns how many components
 # it has (0 for no keys). Class A. Mirrors `interpolate_keyframes`.
 fn sr_interpolate_keyframes(keys, n, time, out, cap): i64 {
-    var br[24];
+    var br[40];
     var kind = sr_bracket(keys, n, time, &br);
     return _sr_lerp_bracket(keys, kind, &br, out, cap);
 }
@@ -570,7 +742,7 @@ fn sr_interpolate_keyframes(keys, n, time, out, cap): i64 {
 # otherwise linear interpolation. Its first cap components into out; returns how many it has. Mirrors
 # `interpolate_rotation`.
 fn sr_interpolate_rotation(keys, n, time, out, cap): i64 {
-    var br[24];
+    var br[40];
     var kind = sr_bracket(keys, n, time, &br);
     if (kind == SR_BRACKET_BETWEEN) {
         var ka = keys + load64(&br) * 40;
@@ -604,7 +776,7 @@ fn _sr_tan(p, i): i64 {
 # a missing tangent counting as 0. A rotation (rot 1, ≥ 4 components) is normalized as slerp's result is. Its first
 # cap components into out; returns how many it has.
 fn sr_interpolate_cubic(keys, n, time, out, cap, rot): i64 {
-    var br[24];
+    var br[40];
     var kind = sr_bracket(keys, n, time, &br);
     if (kind != SR_BRACKET_BETWEEN) { return _sr_lerp_bracket(keys, kind, &br, out, cap); }
     var ka = keys + load64(&br) * 40;

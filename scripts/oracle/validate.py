@@ -398,26 +398,28 @@ def math_reference(fn, ins):
 EMITTED = "ADR 0003: "   # the note prefix of a row emitted here (its inputs built in Python), not recorded from Rust
 
 
-def rederive_module(module, expected, derive, extra=(), rename=None):
+def rederive_module(module, expected, derive, extra=(), rename=None, keep=()):
     """A re-derived module (ADR 0003): every row of tests/golden/<module>.tsv gets the outputs `derive(fn, ins, outs)`
     returns (its correct values, as a token list), class A; the inputs and notes are kept. `extra` rows (fn, inputs,
     an output template, a note starting EMITTED) replace the previously emitted ones at the end of the file. `rename`
     (fn, inputs) gives a row's name, for rows that wait on a dependency. --write writes the file and removes the
     module's retired side tables (.e.tsv, .cr.tsv, .r.tsv); the check fails on any difference, or on a side table
-    still present. Returns the failure count."""
+    still present. `keep` names functions whose rows wait for a later bite: they keep their recorded class and
+    outputs, and the module's side tables stay (its check owns them). Returns the failure count."""
     path = os.path.join(GOLDEN, f"{module}.tsv")
     _, body = rows(path)
     body = [r for r in body if not r[4].startswith(EMITTED)] + [[fn, "A", ins, outs, note] for fn, ins, outs, note in extra]
     if rename is not None:
         body = [[rename(fn, ins), cls, ins, outs, note] for fn, cls, ins, outs, note in body]
-    out_rows = [f"{fn}\tA\t{ins}\t{derive(fn, ins, outs)}\t{note}" for fn, _cls, ins, outs, note in body]
+    out_rows = [f"{fn}\t{cls}\t{ins}\t{outs}\t{note}" if fn in keep else
+                f"{fn}\tA\t{ins}\t{derive(fn, ins, outs)}\t{note}" for fn, cls, ins, outs, note in body]
     head = [f"# soorat golden corpus, format 1: {module}",
             f"# expected: the correct value (ADR 0003): {expected}",
             "# regenerate: python3 -I -B scripts/oracle/validate.py . --write (never patch a row)",
             "# columns: fn<TAB>class<TAB>inputs<TAB>outputs<TAB>note (tokens: scripts/oracle/README.md)",
             f"# rows: {len(out_rows)}"]
     text = "\n".join(head + out_rows) + "\n"
-    sides = [os.path.join(GOLDEN, module + ext) for ext in (".e.tsv", ".cr.tsv", ".r.tsv")]
+    sides = [] if keep else [os.path.join(GOLDEN, module + ext) for ext in (".e.tsv", ".cr.tsv", ".r.tsv")]
     failures = 0
     if WRITE:
         with open(path, "w", encoding="utf-8") as f:
@@ -3509,14 +3511,237 @@ def build_ref(mode, times, width, flat_values):
     return out
 
 
-def check_anim(plat):
-    """Re-derives every `animation` row; returns (rows that differ, its class-E rows, {fn: (rows, differing)})."""
+# ── animation: the correctness reference (ADR 0003) ───────────────────────────────────────────────
+# - bracket's t is (time − ta) / (tb − ta) at its exact value rounded once, clamped to [0, 1] (a −0 kept), 0 where the
+#   exact |tb − ta| ≤ f32::EPSILON (as declared). The key and its neighbour are Rust's partition point (comparisons
+#   only). With a key time not finite: Rust's operations in f64, exact there (t is then ±0 or NaN).
+# - interpolate_keyframes is va + (vb − va)·t with t that exact quotient, not bracket's rounded one (bracket is the
+#   function's own step), rounded once; zeros signed as Rust's operations sign them. A non-finite value: f64, exact.
+# - local_transform is compose_trs (math's reference): each entry's exact value rounded once, the translation copied.
+
+def _bracket_exact(keys, time):
+    """("At", value) / ("Between", a, b, t), t a z-value, or ("f", float) when the key times are not finite; None for
+    no keys."""
+    if not keys:
+        return None
+    if len(keys) == 1 or math.isnan(time) or time <= keys[0][0]:
+        return ("At", keys[0][1])
+    if time >= keys[-1][0]:
+        return ("At", keys[-1][1])
+    hi = min(max(partition_point(keys, time), 1), len(keys) - 1)
+    a, b = keys[hi - 1], keys[hi]
+    ta, tb = a[0], b[0]
+    if not _finite(ta, tb, time):
+        dt = tb - ta
+        if not abs(dt) > F32_EPS:
+            return ("Between", a[1], b[1], _Z0)
+        tq = (time - ta) / dt
+        if not (math.isnan(tq) or tq == 0.0):
+            raise ValueError("animation reference: non-finite key times gave a finite nonzero t")
+        return ("Between", a[1], b[1], ("f", tq))
+    dt = _Q(tb) - _Q(ta)
+    if not abs(dt) > _Q_EPS:
+        return ("Between", a[1], b[1], _Z0)
+    t = _zdiv(_zsub(_z(time), _z(ta)), (dt, 1 if dt < 0 else 0))
+    if t[0] < 0:
+        t = _Z0
+    elif t[0] > 1:
+        t = _Z1
+    return ("Between", a[1], b[1], t)
+
+
+def _t_out(t):
+    return t[1] if t[0] == "f" else _out(t)
+
+
+def _lerp_exact(br):
+    """interpolate_keyframes's values from _bracket_exact's result."""
+    if br is None:
+        return []
+    if br[0] == "At":
+        return list(br[1])
+    _, a, b, t = br
+    out = []
+    for x, y in zip(a, b):
+        if t[0] == "f" or not _finite(x, y):
+            tf = t[1] if t[0] == "f" else (-0.0 if t[1] else 0.0) if t[0] == 0 else float(t[0])
+            v = x + (y - x) * tf                   # t is ±0 or NaN, or a value is not finite: exact in f64
+            if not _finite(x, y) and math.isfinite(v):
+                raise ValueError("animation reference: a non-finite lerp gave a finite value")
+            out.append(r32(v))
+        else:
+            out.append(_out(_zadd(_z(x), _zmul(_zsub(_z(y), _z(x)), t))))
+    return out
+
+
+def _local_exact(j):
+    """local_transform's 16 entries: compose_trs's, each at its exact value rounded once where its own inputs are
+    finite, else the f64 evaluation (exact there: an infinity or NaN); the translation copied."""
+    t, r, sc = j["t"], j["r"], j["s"]
+    x, y, z, w = range(4)                          # indices into r
+    # entry (column c, row i): its rotation term as (kind, components), kind 0: 1 − 2(p² + q²); +1/−1: 2(pq ± uv)
+    rot = [(0, (y, z)), (1, (x, y, w, z)), (-1, (x, z, w, y)),
+           (-1, (x, y, w, z)), (0, (x, z)), (1, (y, z, w, x)),
+           (1, (x, z, w, y)), (-1, (y, z, w, x)), (0, (x, y))]
+    two = (_Q(2), 0)
+    out = []
+    for c in range(3):
+        for i in range(3):
+            kind, ix = rot[3 * c + i]
+            args = [r[k] for k in ix] + [sc[c]]
+            if _finite(*args):
+                v = [_z(r[k]) for k in ix]
+                if kind == 0:
+                    e = _zsub(_Z1, _zmul(two, _zadd(_zmul(v[0], v[0]), _zmul(v[1], v[1]))))
+                else:
+                    m1, m2 = _zmul(v[0], v[1]), _zmul(v[2], v[3])
+                    e = _zmul(two, _zadd(m1, m2) if kind > 0 else _zsub(m1, m2))
+                out.append(_out(_zmul(_z(sc[c]), e)))
+            else:
+                v = [r[k] for k in ix]
+                e = 1.0 - 2.0 * (v[0] * v[0] + v[1] * v[1]) if kind == 0 else \
+                    2.0 * (v[0] * v[1] + v[2] * v[3] if kind > 0 else v[0] * v[1] - v[2] * v[3])
+                f = sc[c] * e
+                if math.isfinite(f):
+                    raise ValueError("animation reference: a non-finite input gave a finite entry")
+                out.append(r32(f))
+        out.append(0.0)
+    return out + list(t) + [1.0]
+
+
+def _gs_tokens(vals):
+    return " ".join([f"v:{len(vals)}"] + [_gt(v) for v in vals])
+
+
+# Probe P22's brackets where Rust's f32 t is the wrong f32 (scripts/probes/math/p22_bracket_ties.py): (ta, tb, time) as
+# f32 bits, ta a hair below zero so Rust's subtractions round.
+P22_BRACKET_TIES = [(0xb519e47c, 0x4070c9a2, 0x40250091), (0xb561a14d, 0x40240f7d, 0x3f4be1ce),
+                    (0xb510f9e9, 0x403c7035, 0x3fe6c555)]
+# Probe P22's lerps (keys at 0 and 1) whose f64 evaluation narrows to the wrong f32: (va, vb, time) as f32 bits.
+P22_LERP_TIES = [(0x329209a3, 0x3f3c2e36, 0x3eee91a3), (0xb2da2356, 0x3f91d32e, 0x3eed664f),
+                 (0x3124945e, 0x3fdd869f, 0x3ee71e1c)]
+# Probe P22's cancelling rotations: y the f32 nearest 1/√2, and z with 1 − 2(y² + z²) = 9.3·10^-10 (which Rust's f32
+# sum rounds to 0) or 4.6·10^-15 (which the f64 evaluation narrows wrong too).
+P22_CANCEL_YZ = (0x3f3504f3, 0x39074c17)
+P22_CANCEL_YZ2 = (0x3f3504f3, 0x39092d22)
+
+
+def _track_tokens(keys, time):
+    out = [f"i:{len(keys)}"]
+    for t, v in keys:
+        out += [_gt(t), f"v:{len(v)}"] + [_gt(x) for x in v]
+    return " ".join(out + [_gt(time)])
+
+
+def _joint_tokens(t, r, sc, parent=-1, ib=None):
+    ib = IDENT16 if ib is None else ib
+    return " ".join([f"i:{parent}", _gs_tokens(ib), _gs_tokens(t), _gs_tokens(r), _gs_tokens(sc)])
+
+
+def animation_extra_rows():
+    """Emitted `animation` rows (ADR 0003) for what the recorded grid misses: probe P22's brackets, the span guard
+    at and just past f32::EPSILON, a lerp that cancels to 2^-24 and its zeros, and local transforms whose
+    1 − 2(y² + z²) cancels."""
+    f = from_bits
+    out = []
+    for ta, tb, time in P22_BRACKET_TIES:
+        keys = [(f(ta), [0.0, 10.0, -1.0]), (f(tb), [1.0, -3.0, 7.0])]
+        for fn in ("bracket", "interpolate_keyframes"):
+            out.append((fn, _track_tokens(keys, f(time)), "-", f"{EMITTED}probe P22: Rust's f32 t is the wrong f32"))
+    for ta, what in ((-(2.0 ** -100), "span 2^-23 + 2^-100 > f32::EPSILON (its f32 and f64 roundings are EPSILON)"),
+                     (0.0, "span exactly f32::EPSILON")):
+        keys = [(ta, [0.0, 4.0]), (2.0 ** -23, [1.0, -4.0])]
+        for fn in ("bracket", "interpolate_keyframes"):
+            out.append((fn, _track_tokens(keys, 2.0 ** -24), "-", f"{EMITTED}{what}"))
+    keys = [(0.0, [1.0, 0.0, -0.0, 3.0]), (1.0, [f(0xbf7ffffe), -0.0, -0.0, 3.0])]
+    out.append(("interpolate_keyframes", _track_tokens(keys, 0.5), "-",
+                f"{EMITTED}1 + (−1 + 2^-23 − 1)·0.5 = 2^-24, and zeros: Rust's signs"))
+    for va, vb, time in P22_LERP_TIES:
+        out.append(("interpolate_keyframes", _track_tokens([(0.0, [f(va)]), (1.0, [f(vb)])], f(time)), "-",
+                    f"{EMITTED}probe P22: the f64 evaluation narrows to the wrong f32"))
+    for yz, what in ((P22_CANCEL_YZ, "9.3·10^-10, which Rust's f32 rounds to 0"),
+                     (P22_CANCEL_YZ2, "4.6·10^-15, which the f64 evaluation narrows wrong")):
+        y, z = (f(b) for b in yz)
+        out.append(("local_transform", _joint_tokens([1.0, -2.0, 0.5], [0.0, y, z, 0.25], [1.0, 3.0, -2.0]), "-",
+                    f"{EMITTED}probe P22: 1 − 2(y² + z²) = {what}"))
+    out.append(("local_transform", _joint_tokens([0.0, 0.0, 0.0], [0.0, 0.5, 0.5, 0.0], [-2.0, 3.0, 1.0]), "-",
+                f"{EMITTED}1 − 2(0.25 + 0.25) = +0, times −2: −0"))
+    return out
+
+
+def check_animation():
+    """tests/golden/animation.tsv against animation_reference (rederive_module): brackets, linear interpolation,
+    local transforms and the copies. ANIM_KEEP's rows wait for later bites (check_anim's class E)."""
+    return rederive_module(
+        "animation", "each bracket's t, interpolated value and local-transform entry at its exact value rounded once "
+        "(scripts/oracle/validate.py's animation_reference); slerp, interpolate_rotation, the world transforms, the "
+        "joint matrices and AnimationClip::sample are still Rust 1.2.0's, class E against animation.e.tsv, until their "
+        "bites", animation_reference, animation_extra_rows(), keep=ANIM_KEEP)
+
+
+ANIM_KEEP = ("interpolate_rotation", "slerp", "world_transforms", "world_transforms_resolved",
+             "Skeleton::compute_joint_matrices", "AnimationClip::sample")
+
+
+def animation_reference(fn, ins, outs):
+    """The correct outputs of one `animation` row (ADR 0003)."""
+    rd = Rd(ins)
+    if fn in ("Joint::default", "JointUniforms::default", "JointUniforms::set_joints", "build_keyframes"):
+        return outs                                # copies and constants: check_anim's model checks them
+    if fn in ("bracket", "interpolate_keyframes"):
+        keys, time = rd.track(), rd.g()
+        br = _bracket_exact(keys, time)
+        if fn == "interpolate_keyframes":
+            return _gs_tokens(_lerp_exact(br))
+        if br is None:
+            return "n:"
+        if br[0] == "At":
+            return "s:At " + _gs_tokens(br[1])
+        return "s:Between " + _gs_tokens(br[1]) + " " + _gs_tokens(br[2]) + " " + _gt(_t_out(br[3]))
+    if fn == "local_transform":
+        return _gs_tokens(_local_exact(rd.joint()))
+    raise KeyError(fn)
+
+
+def rotation_keys_interim(keys, time):
+    """The port's interpolate_rotation until Part 0c's slerp bite: slerp64 (Rust's formula in f64) with the bracket's
+    exactly rounded t, or the exact lerp."""
+    br = _bracket_exact(keys, time)
+    if br is not None and br[0] == "Between" and len(br[1]) >= 4 and len(br[2]) >= 4:
+        return slerp64(br[1][0:4], br[2][0:4], _t_out(br[3]))
+    return _lerp_exact(br)
+
+
+def sample_interim(dur, channels, joints, time):
+    """The port's AnimationClip::sample until Part 0c's slerp bite: Rust's f32 time wrap, then the interim
+    interpolation."""
+    t = rem_euclid32(time, dur) if dur > 0.0 and math.isfinite(time) else 0.0
+    pose = [[list(j["t"]), list(j["r"]), list(j["s"])] for j in joints]
+    for ji, prop, keys in channels:
+        if ji >= len(joints):
+            continue
+        v = rotation_keys_interim(keys, t) if prop == 1 else _lerp_exact(_bracket_exact(keys, t))
+        if len(v) >= (4 if prop == 1 else 3):
+            if prop == 1:
+                pose[ji][1] = v[0:4]
+            else:
+                pose[ji][0 if prop == 0 else 2] = v[0:3]
+    return pose
+
+
+def check_anim(plat, only=None):
+    """Re-derives the `animation` rows still recorded from Rust (`only` names their functions: animation_reference
+    re-derives the rest); returns (rows that differ, its class-E rows, {fn: (rows, differing)}). The class-E outputs
+    are the port's interim method (rotation_keys_interim, sample_interim): the lerp and bracket exact, slerp Rust's
+    formula in f64."""
     path = os.path.join(GOLDEN, "animation.tsv")
     if not os.path.exists(path):
         return 0, [], {}
     _, body = rows(path)
     bad, erows, gains = 0, [], {}
     for fn, cls, ins, outs, note in body:
+        if only is not None and fn not in only:
+            continue
         rd, want = Rd(ins), Rd(outs)
         once, ok = None, True
         if fn == "Joint::default":
@@ -3550,7 +3775,7 @@ def check_anim(plat):
                 got = want.gs()
                 v, alt = rotation_keys(keys, time, False)
                 ok = same(v, got) or (alt is not None and any(same(x, got) for x in alt()))
-                once = rotation_keys(keys, time, True)[0]
+                once = rotation_keys_interim(keys, time)
         elif fn == "build_keyframes":
             mode, times, width, vals = rd.i(), rd.gs(), rd.i(), rd.gs()
             got = want.track()
@@ -3584,7 +3809,7 @@ def check_anim(plat):
                 elif not same(g[3:7], rr) and not (alts[k] is not None and any(same(x, g[3:7]) for x in alts[k]())):
                     ok = False
             ok = ok and len(got) == 10 * len(pose)
-            once = [v for p in sample_ref(dur, channels, joints, time, True)[0] for part in p for v in part]
+            once = [v for p in sample_interim(dur, channels, joints, time) for part in p for v in part]
         else:
             ok = False
             print(f"animation: {fn}: no re-derivation in validate.py")
@@ -5326,7 +5551,8 @@ def main():
                     "rounded), rounded once to f32, where that differs from Rust's f32 outputs", sherows))
     glbad, glcr, gltally = check_gltf()
     failures += glbad
-    abad, aerows, again = check_anim(plat)
+    failures += check_animation()
+    abad, aerows, again = check_anim(plat, ANIM_KEEP)
     failures += abad
     acbad, acerows, acgain = check_acoustic()
     failures += acbad
@@ -5342,8 +5568,9 @@ def main():
     sides_e.append(("acoustic_render.e.tsv", "class-E rows (ADR 0002 #4, #29, D4 rule b): Rust's formula in f64 from "
                     "goonj's f64 inputs (exp and log10 correctly rounded), rounded once to f32, where that differs from "
                     "Rust's f32 outputs", acerows))
-    sides_e.append(("animation.e.tsv", "class-E rows (ADR 0002 #4, D4 rule b): Rust's formula in f64, rounded once to "
-                    "f32, where that differs from Rust's f32 outputs", aerows))
+    sides_e.append(("animation.e.tsv", "class-E rows (ADR 0002 #4, D4 rule b): the port's interim method (the lerp "
+                    "and bracket exact, slerp Rust's formula in f64, rounded once), where that differs from Rust's f32 "
+                    "outputs", aerows))
     sides = sides_e + [
         ("env.cr.tsv", "correctly rounded rows (ADR 0002 #16): Rust 1.2.0's sRGB face encoding with powf correctly "
          "rounded (glibc's f64 pow, rounded once), where glibc's is 1 ulp off and a byte changes", envcr),

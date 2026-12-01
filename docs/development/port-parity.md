@@ -445,6 +445,22 @@ for x, 6 of 70 for y) sit 2^-30 to 2^-36 ulp from m, close enough that the f64 e
 `validate.py`'s `P21_NORMAL_TIES` keeps the first 2 of each component as emitted rows. The first x pair also becomes
 a z column, and the second x pair a 1 × 1 terrain.
 
+### 1.17 P22: keyframe brackets, lerps and local transforms (`math/p22_bracket_ties.py`, Part 0c)
+
+- **Brackets.** With ta a hair below zero (2^-40 to 2^-20), Rust's `time − ta` and `tb − ta` round in f32. A seeded
+  search finds 3 times among the first few hundred where Rust's t is the wrong f32.
+- **Unsorted tracks never clamp.** Rust's partition point moves its base only onto a key ≤ time, and the key after the
+  base it returns was probed and found > time (or is the last key). So ta ≤ time < tb on any track, and `bracket`'s
+  clamp never acts. A brute force over every track of 3 to 5 keys (times 0 to 4, half-step queries) finds no
+  exception.
+- **Lerp near-ties.** With keys at 0 and 1, vb·time carries an f32 midpoint m and a small va tunes the rest, so the
+  exact value lies about 2^-48 of m away. 3 found where the f64 evaluation (its products exact, its sums rounded)
+  narrows to the wrong f32.
+- **Cancelling rotations.** With y the f32 nearest 1/√2, z sets 1 − 2(y² + z²) to 9.3·10^-10 (Rust's f32 gives 0)
+  and, as close as z allows, to 4.6·10^-15 (the f64 evaluation's f32 is wrong too).
+
+`validate.py`'s `P22_*` constants keep all of these as emitted rows.
+
 ### 1.5 P6, P7 and P8: the GPU path (`scripts/probes/gpu/`)
 
 **Setup.**
@@ -737,7 +753,8 @@ cases exactly. The 42 emitted rows (`ADR 0003:` notes) pin its exact path: 6 lum
 near-ties, the lerp ties at t = ½ and ¼, cancellations, signed zeros, subnormals, the largest f32 and special values.
 Over the same random tests, `math`'s functions (20,000 inputs each, 5,000 for `mul_mat4`) and `lerp` (50,000) showed
 no miss. So their f64 methods are measured correct, not proven: an exact value within about 2^-29 ulp of a midpoint
-could still round wrong.
+could still round wrong. `compose_trs` is now proven (Part 0c's `animation` bite, §4.4): two-phase, with exact
+TwoProduct terms where its bound can't decide.
 
 **`color_optics` against the correct value (ADR 0003, 2026-11-19).** `validate.py`'s `color_optics_reference`
 evaluates prakash's conversions exactly:
@@ -1211,6 +1228,38 @@ How far Rust's f32 sits from the f64-once value on the 520 class-E rows (values 
 | `AnimationClip::sample` | 309 of 1,820 (17.0 %) | 69 ulp |
 | `slerp` | 529 of 1,132 (46.7 %) | Rust returns the identity for quaternions whose f32 dot product overflows (1e30 components), while f64 gives the normalized rotation, 0.707 away. Elsewhere tens of ulp |
 
+**Brackets, linear interpolation and local transforms against the correct value (ADR 0003, 2026-12-01).**
+`validate.py`'s `animation_reference` rounds once:
+- `bracket`'s t, from (time − ta)/(tb − ta) exactly, its guard on the exact span;
+- `interpolate_keyframes`'s va + (vb − va)·t, with that exact t: the bracket is the function's own step, so its rounded
+  t is not an input;
+- `local_transform`'s entries, from math's exact `compose_trs`.
+
+Rust 1.2.0 (ADR 0002 #43):
+
+| Function | Rows | Rust wrong | The previous port wrong |
+|---|---|---|---|
+| `bracket` | 385 | 0 of 380 recorded; 3 of 5 emitted (P22 §1.17, the guard at 2^-23 + 2^-100) | 0 recorded, 3 emitted (its t was Rust's f32) |
+| `interpolate_keyframes` | 389 | 83 of 380 recorded (153 outputs, up to 144 ulp) | the same 83 (Rust's f32 lerp) |
+| `local_transform` | 63 | 58 of 60 recorded (231 outputs); the 9.3·10^-10 entry as 0 | 0 recorded; the 4.6·10^-15 entry |
+
+The port now:
+- takes t from `_sr_viz_t` (forward or negated), with the guard on TwoSum's exact span;
+- takes the lerp from (va·(tb − time) + vb·(time − ta)) / (tb − ta): four exact products, the f64 quotient with a
+  bound, else `_sr_step32` with the exact sign of S − m·D (crsum's `_sr_exact_sign`), the candidate from a sum
+  distilled to 2^-39;
+- takes each `compose_trs` entry from the f64 value with a proven bound (3·2^-53 of its terms' magnitude), else
+  exact TwoProduct terms through `_sr_cr_sum_f32`. That proves `math`'s `compose_trs` too.
+
+The 17 emitted rows cover P22's cases, the guard at and past f32::EPSILON, a lerp that cancels to 2^-24 with its
+zeros, and a −0 entry. Mutation checks:
+- with the lerp's fast candidate alone, 3 rows fail; with the guard on fl(tb − ta) alone, 2;
+- with Rust's f32 t, 3 brackets fail; with Rust's f32 lerp, 109 rows (87 lerps, 8 rotations, 14 samples);
+- with `compose_trs` in f64 once, 1 local transform fails.
+
+`slerp`, `interpolate_rotation`, the world transforms, the joint matrices and `AnimationClip::sample` stay class E
+until their bites. Their class-E model is now the port's interim method: the exact bracket and lerp, slerp in f64.
+
 ### 4.5 Correctly rounded `acos` and `sin` (ledger L1)
 
 The first replay passed 1,776 of the 1,777 rows. The one failure was `slerp(identity, cos 0.5 about z, t = 1.5)`: the
@@ -1260,6 +1309,11 @@ Over the 65,537 points k/65536 of [0, 1], against glibc 2.44:
   so the record keeps the correct ones.
 - core 2 was idle this time, but its SMT sibling (core 3) ran another project's job at 100 %, so the record uses
   core 10 again.
+- **Part 0c (2026-12-01), the exact brackets, lerps and local transforms** (§4.4), `taskset -c 4 cyrius bench`:
+  `sample_rotation_64x32` 37.8 → 40.2 µs (its brackets' exact t), `math/compose_trs` 49 → 180 ns. That is the price
+  of a bound on each of 9 entries in a compiler that keeps every f64 in memory: a first cut with a helper call per
+  entry took 695 ns, the bound inline 181 ns. The joint chains keep their own f64 TRS until their bite (unchanged).
+  The recorded run (`d1cd765+wip`, 2026-12-01T21:08Z) agrees within 5 % with a second.
 
 ### 4.7 What part b taught
 

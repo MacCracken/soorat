@@ -155,6 +155,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     - Speed: `terrain/generate_32x32` 95 → 98 µs, `generate_256x256` 5.74 → 5.98 ms (+3–4 %, 8.0–8.4× Rust);
       `acoustic/mode_pattern_32x32` and `fluid/shallow_water_64x64` +1–2 %. A first cut cost 24–29 %; precomputing
       each axis's factor and inlining the slopes and bit tests recovered it.
+  - **`animation` re-derived from correctness, part 1 of 3** (Part 0c): `bracket`, `interpolate_keyframes`,
+    `local_transform` and the copies. `validate.py`'s `animation_reference` rounds t from (time − ta)/(tb − ta)
+    exactly (its guard on the exact span), the lerp from that exact t (the bracket is the function's own step), and
+    each local-transform entry from math's exact `compose_trs`. 17 emitted rows (probe P22). slerp, the rotation
+    tracks, the world transforms, the joint matrices and `sample` wait for parts 2 and 3 (`rederive_module`'s
+    `keep`, again); their `animation.e.tsv` rows take the exact bracket and lerp.
+    - Rust 1.2.0 was wrong on 83 of 380 lerps (up to 144 ulp) and 58 of 60 local transforms, and on brackets in
+      general (ADR 0002 #43). Its f32 gives 0 for a 1 − 2(y² + z²) of 9.3·10^-10.
+  - **The port's brackets, lerps and `compose_trs` are now correctly rounded** (`src/animation.cyr`,
+    `src/math.cyr`). The lerp is two-phase over four exact products; `compose_trs` is two-phase per entry, so
+    `math`'s `compose_trs` is now proven, not only measured. Rust's partition point always gives ta ≤ time < tb, so
+    t never needs its clamp (P22).
+    - Speed: `math/compose_trs` 49 → 180 ns (its bound check; no Rust bench), `animation/sample_rotation_64x32`
+      37.8 → 40.2 µs.
   - `validate.py`'s decimal π stops its series once a term is below the working precision. The value is the same, and
     `validate.py` takes 22 s instead of 30.8 s.
 - **The Cyrius port begins** (2.0.0; plan `docs/development/soorat-port-plan.md`, ADRs 0001 and 0002).

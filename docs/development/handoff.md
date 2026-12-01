@@ -24,9 +24,9 @@ We are porting **away from Rust to Cyrius**.
 - **Rust 1.2.0** (tag `1.2.0`) is frozen in `rust-old/` as the functionality reference.
 - **The Cyrius port (2.0.0) has M0–M5 ported: the whole CPU track** (last commit `3fee87b`, "handoff").
   - **What "passing" means today is not yet correctness.** The corpus (29 golden modules) holds 26,975 rows
-    recorded from Rust by a Rust generator, plus 264 that Part 0 emitted. After 0c's `color`, `lights`, `tables`,
-    `color_optics`, `sprite`, `text`, `debug`, `primitives`, `viz` and `terrain` bites, 9,188 of its 27,239 rows still
-    expect **Rust's outputs**. The other 18,051 expect the correct value:
+    recorded from Rust by a Rust generator, plus 281 that Part 0 emitted. After 0c's `color`, `lights`, `tables`,
+    `color_optics`, `sprite`, `text`, `debug`, `primitives`, `viz` and `terrain` bites, and `animation`'s first,
+    8,392 of its 27,256 rows still expect **Rust's outputs**. The other 18,864 expect the correct value:
     - the 1,436 `math` rows, re-derived (0b);
     - the 3,439 `color` rows, re-derived (0c), 42 of them emitted;
     - the 1,077 `lights` rows, re-derived (0c), 11 of them emitted;
@@ -38,7 +38,8 @@ We are porting **away from Rust to Cyrius**.
     - the 35 `primitives` rows, re-derived (0c), 7 of them emitted;
     - the 654 `viz` rows, re-derived (0c), 55 of them emitted;
     - the 17 `terrain` rows, re-derived (0c), 7 of them emitted;
-    - 3,004 swapped in from side tables: 2,929 class E, 1 correctly rounded, 49 adopted (R) and 25 under ADR 0002
+    - 860 of the 1,794 `animation` rows (brackets, lerps, local transforms, copies), re-derived (0c), 17 emitted;
+    - 2,957 swapped in from side tables: 2,882 class E, 1 correctly rounded, 49 adopted (R) and 25 under ADR 0002
       #14. (Class E is Rust's formula in f64 with Rust's f32 constants: not yet the correct value.)
     - So "all pass" means that the port reproduces Rust where no side table overrides it.
     - Probe P2 found Rust's f32 matrix math correctly rounded on only 37–78 % of its outputs.
@@ -60,23 +61,22 @@ We are porting **away from Rust to Cyrius**.
   is not recorded yet. That measurement is step 2 of M6.
 - **Committed by the maintainer:** Part 0a and 0b (`c137b6f`, `9b95cb5`), and 0c's `color` (`413a573`), `lights`
   (`2aab2ef`), `tables` (`358e5b5`), `color_optics` (`0d64c7e`), `sprite` (`73ee854`), `text` (`2500ba5`), `debug`
-  (`556a4f7`), `primitives` (`70f4573`) and `viz` (`2528699`).
-- **Uncommitted in this tree:** 0c's `terrain` bite (M3 part a's last), with `heightfield_mesh`:
-  - `src/viz.cyr`: the exact height-field builder (`_sr_hf_build`, `_sr_hf_rule`, `_sr_hf_apply`, `_sr_hf_comp`,
-    `_sr_hf_slow`, `_sr_hf_axis`, `_sr_hf_cmp` with `_sr_hf_a2`, `_sr_hf_b2`, `_sr_hf_term`, `_sr_hf_sgn`, and
-    `_sr_hf_scratch`), with `sr_heightfield_mesh` on it. `_sr_neg_slope` is gone, and `_sr_viz_exact` now uses the
-    shared stepper;
-  - `src/terrain.cyr`: `sr_generate_terrain` on the builder, with exact positions (`_sr_tr_pos`, `_sr_tr_cmp`) and
-    heights; the height-callback context is gone;
-  - `src/crsum.cyr`: `_sr_xs_prodn` (exact products of up to 12 factors) and `_sr_step32` (the shared stepper);
-  - `validate.py`'s `heightfield_ref`, `terrain_ref`, `_hf_core`, `_hf_slope`, `_terrain_axis`, `terrain_reference`,
-    `heightfield_extra_rows`, `terrain_extra_rows`, `P21_NORMAL_TIES` and `check_terrain`. `check_geom`,
-    `VIZ_KEEP` and `rederive_module`'s `keep` are gone (`hf_mesh` and `xz_mesh` stay for M5's class-E rows);
-  - `tests/golden/viz.tsv` (654 rows) and `terrain.tsv` (17), with `viz.e.tsv` and `terrain.e.tsv` deleted;
-  - `tests/viz.tcyr`'s multi-factor product test; probe P21 (`scripts/probes/math/p21_normal_ties.py`);
-  - ADR 0002 #42 (and #4), plan §5, port-parity §1.16 and §4.1–4.2, `state.md`, `CHANGELOG.md`, the oracle README,
-    `tests/parity.tcyr`'s header, this file, `bench-history.csv` with `docs/benchmarks-rust-v-cyrius.md`, and the
-    regenerated `dist/` bundles.
+  (`556a4f7`), `primitives` (`70f4573`), `viz` (`2528699`) and `terrain` (`d1cd765`).
+- **Uncommitted in this tree:** the first of 0c's three `animation` bites (brackets, linear interpolation, local
+  transforms):
+  - `src/math.cyr`: `sr_compose_trs` exact (the f64 value with its bound inline, else `_sr_trs_one` or `_sr_trs_two`,
+    exact TwoProduct terms through `_sr_cr_sum_f32`);
+  - `src/animation.cyr`: `sr_bracket` with the exact t (its kind and the time at `out + 24` and `out + 32`, so `br` is
+    40 bytes), `_sr_lerp1`, `_sr_lerp_inside` and `_sr_lerp_cmp` for the exact lerp;
+  - `validate.py`'s `animation_reference`, `_bracket_exact`, `_lerp_exact`, `_local_exact`, `animation_extra_rows`,
+    `check_animation`, `P22_*` and `ANIM_KEEP`; `rederive_module`'s `keep` again; `check_anim`'s `only`, with
+    `rotation_keys_interim` and `sample_interim` as the kept rows' class-E model;
+  - `tests/golden/animation.tsv` (1,794 rows) and `animation.e.tsv` (473); `tests/parity.tcyr`'s bracket buffer
+    (40 bytes) and header;
+  - probe P22 (`scripts/probes/math/p22_bracket_ties.py`);
+  - ADR 0002 #43 (and #4), port-parity §1.17, §2 (`compose_trs` proven), §4.4 and §4.6, `state.md`, `CHANGELOG.md`,
+    the oracle README, this file, `bench-history.csv` with `docs/benchmarks-rust-v-cyrius.md`, and the regenerated
+    `dist/` bundles.
 
 ## Part 0: correctness becomes the oracle (before M6)
 
@@ -132,6 +132,7 @@ This is large, so take small bites (CLAUDE.md, *Task Sizing*), each gated.
   - **`math` is measured, not proven** (a follow-up for the maintainer):
     - its f64 methods had 0 misses on 20,000 random inputs per function, beyond the corpus, but an exact value
       within about 2^-29 ulp of a midpoint could still round wrong;
+    - `compose_trs` is now proven (the `animation` bite made it two-phase, as `local_transform` needs);
     - `mul_mat4`, `cross` and the dot products are sums of exact products, so `_sr_cr_sum_f32` can make them
       provably correct.
   - **The pattern**, extending 0b's: a `<module>_reference`, and a `check_<module>` that calls
@@ -308,10 +309,32 @@ This is large, so take small bites (CLAUDE.md, *Task Sizing*), each gated.
     - **Speed:** a first cut cost 24–29 %. Precomputing each axis's factor and inlining the slopes and the bit tests
       brought it to +3–4 % on the terrains (5.74 → 5.98 ms at 256 × 256) and +1–2 % on M5's height fields. The full
       suite ran clean twice and is recorded (`70f4573+wip`, 2026-12-01T20:36Z).
-  - **Next:** `animation` (slerp, joint chains: class E today, correctly rounded `acos`/`sin` already in crmath), then
-    M4's `shadow`, `env` and `pbr_material`, and M5's renderers. M5's references still model the f64 `unit_t`, heatmap
-    and height-field paths (`unit_t_ref`, `xz_mesh`, `hf_mesh`), which the port has replaced with exact ones; their
-    rows still pass because the two agree on them. `gltf`, `json`, `lod` and `render_graph` belong to 0e.
+  - **`animation`, part 1 of 3: done 2026-12-01** (brackets, linear interpolation, local transforms).
+    - **The reference** (`animation_reference`) rounds `bracket`'s t from the exact quotient, and the lerp from the
+      exact t: the bracket is the function's own step, so its rounded t is no input. `local_transform` is math's
+      exact `compose_trs`.
+    - **Rust was wrong** on 83 lerps (up to 144 ulp) and 58 local transforms, and on brackets in general (probe P22;
+      ADR 0002 #43). A 1 − 2(y² + z²) of 9.3·10^-10 is 0 in its f32.
+    - **The port changed.** t is `_sr_viz_t`'s. The lerp is (va·(tb − time) + vb·(time − ta))/(tb − ta), two-phase
+      with `_sr_step32`. `compose_trs` is two-phase per entry, which proves `math`'s too.
+    - **Rust's partition point never brackets outside ta ≤ time < tb** (P22 checks every small track), so t needs no
+      clamp. The port keeps the clamp branches as defensive code.
+    - **17 emitted rows**; mutation checks fail 3, 2, 3, 109 and 1 rows for the lerp's fast candidate, the guard, the
+      f32 t, the f32 lerp and an f64 `compose_trs`.
+    - **Kept as recorded** (`rederive_module`'s `keep`): slerp, `interpolate_rotation`, the world transforms, the
+      joint matrices and `sample`. Their `animation.e.tsv` model is the port's interim method (the exact bracket
+      and lerp, slerp in f64), via `check_anim`'s `only`.
+    - **Speed:** `math/compose_trs` 49 → 180 ns (its bound check), `sample_rotation_64x32` 37.8 → 40.2 µs. Recorded
+      (`d1cd765+wip`).
+  - **Next: `animation`, part 2: the world transforms and joint matrices.** The exact value is the product of the
+    exact local matrices along the chain (up to 128 deep; entries of thousands of bits), rounded once. Validate.py
+    can take it in Fractions. The port's f64 chain needs a rigorous running error bound per entry, then a fallback
+    where it can't decide: either an exact one (a small big-number dyadic product of the chain) or a double-double
+    chain with its gap recorded in plan §5. The choice is open.
+  - **Then part 3:** slerp (transcendental: θ = acos(c), sin((1 − t)θ)/sin θ; exact zeros at t = 0, ½, 1), the
+    rotation tracks (slerp with the exact t), and `sample` (the exact wrapped time, which is not always an f32:
+    x − ⌊x/d⌋·d). Then M4's `shadow`, `env` and `pbr_material`, and M5's renderers. `gltf`, `json`, `lod` and
+    `render_graph` belong to 0e.
   - Class C rows (`.cr.tsv`) become ordinary rows whose value is correctly rounded.
   - Class R (`pbr_optics.r.tsv`, prakash 2.15.2's LUT) is checked against the LUT integral, not against either
     implementation.
