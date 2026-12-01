@@ -422,6 +422,19 @@ That is about 9 million products sin φ·cos θ and sin φ·sin θ. Each is scre
 `P19_SPHERE_TIES` keeps that sphere as an emitted row. Every one narrows right from the correctly rounded f64
 product. A wrong narrowing needs about 2^-29 ulp, and none is expected among products this few.
 
+### 1.15 P20: normalizations whose f64 quotient narrows wrong (`math/p20_viz_ties.py`, Part 0c)
+
+`unit_t`'s f64 quotient (v − min) / (max − min), narrowed to f32, rounds twice; so do `signed_t`'s v / s and
+`magnitude_t`'s |v| / s. Random draws seldom land near an f32 midpoint, and all 480 recorded rows narrow right. P20
+builds the inputs instead. It takes an f32 midpoint m (normal, in [2^-10, 1), or subnormal) and a range or scale with a
+full 53-bit significand. v is then the f64 nearest min + m·(max − min), or m·s. Often the f64 quotient is then m itself
+while the exact one is beside it, and ties-to-even picks a neighbour regardless:
+- for `signed_t` and `magnitude_t`, on 44 % of such inputs, subnormal midpoints included;
+- for `unit_t`, on 11 %: its two subtractions round too, and move the f64 quotient off m more often.
+
+`unit_t` gets no subnormal midpoints, since a subnormal t needs v within 2^-149·(max − min) of min. `validate.py`'s
+`P20_VIZ_TIES` keeps the seeded search's first 4 of each kind, 20 in all, as emitted rows.
+
 ### 1.5 P6, P7 and P8: the GPU path (`scripts/probes/gpu/`)
 
 **Setup.**
@@ -990,7 +1003,7 @@ both grid rows with Rust's count.
 | Module | Rows | Classes | Result |
 |---|---|---|---|
 | `primitives` | 35 | A | **against the correct value since ADR 0003 (Part 0c, 2026-12-01; below)**: the cube, spheres from 0 × 0 (clamped to 3 × 2) to 64 × 32, planes, cylinders up to 100 segments, and 7 emitted rows: all identical. At M3, 23 rows differed from Rust's f32 and matched the f64-once value (`primitives.e.tsv`, now retired) |
-| `viz` | 599 | A, B, E | `unit_t`, `signed_t`, `magnitude_t`, `finite_min_max`, the grid checks, the colour maps, `with_alpha` and `lattice_indices`: all identical. Heatmaps and height fields (non-finite heights, zero spacing, single rows): 8 rows class E |
+| `viz` | 642 | A, E | **against the correct value since ADR 0003 (Part 0c, 2026-12-01; below), all but `heightfield_mesh`**: the normalizations, `finite_min_max`, the grid checks, the colour maps, `with_alpha`, `lattice_indices` and the heatmaps, with 43 emitted rows: all identical. At M3, 3 heatmap rows differed from Rust's f32 and matched the f64-once value. `heightfield_mesh`'s 7 rows (non-finite heights, zero spacing, single rows) are still Rust's, 5 class E against `viz.e.tsv`, until the terrain bite |
 | `terrain` | 10 | A, E | the default and `flat_heightmap` identical; six terrains (0 × 5 to 32 × 32, a short height map, a NaN height): 5 rows class E |
 
 How far Rust's f32 sits from the f64-once value on the 36 class-E rows:
@@ -1037,6 +1050,40 @@ and cylinders of 12 and 6, and `plane(33)`. Rust's f32 path gets about a third o
 identical on all 35 rows. No row needs the sphere product's accurate path: a mutation check without it passes, since
 the f64 product narrows right even at P19's near-ties.
 
+**`viz` against the correct value (ADR 0003, 2026-12-01).** `validate.py`'s `viz_reference` takes each normalization's
+quotient exactly (Fractions), rounds it once and clamps it. `unit_t`'s guard compares the exact range with
+f64::EPSILON. Infinite bounds follow IEEE 754 on the exact terms. The heatmap's edges are o + i·d and o + (i + 1)·d,
+its UVs i/n, each rounded once. Rust 1.2.0 (ADR 0002 #41):
+
+| Function | Rows | Rust wrong | The previous port wrong |
+|---|---|---|---|
+| `unit_t` | 178 | 11 of the 18 emitted: P20's 4; the guard at 2^-52 + 2^-1074; 5 with a range or v − min past f64's largest (0, NaN or 0 where t is 1/2, 2/3, or an f32 midpoint ± 2^-2098); and a finite v − min over +∞ (NaN, not +0) | the same 11 |
+| `signed_t`, `magnitude_t` | 171, 169 | the 8 emitted P20 rows each | the same 16 |
+| `xz_heatmap_mesh` | 11 | 6: 3 recorded (498 of 15,294 outputs) and 3 emitted (196 of 7,632) | the 2 emitted tie rows (8 outputs) |
+| the rest | 106 | 0 | 0 |
+
+Rust's heatmap cells need not share their edges: on the recorded 16 × 16 grid, 112 cells end at an x that is not the
+next cell's start. The port now rounds once, everywhere:
+- `_sr_viz_t` takes an f64 quotient with a proven bound. Where the interval holds an f32 midpoint, it steps the
+  candidate by the exact sign of (a − b) − m·(c − b), from a fixed-point accumulator over the whole f64 range
+  (`src/crsum.cyr`, 134 limbs of 32 bits in units of 2^-2148);
+- the heatmap's edges are `_sr_text_pos`'s exact sums, its UVs `_sr_uv_div`.
+
+There is no remaining gap: the method is bit for bit everywhere, with no plan §5 bound. The 43 emitted rows are P20's 20
+(§1.15), 18 hand-built normalizations, and 5 heatmaps:
+- the normalizations: the guard, overflowing ranges, a range of 2^1024 with t an f32 midpoint ± 2^-2098, infinite
+  bounds, and signed zeros;
+- the heatmaps: an edge 2^-55 past an f32 midpoint on each axis, signed zeros, infinite steps, and UVs i/7 and i/3.
+
+Mutation checks:
+- without the exact path, 21 rows fail;
+- with the f64 range in the guard, 1 fails;
+- with a single f64 edge, the 2 tie rows fail;
+- with a partial product one bit low in the accumulator, 7 fail.
+
+A subnormal input changes no viz comparison except by its sign, since the guard keeps the range above 2^-52. So
+`tests/viz.tcyr` signs products of subnormals directly; a subnormal's exponent off by one crashes it.
+
 ### 4.2 Speed (`taskset -c 10 cyrius bench`; two runs agreed)
 
 | Bench | Rust | Cyrius | Ratio | Plan §11 |
@@ -1052,6 +1099,15 @@ the f64 product narrows right even at P19's near-ties.
 - **Part 0c (2026-12-01), the correctly rounded primitives** (above), `taskset -c 4 cyrius bench`:
   `primitives/sphere_32x16` 24.4 → 29.7 µs (5.1× Rust). A first cut that rounded all four products a vertex took
   60.4 µs. Halving the normal for the position exactly, and checking the product inline, halved that.
+- **Part 0c (2026-12-01), the correctly rounded `viz`** (above), `taskset -c 4 cyrius bench`, interleaved with the
+  previous port: `thermo/grid_32x32` 165 → 174 µs and `acoustic/pressure_slice_32x32` 179 → 189 µs (+5.5 %; each calls
+  `unit_t` per cell and builds a heatmap). A first cut took 274 and 290 µs. Then:
+  - each column's x edges and u coordinates, the same on every row, are computed once into scratch from the arena;
+  - the fast path tests the f64 quotient's distance from a midpoint on its bits;
+  - `unit_t`'s finiteness checks are inline.
+
+  The recorded run (`70f4573+wip`) agrees within 5 % with a second, and with the last record (`2500ba5+wip`) except
+  `primitives/sphere_32x16` (§4.1's change) and three benches under 20 ns.
 - A terrain vertex costs about 90 ns. That covers two callbacks through `fncall` (height and colour), two clamped
   slopes, a `sqrt` and four f64 divisions.
 - **Core 2 was busy.** A long-running process from another project sat on core 2 during this part. Every bench ran

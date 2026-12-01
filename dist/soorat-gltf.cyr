@@ -3191,6 +3191,96 @@ fn _sr_cr_sum3_f32(t0: f64, t1: f64, t2: f64, k: f64, z0): i64 {
     return _sr_cr_sum_f32(&terms, 3, k, z0);
 }
 
+# ── the exact sign of a sum of f64 products, over the whole exponent range ─────────────────────
+# A product of two finite f64 is an integer times 2^-2148 (two subnormals' quantum) below 2^2048. The accumulator holds
+# a sum of such products in those units, exactly: _SR_XS_LIMBS 32-bit limbs in i64 slots, two's complement once the
+# carries settle. Each 53-bit significand splits at bit 26, so every partial product fits an i64. TwoSum and
+# TwoProduct are exact only away from the range's ends; a normalization of f64 inputs (src/viz.cyr's) reaches both.
+
+var _SR_XS_LIMBS = 134;    # 4288 bits: a product reaches bit 4196, the rest is a sum's and a carry's headroom
+
+# Clears the accumulator acc: _SR_XS_LIMBS × 8 bytes.
+fn _sr_xs_clear(acc) {
+    var i = 0;
+    while (i < _SR_XS_LIMBS) {
+        store64(acc + i * 8, 0);
+        i = i + 1;
+    }
+    return acc;
+}
+
+# Adds ±w·2^q to acc (0 ≤ w < 2^54; neg 1 subtracts): three limbs from q / 32, each slot changing by less than 2^34.
+fn _sr_xs_add(acc, w, q, neg) {
+    var s = q & 31;
+    var lo = (w & 0xFFFFFFFF) << s;
+    var hi = (w >> 32) << s;
+    var t0 = lo & 0xFFFFFFFF;
+    var t1 = (lo >> 32) + (hi & 0xFFFFFFFF);
+    var t2 = hi >> 32;
+    if (neg == 1) {
+        t0 = 0 - t0;
+        t1 = 0 - t1;
+        t2 = 0 - t2;
+    }
+    var p = acc + (q >> 5) * 8;
+    store64(p, load64(p) + t0);
+    store64(p + 8, load64(p + 8) + t1);
+    store64(p + 16, load64(p + 16) + t2);
+    return acc;
+}
+
+# Adds ±x·y to acc (neg 1 subtracts), for finite f64 x and y: four partial products of the 26/27-bit halves.
+fn _sr_xs_prod(acc, x: f64, y: f64, neg) {
+    var xv: f64 = x;
+    var yv: f64 = y;
+    var bx = load64(&xv);
+    var by = load64(&yv);
+    var sg = (neg ^ (bx >> 63) ^ (by >> 63)) & 1;
+    var ex = (bx >> 52) & 0x7FF;
+    var mx = bx & 0xFFFFFFFFFFFFF;
+    if (ex == 0) {
+        ex = 1;                                    # a subnormal: 2^-1074 units, as the smallest normal's
+    } else {
+        mx = mx | 0x10000000000000;
+    }
+    var ey = (by >> 52) & 0x7FF;
+    var my = by & 0xFFFFFFFFFFFFF;
+    if (ey == 0) {
+        ey = 1;
+    } else {
+        my = my | 0x10000000000000;
+    }
+    if (mx == 0 || my == 0) { return acc; }
+    var q = ex + ey - 2;                           # (ex − 1075) + (ey − 1075) + 2148
+    var x1 = mx >> 26;
+    var x0 = mx & 0x3FFFFFF;
+    var y1 = my >> 26;
+    var y0 = my & 0x3FFFFFF;
+    _sr_xs_add(acc, x0 * y0, q, sg);
+    _sr_xs_add(acc, x0 * y1, q + 26, sg);
+    _sr_xs_add(acc, x1 * y0, q + 26, sg);
+    _sr_xs_add(acc, x1 * y1, q + 52, sg);
+    return acc;
+}
+
+# The sign (−1, 0 or 1) of the sum in acc. The carries settle limb by limb (v − low is a multiple of 2^32, so the
+# division is exact); a negative sum leaves a carry of −1 past the top limb.
+#must_use
+fn _sr_xs_sign(acc): i64 {
+    var carry = 0;
+    var nz = 0;
+    var i = 0;
+    while (i < _SR_XS_LIMBS) {
+        var v = load64(acc + i * 8) + carry;
+        var low = v & 0xFFFFFFFF;
+        carry = (v - low) / 4294967296;
+        if (low != 0) { nz = 1; }
+        i = i + 1;
+    }
+    if (carry < 0) { return 0 - 1; }
+    return nz;
+}
+
 # --- crf32.cyr ---
 
 # crf32.cyr — correctly rounded f32 transcendentals (ADR 0003, Part 0c).
@@ -5864,10 +5954,10 @@ fn SrLineBatch_vertex_count(b): i64 {
 # `height_fn(ctx, ix, iz)` returns f32 bits, a height field's `color_fn(ctx, ix, iz, y, out)` also gets the height. A
 # mesh is written into an `SrMeshData` from the caller's allocator (`alloc_via`, a frame arena: ADR 0002 #6).
 #
-# **Precision (D4 rule b, ADR 0002 #4).** Positions, normals and texture coordinates are GPU geometry: each output is
-# Rust's formula evaluated in f64 from its f32 inputs and rounded once, class E against `<module>.e.tsv` where that
-# differs from Rust's f32 sequence. A struct's f32 fields (a grid's `dx`) are inputs, as they are in Rust. The
-# normalizations (`unit_t` and the rest) are f64 already and narrow once, as Rust does: class A.
+# **Precision (ADR 0003).** Each output is its formula's exact value rounded once: the normalizations' quotients
+# (`unit_t` and the rest) and the heatmap's edges and UVs, by exact paths where an f64 evaluation rounds twice. A
+# struct's f32 fields (a grid's `dx`) are inputs, as they are in Rust. `heightfield_mesh` is still Rust's formula
+# evaluated in f64 and rounded once, class E against `viz.e.tsv` (D4 rule b, ADR 0002 #4), until the terrain bite.
 
 # A mesh: vertex_count SrVertex3D (48 bytes each) at vertices, index_count u32 at indices, and its glTF material's
 # index, or SR_MATERIAL_NONE (Rust's `material_index: Option<usize>`). Mirrors `MeshData` (src/gltf_loader.rs).
@@ -5897,9 +5987,11 @@ fn _sr_xz_quad_init(): i64 {
 }
 var _sr_xz_quad_ready = _sr_xz_quad_init();
 
-# f32::EPSILON and f64::EPSILON, widened / as bits.
+# f32::EPSILON widened, and f64::EPSILON (2^-52).
 var _SR_VIZ_EPS32: f64 = f32_to(0x34000000);
-var _SR_VIZ_EPS64: f64 = 0.0000000000000002220446049250313;
+var _SR_VIZ_EPS64: f64 = 0x3CB0000000000000;
+# _sr_viz_t's fast-path bound, 2^-50 of the f64 quotient: its error is below 3·2^-53.
+var _SR_VIZ_SLACK: f64 = 0x3CD0000000000000;
 
 # ── sizes and ranges ─────────────────────────────────────────────────────────────────
 
@@ -5973,12 +6065,6 @@ fn sr_finite_min_max(values, n, out): Option {
     return Some(out);
 }
 
-# x narrowed to f32 and clamped to [lo, hi] (f32 bits), as Rust's `(x as f32).clamp(lo, hi)`.
-#must_use
-fn _sr_narrow_clamp(x: f64, lo, hi): i64 {
-    return _sr_clamp32(f32_from(x), lo, hi);
-}
-
 # max(|min|, |max|), ignoring a NaN operand as Rust's `f64::max` does.
 #must_use
 fn _sr_abs_scale(mn: f64, mx: f64): f64 {
@@ -5988,34 +6074,151 @@ fn _sr_abs_scale(mn: f64, mx: f64): f64 {
     return r;
 }
 
-# v's place in [min, max] as f32 bits in [0, 1]; 0 for a non-finite v or a range that is NaN or ≤ f64::EPSILON.
-# The arguments are f64 bits. Mirrors `unit_t`.
+# The sign (−1, 0 or 1) of (a − b) − m·(c − b), exactly (src/crsum.cyr's accumulator; acc is its scratch).
 #must_use
-fn sr_unit_t(v: f64, mn: f64, mx: f64): i64 {
-    var range: f64 = mx - mn;
-    if (_sr_f64_finite(v) == 0 || range != range || range <= _SR_VIZ_EPS64) { return 0; }
-    var q: f64 = (v - mn) / range;
-    return _sr_narrow_clamp(q, 0, 0x3F800000);
+fn _sr_viz_cmp(acc, a: f64, b: f64, c: f64, m: f64): i64 {
+    var one: f64 = 1.0;
+    _sr_xs_clear(acc);
+    _sr_xs_prod(acc, a, one, 0);
+    _sr_xs_prod(acc, b, one, 1);
+    _sr_xs_prod(acc, m, c, 1);
+    _sr_xs_prod(acc, m, b, 0);
+    return _sr_xs_sign(acc);
 }
 
-# v / max(|min|, |max|) as f32 bits in [−1, 1]; 0 for a non-finite v or a scale that is NaN or ≤ f64::EPSILON.
-# Mirrors `signed_t`.
+# _sr_viz_t's exact path: from the candidate r (f32 bits, |r| < 2, a few ulps from t), the f32 nearest
+# t = (a − b) / (c − b), ties to even. Each step compares t with a midpoint m between r and a neighbour, by the exact
+# sign of (a − b) − m·(c − b) (c − b > 0), and moves r past it; the steps only go one way, so the loop ends.
+#must_use
+fn _sr_viz_exact(a: f64, b: f64, c: f64, r): i64 {
+    var acc[1072];
+    var half: f64 = 0.5;
+    var o = _sr_f32_ord(r);
+    var moved = 1;
+    while (moved == 1) {
+        moved = 0;
+        var rv: f64 = f32_to(r);
+        var nv: f64 = f32_to(_sr_f32_unord(o + 1));
+        var up: f64 = (rv + nv) * half;            # a midpoint of two f32: exact in f64
+        var su = _sr_viz_cmp(&acc, a, b, c, up);
+        if (su > 0 || (su == 0 && (r & 1) == 1)) {
+            o = o + 1;
+            r = _sr_f32_unord(o);
+            moved = 1;
+        } else {
+            var pv: f64 = f32_to(_sr_f32_unord(o - 1));
+            var dn: f64 = (pv + rv) * half;
+            var sd = _sr_viz_cmp(&acc, a, b, c, dn);
+            if (sd < 0 || (sd == 0 && (r & 1) == 1)) {
+                o = o - 1;
+                r = _sr_f32_unord(o);
+                moved = 1;
+            }
+        }
+    }
+    return r;
+}
+
+# t = (a − b) / (c − b) at its exact value rounded once to f32 (bits, ties to even), clamped to [lo, hi] (f32 bits) as
+# Rust's `f32::clamp`, which keeps a −0. a, b and c are finite f64 with c − b > 0 exactly; a zero takes a − b's IEEE 754
+# sign. Rust's f64 quotient, narrowed, rounds twice (ADR 0002 #41).
+# - **Fast path.** n = a − b and d = c − b in f64 are each within 2^-53 of exact (a subnormal difference is exact), so
+#   q = n / d is within 3·2^-53 of t, relatively: within 3 of q's f64 ulps. In f32's normal range an f32 midpoint is an
+#   f64 whose low 29 bits are 0x10000000; when q's are more than 16 from that, no midpoint lies between q and t (a
+#   binade's ends are f32 values, not midpoints), so q narrows to t's f32. Elsewhere, when q ± 2^-50·|q| narrow to one
+#   f32, that is t's; a q in f64's subnormal range is below 2^-1021, where every f32 near it is a zero.
+# - **Overflow** (n or d past f64's largest): the candidate is the quotient of the halved terms, an ulp or two from t's.
+# - **Exact path** (_sr_viz_exact) for a candidate within ±2; past that, t's f32 clamps as the candidate does.
+#must_use
+fn _sr_viz_t(a: f64, b: f64, c: f64, lo, hi): i64 {
+    var n: f64 = a - b;
+    var d: f64 = c - b;
+    var zero: f64 = 0.0;
+    var fin_n: f64 = n - n;
+    var fin_d: f64 = d - d;
+    var r = 0;
+    if (fin_n == zero && fin_d == zero) {
+        var q: f64 = n / d;
+        r = f32_from(q);
+        var qb = load64(&q);
+        var qe = (qb >> 52) & 0x7FF;
+        var gap = (qb & 0x1FFFFFFF) - 0x10000000;
+        if (qe > 896 && qe < 1151 && (gap > 16 || gap < 0 - 16)) { return _sr_clamp32(r, lo, hi); }
+        var e: f64 = _sr_abs64(q);
+        e = e * _SR_VIZ_SLACK;
+        var ql: f64 = q - e;
+        var qh: f64 = q + e;
+        if (f32_from(ql) == r && f32_from(qh) == r) { return _sr_clamp32(r, lo, hi); }
+    } else {
+        var half: f64 = 0.5;
+        var n2: f64 = (a * half) - (b * half);
+        var d2: f64 = (c * half) - (b * half);
+        var q2: f64 = n2 / d2;
+        r = f32_from(q2);
+    }
+    if ((r & 0x7FFFFFFF) >= 0x40000000) { return _sr_clamp32(r, lo, hi); }
+    r = _sr_viz_exact(a, b, c, r);
+    if ((r & 0x7FFFFFFF) == 0) { r = (load64(&n) >> 32) & 0x80000000; }
+    return _sr_clamp32(r, lo, hi);
+}
+
+# v's place in [min, max] as f32 bits in [0, 1]: (v − min) / (max − min) at its exact value rounded once, clamped; 0 for
+# a non-finite v or a range that is NaN or ≤ f64::EPSILON. The arguments are f64 bits. Mirrors `unit_t`.
+# - The guard takes the exact range: s = fl(max − min) decides it (rounding keeps the order with the f64 EPSILON)
+#   unless s is EPSILON, where TwoSum's error does. A range past f64's largest (s = ∞) passes.
+# - Infinite bounds follow IEEE 754 on the exact terms: a finite v − min over +∞ is a zero of its sign; min = −∞ gives
+#   ∞/∞, NaN.
+#must_use
+fn sr_unit_t(v: f64, mn: f64, mx: f64): i64 {
+    var zero: f64 = 0.0;
+    var fv: f64 = v - v;                           # 0 when finite, else NaN
+    if (fv != zero || mn != mn || mx != mx) { return 0; }
+    var fmn: f64 = mn - mn;
+    var fmx: f64 = mx - mx;
+    if (fmn != zero || fmx != zero) {
+        var range: f64 = mx - mn;
+        if (range != range || range <= _SR_VIZ_EPS64) { return 0; }
+        var n: f64 = v - mn;
+        if (fmn != zero) {
+            var nan: f64 = n / range;
+            return f32_from(nan);
+        }
+        return (load64(&n) >> 32) & 0x80000000;
+    }
+    var s: f64 = mx - mn;
+    if (s < _SR_VIZ_EPS64) { return 0; }
+    if (s == _SR_VIZ_EPS64) {
+        var ts[16];
+        var nm: f64 = zero - mn;
+        _sr_two_sum(mx, nm, &ts);
+        var e: f64 = load64(&ts + 8);
+        if (e <= zero) { return 0; }
+    }
+    return _sr_viz_t(v, mn, mx, 0, 0x3F800000);
+}
+
+# v / max(|min|, |max|) as f32 bits in [−1, 1], at its exact value rounded once; 0 for a non-finite v or a scale that is
+# NaN or ≤ f64::EPSILON; a zero of v's sign over an infinite scale. Mirrors `signed_t`.
 #must_use
 fn sr_signed_t(v: f64, mn: f64, mx: f64): i64 {
     var scale: f64 = _sr_abs_scale(mn, mx);
     if (_sr_f64_finite(v) == 0 || scale != scale || scale <= _SR_VIZ_EPS64) { return 0; }
-    var q: f64 = v / scale;
-    return _sr_narrow_clamp(q, 0xBF800000, 0x3F800000);
+    var vv: f64 = v;
+    if (_sr_f64_finite(scale) == 0) { return (load64(&vv) >> 32) & 0x80000000; }
+    var zero: f64 = 0.0;
+    return _sr_viz_t(vv, zero, scale, 0xBF800000, 0x3F800000);
 }
 
-# |v| / max(|min|, |max|) as f32 bits in [0, 1]; 0 as sr_signed_t. Mirrors `magnitude_t`.
+# |v| / max(|min|, |max|) as f32 bits in [0, 1], at its exact value rounded once; 0 as sr_signed_t. Mirrors
+# `magnitude_t`.
 #must_use
 fn sr_magnitude_t(v: f64, mn: f64, mx: f64): i64 {
     var scale: f64 = _sr_abs_scale(mn, mx);
     if (_sr_f64_finite(v) == 0 || scale != scale || scale <= _SR_VIZ_EPS64) { return 0; }
+    if (_sr_f64_finite(scale) == 0) { return 0; }
     var av: f64 = _sr_abs64(v);
-    var q: f64 = av / scale;
-    return _sr_narrow_clamp(q, 0, 0x3F800000);
+    var zero: f64 = 0.0;
+    return _sr_viz_t(av, zero, scale, 0, 0x3F800000);
 }
 
 # The heat-map colour of t with its alpha replaced by alpha (f32 bits), as 4 f32 at out. Mirrors `heat_rgba`.
@@ -6085,10 +6288,38 @@ fn _sr_mesh_alloc(a, out, nv, ni): i64 {
     return 1;
 }
 
+# Stores a heatmap vertex's position (x, y, z) and UV (u, w), f32 bits, at p.
+fn _sr_xz_put(p, x, y, z, u, w) {
+    store32(p, x);
+    store32(p + 4, y);
+    store32(p + 8, z);
+    store32(p + 24, u);
+    store32(p + 28, w);
+    return p;
+}
+
+# Cell i's edge along one axis (f32 bits o and d): o + i·d (far 0), or that + d (far 1), at its exact value rounded
+# once (src/text.cyr's _sr_text_pos; the far edge is o + (i + 1)·d, its zero signed as Rust's x0 + d). With o or d not
+# finite: Rust's two operations in f64, exact there (0·∞ is NaN, and stays NaN in the far edge).
+#must_use
+fn _sr_xz_edge(o, i, d, far): i64 {
+    if ((o & 0x7F800000) == 0x7F800000 || (d & 0x7F800000) == 0x7F800000) {
+        var od: f64 = f32_to(o);
+        var dd: f64 = f32_to(d);
+        var fi: f64 = f64_from(i);
+        var x: f64 = od + (fi * dd);
+        if (far == 1) { x = x + dd; }
+        return f32_from(x);
+    }
+    return _sr_text_pos(o, i + far, d);
+}
+
 # A colour-per-cell heatmap on the XZ plane at height y: one quad of 4 vertices (normal +Y) per cell, (ix, iz) at
-# (origin + i·d … origin + (i + 1)·d), UVs i / n, coloured by color_fn(ctx, ix, iz, out). Empty when the grid is
-# empty or has more than SR_MAX_QUADS cells (warning). Into out (an SrMeshData) from the allocator a: out, or 0.
-# Mirrors `xz_heatmap_mesh`.
+# (origin + i·d … origin + (i + 1)·d), UVs i / n, coloured by color_fn(ctx, ix, iz, out). Each edge and UV is its exact
+# value rounded once (_sr_xz_edge, src/sprite.cyr's _sr_uv_div), so neighbouring cells share their edges bit for bit.
+# A column's x edges and u coordinates are the same on every row: they are computed once, into nx × 16 bytes from a.
+# Empty when the grid is empty or has more than SR_MAX_QUADS cells (warning). Into out (an SrMeshData) from the
+# allocator a: out, or 0. Mirrors `xz_heatmap_mesh`.
 fn sr_xz_heatmap_mesh(grid, color_fn, ctx, a, out) {
     var nx = load64(grid);
     var nz = load64(grid + 8);
@@ -6098,45 +6329,46 @@ fn sr_xz_heatmap_mesh(grid, color_fn, ctx, a, out) {
         _sr_warn("soorat::viz: heatmap exceeds u32 index range — skipping");
         return _sr_mesh_empty(out);
     }
+    var colx = alloc_via(a, nx * 16);
+    if (colx == 0) { return 0; }
     if (_sr_mesh_alloc(a, out, cells * 4, cells * 6) == 0) { return 0; }
     var vb = load64(out);
     var ib = load64(out + 16);
-    var ox: f64 = f32_to(load32(grid + 16));
-    var oz: f64 = f32_to(load32(grid + 20));
-    var gy: f64 = f32_to(load32(grid + 24));
-    var dx: f64 = f32_to(load32(grid + 28));
-    var dz: f64 = f32_to(load32(grid + 32));
-    var one: f64 = 1.0;
-    var inx: f64 = one / f64_from(nx);
-    var inz: f64 = one / f64_from(nz);
+    var ox = load32(grid + 16) & 0xFFFFFFFF;
+    var oz = load32(grid + 20) & 0xFFFFFFFF;
+    var gy = load32(grid + 24) & 0xFFFFFFFF;
+    var dx = load32(grid + 28) & 0xFFFFFFFF;
+    var dz = load32(grid + 32) & 0xFFFFFFFF;
+    var cx = 0;
+    while (cx < nx) {
+        var cp = colx + cx * 16;
+        store32(cp, _sr_xz_edge(ox, cx, dx, 0));
+        store32(cp + 4, _sr_xz_edge(ox, cx, dx, 1));
+        store32(cp + 8, _sr_uv_div(cx, nx));
+        store32(cp + 12, _sr_uv_div(cx + 1, nx));
+        cx = cx + 1;
+    }
     var color[16];
     var k = 0;
     var iz = 0;
     while (iz < nz) {
-        var fz: f64 = f64_from(iz);
-        var z0: f64 = oz + (fz * dz);
-        var z1: f64 = z0 + dz;
-        var v0: f64 = fz * inz;
-        var fz1: f64 = f64_from(iz + 1);
-        var v1: f64 = fz1 * inz;
+        var z0 = _sr_xz_edge(oz, iz, dz, 0);
+        var z1 = _sr_xz_edge(oz, iz, dz, 1);
+        var v0 = _sr_uv_div(iz, nz);
+        var v1 = _sr_uv_div(iz + 1, nz);
         var ix = 0;
         while (ix < nx) {
             fncall4(color_fn, ctx, ix, iz, &color);
-            var fx: f64 = f64_from(ix);
-            var x0: f64 = ox + (fx * dx);
-            var x1: f64 = x0 + dx;
-            var u0: f64 = fx * inx;
-            var fx1: f64 = f64_from(ix + 1);
-            var u1: f64 = fx1 * inx;
+            var cq = colx + ix * 16;
+            var x0 = load32(cq) & 0xFFFFFFFF;
+            var x1 = load32(cq + 4) & 0xFFFFFFFF;
+            var u0 = load32(cq + 8) & 0xFFFFFFFF;
+            var u1 = load32(cq + 12) & 0xFFFFFFFF;
             var v = vb + k * 192;
-            _sr_put3(v, x0, gy, z0);
-            _sr_put2(v + 24, u0, v0);
-            _sr_put3(v + 48, x1, gy, z0);
-            _sr_put2(v + 72, u1, v0);
-            _sr_put3(v + 96, x1, gy, z1);
-            _sr_put2(v + 120, u1, v1);
-            _sr_put3(v + 144, x0, gy, z1);
-            _sr_put2(v + 168, u0, v1);
+            _sr_xz_put(v, x0, gy, z0, u0, v0);
+            _sr_xz_put(v + 48, x1, gy, z0, u1, v0);
+            _sr_xz_put(v + 96, x1, gy, z1, u1, v1);
+            _sr_xz_put(v + 144, x0, gy, z1, u0, v1);
             var j = 0;
             while (j < 4) {
                 var q = v + j * 48;

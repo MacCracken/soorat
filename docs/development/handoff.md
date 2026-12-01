@@ -24,9 +24,9 @@ We are porting **away from Rust to Cyrius**.
 - **Rust 1.2.0** (tag `1.2.0`) is frozen in `rust-old/` as the functionality reference.
 - **The Cyrius port (2.0.0) has M0–M5 ported: the whole CPU track** (last commit `3fee87b`, "handoff").
   - **What "passing" means today is not yet correctness.** The corpus (29 golden modules) holds 26,975 rows
-    recorded from Rust by a Rust generator, plus 202 that Part 0 emitted. After 0c's `color`, `lights`, `tables`,
-    `color_optics`, `sprite`, `text`, `debug` and `primitives` bites, 9,784 of its 27,177 rows still expect **Rust's
-    outputs**. The other 17,393 expect the correct value:
+    recorded from Rust by a Rust generator, plus 245 that Part 0 emitted. After 0c's `color`, `lights`, `tables`,
+    `color_optics`, `sprite`, `text`, `debug`, `primitives` and `viz` bites, 9,195 of its 27,220 rows still expect
+    **Rust's outputs**. The other 18,025 expect the correct value:
     - the 1,436 `math` rows, re-derived (0b);
     - the 3,439 `color` rows, re-derived (0c), 42 of them emitted;
     - the 1,077 `lights` rows, re-derived (0c), 11 of them emitted;
@@ -36,7 +36,8 @@ We are porting **away from Rust to Cyrius**.
     - the 492 `text` rows, re-derived (0c), 13 of them emitted;
     - the 163 `debug` and 60 `debug_collider` rows, re-derived (0c), 12 of them emitted;
     - the 35 `primitives` rows, re-derived (0c), 7 of them emitted;
-    - 3,017 swapped in from side tables: 2,942 class E, 1 correctly rounded, 49 adopted (R) and 25 under ADR 0002
+    - 635 of the 642 `viz` rows, re-derived (0c), 43 of them emitted (`heightfield_mesh`'s 7 wait for `terrain`);
+    - 3,014 swapped in from side tables: 2,939 class E, 1 correctly rounded, 49 adopted (R) and 25 under ADR 0002
       #14. (Class E is Rust's formula in f64 with Rust's f32 constants: not yet the correct value.)
     - So "all pass" means that the port reproduces Rust where no side table overrides it.
     - Probe P2 found Rust's f32 matrix math correctly rounded on only 37–78 % of its outputs.
@@ -57,18 +58,20 @@ We are porting **away from Rust to Cyrius**.
   dependency). It has its consumer, `tests/p12_mabda.tcyr`, committed in `c137b6f`. Its binary and static-data cost
   is not recorded yet. That measurement is step 2 of M6.
 - **Committed by the maintainer:** Part 0a and 0b (`c137b6f`, `9b95cb5`), and 0c's `color` (`413a573`), `lights`
-  (`2aab2ef`), `tables` (`358e5b5`), `color_optics` (`0d64c7e`), `sprite` (`73ee854`), `text` (`2500ba5`) and `debug`
-  (`556a4f7`).
-- **Uncommitted in this tree:** 0c's `primitives` bite (M3's first):
-  - `src/primitives.cyr`: the sphere's correctly rounded products (`_sr_trig_prod`, `_sr_trig_td`), the cylinder on
-    `_sr_circ_pos`, the plane's integer quotients (`_sr_plane_coord`); `_SR_TAU32` removed (`_SR_PI32` kept for
-    `acoustic_render`'s `PART0` path);
-  - `validate.py`'s `primitives_reference`, `sphere_ref`, `cylinder_ref`, `plane_ref`, `_prod_ref`, `_affine_ref`,
-    `_sc2pi`, `primitives_extra_rows` and `P19_SPHERE_TIES`; `check_geom` now covers only `viz` and `terrain`;
-  - `tests/golden/primitives.tsv`, with `primitives.e.tsv` deleted, and `tests/parity.tcyr`'s header;
-  - probe P19 (`scripts/probes/math/p19_sphere_ties.py`);
-  - ADR 0002 #40 (and #4's comparison), plan §5's method bounds (the circles and products), port-parity §1.14 and
-    §4.1–4.2, `state.md`, `CHANGELOG.md`, the oracle README, this file and the regenerated `dist/` bundles.
+  (`2aab2ef`), `tables` (`358e5b5`), `color_optics` (`0d64c7e`), `sprite` (`73ee854`), `text` (`2500ba5`), `debug`
+  (`556a4f7`) and `primitives` (`70f4573`).
+- **Uncommitted in this tree:** 0c's `viz` bite (M3's second):
+  - `src/viz.cyr`: the exact normalizations (`_sr_viz_t`, `_sr_viz_exact`, `_sr_viz_cmp`; `unit_t`'s guard on the
+    exact range), and the heatmap's exact edges and UVs (`_sr_xz_edge`, `_sr_xz_put`, a per-column cache);
+  - `src/crsum.cyr`: the fixed-point accumulator (`_sr_xs_clear`, `_sr_xs_add`, `_sr_xs_prod`, `_sr_xs_sign`), exact
+    over the whole f64 range;
+  - `validate.py`'s `viz_reference`, `unit_t_exact`, `signed_t_exact`, `xz_ref`, `_xz_edges`, `P20_VIZ_TIES`,
+    `VIZ_CORNERS`, `viz_extra_rows` and `check_viz`; `rederive_module`'s `keep`; `check_geom` now covers only
+    `heightfield_mesh` and `terrain`, and the dead sphere, plane and cylinder models are gone;
+  - `tests/golden/viz.tsv` (642 rows) and `viz.e.tsv` (now `heightfield_mesh`'s 5 rows only);
+  - `tests/viz.tcyr`'s accumulator test; probe P20 (`scripts/probes/math/p20_viz_ties.py`);
+  - ADR 0002 #41 (and #4), plan §5, port-parity §1.15 and §4.1–4.2, `state.md`, `CHANGELOG.md`, the oracle README,
+    this file, `bench-history.csv` with `docs/benchmarks-rust-v-cyrius.md`, and the regenerated `dist/` bundles.
 
 ## Part 0: correctness becomes the oracle (before M6)
 
@@ -258,12 +261,31 @@ This is large, so take small bites (CLAUDE.md, *Task Sizing*), each gated.
       (`sphere(37, 64)`), inside the fast-path band, but no product needs the accurate path to narrow right; plan
       §5 records the gap.
     - **7 emitted rows.** Speed: `sphere_32x16` 24.4 → 29.7 µs (5.1× Rust), and 31.5 µs inside the full suite.
-      **No run is recorded for this bite.** Other sessions were loading the machine, and both full-suite runs had one
-      unrelated bench 12–14 % off. Record it with `scripts/bench_record.py . --append` when the machine is quiet.
-  - **Next:** `viz`, its normalisations (`unit_t` and the rest: a quotient of f64 values, rounded once) and its XZ
-    heatmap (positions origin + i·d and their neighbours, exact). Then `heightfield_mesh` with `terrain`, whose normals
-    are (s, 1, s')/√(…). Then `animation`, M4's `shadow`, `env` and `pbr_material`, and M5's renderers. `gltf`,
-    `json`, `lod` and `render_graph` belong to 0e.
+      Its runs were noisy, so none was recorded then. `viz`'s recorded run (`70f4573+wip`) includes it: 31.7 µs.
+  - **`viz`: done 2026-12-01** (all but `heightfield_mesh`, which goes with `terrain`).
+    - **The reference** (`viz_reference`) takes each normalization's quotient exactly and rounds it once, then
+      clamps. `unit_t`'s guard compares the exact range with f64::EPSILON. Infinite bounds follow IEEE 754 on the
+      exact terms. The heatmap's edges are o + i·d and o + (i + 1)·d, and its UVs i/n, each rounded once.
+      `rederive_module(..., keep=VIZ_KEEP)` leaves `heightfield_mesh`'s rows as recorded, class E.
+    - **Rust was right on every recorded normalization**, but wrong in general (ADR 0002 #41). Its f64 quotient,
+      narrowed, rounds twice: probe P20 builds misrounding inputs on 11–44 % of its tries. Its guard misreads a range
+      of 2^-52 + 2^-1074, and a range past f64's largest gives 0 or NaN. Its heatmaps are wrong on 3 of 6 recorded
+      rows, and their cells need not share edges.
+    - **The port changed.** `_sr_viz_t` is two-phase: an f64 quotient with a proven bound, tested on its bits, then
+      candidate steps decided by an exact sign. That sign comes from a new accumulator in `src/crsum.cyr`: 134
+      32-bit limbs in units of 2^-2148, exact for any finite f64 products, where TwoSum and TwoProduct fail at the
+      range's ends. There is no gap and no plan §5 bound. The heatmap uses `_sr_text_pos` and `_sr_uv_div`, once per
+      column.
+    - **43 emitted rows**, with mutation checks: 21 rows fail without the exact path, 1 with the f64 range in the
+      guard, and 2 with a single f64 edge. A subnormal input can only change a viz comparison by its sign (the guard
+      keeps the range above 2^-52), so `tests/viz.tcyr` tests the accumulator on subnormal products directly.
+    - **Speed:** a first cut cost +67 % on `thermo/grid_32x32`. Caching each column's edges, a bit test in the fast
+      path, and inline finiteness checks brought it to 165 → 174 µs, and `acoustic/pressure_slice_32x32` to
+      179 → 189 µs (+5.5 %, interleaved runs). The full suite ran clean twice and is recorded (`70f4573+wip`).
+  - **Next:** `heightfield_mesh` with `terrain`, whose normals are (s, 1, s')/√(1 + s² + s'²) with central-difference
+    slopes. `rederive_module`'s `keep` and `check_geom`'s `only` then go, with `viz.e.tsv` and `terrain.e.tsv`. Then
+    `animation`, M4's `shadow`, `env` and `pbr_material`, and M5's renderers (they call `unit_t` and the heatmap, now
+    exact, but their references still model the f64 path). `gltf`, `json`, `lod` and `render_graph` belong to 0e.
   - Class C rows (`.cr.tsv`) become ordinary rows whose value is correctly rounded.
   - Class R (`pbr_optics.r.tsv`, prakash 2.15.2's LUT) is checked against the LUT integral, not against either
     implementation.

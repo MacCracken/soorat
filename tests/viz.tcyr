@@ -1,5 +1,6 @@
-# viz.tcyr — the ported tests of Rust 1.2.0's src/viz.rs (M3 part a), all 14. The golden rows (tests/golden/viz.tsv,
-# its .e.tsv) are replayed by tests/parity.tcyr.
+# viz.tcyr — the ported tests of Rust 1.2.0's src/viz.rs (M3 part a), all 14, and soorat's own test of the exact
+# product accumulator its normalizations use (src/crsum.cyr, ADR 0003). The golden rows (tests/golden/viz.tsv, its
+# .e.tsv) are replayed by tests/parity.tcyr.
 
 include "tests/lib.cyr"
 include "tests/support.cyr"
@@ -66,6 +67,16 @@ fn backed(n, a, b, c, data): i64 {
     store64(d + 8, b);
     store64(d + 16, c);
     return sr_grid_is_backed(d, n, data, "t");
+}
+
+# The exact sign of x·y − z·w + u·v (src/crsum.cyr's accumulator).
+fn xs3(x: f64, y: f64, z: f64, w: f64, u: f64, v: f64): i64 {
+    var acc[1072];
+    _sr_xs_clear(&acc);
+    _sr_xs_prod(&acc, x, y, 0);
+    _sr_xs_prod(&acc, z, w, 1);
+    _sr_xs_prod(&acc, u, v, 0);
+    return _sr_xs_sign(&acc);
 }
 
 # Runs the ported viz tests.
@@ -196,6 +207,30 @@ fn main() {
     store64(M + 16, sr_lattice_indices(6, 8, A));
     store64(M + 24, 6 * 8 * 6);
     assert(t_winding_ok(M) == 1, "outward");
+
+    # soorat's own (ADR 0003): products over the whole f64 range, subnormals and the largest binade, signed exactly.
+    test_group("exact_product_sign_full_range");
+    var z: f64 = 0.0;
+    var nmin: f64 = 0x0010000000000000;              # 2^-1022
+    var e52: f64 = 0x3CB0000000000000;               # 2^-52
+    var s1: f64 = nmin * e52;                        # 2^-1074, exactly
+    var s2: f64 = s1 + s1;
+    var s3: f64 = s2 + s1;
+    var half: f64 = 0.5;
+    var sub: f64 = nmin * half;                      # 2^-1023, a subnormal
+    var f1: f64 = 0x3FF0000000000000;
+    var f2: f64 = 0x4000000000000000;
+    var big: f64 = 0x7FE8000000000000;               # 1.5·2^1023
+    var bigp: f64 = 0x7FE7FFFFFFFFFFFF;              # its predecessor
+    var top: f64 = 0x7FE0000000000000;               # 2^1023
+    assert(xs3(s1, s1, z, z, z, z) == 1, "2^-1074 · 2^-1074 = 2^-2148 > 0");
+    assert(xs3(z, z, s1, s1, z, z) == 0 - 1, "−2^-2148 < 0");
+    assert(xs3(s3, s1, s1, s3, z, z) == 0, "3·2^-1074 · 2^-1074 − 2^-1074 · 3·2^-1074 = 0");
+    assert(xs3(s3, s1, s2, s1, z, z) == 1, "3·2^-2148 − 2·2^-2148 > 0");
+    assert(xs3(nmin, f1, sub, f2, z, z) == 0, "2^-1022 − 2·2^-1023 = 0 (a subnormal's exponent)");
+    assert(xs3(big, big, big, bigp, z, z) == 1, "(1.5·2^1023)^2 − 1.5·2^1023 · its predecessor > 0");
+    assert(xs3(top, f1, top, f1, s1, s1) == 1, "2^1023 − 2^1023 + 2^-2148 > 0");
+    assert(xs3(top, f2, top, f2, z, z) == 0, "2^1024 − 2^1024 = 0");
 
     return assert_summary();
 }

@@ -249,3 +249,93 @@ fn _sr_cr_sum3_f32(t0: f64, t1: f64, t2: f64, k: f64, z0): i64 {
     store64(&terms + 16, t2);
     return _sr_cr_sum_f32(&terms, 3, k, z0);
 }
+
+# ── the exact sign of a sum of f64 products, over the whole exponent range ─────────────────────
+# A product of two finite f64 is an integer times 2^-2148 (two subnormals' quantum) below 2^2048. The accumulator holds
+# a sum of such products in those units, exactly: _SR_XS_LIMBS 32-bit limbs in i64 slots, two's complement once the
+# carries settle. Each 53-bit significand splits at bit 26, so every partial product fits an i64. TwoSum and
+# TwoProduct are exact only away from the range's ends; a normalization of f64 inputs (src/viz.cyr's) reaches both.
+
+var _SR_XS_LIMBS = 134;    # 4288 bits: a product reaches bit 4196, the rest is a sum's and a carry's headroom
+
+# Clears the accumulator acc: _SR_XS_LIMBS × 8 bytes.
+fn _sr_xs_clear(acc) {
+    var i = 0;
+    while (i < _SR_XS_LIMBS) {
+        store64(acc + i * 8, 0);
+        i = i + 1;
+    }
+    return acc;
+}
+
+# Adds ±w·2^q to acc (0 ≤ w < 2^54; neg 1 subtracts): three limbs from q / 32, each slot changing by less than 2^34.
+fn _sr_xs_add(acc, w, q, neg) {
+    var s = q & 31;
+    var lo = (w & 0xFFFFFFFF) << s;
+    var hi = (w >> 32) << s;
+    var t0 = lo & 0xFFFFFFFF;
+    var t1 = (lo >> 32) + (hi & 0xFFFFFFFF);
+    var t2 = hi >> 32;
+    if (neg == 1) {
+        t0 = 0 - t0;
+        t1 = 0 - t1;
+        t2 = 0 - t2;
+    }
+    var p = acc + (q >> 5) * 8;
+    store64(p, load64(p) + t0);
+    store64(p + 8, load64(p + 8) + t1);
+    store64(p + 16, load64(p + 16) + t2);
+    return acc;
+}
+
+# Adds ±x·y to acc (neg 1 subtracts), for finite f64 x and y: four partial products of the 26/27-bit halves.
+fn _sr_xs_prod(acc, x: f64, y: f64, neg) {
+    var xv: f64 = x;
+    var yv: f64 = y;
+    var bx = load64(&xv);
+    var by = load64(&yv);
+    var sg = (neg ^ (bx >> 63) ^ (by >> 63)) & 1;
+    var ex = (bx >> 52) & 0x7FF;
+    var mx = bx & 0xFFFFFFFFFFFFF;
+    if (ex == 0) {
+        ex = 1;                                    # a subnormal: 2^-1074 units, as the smallest normal's
+    } else {
+        mx = mx | 0x10000000000000;
+    }
+    var ey = (by >> 52) & 0x7FF;
+    var my = by & 0xFFFFFFFFFFFFF;
+    if (ey == 0) {
+        ey = 1;
+    } else {
+        my = my | 0x10000000000000;
+    }
+    if (mx == 0 || my == 0) { return acc; }
+    var q = ex + ey - 2;                           # (ex − 1075) + (ey − 1075) + 2148
+    var x1 = mx >> 26;
+    var x0 = mx & 0x3FFFFFF;
+    var y1 = my >> 26;
+    var y0 = my & 0x3FFFFFF;
+    _sr_xs_add(acc, x0 * y0, q, sg);
+    _sr_xs_add(acc, x0 * y1, q + 26, sg);
+    _sr_xs_add(acc, x1 * y0, q + 26, sg);
+    _sr_xs_add(acc, x1 * y1, q + 52, sg);
+    return acc;
+}
+
+# The sign (−1, 0 or 1) of the sum in acc. The carries settle limb by limb (v − low is a multiple of 2^32, so the
+# division is exact); a negative sum leaves a carry of −1 past the top limb.
+#must_use
+fn _sr_xs_sign(acc): i64 {
+    var carry = 0;
+    var nz = 0;
+    var i = 0;
+    while (i < _SR_XS_LIMBS) {
+        var v = load64(acc + i * 8) + carry;
+        var low = v & 0xFFFFFFFF;
+        carry = (v - low) / 4294967296;
+        if (low != 0) { nz = 1; }
+        i = i + 1;
+    }
+    if (carry < 0) { return 0 - 1; }
+    return nz;
+}

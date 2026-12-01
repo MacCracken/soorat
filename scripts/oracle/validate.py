@@ -398,26 +398,28 @@ def math_reference(fn, ins):
 EMITTED = "ADR 0003: "   # the note prefix of a row emitted here (its inputs built in Python), not recorded from Rust
 
 
-def rederive_module(module, expected, derive, extra=(), rename=None):
+def rederive_module(module, expected, derive, extra=(), rename=None, keep=()):
     """A re-derived module (ADR 0003): every row of tests/golden/<module>.tsv gets the outputs `derive(fn, ins, outs)`
     returns (its correct values, as a token list), class A; the inputs and notes are kept. `extra` rows (fn, inputs,
     an output template, a note starting EMITTED) replace the previously emitted ones at the end of the file. `rename`
     (fn, inputs) gives a row's name, for rows that wait on a dependency. --write writes the file and removes the
     module's retired side tables (.e.tsv, .cr.tsv, .r.tsv); the check fails on any difference, or on a side table
-    still present. Returns the failure count."""
+    still present. `keep` names functions whose rows wait for a later bite: they keep their recorded class and
+    outputs, and the module's side tables stay (check_geom owns them). Returns the failure count."""
     path = os.path.join(GOLDEN, f"{module}.tsv")
     _, body = rows(path)
     body = [r for r in body if not r[4].startswith(EMITTED)] + [[fn, "A", ins, outs, note] for fn, ins, outs, note in extra]
     if rename is not None:
         body = [[rename(fn, ins), cls, ins, outs, note] for fn, cls, ins, outs, note in body]
-    out_rows = [f"{fn}\tA\t{ins}\t{derive(fn, ins, outs)}\t{note}" for fn, _cls, ins, outs, note in body]
+    out_rows = [f"{fn}\t{cls}\t{ins}\t{outs}\t{note}" if fn in keep else
+                f"{fn}\tA\t{ins}\t{derive(fn, ins, outs)}\t{note}" for fn, cls, ins, outs, note in body]
     head = [f"# soorat golden corpus, format 1: {module}",
             f"# expected: the correct value (ADR 0003): {expected}",
             "# regenerate: python3 -I -B scripts/oracle/validate.py . --write (never patch a row)",
             "# columns: fn<TAB>class<TAB>inputs<TAB>outputs<TAB>note (tokens: scripts/oracle/README.md)",
             f"# rows: {len(out_rows)}"]
     text = "\n".join(head + out_rows) + "\n"
-    sides = [os.path.join(GOLDEN, module + ext) for ext in (".e.tsv", ".cr.tsv", ".r.tsv")]
+    sides = [] if keep else [os.path.join(GOLDEN, module + ext) for ext in (".e.tsv", ".cr.tsv", ".r.tsv")]
     failures = 0
     if WRITE:
         with open(path, "w", encoding="utf-8") as f:
@@ -2688,7 +2690,232 @@ def check_primitives():
         primitives_extra_rows())
 
 
-# ── primitives, viz, terrain: geometry in two paths (Rust's f32 sequence; f64 once for class E) ─────────────
+# ── viz: the correctness reference (ADR 0003) ─────────────────────────────────────────
+# - unit_t is t = (v − min) / (max − min) at its exact value, rounded once to f32 and clamped to [0, 1]. Its guard
+#   compares the exact range with f64::EPSILON (2^-52, exactly). signed_t and magnitude_t are v / s and |v| / s,
+#   s = max(|min|, |max|) (exact), rounded once and clamped.
+# - A zero takes IEEE 754's sign on the formula: v − min's (+0 for a cancellation), and f32::clamp keeps a −0. Infinite
+#   bounds follow IEEE 754's special-value rules on the exact intermediates: a finite numerator over an infinite range
+#   is a zero of its sign, ∞/∞ is NaN.
+# - xz_heatmap_mesh's cell edges are origin + i·d and x0 + d = origin + (i + 1)·d, each at its exact value rounded once,
+#   the zeros signed as Rust's operations sign them; its UVs are i / n. With an origin or step not finite: the f64
+#   evaluation, exact there.
+# - heat_rgba is the colour reference's heat map. The rest are exact operations: copies, clamps, integer products.
+# - heightfield_mesh's rows keep Rust's recorded outputs (class E against viz.e.tsv) until the terrain bite.
+
+_EPS64_Q = _Q(1, 2 ** 52)
+VIZ_KEEP = ("heightfield_mesh",)
+
+
+def _clamp_kept(x, lo, hi):
+    """f32::clamp on an f32 x: a NaN and a −0 kept."""
+    if math.isnan(x) or lo <= x <= hi:
+        return x
+    return lo if x < lo else hi
+
+
+def _zero_of(z):
+    """A zero with the z-value z's sign."""
+    return -0.0 if z[1] else 0.0
+
+
+def unit_t_exact(v, mn, mx):
+    """`unit_t` (v, min, max f64) at its exact value: see the section's notes."""
+    if not math.isfinite(v) or math.isnan(mn) or math.isnan(mx):
+        return 0.0
+    if math.isinf(mn) or math.isinf(mx):
+        rng = mx - mn                              # IEEE 754's, exact: ±∞ or NaN
+        if math.isnan(rng) or rng <= 2.0 ** -52:
+            return 0.0
+        if math.isinf(mn):                         # min = −∞: (v + ∞) / ∞
+            return math.nan
+        return _zero_of(_zsub(_z(v), _z(mn)))      # a finite v − min over +∞
+    r = _Q(mx) - _Q(mn)
+    if r <= _EPS64_Q:
+        return 0.0
+    n = _zsub(_z(v), _z(mn))
+    return _clamp_kept(_out((n[0] / r, n[1])), 0.0, 1.0)
+
+
+def signed_t_exact(v, mn, mx, mag):
+    """`signed_t` (mag false) or `magnitude_t` (mag true) at its exact value."""
+    sc = abs_scale(mn, mx)
+    if not math.isfinite(v) or math.isnan(sc) or sc <= 2.0 ** -52:
+        return 0.0
+    n = _z(abs(v)) if mag else _z(v)
+    if math.isinf(sc):
+        return _zero_of(n)
+    q = _out((n[0] / _Q(sc), n[1]))
+    return _clamp_kept(q, 0.0, 1.0) if mag else _clamp_kept(q, -1.0, 1.0)
+
+
+def _xz_edges(o, i, d):
+    """Cell i's two edges along one axis: origin + i·d and (that) + d, each rounded once to f32."""
+    if not _finite(o, d):
+        x0 = o + float(i) * d
+        x1 = x0 + d
+        if math.isfinite(x0) or math.isfinite(x1):
+            raise ValueError("viz reference: a non-finite input gave a finite edge")
+        return r32(x0), r32(x1)
+    z0 = _zadd(_z(o), _zmul((_Q(i), 0), _z(d)))
+    return _out(z0), _out(_zadd(z0, _z(d)))
+
+
+def xz_ref(nx, nz, ox, oz, gy, dx, dz):
+    """`xz_heatmap_mesh` with the golden rows' colour (ix / 16, iz / 16, 0.5, 1)."""
+    if nx * nz == 0 or nx * nz >= 2 ** 64 or nx * nz > 0x3FFFFFFF:
+        return [], []
+    vs, idx = [], []
+    for iz in range(nz):
+        z0, z1 = _xz_edges(oz, iz, dz)
+        v0, v1 = _rn32_q(_Q(iz, nz)), _rn32_q(_Q(iz + 1, nz))
+        for ix in range(nx):
+            col = [_rn32_q(_Q(ix, 16)), _rn32_q(_Q(iz, 16)), 0.5, 1.0]
+            x0, x1 = _xz_edges(ox, ix, dx)
+            u0, u1 = _rn32_q(_Q(ix, nx)), _rn32_q(_Q(ix + 1, nx))
+            base = len(vs)
+            for pos, uv in (((x0, gy, z0), (u0, v0)), ((x1, gy, z0), (u1, v0)), ((x1, gy, z1), (u1, v1)),
+                            ((x0, gy, z1), (u0, v1))):
+                vs.append(list(pos) + [0.0, 1.0, 0.0] + list(uv) + col)
+            idx += [base + i for i in (0, 3, 2, 0, 2, 1)]
+    return vs, idx
+
+
+def _mesh_tokens(vs, idx):
+    f = flat(vs)
+    return " ".join([f"v:{len(f)}"] + [_gt(v) for v in f] + [f"v:{len(idx)}"] + [f"i:{i}" for i in idx])
+
+
+def viz_reference(fn, ins, outs):
+    """The correct outputs of one `viz` row (ADR 0003), as a token list."""
+    toks = ins.split(" ")
+    if fn in ("unit_t", "signed_t", "magnitude_t"):
+        v, mn, mx = f64_tok_values(ins)
+        return _gt(unit_t_exact(v, mn, mx) if fn == "unit_t" else signed_t_exact(v, mn, mx, fn == "magnitude_t"))
+    if fn == "finite_min_max":
+        lo = hi = None
+        for v in (v for v in f64_tok_values(ins) if math.isfinite(v)):   # f64::min / max: a ±0 tie takes v
+            lo = v if lo is None or not lo < v else lo
+            hi = v if hi is None or not hi > v else hi
+        return "n:" if lo is None else f"{_f64t(lo)} {_f64t(hi)}"
+    if fn in ("grid_len", "grid_is_backed"):
+        iv = i_values(ins)
+        dims = iv if fn == "grid_len" else iv[:-1]
+        prod = 1
+        for d in dims:
+            prod *= d
+        if fn == "grid_len":
+            return "n:" if prod >= 2 ** 64 else f"i:{prod}"
+        return f"i:{1 if 0 < prod < 2 ** 64 and prod <= iv[-1] else 0}"
+    if fn == "lattice_indices":
+        idx = lattice(*i_values(ins))
+        return " ".join([f"v:{len(idx)}"] + [f"i:{i}" for i in idx])
+    if fn in ("heat_rgba", "signed_rgba"):
+        t = g_values(ins)[0]
+        c = _ref_heat_map(t) if fn == "heat_rgba" else signed_color(t)     # signed: copies and negations, exact
+        return " ".join(["v:4"] + [_gt(x) for x in c[0:3]] + [toks[1]])
+    if fn == "with_alpha":
+        a = g_values(ins)[4]
+        return " ".join(toks[0:4] + [_gt(_clamp_kept(a, 0.0, 1.0) if math.isfinite(a) else 0.0)])
+    if fn == "xz_heatmap_mesh":
+        nx, nz = i_values(ins)
+        return _mesh_tokens(*xz_ref(nx, nz, *g_values(ins)[0:5]))
+    raise KeyError(fn)
+
+
+# Probe P20's normalizations whose f64 evaluation narrows to the wrong f32 (scripts/probes/math/p20_viz_ties.py): the
+# f64 quotient lands on an f32 midpoint the exact one is beside. (fn, v, min, max), as f64 bits.
+P20_VIZ_TIES = [
+    ("unit_t", 0xc03b3285faa48fe4, 0xc04d227e8080969d, 0xc0243d5cd366a1f9),
+    ("unit_t", 0xc03ce5cd220d69be, 0xc04b9900088baf57, 0xc02c9483aac2d951),
+    ("unit_t", 0x402b78a91ea1e3b7, 0x4018476167a68af1, 0x404a4ab5761183f5),
+    ("unit_t", 0xc01066719c6ffb80, 0xc054563d356b8d0b, 0x4048b94fb75b862d),
+    ("signed_t", 0x4026723f114ed34b, 0xc074186e3893d50f, 0x4084186e3893d50f),
+    ("signed_t", 0x3fc780779d0b293c, 0xc053ad001f330b93, 0x4063ad001f330b93),
+    ("signed_t", 0x40741f74047ec250, 0xc07c02dae762fee3, 0x408c02dae762fee3),
+    ("signed_t", 0xbffaa81985aca37c, 0xc06a38eb5285880d, 0x407a38eb5285880d),
+    ("signed_t", 0xb775944b6e5d6fa8, 0xc05b591617464177, 0x406b591617464177),
+    ("signed_t", 0x37b5957a5ebeb64c, 0xc07bb256732955b7, 0x408bb256732955b7),
+    ("signed_t", 0x379f97e8ae0ee8fc, 0xc0695a9c3b6eac87, 0x40795a9c3b6eac87),
+    ("signed_t", 0x378ebf2456e56e05, 0xc059fa34ab6c8221, 0x4069fa34ab6c8221),
+    ("magnitude_t", 0xbf92786843b9a836, 0xc00765b822f9625d, 0x401765b822f9625d),
+    ("magnitude_t", 0xc03a08236fb375e1, 0xc041bac29ba548bf, 0x4051bac29ba548bf),
+    ("magnitude_t", 0xbff6c9088577d516, 0xc072356ecb4aae49, 0x4082356ecb4aae49),
+    ("magnitude_t", 0xc01b906c0b2de5c1, 0xc0396a5a230409cb, 0x40496a5a230409cb),
+    ("magnitude_t", 0xb79e50f82edcb903, 0xc07b856b4968253b, 0x408b856b4968253b),
+    ("magnitude_t", 0xb7a39b9b7d361c35, 0xc068aa9792d238df, 0x4078aa9792d238df),
+    ("magnitude_t", 0xb78d64861819edad, 0xc0625a3d3fc0447b, 0x40725a3d3fc0447b),
+    ("magnitude_t", 0xb79100d0872a51fa, 0xc07766f877f82ec3, 0x408766f877f82ec3),
+]
+
+# Hand-built normalizations (fn, v, min, max as f64 bits, what): the guard on the exact range, a range past f64's
+# largest (with t at an f32 midpoint, ± a term 2^-2098 that only exact arithmetic over the whole f64 range keeps),
+# infinite bounds, and the zeros' signs.
+VIZ_CORNERS = [
+    ("unit_t", 0x3ca0000000000000, 0x8000000000000001, 0x3cb0000000000000,
+     "range 2^-52 + 2^-1074 > f64::EPSILON (its f64 rounding is EPSILON)"),
+    ("unit_t", 0x3ca0000000000000, 0x0000000000000000, 0x3cb0000000000000, "range exactly f64::EPSILON"),
+    ("unit_t", 0x0000000000000000, 0xffe8000000000000, 0x7fe8000000000000, "range 3·2^1023, past f64's largest"),
+    ("unit_t", 0x7fd0000000000000, 0xffe8000000000000, 0x7fe8000000000000, "v − min = 2^1024, past f64's largest"),
+    ("unit_t", 0x7fe8000000000000, 0xffe8000000000000, 0x7ff0000000000000, "finite v − min = 3·2^1023 over +∞"),
+    ("unit_t", 0xbff0000000000000, 0x0000000000000000, 0x7ff0000000000000, "negative v − min over +∞: −0"),
+    ("unit_t", 0x3fe0000000000000, 0xfff0000000000000, 0x3ff0000000000000, "min = −∞: ∞/∞"),
+    ("unit_t", 0x8000000000000000, 0x0000000000000000, 0x3ff0000000000000, "−0 − +0 = −0, kept by clamp"),
+    ("unit_t", 0xb370000000000000, 0x0000000000000000, 0x3ff0000000000000, "t = −2^-200 rounds to −0"),
+    ("unit_t", 0x3690000000000000, 0x0000000000000000, 0x3ff0000000000000, "t = 2^-150, a tie: +0"),
+    ("unit_t", 0x3feffffff0000000, 0x0000000000000000, 0x3ff0000000000000, "t = 1 − 2^-25, a tie: 1"),
+    ("unit_t", 0x0000000000000001, 0xffe0000010000000, 0x7fdfffffe0000000,
+     "range 2^1024, t = (0.5 + 2^-25) + 2^-2098: just above an f32 midpoint"),
+    ("unit_t", 0x8000000000000001, 0xffe0000010000000, 0x7fdfffffe0000000,
+     "range 2^1024, t = (0.5 + 2^-25) − 2^-2098: just below an f32 midpoint"),
+    ("unit_t", 0x0000000000000000, 0xffe0000010000000, 0x7fdfffffe0000000,
+     "range 2^1024, t = 0.5 + 2^-25 exactly: a tie, to even"),
+    ("signed_t", 0xbff0000000000000, 0xfff0000000000000, 0x0000000000000000, "scale +∞: −0"),
+    ("signed_t", 0x8000000000000000, 0xbff0000000000000, 0x3ff0000000000000, "−0 / 1 = −0"),
+    ("signed_t", 0x3ca0000000000000, 0x0000000000000000, 0x3cb0000000000001, "scale just above f64::EPSILON"),
+    ("magnitude_t", 0x8000000000000000, 0xbff0000000000000, 0x3ff0000000000000, "|−0| = +0"),
+]
+
+# An xz_heatmap_mesh step, −16519105·2^-55 (24 bits; 65 · 16519105 = 2^30 + 1), whose 65th multiple puts an edge 2^-55
+# past an f32 midpoint: 1 + 65·step = 1 − 2^-25 − 2^-55. Its f64 sum is the midpoint 1 − 2^-25, which ties to 1; the
+# exact sum rounds to 1 − 2^-24.
+_XZ_TIE_STEP = 0xaffc0fc1
+
+
+def viz_extra_rows():
+    """Emitted `viz` rows (ADR 0003) for what the recorded grid misses: probe P20's ties, VIZ_CORNERS, and heatmaps
+    with an edge 2^-55 from an f32 midpoint (each axis), signed zeros, and infinite steps."""
+    out = []
+    for fn, v, mn, mx in P20_VIZ_TIES:
+        out.append((fn, f"f:{v:016x} f:{mn:016x} f:{mx:016x}", "-", f"{EMITTED}probe P20: the f64 quotient is an f32 "
+                    "midpoint, the exact one beside it"))
+    for fn, v, mn, mx, what in VIZ_CORNERS:
+        out.append((fn, f"f:{v:016x} f:{mn:016x} f:{mx:016x}", "-", f"{EMITTED}{what}"))
+    one, step = "g:3f800000", f"g:{_XZ_TIE_STEP:08x}"
+    out.append(("xz_heatmap_mesh", f"i:66 i:1 v:5 {one} g:3f800000 g:00000000 {step} g:3f800000",
+                "-", f"{EMITTED}66 × 1: x edge 65 is 1 − 2^-25 − 2^-55"))
+    out.append(("xz_heatmap_mesh", f"i:1 i:66 v:5 g:3f800000 {one} g:00000000 g:3f800000 {step}",
+                "-", f"{EMITTED}1 × 66: z edge 65 is 1 − 2^-25 − 2^-55"))
+    out.append(("xz_heatmap_mesh", "i:2 i:2 v:5 g:80000000 g:80000000 g:80000000 g:80000000 g:00000000",
+                "-", f"{EMITTED}2 × 2: −0 origins, a −0 and a +0 step"))
+    out.append(("xz_heatmap_mesh", "i:2 i:1 v:5 g:00000000 g:3f800000 g:7fc00000 g:7f800000 g:ff800000",
+                "-", f"{EMITTED}2 × 1: steps +∞ and −∞ (0·∞ is NaN), y NaN"))
+    out.append(("xz_heatmap_mesh", "i:7 i:3 v:5 g:bf800000 g:40400000 g:00000000 g:3dcccccd g:3eaaaaab",
+                "-", f"{EMITTED}7 × 3: UVs i/7 and i/3"))
+    return out
+
+
+def check_viz():
+    """tests/golden/viz.tsv against viz_reference (rederive_module). heightfield_mesh's rows are kept as recorded
+    (class E against viz.e.tsv, check_geom's) until the terrain bite."""
+    return rederive_module(
+        "viz", "each normalization's exact quotient rounded once to f32 and clamped, the heatmap's edges and UVs at "
+        "their exact values rounded once, the colours the colour reference's, the sizes and indices exact "
+        "(scripts/oracle/validate.py's viz_reference); heightfield_mesh's rows are still Rust 1.2.0's, class E against "
+        "viz.e.tsv, until the terrain bite", viz_reference, viz_extra_rows(), keep=VIZ_KEEP)
+
+
+# ── heightfield and terrain (recorded), and M5's meshes: Rust's f32 sequence; f64 once for class E ──────────────
 
 PI32 = from_bits(0x40490FDB)
 EPS32 = from_bits(0x34000000)
@@ -2704,28 +2931,6 @@ def vtx(pos, nrm, uv, col):
     return [r32(x) for x in list(pos) + list(nrm) + list(uv)] + list(col)
 
 
-def sphere_mesh(seg, rings, f32, trig=None):
-    q = _q(f32)
-    seg, rings = max(seg, 3), max(rings, 2)
-    vs = []
-    for y in range(rings + 1):
-        v = q(y / rings)
-        phi = q(v * PI32)
-        for x in range(seg + 1):
-            u = q(x / seg)
-            th = q(u * TAU32)
-            if trig is not None:
-                sp, cp, st, ct = trig(y, x, phi, th)
-            elif f32:
-                sp, cp, st, ct = (trig_cr(f, a) for f, a in ((math.sin, phi), (math.cos, phi), (math.sin, th), (math.cos, th)))
-            else:
-                sp, cp, st, ct = math.sin(phi), math.cos(phi), math.sin(th), math.cos(th)
-            nx, ny, nz = q(sp * ct), cp, q(sp * st)
-            vs.append(vtx((q(nx * 0.5), q(ny * 0.5), q(nz * 0.5)), (nx, ny, nz), (u, v), WHITE4))
-    idx = lattice(rings, seg)
-    return vs, idx
-
-
 def lattice(rows, cols):
     out, stride = [], cols + 1
     for r in range(rows):
@@ -2733,58 +2938,6 @@ def lattice(rows, cols):
             tl = r * stride + c
             out += [tl, tl + 1, tl + stride, tl + 1, tl + stride + 1, tl + stride]
     return out
-
-
-def plane_mesh(divs, f32):
-    q = _q(f32)
-    divs = max(divs, 1)
-    cols = divs + 1
-    vs = []
-    for z in range(cols):
-        for x in range(cols):
-            tx, tz = q(x / divs), q(z / divs)
-            vs.append(vtx((q(tx - 0.5), 0.0, q(tz - 0.5)), (0.0, 1.0, 0.0), (tx, tz), WHITE4))
-    idx = []
-    for z in range(divs):
-        for x in range(divs):
-            tl = z * cols + x
-            idx += [tl, tl + cols, tl + 1, tl + 1, tl + cols, tl + cols + 1]
-    return vs, idx
-
-
-def cylinder_mesh(seg, f32, trig=None):
-    q = _q(f32)
-    seg = max(seg, 3)
-    step = q(TAU32 / seg)
-
-    def sc(i):
-        a = q(step * i)
-        if trig is not None:
-            return trig(i, a)
-        if f32:
-            return trig_cr(math.sin, a), trig_cr(math.cos, a)
-        return math.sin(a), math.cos(a)
-    vs = []
-    for yi in (0, 1):
-        y = yi - 0.5
-        for i in range(seg + 1):
-            sn, cs = sc(i)
-            vs.append(vtx((q(cs * 0.5), y, q(sn * 0.5)), (cs, 0.0, sn), (q(i / seg), float(yi)), WHITE4))
-    idx = []
-    ring = seg + 1
-    for i in range(seg):
-        idx += [i, i + ring, i + 1, i + ring, i + ring + 1, i + 1]
-    for cy, ny, top in ((0.5, 1.0, True), (-0.5, -1.0, False)):
-        center = len(vs)
-        vs.append(vtx((0.0, cy, 0.0), (0.0, ny, 0.0), (0.5, 0.5), WHITE4))
-        for i in range(seg):
-            sn, cs = sc(i)
-            c, s2 = q(cs * 0.5), q(sn * 0.5)
-            vs.append(vtx((c, cy, s2), (0.0, ny, 0.0), (q(c + 0.5), q(s2 + 0.5)), WHITE4))
-        for i in range(seg):
-            nxt = i + 1 if i + 1 < seg else 0
-            idx += [center, center + 1 + nxt, center + 1 + i] if top else [center, center + 1 + i, center + 1 + nxt]
-    return vs, idx
 
 
 def xz_mesh(nx, nz, ox, oz, gy, dx, dz, f32, color=None):
@@ -2879,104 +3032,22 @@ def signed_t_ref(v, mn, mx, mag):
     return clamp32(r32(abs(v) / sc), 0.0, 1.0) if mag else clamp32(r32(v / sc), -1.0, 1.0)
 
 
-def check_geom(name, plat):
-    """Re-derives every row of primitives, viz or terrain; returns (rows that differ, its class-E rows)."""
+def check_geom(name, plat, only=None):
+    """Re-derives the rows of viz or terrain still recorded from Rust (`only` names viz's: rederive_module re-derives
+    the rest); returns (rows that differ, its class-E rows)."""
     path = os.path.join(GOLDEN, name + ".tsv")
     if not os.path.exists(path):
         return 0, []
     _, body = rows(path)
     bad, erows = 0, []
     for fn, cls, ins, outs, note in body:
+        if only is not None and fn not in only:
+            continue
         x, iv = g_values(ins), i_values(ins)
         rust_f, rust_i = g_values(outs), i_values(outs)
         once = None
         ok = True
-        if fn == "cube":
-            vs, idx = cube_ref()
-            ok = same(flat(vs), rust_f) and idx == rust_i
-        elif fn == "sphere":
-            seg, rg = iv
-            vs, idx = sphere_mesh(seg, rg, True)
-            seg2, rg2 = max(seg, 3), max(rg, 2)
-
-            def alts(k, seg2=seg2, rg2=rg2):
-                yy, xx = divmod(k, seg2 + 1)
-                v = r32(yy / rg2)
-                phi = r32(v * PI32)
-                u = r32(xx / seg2)
-                th = r32(u * TAU32)
-                base = [trig_cr(f, a) for f, a in ((math.sin, phi), (math.cos, phi), (math.sin, th), (math.cos, th))]
-                out = []
-                for d in [(a, b, c, e) for a in (-1, 0, 1) for b in (-1, 0, 1) for c in (-1, 0, 1) for e in (-1, 0, 1)]:
-                    sp, cp, st, ct = (ulp_step(b, s) for b, s in zip(base, d))
-                    nx, nz = r32(sp * ct), r32(sp * st)
-                    out.append(vtx((r32(nx * 0.5), r32(cp * 0.5), r32(nz * 0.5)), (nx, cp, nz), (u, v), WHITE4))
-                return out
-            ok = idx == rust_i and explain_vertices(rust_f, flat(vs), alts)
-            once = flat(sphere_mesh(seg, rg, False)[0])
-        elif fn == "plane":
-            vs, idx = plane_mesh(iv[0], True)
-            ok = same(flat(vs), rust_f) and idx == rust_i
-            once = flat(plane_mesh(iv[0], False)[0])
-        elif fn == "cylinder":
-            vs, idx = cylinder_mesh(iv[0], True)
-            seg = max(iv[0], 3)
-            fv = flat(vs)
-
-            def alts(k, seg=seg, fv=fv):
-                # Any vertex of this cylinder is a function of one angle's (sin, cos): rebuild the vertex from each
-                # ±1 ulp variant of every angle's pair that could have produced it (the angle is found by trying all).
-                out = []
-                step = r32(TAU32 / seg)
-                for i in range(seg + 1):
-                    a = r32(step * i)
-                    s0, c0 = trig_cr(math.sin, a), trig_cr(math.cos, a)
-                    for ds in (-1, 0, 1):
-                        for dc in (-1, 0, 1):
-                            sn, cs = ulp_step(s0, ds), ulp_step(c0, dc)
-                            for yi in (0, 1):
-                                out.append(vtx((r32(cs * 0.5), yi - 0.5, r32(sn * 0.5)), (cs, 0.0, sn), (r32(i / seg), float(yi)), WHITE4))
-                            for cy, ny in ((0.5, 1.0), (-0.5, -1.0)):
-                                c, s2 = r32(cs * 0.5), r32(sn * 0.5)
-                                out.append(vtx((c, cy, s2), (0.0, ny, 0.0), (r32(c + 0.5), r32(s2 + 0.5)), WHITE4))
-                return out
-            ok = idx == rust_i and explain_vertices(rust_f, fv, alts)
-            once = flat(cylinder_mesh(iv[0], False)[0])
-        elif fn in ("unit_t", "signed_t", "magnitude_t"):
-            v, mn, mx = f64_tok_values(ins)
-            got = unit_t_ref(v, mn, mx) if fn == "unit_t" else signed_t_ref(v, mn, mx, fn == "magnitude_t")
-            ok = same([got], rust_f)
-        elif fn == "finite_min_max":
-            vals = [v for v in f64_tok_values(ins) if math.isfinite(v)]
-            lo = hi = None
-            for v in vals:   # Rust's lo.min(v) / hi.max(v): a tie (±0) takes v
-                lo = v if lo is None or not lo < v else lo
-                hi = v if hi is None or not hi > v else hi
-            want = [] if lo is None else [struct.unpack("<Q", struct.pack("<d", z))[0] for z in (lo, hi)]
-            ok = outs == "n:" if not vals else f64_bits_tokens(outs) == want
-        elif fn == "grid_len":
-            prod = 1
-            for d in iv:
-                prod *= d
-            ok = outs == "n:" if prod >= 2 ** 64 else rust_i == [prod]
-        elif fn == "grid_is_backed":
-            dims, data_len = iv[:-1], iv[-1]
-            prod = 1
-            for d in dims:
-                prod *= d
-            ok = rust_i == [1 if 0 < prod < 2 ** 64 and prod <= data_len else 0]
-        elif fn in ("heat_rgba", "signed_rgba"):
-            c = heat_map(x[0]) if fn == "heat_rgba" else signed_color(x[0])
-            ok = same(c[0:3] + [x[1]], rust_f)
-        elif fn == "with_alpha":
-            a = clamp32(x[4], 0.0, 1.0) if math.isfinite(x[4]) else 0.0
-            ok = same(x[0:3] + [a], rust_f)
-        elif fn == "xz_heatmap_mesh":
-            nx, nz = iv
-            vs, idx = xz_mesh(nx, nz, *x[0:5], True)
-            ok = same(flat(vs), rust_f) and idx == rust_i
-            once = flat(xz_mesh(nx, nz, *x[0:5], False)[0])
-        elif fn == "heightfield_mesh":
+        if fn == "heightfield_mesh":
             cols, rws = iv
             hs = x[4:]
 
@@ -2988,8 +3059,6 @@ def check_geom(name, plat):
             vs, idx = hf_mesh(cols, rws, *x[0:4], hgt, col, True)
             ok = same(flat(vs), rust_f) and idx == rust_i
             once = flat(hf_mesh(cols, rws, *x[0:4], hgt, col, False)[0])
-        elif fn == "lattice_indices":
-            ok = rust_i == lattice(iv[0], iv[1])
         elif fn == "TerrainConfig::default":
             ok = rust_i == [64, 64] and same([64.0, 64.0, 10.0], rust_f)
         elif fn == "generate_terrain":
@@ -5133,8 +5202,9 @@ def main():
     cbad = check_debug("debug_collider")
     failures += lbad + tbad + sbad + dbad + cbad
     failures += check_primitives()
-    for gname in ("viz", "terrain"):
-        gbad, gerows = check_geom(gname, plat)
+    failures += check_viz()
+    for gname, only in (("viz", VIZ_KEEP), ("terrain", None)):
+        gbad, gerows = check_geom(gname, plat, only)
         failures += gbad
         sides_e.append((gname + ".e.tsv", "class-E rows (ADR 0002 #4, D4 rule b): Rust's formula in f64, rounded once to "
                         "f32, where that differs from Rust's f32 outputs", gerows))

@@ -120,6 +120,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     (`_sr_trig_prod`), and each position is exactly half its normal. Probe P19
     (`scripts/probes/math/p19_sphere_ties.py`) scanned spheres up to 64 × 64 for normals near f32 midpoints.
     - Speed: `primitives/sphere_32x16` 24.4 → 29.7 µs (+22 %, 5.1× Rust).
+  - **`viz` re-derived from correctness** (Part 0c), all but `heightfield_mesh` (with `terrain`, next).
+    `validate.py`'s `viz_reference` takes `unit_t`, `signed_t` and `magnitude_t` as exact quotients, rounded once and
+    clamped; `unit_t`'s guard compares the exact range with f64::EPSILON. The heatmap's edges o + i·d and
+    o + (i + 1)·d, and its UVs i/n, are each rounded once. 43 emitted rows (probe P20's 20 ties, 18 hand-built
+    normalizations, 5 heatmaps). `viz.e.tsv` keeps only `heightfield_mesh`'s rows (`rederive_module`'s new `keep`).
+    - Rust 1.2.0 was right on every recorded normalization, but its f64 quotient, narrowed, rounds twice (ADR 0002
+      #41). It misrounds 11–44 % of P20's constructed inputs. Its guard misreads a range of 2^-52 + 2^-1074, and a range
+      past f64's largest gives 0 or NaN. Its heatmaps are wrong on 3 of 6 recorded rows, and their cells need not share
+      edges (112 gaps on a 16 × 16 grid).
+  - **The port's `viz` is now correctly rounded** (`src/viz.cyr`). `_sr_viz_t` is two-phase: an f64 quotient with a
+    proven bound, then candidate steps decided by an exact sign. The heatmap's edges are `_sr_text_pos`'s exact sums
+    and its UVs `_sr_uv_div`, computed once per column. No gap remains.
+  - **`src/crsum.cyr`: an exact accumulator for f64 products** (`_sr_xs_*`): 134 32-bit limbs in units of 2^-2148,
+    exact over the whole f64 range, subnormals included, where TwoSum and TwoProduct fail at the range's ends.
+    `tests/viz.tcyr` tests it on subnormal and near-overflow products.
+    - Speed: `thermo/grid_32x32` 165 → 174 µs and `acoustic/pressure_slice_32x32` 179 → 189 µs (+5.5 %). A first cut
+      cost +67 %; caching each column's edges and a bit test in the fast path recovered it.
   - `validate.py`'s decimal π stops its series once a term is below the working precision. The value is the same, and
     `validate.py` takes 22 s instead of 30.8 s.
 - **The Cyrius port begins** (2.0.0; plan `docs/development/soorat-port-plan.md`, ADRs 0001 and 0002).
