@@ -2493,6 +2493,201 @@ def check_debug(name):
         debug_reference, debug_extra_rows() if name == "debug" else [])
 
 
+# ── primitives (ADR 0003): each vertex value its exact value rounded once ───────────────────────────────────────
+
+_SC2PI = {}
+
+
+def _sc2pi(t, digits):
+    """_sincos_2pi(t mod 1, digits), cached: a mesh's vertices share their angles."""
+    key = (t % 1, digits)
+    if key not in _SC2PI:
+        _SC2PI[key] = _sincos_2pi(key[0], digits)
+    return _SC2PI[key]
+
+
+def _trig_exact(t, which):
+    """sin (which 0) or cos (which 1) of 2πt as a Fraction where Niven's theorem makes it rational, else None."""
+    return (_NIVEN_SIN if which == 0 else _NIVEN_COS).get(t % 1)
+
+
+def _prod_ref(scale, factors):
+    """scale · Π f at its exact value rounded once: scale a positive Fraction, each f the sin (which 0) or cos (which 1)
+    of 2πt for (t, which) in factors. Exact where every factor is rational. A zero factor (exact, +0) makes a signed
+    zero: IEEE 754's product sign, the factors' signs xor-ed. Otherwise decimal, at a precision raised until the
+    rounding is decided. A product of sines and cosines of rational multiples of π that is rational is a short dyadic
+    such as 1/4 (sin 18°·cos 36°), never an f32 midpoint, so the loop ends."""
+    ex = [_trig_exact(t, w) for t, w in factors]
+
+    def approx(k, d):
+        t, w = factors[k]
+        sv, cv, err = _sc2pi(t, d)
+        return (sv if w == 0 else cv), err
+    if any(e == 0 for e in ex if e is not None):
+        sign = 0
+        for k, e in enumerate(ex):
+            v = e if e is not None else approx(k, 40)[0]
+            sign ^= 1 if v < 0 else 0
+        return -0.0 if sign else 0.0
+    if all(e is not None for e in ex):
+        val = scale
+        for e in ex:
+            val *= e
+        return _rn32_q(val)
+    digits = 40
+    while True:
+        val, top = scale, scale
+        for k, e in enumerate(ex):
+            v, err = (e, _Q(0)) if e is not None else approx(k, digits)
+            val *= v
+            top *= abs(v) + err
+        bound = top - abs(val)
+        lo, hi = val - bound, val + bound
+        if lo > 0 or hi < 0:
+            a, b = _rn32_q(lo), _rn32_q(hi)
+            if bits(a) == bits(b):
+                return a
+        digits *= 2
+        if digits > 5000:
+            raise ValueError(f"primitives reference: {factors} undecided at 5000 digits")
+
+
+def _affine_ref(a, b, t, which):
+    """a + b·f (Fractions a, b; f the sin or cos of 2πt) at its exact value rounded once, IEEE 754's zero signs."""
+    e = _trig_exact(t, which)
+    if e is not None:
+        return _out(_zadd(_zq(a), _zmul(_zq(b), _zq(e))))
+    digits = 40
+    while True:
+        sv, cv, err = _sc2pi(t, digits)
+        val = a + b * (sv if which == 0 else cv)
+        bound = abs(b) * err
+        lo, hi = val - bound, val + bound
+        if lo > 0 or hi < 0:
+            x, y = _rn32_q(lo), _rn32_q(hi)
+            if bits(x) == bits(y):
+                return x
+        digits *= 2
+
+
+def _vtx_ref(pos, nrm, uv):
+    return list(pos) + list(nrm) + list(uv) + WHITE4
+
+
+def sphere_ref(seg, rings):
+    """`sphere`: ring y at φ = π·y/rings (2π·y/(2·rings)), column x at θ = 2π·x/segments (π exact: ADR 0003's
+    constants rule); the normal (sin φ cos θ, cos φ, sin φ sin θ), the position half of it, UV (x/segments,
+    y/rings), each rounded once."""
+    seg, rings = max(seg, 3), max(rings, 2)
+    vs = []
+    h = _Q(1, 2)
+    for y in range(rings + 1):
+        tp = _Q(y, 2 * rings)
+        for x in range(seg + 1):
+            tt = _Q(x, seg)
+            sx, cy, sz = [(tp, 0), (tt, 1)], [(tp, 1)], [(tp, 0), (tt, 0)]
+            vs.append(_vtx_ref((_prod_ref(h, sx), _prod_ref(h, cy), _prod_ref(h, sz)),
+                               (_prod_ref(_Q(1), sx), _prod_ref(_Q(1), cy), _prod_ref(_Q(1), sz)),
+                               (_rn32_q(_Q(x, seg)), _rn32_q(_Q(y, rings)))))
+    return vs, lattice(rings, seg)
+
+
+def cylinder_ref(seg):
+    """`cylinder`: angle i exactly 2πi/segments; side rings (cos/2, ±1/2, sin/2), normal (cos, 0, sin), UV
+    (i/segments, 0 or 1); caps at ±1/2, normal ±Y, ring UV (1/2 + cos/2, 1/2 + sin/2), each rounded once."""
+    seg = max(seg, 3)
+    h, one = _Q(1, 2), _Q(1)
+    vs = []
+    for yi in (0, 1):
+        for i in range(seg + 1):
+            t = _Q(i, seg)
+            vs.append(_vtx_ref((_prod_ref(h, [(t, 1)]), yi - 0.5, _prod_ref(h, [(t, 0)])),
+                               (_prod_ref(one, [(t, 1)]), 0.0, _prod_ref(one, [(t, 0)])),
+                               (_rn32_q(_Q(i, seg)), float(yi))))
+    idx = []
+    ring = seg + 1
+    for i in range(seg):
+        idx += [i, i + ring, i + 1, i + ring, i + ring + 1, i + 1]
+    for cy, ny, top in ((0.5, 1.0, True), (-0.5, -1.0, False)):
+        center = len(vs)
+        vs.append(_vtx_ref((0.0, cy, 0.0), (0.0, ny, 0.0), (0.5, 0.5)))
+        for i in range(seg):
+            t = _Q(i, seg)
+            vs.append(_vtx_ref((_prod_ref(h, [(t, 1)]), cy, _prod_ref(h, [(t, 0)])), (0.0, ny, 0.0),
+                               (_affine_ref(h, h, t, 1), _affine_ref(h, h, t, 0))))
+        for i in range(seg):
+            nxt = i + 1 if i + 1 < seg else 0
+            idx += [center, center + 1 + nxt, center + 1 + i] if top else [center, center + 1 + i, center + 1 + nxt]
+    return vs, idx
+
+
+def plane_ref(divs):
+    """`plane`: vertex (x, z) at (x/n − 1/2, 0, z/n − 1/2), UV (x/n, z/n), each rounded once."""
+    divs = max(divs, 1)
+    cols = divs + 1
+    vs = []
+    for z in range(cols):
+        for x in range(cols):
+            tx, tz = _Q(x, divs), _Q(z, divs)
+            vs.append(_vtx_ref((_out(_zsub(_zq(tx), _ZHALF)), 0.0, _out(_zsub(_zq(tz), _ZHALF))), (0.0, 1.0, 0.0),
+                               (_rn32_q(tx), _rn32_q(tz))))
+    idx = []
+    for z in range(divs):
+        for x in range(divs):
+            tl = z * cols + x
+            idx += [tl, tl + cols, tl + 1, tl + 1, tl + cols, tl + cols + 1]
+    return vs, idx
+
+
+def primitives_reference(fn, ins, outs):
+    """The correct outputs of one `primitives` row (ADR 0003): a fresh vertex and index list."""
+    iv = i_values(ins)
+    if fn == "cube":
+        vs, idx = cube_ref()
+    elif fn == "sphere":
+        vs, idx = sphere_ref(*iv)
+    elif fn == "plane":
+        vs, idx = plane_ref(iv[0])
+    elif fn == "cylinder":
+        vs, idx = cylinder_ref(iv[0])
+    else:
+        raise KeyError(fn)
+    f = flat(vs)
+    return " ".join([f"v:{len(f)}"] + [_gt(v) for v in f] + [f"v:{len(idx)}"] + [f"i:{i}" for i in idx])
+
+
+# Probe P19's sphere whose normal products come nearest an f32 midpoint among segments ≤ 64 and rings ≤ 64
+# (scripts/probes/math/p19_sphere_ties.py): sin φ·cos θ at 2^-22.1 ulp from one, inside src/primitives.cyr's fast-path
+# band, so its accurate path decides them.
+P19_SPHERE_TIES = [(37, 64)]
+
+
+def primitives_extra_rows():
+    """Emitted `primitives` rows (ADR 0003) for what the recorded grid misses: probe P19's sphere; sphere(10, 10), whose
+    sin 18°·cos 36° is exactly 1/4, a rational product of irrational factors; spheres and cylinders of 12 and 6, rich in
+    Niven angles (exact 0, ±1/2, ±1, and their signed zeros); and a plane of 33 subdivisions (odd 2x − n quotients)."""
+    out = []
+    for seg, rings in P19_SPHERE_TIES:
+        out.append(("sphere", f"i:{seg} i:{rings}", "-", f"{EMITTED}probe P19: sphere({seg}, {rings}), normals 2^-22 "
+                    "ulp from f32 midpoints"))
+    for seg, rings, what in ((10, 10, "sin 18°·cos 36° = 1/4 exactly"), (12, 12, "Niven angles"),
+                             (6, 6, "Niven angles")):
+        out.append(("sphere", f"i:{seg} i:{rings}", "-", f"{EMITTED}sphere({seg}, {rings}): {what}"))
+    for seg in (12, 6):
+        out.append(("cylinder", f"i:{seg}", "-", f"{EMITTED}cylinder({seg}): Niven angles"))
+    out.append(("plane", "i:33", "-", f"{EMITTED}plane(33)"))
+    return out
+
+
+def check_primitives():
+    """tests/golden/primitives.tsv against primitives_reference (rederive_module); primitives.e.tsv is retired."""
+    return rederive_module(
+        "primitives", "the cube's constants, and every position, normal and UV at its exact value rounded once to f32: "
+        "the angles exactly π·y/rings and 2π·x/segments, their sin and cos rational where Niven's theorem allows and "
+        "decimal elsewhere (scripts/oracle/validate.py's primitives_reference)", primitives_reference,
+        primitives_extra_rows())
+
+
 # ── primitives, viz, terrain: geometry in two paths (Rust's f32 sequence; f64 once for class E) ─────────────
 
 PI32 = from_bits(0x40490FDB)
@@ -4937,7 +5132,8 @@ def main():
     dbad = check_debug("debug")
     cbad = check_debug("debug_collider")
     failures += lbad + tbad + sbad + dbad + cbad
-    for gname in ("primitives", "viz", "terrain"):
+    failures += check_primitives()
+    for gname in ("viz", "terrain"):
         gbad, gerows = check_geom(gname, plat)
         failures += gbad
         sides_e.append((gname + ".e.tsv", "class-E rows (ADR 0002 #4, D4 rule b): Rust's formula in f64, rounded once to "

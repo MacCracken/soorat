@@ -109,6 +109,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     rows.
     - Speed: `debug_draw/wire_sphere_100` 152 → 207 µs (+36 %, 8.6× Rust), `grid_10x10` 931 → 886 ns (−5 %),
       `wire_box_100` unchanged.
+  - **`primitives` re-derived from correctness** (Part 0c). `validate.py`'s `primitives_reference` takes π exactly,
+    so the sphere's φ = π·y/rings, θ = 2π·x/segments and the cylinder's angle 2π·i/segments, and rounds each normal,
+    position and UV once. sin and cos are rational at Niven angles and decimal elsewhere. 7 emitted rows;
+    `primitives.e.tsv` is retired.
+    - Rust 1.2.0 was wrong on every sphere and cylinder row (12,704 and 2,596 outputs) and on 3 of 7 planes
+      (ADR 0002 #40). The class-E port, with Rust's f32 π, was wrong on as many.
+  - **The port's primitives are now correctly rounded** (`src/primitives.cyr`). The plane and UVs are integer
+    quotients, and the cylinder uses `_sr_circ_pos`. The sphere's normals are correctly rounded products
+    (`_sr_trig_prod`), and each position is exactly half its normal. Probe P19
+    (`scripts/probes/math/p19_sphere_ties.py`) scanned spheres up to 64 × 64 for normals near f32 midpoints.
+    - Speed: `primitives/sphere_32x16` 24.4 → 29.7 µs (+22 %, 5.1× Rust).
   - `validate.py`'s decimal π stops its series once a term is below the working precision. The value is the same, and
     `validate.py` takes 22 s instead of 30.8 s.
 - **The Cyrius port begins** (2.0.0; plan `docs/development/soorat-port-plan.md`, ADRs 0001 and 0002).

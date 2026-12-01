@@ -6303,14 +6303,20 @@ fn _sr_lattice_into(rows, cols, ib) {
 # Each writes an `SrMeshData` (src/viz.cyr) from the caller's allocator a: out, or 0 when an allocation fails.
 # Vertices are SrVertex3D (48 bytes), white; triangles wind counter-clockwise seen from outside, as Rust's do.
 #
-# **Precision (D4 rule b; plan §6.2, tessellation).** The sphere's, cylinder's and plane's vertices are Rust's
-# formulas evaluated in f64 and rounded once: the angle step · i and its sin and cos are f64, where Rust rounds the
-# angle to f32 before its f32 sin/cos. Rust's f32 constants (`PI`, `TAU`) are widened exactly, so the formula is
-# Rust's. Class E against tests/golden/primitives.e.tsv where that differs from Rust's f32 result. The cube is
-# constants: class A.
+# **Precision (ADR 0003).** Every vertex value is its exact value rounded once to f32 (tests/golden/primitives.tsv,
+# class A, from scripts/oracle/validate.py's primitives_reference). π and τ are exact (the constants rule), so the
+# sphere's ring y sits at φ = π·y/rings and its column x at θ = 2π·x/segments, and the cylinder's angle i is
+# 2π·i/segments:
+# - the cylinder's cos, sin, cos/2 and 1/2 + cos/2 are src/debug_geom.cyr's correctly rounded c + r·v;
+# - the sphere's normal (sin φ cos θ, cos φ, sin φ sin θ) and its half, the position, are correctly rounded products
+#   (_sr_trig_prod);
+# - the plane's x/n − 1/2 and the UVs are integer quotients (_sr_uv_div).
+# Rust 1.2.0 takes f32 angles and f32 sin and cos (ADR 0002 #40): wrong on every sphere and cylinder row and 3 of 7
+# planes. The cube is constants.
 
-var _SR_PI32: f64 = f32_to(0x40490FDB);     # std::f32::consts::PI
-var _SR_TAU32: f64 = f32_to(0x40C90FDB);    # std::f32::consts::TAU
+# std::f32::consts::PI widened: src/acoustic_render.cyr's Rust-sequence path keeps it until that module's Part 0 bite
+# (PART0).
+var _SR_PI32: f64 = f32_to(0x40490FDB);
 
 # White, as an SrVertex3D's color (two words).
 var _SR_WHITE_LO = 0x3F8000003F800000;
@@ -6402,50 +6408,135 @@ fn sr_cube(a, out) {
 
 # ── sphere ───────────────────────────────────────────────────────────────────────────
 
-# A UV sphere of radius 0.5: (rings + 1) × (segments + 1) vertices, ring y at φ = (y / rings)·π, column x at
-# θ = (x / segments)·τ, normal (sin φ cos θ, cos φ, sin φ sin θ), UV (x / segments, y / rings); the lattice's
-# triangles (sr_lattice_indices). segments is at least 3 and rings at least 2. Each column's cos θ and sin θ are
-# computed once, into 16·(segments + 1) bytes of scratch from a, not once per ring. Mirrors `sphere`.
+# 2^-46 (f64 bits): a product's fast-path bound, relative to it.
+var _SR_PR_ERR = 0x3D10000000000000;
+
+# The triple-double of factor (fast value v, exact flag ex) of angle i of n, sin (which 0) or cos (which 1), at out:
+# (v, 0, 0) when exact, else crmath's accurate path (src/debug_geom.cyr).
+fn _sr_trig_td(v: f64, ex, i, n, which, out) {
+    if (ex == 1) {
+        store64(out, load64(&v));
+        store64(out + 8, 0);
+        store64(out + 16, 0);
+        return out;
+    }
+    var tb: f64[6];
+    _sr_circ_angle_acc(i, n, &tb);
+    var k = 0;
+    while (k < 3) {
+        store64(out + k * 8, load64(&tb + (which * 3 + k) * 8));
+        k = k + 1;
+    }
+    return out;
+}
+
+# k·A·B correctly rounded to f32 (bits), A and B each the sin (w 0) or cos (w 1) of an angle i of n
+# (src/debug_geom.cyr's _sr_circ_angle data: fast value a or b, exact flag ea or eb) and k = 1 or 1/2 (exact).
+# - **Exact.** A zero factor (+0) gives IEEE 754's signed zero of the f64 product. Two rational factors (±1/2, ±1)
+#   multiply exactly in f64.
+# - **Fast.** Each factor is within 2^-49 of its value (debug_geom), so the f64 product is within 33·2^-53 of itself;
+#   the bound is 2^-46 of it. When p − err and p + err narrow to one f32, that f32 is the answer.
+# - **Accurate.** The triple-double product of crmath's accurate factors (to 2^-148), plus and minus 2^-130 of it,
+#   summed exactly by crsum. A product of sines and cosines of rational multiples of π that is rational is a short
+#   dyadic (sin 18°·cos 36° = 1/4), never an f32 midpoint, so this decides it too. The 2^-130 gap is plan §5's.
+fn _sr_trig_prod(a: f64, ea, ia, na, wa, b: f64, eb, ib, nb, wb, k: f64): i64 {
+    var p: f64 = (a * b) * k;
+    if (((ea == 1 && (load64(&a) << 1) == 0)) || ((eb == 1 && (load64(&b) << 1) == 0))) { return f32_from(p); }
+    if (ea == 1 && eb == 1) { return f32_from(p); }
+    var ap: f64 = load64(&p) & 0x7FFFFFFFFFFFFFFF;
+    var ke: f64 = _SR_PR_ERR;
+    var err: f64 = ap * ke;
+    var lo = f32_from(p - err);
+    if (lo == f32_from(p + err)) { return lo; }
+    var ta: f64[3];
+    var tb: f64[3];
+    _sr_trig_td(a, ea, ia, na, wa, &ta);
+    _sr_trig_td(b, eb, ib, nb, wb, &tb);
+    var p0, p1, p2 = _sr_km_td_mul(ta[0], ta[1], ta[2], tb[0], tb[1], tb[2]);
+    var ts: f64[4];
+    var q0: f64 = p0 * k;
+    var q1: f64 = p1 * k;
+    var q2: f64 = p2 * k;
+    store64(&ts, load64(&q0));
+    store64(&ts + 8, load64(&q1));
+    store64(&ts + 16, load64(&q2));
+    var kr: f64 = _SR_QD_REL;
+    var dl: f64 = ap * kr;
+    var ndl: f64 = load64(&dl) ^ 0x8000000000000000;
+    var rlo = _sr_qd_sum(&ts, 3, ndl, 0);
+    if (rlo == _sr_qd_sum(&ts, 3, dl, 0)) { return rlo; }
+    var zero: f64 = 0.0;
+    return _sr_qd_sum(&ts, 3, zero, 0);
+}
+
+# A UV sphere of radius 0.5: (rings + 1) × (segments + 1) vertices, ring y at φ = π·y/rings, column x at
+# θ = 2π·x/segments, normal (sin φ cos θ, cos φ, sin φ sin θ), position half of it, UV (x / segments, y / rings),
+# each rounded once (the header); the lattice's triangles (sr_lattice_indices). segments is at least 3 and rings at
+# least 2. Each column's angle data and u are computed once, into 32·(segments + 1) bytes of scratch from a, not once
+# per ring. A position is half its normal: halving an f32 is exact unless the result is subnormal, and no normal comes
+# within 2^-60 of 0 but an exact zero (the factors are at least sin(2π/2^33)). Mirrors `sphere`.
 fn sr_sphere(segments, rings, a, out) {
     var seg = segments & 0xFFFFFFFF;
     var rng = rings & 0xFFFFFFFF;
     if (seg < 3) { seg = 3; }
     if (rng < 2) { rng = 2; }
-    var trig = alloc_via(a, (seg + 1) * 16);
+    var trig = alloc_via(a, (seg + 1) * 32);
     if (trig == 0) { return 0; }
     if (_sr_mesh_alloc(a, out, (rng + 1) * (seg + 1), rng * seg * 6) == 0) { return 0; }
     var vb = load64(out);
-    var half: f64 = 0.5;
-    var fseg: f64 = f64_from(seg);
-    var frng: f64 = f64_from(rng);
     var k = 0;
     while (k <= seg) {
-        var fk: f64 = f64_from(k);
-        var tk: f64 = (fk / fseg) * _SR_TAU32;
-        store64(trig + k * 16, f64_cos(tk));
-        store64(trig + k * 16 + 8, f64_sin(tk));
+        _sr_circ_angle(k, seg, trig + k * 32);
+        store64(trig + k * 32 + 24, _sr_uv_div(k, seg));
         k = k + 1;
     }
+    var ke: f64 = _SR_PR_ERR;
+    var hb = _SR_PH;                              # 0.5 as f32 bits
+    var one: f64 = 1.0;
+    var half: f64 = 0.5;
+    var zero: f64 = 0.0;
+    var pa: f64[3];
     k = 0;
     var y = 0;
     while (y <= rng) {
-        var fy: f64 = f64_from(y);
-        var vv: f64 = fy / frng;
-        var phi: f64 = vv * _SR_PI32;
-        var sp: f64 = f64_sin(phi);
-        var cp: f64 = f64_cos(phi);
+        _sr_circ_angle(y, 2 * rng, &pa);         # φ = 2π·y/(2·rings)
+        var sp: f64 = pa[0];
+        var cp: f64 = pa[1];
+        var fp = load64(&pa + 16);
+        var es = fp & 1;
+        var ec = (fp >> 1) & 1;
+        var ny = _sr_circ_pos(zero, one, cp, ec, y, 2 * rng, 1);
+        var py = _sr_circ_pos(zero, half, cp, ec, y, 2 * rng, 1);
+        var vv = _sr_uv_div(y, rng);
         var x = 0;
         while (x <= seg) {
-            var fx: f64 = f64_from(x);
-            var u: f64 = fx / fseg;
-            var ct: f64 = load64(trig + x * 16);
-            var st: f64 = load64(trig + x * 16 + 8);
-            var nx: f64 = sp * ct;
-            var nz: f64 = sp * st;
+            var t = trig + x * 32;
+            var st: f64 = load64(t);
+            var ct: f64 = load64(t + 8);
+            var ft = load64(t + 16);
+            # _sr_trig_prod's fast check inline (an exact zero factor gives err = 0, a rational pair a short
+            # dyadic, both decided here); an undecided product goes to _sr_trig_prod itself.
+            var p1: f64 = sp * ct;
+            var a1: f64 = load64(&p1) & 0x7FFFFFFFFFFFFFFF;
+            var e1: f64 = a1 * ke;
+            var nx = f32_from(p1 - e1);
+            if (nx != f32_from(p1 + e1)) {
+                nx = _sr_trig_prod(sp, es, y, 2 * rng, 0, ct, (ft >> 1) & 1, x, seg, 1, one);
+            }
+            var p2: f64 = sp * st;
+            var a2: f64 = load64(&p2) & 0x7FFFFFFFFFFFFFFF;
+            var e2: f64 = a2 * ke;
+            var nz = f32_from(p2 - e2);
+            if (nz != f32_from(p2 + e2)) { nz = _sr_trig_prod(sp, es, y, 2 * rng, 0, st, ft & 1, x, seg, 0, one); }
             var v = vb + k * 48;
-            _sr_put3(v, nx * half, cp * half, nz * half);
-            _sr_put3(v + 12, nx, cp, nz);
-            _sr_put2(v + 24, u, vv);
+            store32(v, _sr_f32_mul(nx, hb));          # half the normal: exact (no normal is near subnormal)
+            store32(v + 4, py);
+            store32(v + 8, _sr_f32_mul(nz, hb));
+            store32(v + 12, nx);
+            store32(v + 16, ny);
+            store32(v + 20, nz);
+            store32(v + 24, load64(t + 24));
+            store32(v + 28, vv);
             _sr_v3d_white(v);
             k = k + 1;
             x = x + 1;
@@ -6458,8 +6549,18 @@ fn sr_sphere(segments, rings, a, out) {
 
 # ── plane ────────────────────────────────────────────────────────────────────────────
 
+# x/n − 1/2 correctly rounded to f32 (bits), for integers 0 ≤ x ≤ n: (2x − n)/(2n), an integer quotient; a zero is +0
+# (Rust's `tx - 0.5` cancelling).
+#must_use
+fn _sr_plane_coord(x, n): i64 {
+    var num = 2 * x - n;
+    if (num < 0) { return _sr_uv_div(0 - num, 2 * n) | 0x80000000; }
+    return _sr_uv_div(num, 2 * n);
+}
+
 # A unit plane on XZ centred at the origin, normal +Y: (n + 1)² vertices at (x / n − 0.5, 0, z / n − 0.5), UV
-# (x / n, z / n), two triangles per cell (tl, bl, tr), (tr, bl, br); n = subdivisions, at least 1. Mirrors `plane`.
+# (x / n, z / n), each rounded once, two triangles per cell (tl, bl, tr), (tr, bl, br); n = subdivisions, at least 1.
+# Mirrors `plane`.
 fn sr_plane(subdivisions, a, out) {
     var divs = subdivisions & 0xFFFFFFFF;
     if (divs < 1) { divs = 1; }
@@ -6467,23 +6568,14 @@ fn sr_plane(subdivisions, a, out) {
     if (_sr_mesh_alloc(a, out, cols * cols, divs * divs * 6) == 0) { return 0; }
     var vb = load64(out);
     var ib = load64(out + 16);
-    var half: f64 = 0.5;
-    var fd: f64 = f64_from(divs);
     var z = 0;
     while (z < cols) {
-        var fz: f64 = f64_from(z);
-        var tz: f64 = fz / fd;
+        var pz = _sr_plane_coord(z, divs);
+        var tz = _sr_uv_div(z, divs);
         var x = 0;
         while (x < cols) {
-            var fx: f64 = f64_from(x);
-            var tx: f64 = fx / fd;
             var v = vb + (z * cols + x) * 48;
-            _sr_put3(v, tx - half, 0.0, tz - half);
-            store32(v + 12, 0);
-            store32(v + 16, 0x3F800000);
-            store32(v + 20, 0);
-            _sr_put2(v + 24, tx, tz);
-            _sr_v3d_white(v);
+            _sr_v3d_bits(v, _sr_plane_coord(x, divs), 0, pz, 0, 0x3F800000, 0, _sr_uv_div(x, divs), tz);
             x = x + 1;
         }
         z = z + 1;
@@ -6511,35 +6603,39 @@ fn sr_plane(subdivisions, a, out) {
 
 # ── cylinder ─────────────────────────────────────────────────────────────────────────
 
-# A cylinder of radius 0.5 and height 1 about Y: two side rings of segments + 1 vertices at angles (τ / segments)·i,
-# then a top and a bottom cap (centre plus a ring of segments), 4·segments + 4 vertices and 12·segments indices.
-# segments is at least 3. Mirrors `cylinder`.
+# A cylinder of radius 0.5 and height 1 about Y: two side rings of segments + 1 vertices at angles 2π·i/segments,
+# then a top and a bottom cap (centre plus a ring of segments), 4·segments + 4 vertices and 12·segments indices. Each
+# cos, sin, cos/2 and 1/2 + cos/2 is rounded once (src/debug_geom.cyr's _sr_circ_pos). segments is at least 3.
+# Mirrors `cylinder`.
 fn sr_cylinder(segments, a, out) {
     var seg = segments & 0xFFFFFFFF;
     if (seg < 3) { seg = 3; }
     if (_sr_mesh_alloc(a, out, 4 * seg + 4, 12 * seg) == 0) { return 0; }
     var vb = load64(out);
     var ib = load64(out + 16);
+    var one: f64 = 1.0;
     var half: f64 = 0.5;
-    var fseg: f64 = f64_from(seg);
-    var step: f64 = _SR_TAU32 / fseg;
+    var zero: f64 = 0.0;
+    var ad: f64[3];
     var k = 0;
     var yi = 0;
     while (yi <= 1) {
-        var y: f64 = f64_from(yi) - half;
+        var y = _SR_NH;
+        var vw = 0;
+        if (yi == 1) {
+            y = _SR_PH;
+            vw = 0x3F800000;
+        }
         var i = 0;
         while (i <= seg) {
-            var fi: f64 = f64_from(i);
-            var ang: f64 = step * fi;
-            var nx: f64 = f64_cos(ang);
-            var nz: f64 = f64_sin(ang);
+            _sr_circ_angle(i, seg, &ad);
+            var sv: f64 = ad[0];
+            var cv: f64 = ad[1];
+            var fl = load64(&ad + 16);
             var v = vb + k * 48;
-            _sr_put3(v, nx * half, y, nz * half);
-            store32(v + 12, f32_from(nx));
-            store32(v + 16, 0);
-            store32(v + 20, f32_from(nz));
-            _sr_put2(v + 24, fi / fseg, f64_from(yi));
-            _sr_v3d_white(v);
+            _sr_v3d_bits(v, _sr_circ_pos(zero, half, cv, (fl >> 1) & 1, i, seg, 1), y,
+              _sr_circ_pos(zero, half, sv, fl & 1, i, seg, 0), _sr_circ_pos(zero, one, cv, (fl >> 1) & 1, i, seg, 1), 0,
+              _sr_circ_pos(zero, one, sv, fl & 1, i, seg, 0), _sr_uv_div(i, seg), vw);
             k = k + 1;
             i = i + 1;
         }
@@ -6572,19 +6668,15 @@ fn sr_cylinder(segments, a, out) {
         k = k + 1;
         var j = 0;
         while (j < seg) {
-            var fj: f64 = f64_from(j);
-            var a2: f64 = step * fj;
-            var c: f64 = f64_cos(a2) * half;
-            var sn: f64 = f64_sin(a2) * half;
-            var v2 = vb + k * 48;
-            store32(v2, f32_from(c));
-            store32(v2 + 4, cy);
-            store32(v2 + 8, f32_from(sn));
-            store32(v2 + 12, 0);
-            store32(v2 + 16, ny);
-            store32(v2 + 20, 0);
-            _sr_put2(v2 + 24, c + half, sn + half);
-            _sr_v3d_white(v2);
+            _sr_circ_angle(j, seg, &ad);
+            var s2: f64 = ad[0];
+            var c2: f64 = ad[1];
+            var f2 = load64(&ad + 16);
+            var es = f2 & 1;
+            var ec = (f2 >> 1) & 1;
+            _sr_v3d_bits(vb + k * 48, _sr_circ_pos(zero, half, c2, ec, j, seg, 1), cy,
+              _sr_circ_pos(zero, half, s2, es, j, seg, 0), 0, ny, 0, _sr_circ_pos(half, half, c2, ec, j, seg, 1),
+              _sr_circ_pos(half, half, s2, es, j, seg, 0));
             k = k + 1;
             j = j + 1;
         }

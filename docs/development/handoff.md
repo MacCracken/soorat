@@ -24,9 +24,9 @@ We are porting **away from Rust to Cyrius**.
 - **Rust 1.2.0** (tag `1.2.0`) is frozen in `rust-old/` as the functionality reference.
 - **The Cyrius port (2.0.0) has M0–M5 ported: the whole CPU track** (last commit `3fee87b`, "handoff").
   - **What "passing" means today is not yet correctness.** The corpus (29 golden modules) holds 26,975 rows
-    recorded from Rust by a Rust generator, plus 195 that Part 0 emitted. After 0c's `color`, `lights`, `tables`,
-    `color_optics`, `sprite`, `text` and `debug` bites, 9,789 of its 27,170 rows still expect **Rust's outputs**. The
-    other 17,381 expect the correct value:
+    recorded from Rust by a Rust generator, plus 202 that Part 0 emitted. After 0c's `color`, `lights`, `tables`,
+    `color_optics`, `sprite`, `text`, `debug` and `primitives` bites, 9,784 of its 27,177 rows still expect **Rust's
+    outputs**. The other 17,393 expect the correct value:
     - the 1,436 `math` rows, re-derived (0b);
     - the 3,439 `color` rows, re-derived (0c), 42 of them emitted;
     - the 1,077 `lights` rows, re-derived (0c), 11 of them emitted;
@@ -35,8 +35,9 @@ We are porting **away from Rust to Cyrius**.
     - the 653 `sprite` rows, re-derived (0c), 15 of them emitted;
     - the 492 `text` rows, re-derived (0c), 13 of them emitted;
     - the 163 `debug` and 60 `debug_collider` rows, re-derived (0c), 12 of them emitted;
-    - 3,040 swapped in from side tables: 2,965 class E, 1 correctly rounded, 49 adopted (R) and 25 under ADR 0002
-      #14.
+    - the 35 `primitives` rows, re-derived (0c), 7 of them emitted;
+    - 3,017 swapped in from side tables: 2,942 class E, 1 correctly rounded, 49 adopted (R) and 25 under ADR 0002
+      #14. (Class E is Rust's formula in f64 with Rust's f32 constants: not yet the correct value.)
     - So "all pass" means that the port reproduces Rust where no side table overrides it.
     - Probe P2 found Rust's f32 matrix math correctly rounded on only 37–78 % of its outputs.
     - Re-deriving the corpus from correctness is **Part 0** below, and it comes before M6.
@@ -56,19 +57,18 @@ We are porting **away from Rust to Cyrius**.
   dependency). It has its consumer, `tests/p12_mabda.tcyr`, committed in `c137b6f`. Its binary and static-data cost
   is not recorded yet. That measurement is step 2 of M6.
 - **Committed by the maintainer:** Part 0a and 0b (`c137b6f`, `9b95cb5`), and 0c's `color` (`413a573`), `lights`
-  (`2aab2ef`), `tables` (`358e5b5`), `color_optics` (`0d64c7e`), `sprite` (`73ee854`) and `text` (`2500ba5`).
-- **Uncommitted in this tree:** 0c's `debug` bite:
-  - `src/debug_geom.cyr`'s correctly rounded circles (`_sr_circ_angle`, `_sr_circ_angle_acc`, `_sr_circ_pos`, the
-    inline fast path and the angle table), exact grid counts (`_sr_grid_count`) and positions, and exact capsule sums
-    (`_sr_dg_sum`); `src/debug_collider.cyr` on impetus's f64 dimensions; `src/batch.cyr`'s kernel factored out as
-    `_sr_sc_kernel`;
-  - `validate.py`'s `debug_reference`, `circle_ref`, `capsule_ref`, `grid_ref`, `collider_ref`, `_sincos_2pi`,
-    `_NIVEN_COS`/`_NIVEN_SIN`, `debug_extra_rows` and `P18_CIRCLE_TIES`;
-  - `tests/golden/debug.tsv` and `debug_collider.tsv`, with both `.cr.tsv` deleted;
-  - probe P18 (`scripts/probes/math/p18_circle_ties.py`);
-  - ADR 0002 #39 (and #16's and #22's comparisons), port-parity §1.13 and §3.1–3.2, `state.md`, `CHANGELOG.md`, the
-    oracle README, this file, `tests/parity.tcyr`'s and `tests/parity_features.tcyr`'s stale class-C bounds, the
-    regenerated `dist/` bundles, and the 2026-12-01 bench run with the regenerated bench record.
+  (`2aab2ef`), `tables` (`358e5b5`), `color_optics` (`0d64c7e`), `sprite` (`73ee854`), `text` (`2500ba5`) and `debug`
+  (`556a4f7`).
+- **Uncommitted in this tree:** 0c's `primitives` bite (M3's first):
+  - `src/primitives.cyr`: the sphere's correctly rounded products (`_sr_trig_prod`, `_sr_trig_td`), the cylinder on
+    `_sr_circ_pos`, the plane's integer quotients (`_sr_plane_coord`); `_SR_TAU32` removed (`_SR_PI32` kept for
+    `acoustic_render`'s `PART0` path);
+  - `validate.py`'s `primitives_reference`, `sphere_ref`, `cylinder_ref`, `plane_ref`, `_prod_ref`, `_affine_ref`,
+    `_sc2pi`, `primitives_extra_rows` and `P19_SPHERE_TIES`; `check_geom` now covers only `viz` and `terrain`;
+  - `tests/golden/primitives.tsv`, with `primitives.e.tsv` deleted, and `tests/parity.tcyr`'s header;
+  - probe P19 (`scripts/probes/math/p19_sphere_ties.py`);
+  - ADR 0002 #40 (and #4's comparison), plan §5's method bounds (the circles and products), port-parity §1.14 and
+    §4.1–4.2, `state.md`, `CHANGELOG.md`, the oracle README, this file and the regenerated `dist/` bundles.
 
 ## Part 0: correctness becomes the oracle (before M6)
 
@@ -242,9 +242,28 @@ This is large, so take small bites (CLAUDE.md, *Task Sizing*), each gated.
     - **Speed:** `wire_sphere_100` 152 → 207 µs (8.6× Rust), `grid_10x10` 931 → 886 ns, `wire_box_100` unchanged.
       The angle table moved from static data to the freelist: at 6 KB it took one harness past the 128 KiB advisory.
       The full suite ran clean twice (within 5 %) and is recorded in `bench-history.csv` (2026-12-01, `2500ba5+wip`).
-  - **Next, in milestone order:** M3's `primitives`, `viz` and `terrain`, which are class E against `.e.tsv` today,
-    then `animation`. After that come M4's `shadow`, `env` and `pbr_material`, and M5's renderers. `gltf`, `json`,
-    `lod` and `render_graph` belong to 0e.
+  - **`primitives`: done 2026-12-01.**
+    - **The reference** (`primitives_reference`) takes π exactly, so the sphere's φ = π·y/rings, θ = 2π·x/segments
+      and the cylinder's angle 2π·i/segments. Each value is rounded once: sin and cos are rational at Niven angles and
+      decimal elsewhere, and the sphere's products are decimal to the precision that decides them.
+    - **Rust was wrong** on every sphere and cylinder row and on 3 planes (ADR 0002 #40). So was the class-E port,
+      which used Rust's f32 π.
+    - **The port changed.** The plane's coordinates and every UV are integer quotients (`_sr_uv_div`). The cylinder
+      uses `debug_geom`'s `_sr_circ_pos`. The sphere's normals are correctly rounded products (`_sr_trig_prod`:
+      exact, then f64 with a bound, then triple-double summed exactly), and each position is exactly half its
+      normal.
+    - **Rational products** of irrational factors (sin 18°·cos 36° = 1/4) are short dyadics, never f32 midpoints, so
+      no exact algebra is needed.
+    - **Probe P19** scanned spheres up to 64 × 64. Its closest normals sit 2^-22.1 ulp from a midpoint
+      (`sphere(37, 64)`), inside the fast-path band, but no product needs the accurate path to narrow right; plan
+      §5 records the gap.
+    - **7 emitted rows.** Speed: `sphere_32x16` 24.4 → 29.7 µs (5.1× Rust), and 31.5 µs inside the full suite.
+      **No run is recorded for this bite.** Other sessions were loading the machine, and both full-suite runs had one
+      unrelated bench 12–14 % off. Record it with `scripts/bench_record.py . --append` when the machine is quiet.
+  - **Next:** `viz`, its normalisations (`unit_t` and the rest: a quotient of f64 values, rounded once) and its XZ
+    heatmap (positions origin + i·d and their neighbours, exact). Then `heightfield_mesh` with `terrain`, whose normals
+    are (s, 1, s')/√(…). Then `animation`, M4's `shadow`, `env` and `pbr_material`, and M5's renderers. `gltf`,
+    `json`, `lod` and `render_graph` belong to 0e.
   - Class C rows (`.cr.tsv`) become ordinary rows whose value is correctly rounded.
   - Class R (`pbr_optics.r.tsv`, prakash 2.15.2's LUT) is checked against the LUT integral, not against either
     implementation.

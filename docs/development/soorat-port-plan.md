@@ -484,6 +484,9 @@ Rules:
   - `batch_to_vertices` (`src/batch.cyr`, Part 0c): correctly rounded unless a position's exact value lies within
     2^-130 of its products (2^-150 of their f32 factors) of an f32 midpoint. There it is at most 1 ulp off. No such
     input is known: probe P16 and the near-tie rows (port-parity §1.11).
+  - The circles of `debug` (`_sr_circ_pos`), the `primitives` cylinder (the same) and the sphere's products
+    (`_sr_trig_prod`), Part 0c: the same gap, 2^-130 of the value of an f32 midpoint, at most 1 ulp. No such input
+    is known: probes P18 and P19 (port-parity §1.13, §1.14).
 - **Class G belongs to one machine.** The render corpus is recorded on the dev box and replayed there. CI runs classes A–E and R, and the GPU smoke tests skip without an adapter. Class G is gated per milestone locally, as mabda's HW gates are.
 - **D4(a) wins ties.** If a value is both bound for the GPU and quantized (for example a u8 vertex colour), it is quantized from Rust's f32 sequence.
 

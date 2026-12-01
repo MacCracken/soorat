@@ -413,6 +413,15 @@ lies 2^-36.8 ulp from one. At 2^-31.5 to 2^-35 ulp, r times the correctly rounde
 f32. `validate.py`'s `P18_CIRCLE_TIES` keeps 4 as emitted rows: the closest, and 3 of the wrong ones. Without
 `src/debug_geom.cyr`'s accurate path, 2 of them fail; the other 2 the port's own f64 happens to round right.
 
+### 1.14 P19: sphere normals near midpoints (`math/p19_sphere_ties.py`, Part 0c)
+
+A sphere has no free scale, so P19 scans every `sphere(segments, rings)` with 3 ≤ segments ≤ 64 and 2 ≤ rings ≤ 64.
+That is about 9 million products sin φ·cos θ and sin φ·sin θ. Each is screened in f64 from libm, and the ones within
+2^-20 ulp of an f32 midpoint are settled in decimal. Sixteen pass the screen. The closest are `sphere(37, 64)`'s, at
+2^-22.1 ulp, inside `src/primitives.cyr`'s fast-path band, so its accurate path decides them. `validate.py`'s
+`P19_SPHERE_TIES` keeps that sphere as an emitted row. Every one narrows right from the correctly rounded f64
+product. A wrong narrowing needs about 2^-29 ulp, and none is expected among products this few.
+
 ### 1.5 P6, P7 and P8: the GPU path (`scripts/probes/gpu/`)
 
 **Setup.**
@@ -980,7 +989,7 @@ both grid rows with Rust's count.
 
 | Module | Rows | Classes | Result |
 |---|---|---|---|
-| `primitives` | 28 | A, E | the cube identical (A). Spheres from 0 × 0 (clamped to 3 × 2) to 32 × 16, planes, and cylinders up to 100 segments: 23 rows differ from Rust's f32 and match the f64-once value bit for bit (`primitives.e.tsv`) |
+| `primitives` | 35 | A | **against the correct value since ADR 0003 (Part 0c, 2026-12-01; below)**: the cube, spheres from 0 × 0 (clamped to 3 × 2) to 64 × 32, planes, cylinders up to 100 segments, and 7 emitted rows: all identical. At M3, 23 rows differed from Rust's f32 and matched the f64-once value (`primitives.e.tsv`, now retired) |
 | `viz` | 599 | A, B, E | `unit_t`, `signed_t`, `magnitude_t`, `finite_min_max`, the grid checks, the colour maps, `with_alpha` and `lattice_indices`: all identical. Heatmaps and height fields (non-finite heights, zero spacing, single rows): 8 rows class E |
 | `terrain` | 10 | A, E | the default and `flat_heightmap` identical; six terrains (0 × 5 to 32 × 32, a short height map, a NaN height): 5 rows class E |
 
@@ -1002,6 +1011,32 @@ How far Rust's f32 sits from the f64-once value on the 36 class-E rows:
 - **The f64 `sin` and `cos` agree with glibc's once narrowed.** No geometry row needed a correctly rounded side
   table.
 
+**`primitives` against the correct value (ADR 0003, 2026-12-01).** `validate.py`'s `primitives_reference` takes π
+exactly (the constants rule). The sphere's ring y sits at φ = π·y/rings and its column x at θ = 2π·x/segments, and the
+cylinder's angle i at 2π·i/segments. Each normal, position and UV is rounded once:
+- sin and cos are rational where Niven's theorem allows, and decimal elsewhere;
+- the sphere's products sin φ·cos θ come from decimal at a precision raised until decided. A rational product of
+  irrational factors, such as sin 18°·cos 36° = 1/4, is a short dyadic, never an f32 midpoint.
+
+Rust 1.2.0 (ADR 0002 #40):
+
+| Function | Rows | Rust wrong | The class-E port wrong |
+|---|---|---|---|
+| `sphere` | 10 | all 10, 12,704 of 39,996 outputs (exact zeros missed by up to 8.7·10^-8) | 13,506 |
+| `cylinder` | 10 | all 10, 2,596 of 12,096 | 2,620 |
+| `plane` | 7 | 3, 150 outputs by up to 3 ulp | 0 |
+| `cube` | 1 | 0 | 0 |
+
+The port now gives the exact rounding:
+- the plane's coordinates and every UV are integer quotients (`_sr_uv_div`);
+- the cylinder's values are `debug_geom`'s `_sr_circ_pos`;
+- the sphere's normals are `_sr_trig_prod`, two-phase, and each position is half its normal, exactly.
+
+The 7 emitted rows are probe P19's `sphere(37, 64)` (§1.14), `sphere(10, 10)` with its exact 1/4, Niven-rich spheres
+and cylinders of 12 and 6, and `plane(33)`. Rust's f32 path gets about a third of their outputs wrong. The port is
+identical on all 35 rows. No row needs the sphere product's accurate path: a mutation check without it passes, since
+the f64 product narrows right even at P19's near-ties.
+
 ### 4.2 Speed (`taskset -c 10 cyrius bench`; two runs agreed)
 
 | Bench | Rust | Cyrius | Ratio | Plan §11 |
@@ -1014,6 +1049,9 @@ How far Rust's f32 sits from the f64-once value on the 36 class-E rows:
 - **Sphere, first cut against final.** The first cut called `sin` and `cos` for every vertex, but θ repeats on every
   ring. Computing each column's pair once, into scratch from the caller's arena, took `sphere_32x16` from 68.1 to
   24.8 µs (−64 %). The bench compared the vertex bytes with the uncached form's, and no golden row changed.
+- **Part 0c (2026-12-01), the correctly rounded primitives** (above), `taskset -c 4 cyrius bench`:
+  `primitives/sphere_32x16` 24.4 → 29.7 µs (5.1× Rust). A first cut that rounded all four products a vertex took
+  60.4 µs. Halving the normal for the position exactly, and checking the product inline, halved that.
 - A terrain vertex costs about 90 ns. That covers two callbacks through `fncall` (height and colour), two clamped
   slopes, a `sqrt` and four f64 divisions.
 - **Core 2 was busy.** A long-running process from another project sat on core 2 during this part. Every bench ran
