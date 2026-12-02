@@ -14786,7 +14786,7 @@ fn sr_fluid_heat_map(t, out) {
 # edge, conductances vec) and a UsHeatFluxField (fluxes vec, two words a vector, nx, ny, dx/dy, max_magnitude). Rust
 # ushma 1.4's types are f64 too: only the names and the flattening changed.
 #
-# **Precision, sections 1–3 (ADR 0003, ADR 0002 #53).** Each output is its exact value rounded once: ushma's values
+# **Precision (ADR 0003, ADR 0002 #53, #54).** Each output is its exact value rounded once: ushma's values
 # are inputs, and the `as f32` casts, the f32 arithmetic on them and soorat's own sub-calls (unit_t, the heat map,
 # with_alpha, xz_heatmap_mesh) are the functions' own steps. A grid's edges are origin + i·spacing from ushma's f64
 # values, its colour the heat map of unit_t's exact quotient (or that times alpha); a profile's sample is
@@ -14794,19 +14794,14 @@ fn sr_fluid_heat_map(t, out) {
 # origin + ((p − min)/range)·scale. Each takes its f64 evaluation where a bound proves it rounds to one f32, else the
 # exact fallbacks below. A guard tests its exact operand (a range against f64::EPSILON).
 #
-# **Precision, sections 4–5 (D4 rule b, class E), until their bite.** Rust narrowed ushma's f64 values to f32 and
-# computed in f32. Here a position is computed in f64 and rounded once; a normalized value Rust narrows is narrowed
-# once, as Rust does, and the colour math after it is Rust's f32 sequence (`(a + b) · 0.5`, the heat map). The
-# network's angles take f32 π widened, and their cos and sin correctly rounded (src/crmath.cyr); its f32 constants
-# (0.1, 0.2, f32::EPSILON) are widened exactly.
+# A network's node i sits at angle 2πi/n exactly (TAU is 2π under the constants rule, as debug's circles), its
+# positions through debug's exact circle path (plan §5's 2^-130 gap). A flux arrow's |q| is √(qx² + qy²) exactly.
 
 include "lib/hisab.cyr"
 include "lib/ushma.cyr"
 
 var _SR_TH_0_1: f64 = f32_to(0x3DCCCCCD);    # 0.1f32
 var _SR_TH_0_2: f64 = f32_to(0x3E4CCCCD);    # 0.2f32
-var _SR_TH_TAU32: f64 = f32_to(0x40C90FDB);  # 2 · std::f32::consts::PI
-var _SR_TH_HALF32 = 0x3F000000;               # 0.5f32, for sections 4 and 5's f32 colour math
 var _sr_th_slack: f64 = 0x3CD0000000000000;  # 2^-50: the fast paths' relative bound (the tests widen it)
 var _SR_TH_TINY: f64 = 0x0170000000000000;   # 2^-1000: the fast paths' absolute bound (subnormal roundings)
 var _SR_TH_BIG: f64 = 0x7830000000000000;    # 2^900: TwoProduct's safe range
@@ -15742,12 +15737,74 @@ fn sr_cycle_diagram_to_lines(cycle, params, pv_offset, batch): i64 {
 
 # ── 4. thermal networks ───────────────────────────────────────────────────────────────
 
+# (c + r·v) + s rounded once to f32 (bits): v the sin (which 0) or cos (which 1) of angle i of n, 2πi/n (TAU is 2π
+# under ADR 0003's constants rule, as debug's circles), its fast f64 value with the exact flag ex (src/debug_geom.cyr's
+# _sr_circ_angle); c, r and s f32 values as f64. debug's _sr_circ_pos with one more exact term:
+# - **Exact** v (0, ±1/2, ±1): r·v is exact, and crsum rounds the three terms once; all zero, the f64 sequence's zero.
+# - **Fast.** The f64 (c + r·v) + s, within 2^-46 of |c| + |r·v| + |s| plus |r|·2^-100 (v within 2^-49, two sums).
+# - **Accurate.** The exact sum of c, s and r times the triple-double v, ± the bound on their error (2^-130 of r·v,
+#   2^-150 of r). If that can't decide, the f32 nearest the sum: at most 1 ulp off, plan §5's gap (as the circles);
+#   c + r·v + s is transcendental there, never on a midpoint.
+# - An input that is not finite: the f64 evaluation (an infinity or NaN).
+#must_use
+fn _sr_nw_pos(c: f64, r: f64, v: f64, s: f64, ex, i, n, which): i64 {
+    var zero: f64 = 0.0;
+    var one: f64 = 1.0;
+    var p: f64 = r * v;
+    var e: f64 = (c + p) + s;
+    var ac: f64 = c;
+    if (ac < zero) { ac = zero - ac; }
+    var ap: f64 = p;
+    if (ap < zero) { ap = zero - ap; }
+    var as: f64 = s;
+    if (as < zero) { as = zero - as; }
+    var mag: f64 = (ac + ap) + as;
+    var fm: f64 = mag - mag;
+    if (fm != zero || mag == zero) { return f32_from(e); }
+    if (ex == 1) { return _sr_cr_sum3_f32(c, p, s, one, 0); }
+    var ke: f64 = _SR_DG_ERR;
+    var ka: f64 = _SR_DG_ABS;
+    var ar: f64 = r;
+    if (ar < zero) { ar = zero - ar; }
+    var err: f64 = (mag * ke) + (ar * ka);
+    var lo = f32_from(e - err);
+    if (lo == f32_from(e + err)) { return lo; }
+    var tb: f64[6];
+    _sr_circ_angle_acc(i, n, &tb);
+    var ts: f64[16];
+    store64(&ts, load64(&c));
+    store64(&ts + 8, load64(&s));
+    var nt = _sr_qd_terms(&ts, 2, r, &tb + which * 24);
+    var kr: f64 = _SR_QD_REL;
+    var kq: f64 = _SR_QD_ABS;
+    var dl: f64 = (ap * kr) + (ar * kq);
+    var ndl: f64 = zero - dl;
+    var rlo = _sr_qd_sum(&ts, nt, ndl, 0);
+    if (rlo == _sr_qd_sum(&ts, nt, dl, 0)) { return rlo; }
+    return _sr_qd_sum(&ts, nt, zero, 0);
+}
+
+# Node k's coordinate (which 1: x, from cos; which 0: z, from sin) plus 0, as the raised edge takes it: the node's own
+# f32 (pos: 32 bytes a node, its sin, cos and flags from _sr_circ_angle, then x and z) unless that is a zero, which the
+# exact sum then signs (an exact zero plus +0 is +0).
+#must_use
+fn _sr_nw_up(pos, k, n, c: f64, r: f64, which): i64 {
+    var q = pos + k * 32;
+    var b = load32(q + 28 - which * 4) & 0xFFFFFFFF;
+    if ((b & 0x7FFFFFFF) != 0) { return b; }
+    var v: f64 = load64(q + which * 8);
+    var zero: f64 = 0.0;
+    return _sr_nw_pos(c, r, v, zero, (load64(q + 16) >> which) & 1, k, n, which);
+}
+
 # Draws network (a ushma UsNetworkVisualization) into batch as a node-link diagram: its n nodes on a circle of radius
-# (f32 bits) about center (3 f32), node i at angle 2π · i / n; each edge whose nodes exist as a line coloured by the
-# mean of their temperatures' places in the network's range, and again node_size · 0.1 higher when its conductance
-# is over half the largest; then each node as a cross of half-size node_size, coloured by its temperature. A
-# temperature's place is over min … max of the node temperatures (a range of at least f64::EPSILON). Nothing for no
-# nodes. 1, or 0 when an allocation fails. Mirrors `thermal_network_to_lines`.
+# (f32 bits) about center (3 f32), node i at angle 2πi/n; each edge whose nodes exist as a line coloured by the heat
+# map of the mean of their temperatures' places in the network's range, and again node_size · 0.1 higher when its
+# conductance is over half the largest (exactly: cond > max/2); then each node as a cross of half-size node_size,
+# coloured by its temperature's place. A place is over min … max of the node temperatures (a range of at least
+# f64::EPSILON). Each output is its exact value rounded once (ADR 0003): positions by _sr_circ_pos and _sr_nw_pos
+# (plan §5's 2^-130 gap), colours by the profile's _sr_tp_color. Nothing for no nodes. 1, or 0 when an allocation
+# fails. Mirrors `thermal_network_to_lines`.
 fn sr_thermal_network_to_lines(network, center, radius, node_size, batch): i64 {
     var nw: *UsNetworkVisualization = _sr_us_network(network);
     var temps = nw.node_temperatures;
@@ -15765,22 +15822,25 @@ fn sr_thermal_network_to_lines(network, center, radius, node_size, batch): i64 {
         if (t > mxt) { mxt = t; }
         i = i + 1;
     }
-    var range: f64 = _sr_max64(mxt - mnt, _SR_VIZ_EPS64);
-    var pos = fl_alloc(n * 16);
+    var rgb[8];
+    var ex = _sr_tp_range(mnt, mxt, &rgb);
+    var rg: f64 = load64(&rgb);
+    var pos = fl_alloc(n * 32);
     if (pos == 0) { return 0; }
     var cx: f64 = f32_to(load32(center));
-    var cy: f64 = f32_to(load32(center + 4));
+    var cyb = load32(center + 4) & 0xFFFFFFFF;
+    var cy: f64 = f32_to(cyb);
     var cz: f64 = f32_to(load32(center + 8));
     var r: f64 = f32_to(radius);
-    var nf: f64 = f64_from(n);
     i = 0;
     while (i < n) {
-        var fi: f64 = f64_from(i);
-        var ang: f64 = (_SR_TH_TAU32 * fi) / nf;
-        var ca: f64 = _sr_km_cr_cos(ang);
-        var sa: f64 = _sr_km_cr_sin(ang);
-        store64(pos + i * 16, cx + (r * ca));
-        store64(pos + i * 16 + 8, cz + (r * sa));
+        var q = pos + i * 32;
+        _sr_circ_angle(i, n, q);
+        var sv: f64 = load64(q);
+        var cv: f64 = load64(q + 8);
+        var fl = load64(q + 16);
+        store32(q + 24, _sr_circ_pos(cx, r, cv, (fl >> 1) & 1, i, n, 1));
+        store32(q + 28, _sr_circ_pos(cz, r, sv, fl & 1, i, n, 0));
         i = i + 1;
     }
     var conds = nw.conductances;
@@ -15790,14 +15850,18 @@ fn sr_thermal_network_to_lines(network, center, radius, node_size, batch): i64 {
     var mxc: f64 = zero;
     i = 0;
     while (i < nc) {
-        var cv: f64 = vec_get(conds, i);
-        mxc = _sr_max64(mxc, cv);
+        var cv2: f64 = vec_get(conds, i);
+        mxc = _sr_max64(mxc, cv2);
         i = i + 1;
     }
     mxc = _sr_max64(mxc, _SR_VIZ_EPS64);
     var half: f64 = 0.5;
+    var hc: f64 = mxc * half;                        # exact: mxc ≥ EPSILON
     var ns: f64 = f32_to(node_size);
-    var raise: f64 = cy + (ns * _SR_TH_0_1);
+    var m1: f64 = zero - 1.0;
+    var mns: f64 = ns * m1;
+    var nsr: f64 = ns * _SR_TH_0_1;                  # exact: two f32
+    var raise = _sr_dg_sum(cy, nsr);
     var pa[16];
     var pb[16];
     var col[16];
@@ -15812,40 +15876,57 @@ fn sr_thermal_network_to_lines(network, center, radius, node_size, batch): i64 {
         if (ea >= 0 && eb >= 0 && ea < n && eb < n) {
             var ta: f64 = vec_get(temps, ea);
             var tb: f64 = vec_get(temps, eb);
-            var na = f32_from((ta - mnt) / range);
-            var nb = f32_from((tb - mnt) / range);
-            sr_visualization_heat_map(_sr_f32_mul(_sr_f32_add(na, nb), _SR_TH_HALF32), &col);
-            var ax: f64 = load64(pos + ea * 16);
-            var az: f64 = load64(pos + ea * 16 + 8);
-            var bx: f64 = load64(pos + eb * 16);
-            var bz: f64 = load64(pos + eb * 16 + 8);
-            _sr_put3(&pa, ax, cy, az);
-            _sr_put3(&pb, bx, cy, bz);
+            _sr_tp_color(ta, tb, mnt, mxt, ex, rg, &col);
+            store32(&pa, load32(pos + ea * 32 + 24));
+            store32(&pa + 4, cyb);
+            store32(&pa + 8, load32(pos + ea * 32 + 28));
+            store32(&pb, load32(pos + eb * 32 + 24));
+            store32(&pb + 4, cyb);
+            store32(&pb + 8, load32(pos + eb * 32 + 28));
             if (SrLineBatch_line(batch, &pa, &pb, &col) == 0) { ok = 0; }
             var cond: f64 = zero;
             if (e < nc) { cond = vec_get(conds, e); }
-            if (cond / mxc > half) {
-                _sr_put3(&pa, ax, raise, az);
-                _sr_put3(&pb, bx, raise, bz);
+            if (cond > hc) {
+                store32(&pa, _sr_nw_up(pos, ea, n, cx, r, 1));
+                store32(&pa + 4, raise);
+                store32(&pa + 8, _sr_nw_up(pos, ea, n, cz, r, 0));
+                store32(&pb, _sr_nw_up(pos, eb, n, cx, r, 1));
+                store32(&pb + 4, raise);
+                store32(&pb + 8, _sr_nw_up(pos, eb, n, cz, r, 0));
                 if (SrLineBatch_line(batch, &pa, &pb, &col) == 0) { ok = 0; }
             }
         }
         e = e + 1;
     }
+    var ylo = _sr_dg_sum(cy, mns);
+    var yhi = _sr_dg_sum(cy, ns);
     i = 0;
     while (i < n) {
         var tn: f64 = vec_get(temps, i);
-        sr_visualization_heat_map(f32_from((tn - mnt) / range), &col);
-        var px: f64 = load64(pos + i * 16);
-        var pz: f64 = load64(pos + i * 16 + 8);
-        _sr_put3(&pa, px - ns, cy, pz);
-        _sr_put3(&pb, px + ns, cy, pz);
+        _sr_tp_color(tn, tn, mnt, mxt, ex, rg, &col);
+        var q2 = pos + i * 32;
+        var sv2: f64 = load64(q2);
+        var cv3: f64 = load64(q2 + 8);
+        var fl2 = load64(q2 + 16);
+        var xb = load32(q2 + 24) & 0xFFFFFFFF;
+        var zb = load32(q2 + 28) & 0xFFFFFFFF;
+        store32(&pa, _sr_nw_pos(cx, r, cv3, mns, (fl2 >> 1) & 1, i, n, 1));
+        store32(&pa + 4, cyb);
+        store32(&pa + 8, zb);
+        store32(&pb, _sr_nw_pos(cx, r, cv3, ns, (fl2 >> 1) & 1, i, n, 1));
+        store32(&pb + 4, cyb);
+        store32(&pb + 8, zb);
         if (SrLineBatch_line(batch, &pa, &pb, &col) == 0) { ok = 0; }
-        _sr_put3(&pa, px, cy - ns, pz);
-        _sr_put3(&pb, px, cy + ns, pz);
+        store32(&pa, xb);
+        store32(&pa + 4, ylo);
+        store32(&pb, xb);
+        store32(&pb + 4, yhi);
+        store32(&pb + 8, zb);
         if (SrLineBatch_line(batch, &pa, &pb, &col) == 0) { ok = 0; }
-        _sr_put3(&pa, px, cy, pz - ns);
-        _sr_put3(&pb, px, cy, pz + ns);
+        store32(&pa + 4, cyb);
+        store32(&pa + 8, _sr_nw_pos(cz, r, sv2, mns, fl2 & 1, i, n, 0));
+        store32(&pb + 4, cyb);
+        store32(&pb + 8, _sr_nw_pos(cz, r, sv2, ns, fl2 & 1, i, n, 0));
         if (SrLineBatch_line(batch, &pa, &pb, &col) == 0) { ok = 0; }
         i = i + 1;
     }
@@ -15854,20 +15935,337 @@ fn sr_thermal_network_to_lines(network, center, radius, node_size, batch): i64 {
 }
 
 # ── 5. heat-flux arrows ───────────────────────────────────────────────────────────────
+# An arrow's every coordinate is B + W/√R (ADR 0003): B = i·d, W = S·(c1·qa + c2·qb) with c1, c2 among 1, 1 − h and
+# ±h (h = 0.2f32, the head's share), and R = |q|² for a clamped arrow (u·len = q·S/|q|) or max² (u·len = q·S/max, the
+# |q| cancelling). Its colour is the heat map of t = |q|/max. The fast path follows Rust's order in f64 within a bound
+# wherever |q| and the largest are finite in f64 (a subnormal step's absolute error, under 2^-945 even times the
+# scale, stays far inside the bound's width at any nonzero f32; a zero goes exact); the exact path compares squares of
+# big numbers (src/crsum.cyr's _sr_bn_*), since qx² + qy² of any f64 can leave even the xs accumulator's range. A
+# cell's context (_sr_fx_pcmp's) holds m at 0, i and d at 8 and 16, S at 24, c1 and qa at 32 and 40, c2 and qb at 48
+# and 56, then R as a kind (0: r1² + r2², 1: r1²) at 64 with r1 and r2 at 72 and 80.
 
-# |(qx, qy)| in f64.
+# The big a² + b² (kind 0) or a² (kind 1), or 0 when an allocation fails.
+fn _sr_fx_sq(kind, a: f64, b: f64): i64 {
+    var ba = _sr_bn_f64(a);
+    if (ba == 0) { return 0; }
+    var a2 = _sr_bn_mul(ba, ba);
+    _sr_bn_free(ba);
+    if (kind == 1 || a2 == 0) { return a2; }
+    var bb = _sr_bn_f64(b);
+    if (bb == 0) { return _sr_bn_free(a2); }
+    var b2 = _sr_bn_mul(bb, bb);
+    _sr_bn_free(bb);
+    if (b2 == 0) { return _sr_bn_free(a2); }
+    var s = _sr_bn_add(a2, b2, 0);
+    _sr_bn_free3(a2, b2, 0);
+    return s;
+}
+
+# The sign of k1·X − k2·Y for bigs X and Y and f64 k1, k2, exactly (0 when an allocation fails).
 #must_use
-fn _sr_hypot2(qx: f64, qy: f64): f64 {
-    var r: f64 = f64_sqrt((qx * qx) + (qy * qy));
-    return r;
+fn _sr_fx_cmp2(x, k1: f64, y, k2: f64): i64 {
+    var b1 = _sr_bn_f64(k1);
+    var b2 = _sr_bn_f64(k2);
+    var p1 = 0;
+    var p2 = 0;
+    if (b1 != 0 && b2 != 0) {
+        p1 = _sr_bn_mul(x, b1);
+        p2 = _sr_bn_mul(y, b2);
+    }
+    var s = 0;
+    if (p1 != 0 && p2 != 0) {
+        var d = _sr_bn_add(p1, p2, 1);
+        if (d != 0) { s = _sr_sp_bsign(d); }
+        _sr_bn_free(d);
+    }
+    _sr_bn_free3(b1, b2, p1);
+    _sr_bn_free(p2);
+    return s;
+}
+
+# k·(a² + b²) (kind 0) or k·a² (kind 1) at out, when every product and the sum are exact in f64 (TwoProduct's and
+# TwoSum's errors zero, a and b zero or within 2^±480): 1, else 0.
+fn _sr_fx_sqx(kind, a: f64, b: f64, k: f64, out): i64 {
+    var zero: f64 = 0.0;
+    var lo: f64 = 0x21F0000000000000;              # 2^-480
+    var hi: f64 = 0x5DF0000000000000;              # 2^480
+    var aa: f64 = a;
+    if (aa < zero) { aa = zero - aa; }
+    var ab: f64 = b;
+    if (ab < zero) { ab = zero - ab; }
+    if (aa > hi || ab > hi || (aa != zero && aa < lo) || (ab != zero && ab < lo)) { return 0; }
+    var ah, al = _sr_km_two_prod(a, a);
+    if (al != zero) { return 0; }
+    var sm: f64 = ah;
+    if (kind == 0) {
+        var bh, bl = _sr_km_two_prod(b, b);
+        if (bl != zero) { return 0; }
+        sm = ah + bh;
+        var bv: f64 = sm - ah;
+        var er: f64 = (ah - (sm - bv)) + (bh - bv);
+        if (er != zero) { return 0; }
+    }
+    var kh, kl = _sr_km_two_prod(sm, k);
+    if (kl != zero) { return 0; }
+    store64(out, kh);
+    return 1;
+}
+
+# The sign of k1·X − k2·Y, X and Y the squares _sr_fx_sq builds from (kx, xa, xb) and (ky, ya, yb): compared in f64
+# when both are exact there (_sr_fx_sqx), else on big numbers (0 when an allocation fails).
+#must_use
+fn _sr_fx_qcmp(kx, xa: f64, xb: f64, k1: f64, ky, ya: f64, yb: f64, k2: f64): i64 {
+    var o[16];
+    if (_sr_fx_sqx(kx, xa, xb, k1, &o) == 1 && _sr_fx_sqx(ky, ya, yb, k2, &o + 8) == 1) {
+        var u: f64 = load64(&o);
+        var v: f64 = load64(&o + 8);
+        if (u > v) { return 1; }
+        if (u < v) { return 0 - 1; }
+        return 0;
+    }
+    var bx = _sr_fx_sq(kx, xa, xb);
+    var by = _sr_fx_sq(ky, ya, yb);
+    var sg = 0;
+    if (bx != 0 && by != 0) { sg = _sr_fx_cmp2(bx, k1, by, k2); }
+    _sr_bn_free3(bx, by, 0);
+    return sg;
+}
+
+# The sign of a·√X + b·√Y for bigs a, b and X, Y > 0, exactly: the terms' signs, or sign(a)·sign(a²X − b²Y) when they
+# differ (0 when an allocation fails).
+#must_use
+fn _sr_fx_sroot(a, x, b, y): i64 {
+    var sa = _sr_sp_bsign(a);
+    var sb = _sr_sp_bsign(b);
+    if (sa == 0) { return sb; }
+    if (sb == 0 || sa == sb) { return sa; }
+    var a2 = _sr_bn_mul(a, a);
+    var b2 = _sr_bn_mul(b, b);
+    var s = 0;
+    if (a2 != 0 && b2 != 0) {
+        var ax = _sr_bn_mul(a2, x);
+        var by = _sr_bn_mul(b2, y);
+        if (ax != 0 && by != 0) {
+            var d = _sr_bn_add(ax, by, 1);
+            if (d != 0) { s = _sr_sp_bsign(d); }
+            _sr_bn_free(d);
+        }
+        _sr_bn_free3(ax, by, 0);
+    }
+    _sr_bn_free3(a2, b2, 0);
+    if (sa < 0) { s = 0 - s; }
+    return s;
+}
+
+# _sr_dl_round's comparator for a coordinate: the sign of B + W/√R − m = ((B − m)·√R + W)/√R (cell context cc).
+#must_use
+fn _sr_fx_pcmp(cc): i64 {
+    var m: f64 = load64(cc);
+    var fi: f64 = load64(cc + 8);
+    var d: f64 = load64(cc + 16);
+    var bi = _sr_bn_f64(fi);
+    var bd = _sr_bn_f64(d);
+    var bm = _sr_bn_f64(m);
+    var bb = 0;
+    if (bi != 0 && bd != 0) { bb = _sr_bn_mul(bi, bd); }
+    var al = 0;
+    if (bb != 0 && bm != 0) { al = _sr_bn_add(bb, bm, 1); }
+    _sr_bn_free3(bi, bd, bm);
+    _sr_bn_free(bb);
+    var w = 0;
+    var k = 0;
+    var t0 = 0;
+    while (k < 2) {
+        var c: f64 = load64(cc + 32 + k * 16);
+        var q: f64 = load64(cc + 40 + k * 16);
+        var bc = _sr_bn_f64(c);
+        var bq = _sr_bn_f64(q);
+        var pr = 0;
+        if (bc != 0 && bq != 0) { pr = _sr_bn_mul(bc, bq); }
+        _sr_bn_free3(bc, bq, 0);
+        if (k == 0) {
+            t0 = pr;
+        } elif (t0 != 0 && pr != 0) {
+            w = _sr_bn_add(t0, pr, 0);
+        }
+        if (k == 1) { _sr_bn_free3(t0, pr, 0); }
+        k = k + 1;
+    }
+    var s: f64 = load64(cc + 24);
+    var bs = _sr_bn_f64(s);
+    var ws = 0;
+    if (bs != 0 && w != 0) { ws = _sr_bn_mul(bs, w); }
+    _sr_bn_free3(bs, w, 0);
+    var r1: f64 = load64(cc + 72);
+    var r2: f64 = load64(cc + 80);
+    var rr = _sr_fx_sq(load64(cc + 64), r1, r2);
+    var one = _sr_bn_pow2(0, 0);
+    var sg = 0;
+    if (al != 0 && ws != 0 && rr != 0 && one != 0) { sg = _sr_fx_sroot(al, rr, ws, one); }
+    _sr_bn_free3(al, ws, rr);
+    _sr_bn_free(one);
+    return sg;
+}
+
+# _sr_dl_round's comparator for a heat-map channel p·t + q0 at t = √(Qq/RM): the sign of p·√Qq + (q0 − m)·√RM
+# (context: m at 0, p and q0 at 8 and 16, qx and qy at 24 and 32, RM's kind, r1 and r2 at 40, 48 and 56).
+#must_use
+fn _sr_fx_hcmp(hc): i64 {
+    var m: f64 = load64(hc);
+    var p: f64 = load64(hc + 8);
+    var q0: f64 = load64(hc + 16);
+    var qx: f64 = load64(hc + 24);
+    var qy: f64 = load64(hc + 32);
+    var r1: f64 = load64(hc + 48);
+    var r2: f64 = load64(hc + 56);
+    var bp = _sr_bn_f64(p);
+    var bq = _sr_bn_f64(q0);
+    var bm = _sr_bn_f64(m);
+    var kk = 0;
+    if (bq != 0 && bm != 0) { kk = _sr_bn_add(bq, bm, 1); }
+    var qq = _sr_fx_sq(0, qx, qy);
+    var rm = _sr_fx_sq(load64(hc + 40), r1, r2);
+    var sg = 0;
+    if (bp != 0 && kk != 0 && qq != 0 && rm != 0) { sg = _sr_fx_sroot(bp, qq, kk, rm); }
+    _sr_bn_free3(bp, bq, bm);
+    _sr_bn_free3(kk, qq, rm);
+    return sg;
+}
+
+# The heat map of t = |q|/max < 1 at its exact value into out: the band by exact signs (16·Qq against RM, 4·Qq against
+# RM, 16·Qq against 9·RM; an equality is a band's edge, t = ¼, ½ or ¾, whose colour is exact) and its channel through
+# _sr_dl_round, bracketed by [tl, th] (have 1) or 0 … 1. hc is _sr_fx_hcmp's context with q and RM set.
+fn _sr_fx_heat_x(hc, tl: f64, th: f64, have, out) {
+    var qx: f64 = load64(hc + 24);
+    var qy: f64 = load64(hc + 32);
+    var rk = load64(hc + 40);
+    var r1: f64 = load64(hc + 48);
+    var r2: f64 = load64(hc + 56);
+    var one: f64 = 1.0;
+    var four: f64 = 4.0;
+    var nine: f64 = 9.0;
+    var sixteen: f64 = 16.0;
+    var band = 4;
+    var s1 = _sr_fx_qcmp(0, qx, qy, sixteen, rk, r1, r2, one);
+    if (s1 == 0) { return sr_visualization_heat_map(0x3E800000, out); }   # t = ¼ exactly
+    if (s1 < 0) {
+        band = 1;
+    } else {
+        var s2 = _sr_fx_qcmp(0, qx, qy, four, rk, r1, r2, one);
+        if (s2 == 0) { return sr_visualization_heat_map(0x3F000000, out); }   # t = ½
+        if (s2 < 0) {
+            band = 2;
+        } else {
+            var s3 = _sr_fx_qcmp(0, qx, qy, sixteen, rk, r1, r2, nine);
+            if (s3 == 0) { return sr_visualization_heat_map(0x3F400000, out); }   # t = ¾
+            if (s3 < 0) { band = 3; }
+        }
+    }
+    var zero: f64 = 0.0;
+    var two: f64 = 2.0;
+    var p: f64 = four;
+    var q0: f64 = zero;
+    if (band == 2) {
+        p = zero - four;
+        q0 = two;
+    } elif (band == 3) {
+        q0 = zero - two;
+    } elif (band == 4) {
+        p = zero - four;
+        q0 = four;
+    }
+    store64(hc + 8, p);
+    store64(hc + 16, q0);
+    var lo = 0;
+    var hi = 0x3F800000;
+    if (have == 1) {
+        var c1: f64 = (p * tl) + q0;
+        var c2: f64 = (p * th) + q0;
+        var o1 = _sr_f32_ord(f32_from(c1));
+        var o2 = _sr_f32_ord(f32_from(c2));
+        if (o2 < o1) {
+            var sw = o1;
+            o1 = o2;
+            o2 = sw;
+        }
+        if (o1 > 0) { lo = o1; }
+        if (o2 < 0x3F800000) { hi = o2; }
+    }
+    var c = _sr_dl_round(lo, hi, &_sr_fx_hcmp, hc);
+    if (band == 1) { return _sr_color_set(out, 0, c, 0x3F800000, 0x3F800000); }
+    if (band == 2) { return _sr_color_set(out, 0, 0x3F800000, c, 0x3F800000); }
+    if (band == 3) { return _sr_color_set(out, c, 0x3F800000, 0, 0x3F800000); }
+    return _sr_color_set(out, 0x3F800000, c, 0, 0x3F800000);
+}
+
+# i·d rounded once to f32 (bits): Rust's `i as f32 * d`, through _sr_th_lin from −0 (IEEE 754's additive identity, so
+# a zero product keeps its sign); a non-finite d: the f64 product, exact there.
+#must_use
+fn _sr_fx_base(i, d: f64): i64 {
+    var zero: f64 = 0.0;
+    var fd: f64 = d - d;
+    var fi: f64 = f64_from(i);
+    if (fd != zero) {
+        var p: f64 = fi * d;
+        return f32_from(p);
+    }
+    var one: f64 = 1.0;
+    var nz: f64 = zero * (zero - one);
+    return _sr_th_lin(nz, one, i, d);
+}
+
+# A coordinate B + W/√R of the cell cc with W's coefficients c1, c2 (arm 1 when the chain has a head term): x, its
+# Rust-order f64 value, and mag, the sum of its terms' magnitudes. With |q| and the largest finite (fast 1) x is
+# within 2^-48 of mag plus |x| of the value, so 4 times that (16 slacks) deciding one nonzero f32 gives it; else
+# _sr_dl_round on _sr_fx_pcmp, bracketed by that bound or −∞ … +∞. When every term in Rust's chain is a zero, x is
+# exact (IEEE 754's sign); otherwise a zero takes the exact value's sign, a cancellation's +0. A non-finite x (an
+# infinite or NaN spacing or scale) is Rust's, exact there.
+#must_use
+fn _sr_fx_coord(cc, c1: f64, c2: f64, arm, x: f64, mag: f64, fast): i64 {
+    var zero: f64 = 0.0;
+    var fx: f64 = x - x;
+    if (fx != zero) { return f32_from(x); }
+    var r = f32_from(x);
+    var sixteen: f64 = 16.0;
+    var ax: f64 = x;
+    if (ax < zero) { ax = zero - ax; }
+    var eb: f64 = ((mag + ax) * (_sr_th_slack * sixteen)) + _SR_TH_TINY;
+    var xl: f64 = x - eb;
+    var xh: f64 = x + eb;
+    if (fast == 1 && (r & 0x7FFFFFFF) != 0 && f32_from(xl) == r && f32_from(xh) == r) { return r; }
+    var fi: f64 = load64(cc + 8);
+    var d: f64 = load64(cc + 16);
+    var sc: f64 = load64(cc + 24);
+    var qa: f64 = load64(cc + 40);
+    var qb: f64 = load64(cc + 56);
+    var zt = 0;                                     # every term in Rust's chain a zero: x is exact
+    if ((fi == zero || d == zero) && (sc == zero || (qa == zero && (arm == 0 || qb == zero)))) { zt = 1; }
+    if (zt == 1) { return r; }
+    store64(cc + 32, c1);
+    store64(cc + 48, c2);
+    var lo = 0xFF800000;
+    var hi = 0x7F800000;
+    if (fast == 1) {
+        lo = f32_from(xl);
+        hi = f32_from(xh);
+    }
+    var rr = _sr_dl_round(lo, hi, &_sr_fx_pcmp, cc);
+    if ((rr & 0x7FFFFFFF) != 0) { return rr; }
+    store64(cc, zero);
+    var s = _sr_fx_pcmp(cc);
+    if (s > 0) { return 0; }
+    if (s < 0) { return 0x80000000; }
+    return 0;
 }
 
 # Draws flux (a ushma UsHeatFluxField) into batch as arrows on the XZ plane at y_pos (f32 bits): from each grid point
 # (ix · dx, iy · dy) along its flux (qx, qy → x, z), as long as arrow_scale (f32 bits) times its magnitude over the
 # largest (clamped to 1), with a head 0.2 of that and coloured by the same ratio. The largest is the stored
 # max_magnitude when finite and positive, else the largest finite magnitude, and at least f32::EPSILON. A non-finite
-# or shorter than f32::EPSILON flux draws nothing. Nothing when the fluxes don't cover nx · ny (warning). 1, or 0 when
-# an allocation fails. Mirrors `heat_flux_to_arrows`.
+# flux or one shorter than f32::EPSILON draws nothing. Each output is its exact value rounded once (ADR 0003): |q| =
+# √(qx² + qy²) exactly, so a flux past f32's range draws; the comparisons with f32::EPSILON and the largest are exact.
+# Nothing when the fluxes don't cover nx · ny (warning). 1, or 0 when an allocation fails. Mirrors
+# `heat_flux_to_arrows`.
 fn sr_heat_flux_to_arrows(flux, y_pos, arrow_scale, batch): i64 {
     var fx: *UsHeatFluxField = _sr_us_flux(flux);
     var fl = fx.fluxes;
@@ -15882,29 +16280,101 @@ fn sr_heat_flux_to_arrows(flux, y_pos, arrow_scale, batch): i64 {
     _sr_debug("soorat::thermo_render: building heat flux arrows");
     var zero: f64 = 0.0;
     var one: f64 = 1.0;
+    var sixteen: f64 = 16.0;
+    var dn: f64 = one - (_sr_th_slack * sixteen);
+    var up: f64 = one + (_sr_th_slack * sixteen);
+    var eps: f64 = _SR_F32_EPS;
+    # The largest: RM = r1² (kind 1) or r1² + r2² (kind 0), mf its f64 within 3·2^-53.
+    var kind = 1;
+    var r1: f64 = eps;
+    var r2: f64 = zero;
+    var mf: f64 = eps;
     var mm: f64 = fx.max_magnitude;
-    var mxm: f64 = zero;
-    if (_sr_f64_finite(mm) == 1 && mm > zero) {
-        mxm = mm;
+    var fmm: f64 = mm - mm;
+    if (fmm == zero && mm > zero) {
+        r1 = mm;                                       # f32::EPSILON's floor changes nothing: each drawn |q| ≥ EPSILON
+        mf = mm;
     } else {
-        var found = 0;
+        var best = 0 - 1;
+        var bm: f64 = zero;
         var k = 0;
         while (k < nv) {
             var qa: f64 = vec_get(fl, k * 2);
             var qb: f64 = vec_get(fl, k * 2 + 1);
-            var m: f64 = _sr_hypot2(qa, qb);
-            if (_sr_f64_finite(m) == 1) {
-                if (found == 0 || m >= mxm) { mxm = m; }
-                found = 1;
+            var fq: f64 = (qa - qa) + (qb - qb);
+            if (fq == zero) {
+                var ka: f64 = qa;                    # |q| within 3·2^-53, as below
+                if (ka < zero) { ka = zero - ka; }
+                var kb: f64 = qb;
+                if (kb < zero) { kb = zero - kb; }
+                if (kb > ka) {
+                    var kt: f64 = ka;
+                    ka = kb;
+                    kb = kt;
+                }
+                var mk: f64 = zero;
+                if (ka != zero) {
+                    var kr: f64 = kb / ka;
+                    mk = ka * f64_sqrt(one + (kr * kr));
+                }
+                var take = 0;
+                if (best < 0) {
+                    take = 1;
+                } else {
+                    var fk: f64 = (mk - mk) + (bm - bm);
+                    if (fk == zero && mk > bm * up) {
+                        take = 1;
+                    } elif (fk != zero || mk >= bm * dn) {
+                        var bx: f64 = vec_get(fl, best * 2);
+                        var by: f64 = vec_get(fl, best * 2 + 1);
+                        if (_sr_fx_qcmp(0, qa, qb, one, 0, bx, by, one) > 0) { take = 1; }
+                    }
+                }
+                if (take == 1) {
+                    best = k;
+                    bm = mk;
+                }
             }
             k = k + 1;
         }
+        # A largest below f32::EPSILON needs no floor: no arrow is drawn then (each drawn |q| is at least EPSILON).
+        if (best >= 0) {
+            var sx: f64 = vec_get(fl, best * 2);
+            var sy: f64 = vec_get(fl, best * 2 + 1);
+            kind = 0;
+            r1 = sx;
+            r2 = sy;
+            mf = bm;
+        }
     }
-    mxm = _sr_max64(mxm, _SR_F32_EPS);
     var dx: f64 = fx.dx;
     var dy: f64 = fx.dy;
-    var y: f64 = f32_to(y_pos);
+    var yb = y_pos & 0xFFFFFFFF;
     var sc: f64 = f32_to(arrow_scale);
+    var hh: f64 = _SR_TH_0_2;
+    var ch: f64 = one - hh;
+    var mh: f64 = zero - hh;
+    var fmf: f64 = mf - mf;
+    var k16: f64 = _sr_th_slack * sixteen;
+    var tiny: f64 = _SR_TH_TINY;
+    # Without cancellation (the terms' magnitudes at most 2|x|) x is within 2^-44.4·|x|, under 400 of its f64 ulps, of
+    # the value: when its low 29 bits lie more than mw from an f32 midpoint's (2^60 slacks: 1024), it narrows alike.
+    var two60: f64 = 0x43B0000000000000;
+    var mw = f64_to(_sr_th_slack * two60);
+    var ccx[96];
+    var ccz[96];
+    var hc[64];
+    store64(&ccx + 24, sc);
+    store64(&ccz + 24, sc);
+    store64(&ccx + 16, dx);
+    store64(&ccz + 16, dy);
+    var colb = fl_alloc(nx * 4 + 8);                 # each column's base x, once
+    if (colb == 0) { return 0; }
+    var c0 = 0;
+    while (c0 < nx) {
+        store32(colb + c0 * 4, _sr_fx_base(c0, dx));
+        c0 = c0 + 1;
+    }
     var bs[16];
     var tp[16];
     var arm[16];
@@ -15912,39 +16382,205 @@ fn sr_heat_flux_to_arrows(flux, y_pos, arrow_scale, batch): i64 {
     var ok = 1;
     var iy = 0;
     while (iy < ny) {
+        var bzb = _sr_fx_base(iy, dy);
+        var fiy: f64 = f64_from(iy);
+        var bz: f64 = fiy * dy;
+        var abz: f64 = bz;
+        if (abz < zero) { abz = zero - abz; }
+        store64(&ccz + 8, fiy);
         var ix = 0;
         while (ix < nx) {
             var qx: f64 = vec_get(fl, (iy * nx + ix) * 2);
             var qy: f64 = vec_get(fl, (iy * nx + ix) * 2 + 1);
-            var mag: f64 = _sr_hypot2(qx, qy);
-            if (_sr_f64_finite(mag) == 1 && mag >= _SR_F32_EPS) {
-                var dxr: f64 = qx / mag;
-                var dzr: f64 = qy / mag;
-                var t: f64 = mag / mxm;
-                if (t < zero) { t = zero; }
-                if (t > one) { t = one; }
+            var draw = 0;
+            var fin: f64 = (qx - qx) + (qy - qy);
+            var magq: f64 = zero;
+            if (fin == zero) {
+                var ma: f64 = qx;                    # |q| within 3·2^-53: the larger part times √(1 + r²)
+                if (ma < zero) { ma = zero - ma; }
+                var mb: f64 = qy;
+                if (mb < zero) { mb = zero - mb; }
+                if (mb > ma) {
+                    var mt: f64 = ma;
+                    ma = mb;
+                    mb = mt;
+                }
+                if (ma != zero) {
+                    var mr: f64 = mb / ma;
+                    magq = ma * f64_sqrt(one + (mr * mr));
+                }
+                var fm: f64 = magq - magq;
+                if (fm == zero && magq > eps * up) {
+                    draw = 1;
+                } elif (fm != zero || magq >= eps * dn) {
+                    if (_sr_fx_qcmp(0, qx, qy, one, 1, eps, zero, one) >= 0) { draw = 1; }
+                }
+            }
+            if (draw == 1) {
+                var safe = 0;
+                var fmq: f64 = (magq - magq) + fmf;
+                if (fmq == zero) { safe = 1; }
+                # The clamp, |q| ≥ max, exactly.
+                var clamp = 0;
+                var fm2: f64 = magq - magq;
+                if (fm2 == zero && magq > mf * up) {
+                    clamp = 1;
+                } elif (fm2 != zero || magq >= mf * dn) {
+                    if (_sr_fx_qcmp(0, qx, qy, one, kind, r1, r2, one) >= 0) { clamp = 1; }
+                }
+                var t: f64 = one;
+                if (clamp == 0) { t = magq / mf; }
+                # The colour.
+                if (clamp == 1) {
+                    sr_visualization_heat_map(0x3F800000, &col);
+                } else {
+                    var et: f64 = (t * k16) + tiny;
+                    var tl: f64 = t - et;
+                    if (tl < zero) { tl = zero; }
+                    var th: f64 = t + et;
+                    if (safe == 0 || _sr_th_heat_iv(tl, th, &col) == 0) {
+                        store64(&hc + 24, qx);
+                        store64(&hc + 32, qy);
+                        store64(&hc + 40, kind);
+                        store64(&hc + 48, r1);
+                        store64(&hc + 56, r2);
+                        _sr_fx_heat_x(&hc, tl, th, safe, &col);
+                    }
+                }
+                # Rust's order in f64: the fast estimates, and the chain an exact zero takes its sign from.
+                var dxr: f64 = qx / magq;
+                var dzr: f64 = qy / magq;
                 var len: f64 = t * sc;
+                var hs: f64 = len * hh;
                 var fix: f64 = f64_from(ix);
-                var fiy: f64 = f64_from(iy);
                 var bx: f64 = fix * dx;
-                var bz: f64 = fiy * dy;
-                var tx: f64 = bx + (dxr * len);
-                var tz: f64 = bz + (dzr * len);
-                sr_visualization_heat_map(f32_from(t), &col);
-                _sr_put3(&bs, bx, y, bz);
-                _sr_put3(&tp, tx, y, tz);
+                var ux: f64 = dxr * len;
+                var uz: f64 = dzr * len;
+                var tx: f64 = bx + ux;
+                var tz: f64 = bz + uz;
+                var hx: f64 = dxr * hs;
+                var hz: f64 = dzr * hs;
+                var px: f64 = (zero - dzr) * hs;
+                var kx: f64 = tx - hx;
+                var kz: f64 = tz - hz;
+                var a1x: f64 = kx + px;
+                var a1z: f64 = kz + hx;
+                var a2x: f64 = kx - px;
+                var a2z: f64 = kz - hx;
+                var abx: f64 = bx;
+                if (abx < zero) { abx = zero - abx; }
+                var aux: f64 = ux;
+                if (aux < zero) { aux = zero - aux; }
+                var auz: f64 = uz;
+                if (auz < zero) { auz = zero - auz; }
+                var ahx: f64 = hx;
+                if (ahx < zero) { ahx = zero - ahx; }
+                var ahz: f64 = hz;
+                if (ahz < zero) { ahz = zero - ahz; }
+                var mtx: f64 = abx + aux;
+                var mtz: f64 = abz + auz;
+                var max2: f64 = (mtx + ahx) + ahz;
+                var maz2: f64 = (mtz + ahz) + ahx;
+                # Each coordinate: the bit-window check inline; _sr_fx_coord (the interval check, then the exact path)
+                # only when it can't decide.
+                var slow = 0;
+                var r0 = f32_from(tx);
+                var b0 = load64(&tx);
+                var e0 = (b0 >> 52) & 0x7FF;
+                var g0 = (b0 & 0x1FFFFFFF) - 0x10000000;
+                if (g0 < 0) { g0 = 0 - g0; }
+                var w0: f64 = tx + tx;
+                if (w0 < zero) { w0 = zero - w0; }
+                if (safe == 0 || e0 <= 896 || e0 >= 1151 || g0 <= mw || mtx > w0) { slow = slow | 1; }
+                var r1b = f32_from(a1x);
+                var b1 = load64(&a1x);
+                var e1 = (b1 >> 52) & 0x7FF;
+                var g1 = (b1 & 0x1FFFFFFF) - 0x10000000;
+                if (g1 < 0) { g1 = 0 - g1; }
+                var w1: f64 = a1x + a1x;
+                if (w1 < zero) { w1 = zero - w1; }
+                if (safe == 0 || e1 <= 896 || e1 >= 1151 || g1 <= mw || max2 > w1) { slow = slow | 2; }
+                var r2b = f32_from(a2x);
+                var b2 = load64(&a2x);
+                var e2 = (b2 >> 52) & 0x7FF;
+                var g2 = (b2 & 0x1FFFFFFF) - 0x10000000;
+                if (g2 < 0) { g2 = 0 - g2; }
+                var w2: f64 = a2x + a2x;
+                if (w2 < zero) { w2 = zero - w2; }
+                if (safe == 0 || e2 <= 896 || e2 >= 1151 || g2 <= mw || max2 > w2) { slow = slow | 4; }
+                var r3 = f32_from(tz);
+                var b3 = load64(&tz);
+                var e3 = (b3 >> 52) & 0x7FF;
+                var g3 = (b3 & 0x1FFFFFFF) - 0x10000000;
+                if (g3 < 0) { g3 = 0 - g3; }
+                var w3: f64 = tz + tz;
+                if (w3 < zero) { w3 = zero - w3; }
+                if (safe == 0 || e3 <= 896 || e3 >= 1151 || g3 <= mw || mtz > w3) { slow = slow | 8; }
+                var r4 = f32_from(a1z);
+                var b4 = load64(&a1z);
+                var e4 = (b4 >> 52) & 0x7FF;
+                var g4 = (b4 & 0x1FFFFFFF) - 0x10000000;
+                if (g4 < 0) { g4 = 0 - g4; }
+                var w4: f64 = a1z + a1z;
+                if (w4 < zero) { w4 = zero - w4; }
+                if (safe == 0 || e4 <= 896 || e4 >= 1151 || g4 <= mw || maz2 > w4) { slow = slow | 16; }
+                var r5 = f32_from(a2z);
+                var b5 = load64(&a2z);
+                var e5 = (b5 >> 52) & 0x7FF;
+                var g5 = (b5 & 0x1FFFFFFF) - 0x10000000;
+                if (g5 < 0) { g5 = 0 - g5; }
+                var w5: f64 = a2z + a2z;
+                if (w5 < zero) { w5 = zero - w5; }
+                if (safe == 0 || e5 <= 896 || e5 >= 1151 || g5 <= mw || maz2 > w5) { slow = slow | 32; }
+                if (slow != 0) {
+                    var rk = kind;
+                    var ra: f64 = r1;
+                    var rc: f64 = r2;
+                    if (clamp == 1) {
+                        rk = 0;
+                        ra = qx;
+                        rc = qy;
+                    }
+                    store64(&ccx + 8, fix);
+                    store64(&ccx + 40, qx);
+                    store64(&ccx + 56, qy);
+                    store64(&ccz + 40, qy);
+                    store64(&ccz + 56, qx);
+                    var w = 0;
+                    while (w < 2) {
+                        var cw = &ccx;
+                        if (w == 1) { cw = &ccz; }
+                        store64(cw + 64, rk);
+                        store64(cw + 72, ra);
+                        store64(cw + 80, rc);
+                        w = w + 1;
+                    }
+                    if ((slow & 1) != 0) { r0 = _sr_fx_coord(&ccx, one, zero, 0, tx, mtx, safe); }
+                    if ((slow & 2) != 0) { r1b = _sr_fx_coord(&ccx, ch, mh, 1, a1x, max2, safe); }
+                    if ((slow & 4) != 0) { r2b = _sr_fx_coord(&ccx, ch, hh, 1, a2x, max2, safe); }
+                    if ((slow & 8) != 0) { r3 = _sr_fx_coord(&ccz, one, zero, 0, tz, mtz, safe); }
+                    if ((slow & 16) != 0) { r4 = _sr_fx_coord(&ccz, ch, hh, 1, a1z, maz2, safe); }
+                    if ((slow & 32) != 0) { r5 = _sr_fx_coord(&ccz, ch, mh, 1, a2z, maz2, safe); }
+                }
+                store32(&bs, load32(colb + ix * 4));
+                store32(&bs + 4, yb);
+                store32(&bs + 8, bzb);
+                store32(&tp, r0);
+                store32(&tp + 4, yb);
+                store32(&tp + 8, r3);
+                store32(&arm, r1b);
+                store32(&arm + 4, yb);
+                store32(&arm + 8, r4);
                 if (SrLineBatch_line(batch, &bs, &tp, &col) == 0) { ok = 0; }
-                var hs: f64 = len * _SR_TH_0_2;
-                var bkx: f64 = tx - (dxr * hs);
-                var bkz: f64 = tz - (dzr * hs);
-                _sr_put3(&arm, bkx + ((zero - dzr) * hs), y, bkz + (dxr * hs));
                 if (SrLineBatch_line(batch, &tp, &arm, &col) == 0) { ok = 0; }
-                _sr_put3(&arm, bkx - ((zero - dzr) * hs), y, bkz - (dxr * hs));
+                store32(&arm, r2b);
+                store32(&arm + 8, r5);
                 if (SrLineBatch_line(batch, &tp, &arm, &col) == 0) { ok = 0; }
             }
             ix = ix + 1;
         }
         iy = iy + 1;
     }
+    fl_free(colb);
     return ok;
 }

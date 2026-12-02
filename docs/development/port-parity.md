@@ -556,6 +556,24 @@ direction brings it back to 2·10^8, or cancels the origin exactly; 2^2000 overf
 sums f64 rounds onto a band's edge (½ + 2^-60 over 1 + 2^-60), and non-finite terms whose f64 evaluation overflows into
 ∞ − ∞ or 0·∞.
 
+### 1.23 P29: thermal networks and flux arrows that f64 gets wrong (`math/p29_network.py`, Part 0c)
+
+The network's previous port took the angle as Rust does, 2π_f32·i/n, where the constants rule makes it 2πi/n: that
+alone moves nearly every position, so its 44 wrong recorded rows are Rust's too. Beyond it:
+- **The second line's test needs no change.** Rust draws it where cond / max_cond, rounded, exceeds 0.5. An f64 cond
+  above max/2 (exact, as max ≥ f64::EPSILON) is at least one of its ulps above, so the quotient exceeds 0.5 by more
+  than 2^-54, the rounding boundary. The probe's search (200,000 pairs over wide binades) finds no counterexample.
+- **Circle near-ties.** Probe P18's vertices are network nodes too (node i of n is a circle's vertex i): x within
+  2^-34 ulp of a midpoint, and a cross's ends x ± 2^-17 (a multiple of the ulp) with it.
+- **Flux channels.** With qy = a·2^-30, |q| = a·(1 + 2^-61) − …, which f64 rounds to a: where |q| = a would put a
+  channel on a midpoint, f64 lands on the tie and the exact value lies just past it, in each band. Likewise a clamped
+  tip 3·2^-24 + (1 − 2^-61).
+- **An exact zero f64 misses.** q = (7, 24) over a stored largest of 32 with dx = −7/32: the tip is exactly 0 (+0),
+  and Rust's order in f64 (7/25 rounded, times 25/32) reaches 2.8·10^-17.
+
+`thermo_render_extra` adds these rows and the hand-built ones (Niven ties and zeros, a radius ∞, nearly equal maxima,
+the EPSILON guard, vectors past f64's √ range and range, zero signs, non-finite spacing and scale).
+
 ### 1.5 P6, P7 and P8: the GPU path (`scripts/probes/gpu/`)
 
 **Setup.**
@@ -2165,3 +2183,36 @@ the channel bracket's one-step widening, and |o| in the diagram bound. Speed (re
 `thermo/grid_32x32` 175 → 157 µs (its colour now f64 with an interval test, where `unit_t` and the f32 heat map ran
 before), `thermo/profile_100` 9.4 → 15.7 µs, and the new `thermo/cycle_2x100` 25.6 µs (the previous port 18.6 µs, side
 by side on core 4).
+
+### 6.13 Part 0c: the thermal networks and flux arrows against the correct value (2026-12-01)
+
+`validate.py`'s `network_exact` places node i at angle 2πi/n exactly (TAU is 2π under the constants rule, as debug's
+circles), each coordinate c + r·cos or c + r·sin, a cross's end one exact term more, decided by decimal sin and cos
+at a precision raised until the rounding is (`_nw_coord`); colours are the profile's exact mean place. `flux_exact`
+takes |q| = √(qx² + qy²) exactly, the largest the stored max_magnitude or the largest exact |q|, and every coordinate
+B + W/√R and channel p·√(|q|²/max²) + q0 by exact signs of squares (`_fl_coord`, `_fl_heat`, bisection over f32).
+Rust 1.2.0 (ADR 0002 #54):
+
+| Function | Rows | Rust wrong | The previous port wrong |
+|---|---|---|---|
+| `thermal_network_to_lines` | 58 | 44 of 47 recorded (2,482 values) | 44 (2,477) |
+| `heat_flux_to_arrows` | 68 | 42 of 49 recorded (2,808 values; one arrow Rust skipped) | 27 (846: colours) |
+
+On the 30 emitted rows Rust is wrong on 28 and the previous port on 27. The previous network port shared Rust's
+f32-π angle; its flux positions were right on every recorded row and its colours, t narrowed first, were not.
+
+The port: a node's coordinates go through `src/debug_geom.cyr`'s exact circle path (`_sr_circ_pos`), a cross's ends
+through `_sr_nw_pos`, the same with one more exact term, both with that path's 2^-130 gap (plan §5); colours through
+`_sr_tp_color`. A flux arrow follows Rust's order in f64 with a bound (16 slacks of the terms' magnitudes) wherever |q|
+and the largest are finite in f64, and otherwise bisects on exact signs of α√X + β√Y over big numbers (`_sr_fx_pcmp`,
+`_sr_fx_hcmp`); the clamp, the EPSILON guard and the choice of the largest compare squares exactly where f64 can't tell.
+Mutation checks (33): every exact path, sign, coefficient, guard, comparison, zero rule, gate and fast check fails rows
+or tests; the survivors brought rows (a Niven cross f64 rounds onto a tie, an exact zero tip f64 misses, a largest past
+f64's range, a |q| past it under a stored largest, an arm's z and a subnormal tip f64 rounds past a midpoint) and
+removed three checks shown to change nothing (the stored largest's EPSILON floor, the per-component and the scale and
+spacing ranges); equivalent: the circles' accurate-path bound taken one-sided (2^-130, as in debug). Speed (recorded on
+core 10, 2026-12-02): `thermo/flux_32x32` 207 → 321 µs, `thermo/network_32` 14.9 → 16.2 µs. The first version ran the
+flux at 965 µs: its colours bisected an exact band edge (t = ½ in round data) over 30 steps and its square comparisons
+all took big numbers. Exact edges now return at once, squares compare in f64 when TwoProduct and TwoSum say they are
+exact, and each coordinate checks its f64 bits against the midpoint pattern inline (fluid's window test, its margin tied
+to the slack).

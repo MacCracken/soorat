@@ -283,6 +283,28 @@ fn th_cycle_agree(cm, cp, off): i64 {
     return same;
 }
 
+# 1 when a flux field's arrows (sr_heat_flux_to_arrows) are the same lines at both slacks.
+fn th_flux_agree(fm, scale): i64 {
+    var l1 = SrLineBatch_new();
+    var l2 = SrLineBatch_new();
+    var keep: f64 = _sr_th_slack;
+    sr_heat_flux_to_arrows(fm, 0x3F000000, scale, l1);
+    _sr_th_slack = th_wide;
+    sr_heat_flux_to_arrows(fm, 0x3F000000, scale, l2);
+    _sr_th_slack = keep;
+    var n = SrLineBatch_line_count(l1);
+    var same = 1;
+    if (SrLineBatch_line_count(l2) != n) { same = 0; }
+    var k = 0;
+    while (same == 1 && k < n * 14) {
+        if (load32(load64(l1) + k * 4) != load32(load64(l2) + k * 4)) { same = 0; }
+        k = k + 1;
+    }
+    SrLineBatch_drop(l1);
+    SrLineBatch_drop(l2);
+    return same;
+}
+
 # soorat's own: each exact path (ADR 0003) against its fast path. Widening the slack to 2^-20 sends every edge, sample,
 # colour and diagram point through the exact comparisons; where the fast path decides at 2^-50, both must give the
 # same bits. Seeded inputs over moderate and wide magnitudes, ±0, and values within a few ulps of a channel's or a
@@ -392,7 +414,42 @@ fn test_th_exact() {
         bad = bad + 1 - th_cycle_agree(cm, &cpar, th_f32());
         i = i + 1;
     }
-    assert_eq(bad, 0, "edges, samples, colours and diagram points: the same bits on both paths");
+    # Flux fields: 40 seeded 6 × 5 fields (moderate values, zeros, and vectors (a, a·2^-30) at a channel's midpoint
+    # preimage a), stored maxima finite or NaN, seeded spacings and scales.
+    i = 0;
+    while (i < 40) {
+        var fv = vec_new();
+        var q2 = 0;
+        while (q2 < 30) {
+            var kind = (q2 + i) % 3;
+            if (kind == 0) {
+                vec_push(fv, th_f64(1018, 1030));
+                vec_push(fv, th_f64(1018, 1030));
+            } elif (kind == 1) {
+                var ma: f64 = th_mid();
+                var aa: f64 = ma * quarter;
+                var tiny: f64 = 0x3E10000000000000;   # 2^-30
+                var ab: f64 = aa * tiny;
+                vec_push(fv, aa);
+                vec_push(fv, ab);
+            } else {
+                vec_push(fv, zero);
+                vec_push(fv, th_f64(1018, 1030));
+            }
+            q2 = q2 + 1;
+        }
+        var mmx = th_f64(1020, 1030) & 0x7FFFFFFFFFFFFFFF;
+        if (i % 2 == 1) { mmx = 0x7FF8000000000000; }
+        var ff = fluxf(fv, 6, 5, mmx);
+        var fp: *UsHeatFluxField = _sr_us_flux(ff);
+        var sdx: f64 = th_f64(1015, 1030);
+        var sdy: f64 = th_f64(1015, 1030);
+        fp.dx = sdx;
+        fp.dy = sdy;
+        bad = bad + 1 - th_flux_agree(ff, th_f32());
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "edges, samples, colours, diagram points and arrows: the same bits on both paths");
 }
 
 # Runs the ported thermo_render tests and the Cyrius-only ones.

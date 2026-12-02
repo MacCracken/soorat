@@ -8,7 +8,8 @@
 # CI resolves `cyrius deps --features optics,physics-debug,acoustics,thermo,fluids`. Format and rules:
 # scripts/oracle/README.md; the machinery: tests/parity_core.cyr.
 #
-# A row's ushma inputs are f64 (`f:`), as ushma's types are on both sides (plan §2.5, ADR 0002 #30).
+# A row's ushma inputs are f64 (`f:`), as ushma's types are on both sides (plan §2.5, ADR 0002 #30). Every row is
+# class A against the correct value since ADR 0003 (thermo_render.e.tsv is retired; ADR 0002 #53, #54).
 
 include "tests/lib.cyr"
 include "src/thermo_render.cyr"

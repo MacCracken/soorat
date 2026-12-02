@@ -5985,33 +5985,6 @@ def network_lines(temps, edges, conds, center, radius, ns, f32, pos):
     return out
 
 
-def network_rust_ok(temps, edges, conds, center, radius, ns, want):
-    """Whether Rust's network explains the corpus row, each node's cosf and sinf correctly rounded or 1 ulp off: each
-    node's position is read from its middle cross line, checked, and the rest re-derived."""
-    n = len(temps)
-    base = network_positions(n, center, radius, True)
-    mine = network_lines(temps, edges, conds, center, radius, ns, True, base)
-    if same(mine, want):
-        return True
-    if len(mine) != len(want) or n == 0:
-        return False
-    first = len(mine) // 14 - 3 * n
-    alt = []
-    for k in range(n):
-        v = want[(first + 3 * k + 1) * 14:(first + 3 * k + 1) * 14 + 3]
-        hit = None
-        for d in itertools.product((0, -1, 1), repeat=2):
-            p = network_positions(n, center, radius, True, alt=[d if j == k else (0, 0) for j in range(n)])[k]
-            if same([p[0], p[1]], [v[0], v[2]]):
-                hit = d
-                break
-        if hit is None:
-            return False
-        alt.append(hit)
-    return same(network_lines(temps, edges, conds, center, radius, ns, True,
-                              network_positions(n, center, radius, True, alt=alt)), want)
-
-
 def flux_lines(dims, vecs, sp, mm, y, scale, f32):
     nx, ny = dims
     if nx * ny == 0 or nx * ny > len(vecs):
@@ -6059,9 +6032,11 @@ def flux_lines(dims, vecs, sp, mm, y, scale, f32):
 # - cycle_diagram_to_lines: a point at origin + ((p − min)/r)·scale, r = max(max − min, f64::EPSILON) exactly; the P-v
 #   origin origin.x + pv_offset exactly.
 # - A non-finite input: Rust's operations in f64, exact there.
-# - thermal_network_to_lines and heat_flux_to_arrows wait for their bite (`keep`, thermo_render.e.tsv).
+# - thermal_network_to_lines: node i at center + radius·(cos, sin)(2πi/n), 2π exact (the constants rule, as debug's
+#   circles); edge and node colours as the profile's mean place; the raised line where cond > max_cond/2 exactly.
+# - heat_flux_to_arrows: |q| = √(qx² + qy²) exactly, the largest the stored maximum or the largest exact |q|; every
+#   coordinate B + W/√R and the colour's channels decided by exact signs of squares (_fl_coord, _fl_heat).
 
-THERMO_KEEP = ("thermal_network_to_lines", "heat_flux_to_arrows")
 
 
 def _th_z(x):
@@ -6213,6 +6188,213 @@ def cycle_exact(ts, pv, origin, xs, ys, tsc, pvc, off):
             + diagram_exact(pv, pvx, origin[1], origin[2], xs, ys, pvc))
 
 
+def _nw_coord(c, r, t, which, s=None):
+    """(c + r·v) + s at its exact value rounded once, v the sin (which 0) or cos (which 1) of 2πt (TAU exactly 2π, the
+    constants rule), IEEE 754's zero signs on Rust's two operations (s None: c + r·v alone). c, r and s are f32 values.
+    Irrational v: decimal at a precision raised until the rounding is decided (c + r·v is transcendental, never on a
+    midpoint). A non-finite input: the f64 evaluation, an infinity or NaN."""
+    exact = _trig_exact(t, which)
+    sv = 0.0 if s is None else s
+    if not _finite(c, r, sv):
+        vf = float(exact) if exact is not None else float(_sc2pi(t, 40)[which])
+        x = c + r * vf
+        if s is not None:
+            x = x + s
+        if math.isfinite(x):
+            raise ValueError("network reference: a non-finite input gave a finite coordinate")
+        return r32(x)
+    if exact is not None or r == 0.0:
+        v = exact if exact is not None else _sc2pi(t, 40)[which]
+        z = _zadd(_z(c), _zmul(_z(r), _zq(v)))
+        return _out(z if s is None else _zadd(z, _z(s)))
+    digits = 40
+    while True:
+        st = _sc2pi(t, digits)
+        val = _Q(c) + _Q(r) * st[which] + _Q(sv)
+        bound = abs(_Q(r)) * st[2]
+        lo, hi = val - bound, val + bound
+        if lo > 0 or hi < 0:
+            a, b = _rn32_q(lo), _rn32_q(hi)
+            if bits(a) == bits(b):
+                return a
+        digits *= 2
+
+
+def network_exact(temps, edges, conds, center, radius, ns):
+    """thermal_network_to_lines at its exact values: node i at center + radius·(cos, ·, sin)(2πi/n) (_nw_coord), a
+    cross's ends that ± node_size, the raised edge's y center.y + node_size·0.1f32 and its x and z the node's + 0; an
+    edge coloured by the heat map of its nodes' exact mean place, a node by its own; the raised line where
+    cond > max_cond/2 exactly."""
+    n = len(temps)
+    if n == 0:
+        return []
+    mn, mx = 1.7976931348623157e308, -1.7976931348623157e308
+    for t in temps:
+        mn = t if t < mn else mn
+        mx = t if t > mx else mx
+    rng = _th_range(mn, mx)
+    maxc = 0.0
+    for c in conds:
+        maxc = fmax(maxc, c)
+    maxc = fmax(maxc, EPS64)
+    cx, cy, cz = center
+    pts = [(_Q(i, n), _nw_coord(cx, radius, _Q(i, n), 1), _nw_coord(cz, radius, _Q(i, n), 0)) for i in range(n)]
+
+    def place(t):
+        return _th_norm(t, mn, rng)
+
+    def color(a, b):
+        return heat_exact(_th_op('*', _th_op('+', place(temps[a]), place(temps[b])), _ZHALF))
+    ry = _th_out(_th_op('+', _th_z(cy), _th_op('*', _th_z(ns), _th_z(F32_0_1))))
+    out = []
+    for i, (a, b) in enumerate(edges):
+        if a >= n or b >= n:
+            continue
+        col = color(a, b)
+        (ta, xa, za), (tb, xb, zb) = pts[a], pts[b]
+        out += [xa, cy, za] + col + [xb, cy, zb] + col
+        cond = conds[i] if i < len(conds) else 0.0
+        if _finite(cond, maxc) and 2 * _Q(cond) > _Q(maxc):
+            out += [_nw_coord(cx, radius, ta, 1, 0.0), ry, _nw_coord(cz, radius, ta, 0, 0.0)] + col
+            out += [_nw_coord(cx, radius, tb, 1, 0.0), ry, _nw_coord(cz, radius, tb, 0, 0.0)] + col
+    for k, (t, x, z) in enumerate(pts):
+        col = heat_exact(place(temps[k]))
+        lines = (([_nw_coord(cx, radius, t, 1, -ns), cy, z], [_nw_coord(cx, radius, t, 1, ns), cy, z]),
+                 ([x, _th_out(_th_op('-', _th_z(cy), _th_z(ns))), z], [x, _th_out(_th_op('+', _th_z(cy), _th_z(ns))), z]),
+                 ([x, cy, _nw_coord(cz, radius, t, 0, -ns)], [x, cy, _nw_coord(cz, radius, t, 0, ns)]))
+        for a0, a1 in lines:
+            out += a0 + col + a1 + col
+    return out
+
+
+def _rn32_by_sign(cmp):
+    """The f32 nearest a value v (ties to even), from cmp(m) = the sign of v − m for a Fraction m: bisection over every
+    f32 (an infinity stands for ±2^128, so the midpoint past the largest is f32's rounding bound). A nonzero v that
+    rounds to zero keeps its sign (cmp(0))."""
+    def val(o):
+        b = o if o >= 0 else 0x80000000 - o
+        f = from_bits(b)
+        return _Q(2 ** 128) * (1 if f > 0 else -1) if math.isinf(f) else _Q(f)
+    lo, hi = -0x7F800000, 0x7F800000
+    while lo < hi:
+        mid = (lo + hi) // 2
+        c = cmp((val(mid) + val(mid + 1)) / 2)
+        if c > 0:
+            lo = mid + 1
+        elif c < 0:
+            hi = mid
+        else:
+            lo = hi = mid if (mid & 1) == 0 else mid + 1
+    if lo == 0:
+        return -0.0 if cmp(_Q(0)) < 0 else 0.0
+    return from_bits(lo if lo >= 0 else 0x80000000 - lo)
+
+
+def _sign_root(a, b, R):
+    """The sign of a·√R + b for Fractions a, b and R > 0, exactly (squaring when the terms' signs differ)."""
+    if a == 0 or b == 0 or (a > 0) == (b > 0):
+        return (a > 0) - (a < 0) if a != 0 else (b > 0) - (b < 0)
+    d = a * a * R - b * b
+    s = (d > 0) - (d < 0)
+    return s if a > 0 else -s
+
+
+def _fl_coord(Bz, W, R, chain):
+    """B + W/√R rounded once to f32 (Bz a z-value; W, R Fractions, R > 0): a flux arrow's coordinate. chain lists
+    Rust's later terms as (op '+' or '-', the zero's sign, or None for a nonzero term): an exact zero is +0 unless every
+    term is a zero, then IEEE 754's sign along the chain. Rational when W = 0 or R a square; else irrational."""
+    B = Bz[0]
+    if W == 0 and B == 0:
+        if any(sg is None for _, sg in chain):
+            return 0.0
+        z = Bz
+        for op, sg in chain:
+            z = (_zadd if op == '+' else _zsub)(z, (_Q(0), sg))
+        return _out(z)
+    return _rn32_by_sign(lambda m: _sign_root(B - m, W, R))
+
+
+def _fl_heat(X, clamped):
+    """The heat map of t = √X (X = |q|²/max² < 1), or of t = 1 when clamped: each channel p·t + q rounded once."""
+    if clamped:
+        return heat_exact(_Z1)
+
+    def chan(p, q):
+        return _rn32_by_sign(lambda m: _sign_root(_Q(p), _Q(q) - m, X))
+    if 16 * X < 1:
+        return [0.0, chan(4, 0), 1.0, 1.0]
+    if 4 * X < 1:
+        return [0.0, 1.0, chan(-4, 2), 1.0]
+    if 16 * X < 9:
+        return [chan(4, -2), 1.0, 0.0, 1.0]
+    return [1.0, chan(-4, 4), 0.0, 1.0]
+
+
+def _fl_proxy_axis(b, u, w, sgn_perp, L, hs):
+    """A non-finite arrow axis in Rust's order, IEEE 754 on stand-ins (b the base, u this axis's direction, w the other's,
+    perp = sgn_perp·w): [tip, arm1, arm2] narrowed."""
+    tip = b + u * L
+    back = tip - u * hs
+    perp = sgn_perp * w
+    return [r32(tip), r32(back + perp * hs), r32(back - perp * hs)]
+
+
+def flux_exact(dims, vecs, sp, mm, y, scale):
+    """heat_flux_to_arrows at its exact values: |q| = √(qx² + qy²) exactly (so a vector past f32's range draws), the
+    largest the stored max_magnitude when finite and positive, else the largest finite exact |q|, at least
+    f32::EPSILON; t = |q|/max clamped to 1; base (ix·dx, y, iy·dy); u·len = q·S/max unclamped, q·S/|q| clamped; the
+    head 0.2f32 of it. Each coordinate B + W/√R by exact signs (_fl_coord); the colour the heat map of the exact t.
+    A non-finite spacing or scale: IEEE 754 on the exact terms, a finite one counting by its sign (_th_proxy)."""
+    nx, ny = dims
+    if nx * ny == 0 or nx * ny > len(vecs):
+        return []
+    e2 = _Q(EPS32) ** 2
+    if math.isfinite(mm) and mm > 0.0:
+        RM = _Q(mm) ** 2
+    else:
+        fin = [_Q(v[0]) ** 2 + _Q(v[1]) ** 2 for v in vecs if _finite(v[0], v[1])]
+        RM = max(fin) if fin else _Q(0)
+    RM = max(RM, e2)
+    h = _Q(F32_0_2)
+    S = scale
+    sgn = lambda x: 1 if math.copysign(1.0, x) < 0 else 0
+    out = []
+    for iy in range(ny):
+        for ix in range(nx):
+            qx, qy = vecs[iy * nx + ix]
+            if not _finite(qx, qy):
+                continue
+            Qq = _Q(qx) ** 2 + _Q(qy) ** 2
+            if Qq < e2:
+                continue
+            clamped = Qq >= RM
+            R = Qq if clamped else RM
+            col = _fl_heat(Qq / RM, clamped)
+            coords = []
+            for bz, u, w, sp_ in ((_th_op('*', (_Q(ix), 0), _th_z(sp[0])), qx, qy, -1.0),
+                                  (_th_op('*', (_Q(iy), 0), _th_z(sp[1])), qy, qx, 1.0)):
+                if not math.isfinite(S) or isinstance(bz, float):
+                    b = bz if isinstance(bz, float) else _th_proxy(bz)
+                    L = 1.0 * S
+                    coords.append([r32(b)] + _fl_proxy_axis(b, _th_proxy(_z(u)), _th_proxy(_z(w)), sp_, L,
+                                                            L * F32_0_2))
+                    continue
+                sS, su, sw = sgn(S), sgn(u), sgn(w)
+                zS, zu, zw = S == 0.0, u == 0.0, w == 0.0
+                lu = (su ^ sS) if (zu or zS) else None              # u·len, and u·hs (hs's sign is S's)
+                pw = ((sw ^ (1 if sp_ < 0 else 0)) ^ sS) if (zw or zS) else None   # perp·hs
+                Sq, U, Wv = _Q(S), _Q(u), _Q(w)
+                tip = _fl_coord(bz, Sq * U, R, [('+', lu)])
+                a1 = _fl_coord(bz, Sq * (U * (1 - h) + _Q(sp_) * Wv * h), R, [('+', lu), ('-', lu), ('+', pw)])
+                a2 = _fl_coord(bz, Sq * (U * (1 - h) - _Q(sp_) * Wv * h), R, [('+', lu), ('-', lu), ('-', pw)])
+                coords.append([_out(bz), tip, a1, a2])
+            (bx, tx, a1x, a2x), (bzc, tz, a1z, a2z) = coords
+            out += [bx, y, bzc] + col + [tx, y, tz] + col
+            out += [tx, y, tz] + col + [a1x, y, a1z] + col
+            out += [tx, y, tz] + col + [a2x, y, a2z] + col
+    return out
+
+
 def thermo_render_reference(fn, ins, outs):
     """The correct outputs of one `thermo_render` row (ADR 0003), as a fresh token list."""
     rd = Rd(ins)
@@ -6228,6 +6410,15 @@ def thermo_render_reference(fn, ins, outs):
         ts = [tsf[k:k + 2] for k in range(0, len(tsf), 2)]
         pv = [pvf[k:k + 2] for k in range(0, len(pvf), 2)]
         return seq_tokens(cycle_exact(ts, pv, rd.gs(), rd.g(), rd.g(), rd.gs(), rd.gs(), rd.g()))
+    if fn == "thermal_network_to_lines":
+        temps, ef, conds = rd.fs(), rd.ints(), rd.fs()
+        edges = [ef[k:k + 2] for k in range(0, len(ef), 2)]
+        return seq_tokens(network_exact(temps, edges, conds, rd.gs(), rd.g(), rd.g()))
+    if fn == "heat_flux_to_arrows":
+        dims = [rd.i(), rd.i()]
+        vf = rd.fs()
+        vecs = [vf[k:k + 2] for k in range(0, len(vf), 2)]
+        return seq_tokens(flux_exact(dims, vecs, [rd.f(), rd.f()], rd.f(), rd.g(), rd.g()))
     raise KeyError(fn)
 
 
@@ -6259,6 +6450,19 @@ def _th_cycle_row(ts, pv, origin, xs, ys, off, what):
                    + [_gt(c) for c in (0.2, 0.5, 1.0, 1.0)] + ["v:4"] + [_gt(c) for c in (1.0, 0.5, 0.2, 1.0)]
                    + [_gt(off)])
     return ("cycle_diagram_to_lines", ins, "v:0", f"{EMITTED}probe P28: {what}")
+
+
+def _th_network_row(temps, edges, conds, center, radius, ns, what):
+    ins = " ".join([f"v:{len(temps)}"] + [_f64t(t) for t in temps] + [f"v:{2 * len(edges)}"]
+                   + [f"i:{k}" for e in edges for k in e] + [f"v:{len(conds)}"] + [_f64t(c) for c in conds] + ["v:3"]
+                   + [_gt(x) for x in center] + [_gt(radius), _gt(ns)])
+    return ("thermal_network_to_lines", ins, "v:0", f"{EMITTED}probe P29: {what}")
+
+
+def _th_flux_row(nx, ny, vecs, sp, mm, scale, what, y=0.0):
+    ins = " ".join([f"i:{nx}", f"i:{ny}", f"v:{2 * len(vecs)}"] + [_f64t(c) for v in vecs for c in v]
+                   + [_f64t(sp[0]), _f64t(sp[1]), _f64t(mm), _gt(y), _gt(scale)])
+    return ("heat_flux_to_arrows", ins, "v:0", f"{EMITTED}probe P29: {what}")
 
 
 def thermo_render_extra():
@@ -6354,52 +6558,82 @@ def thermo_render_extra():
         _th_cycle_row([(0.0, 0.0), (2.0 ** -1074, 1.0), (2.0 ** 1000, 2.0)], [(0.0, 0.0), (1.0, 1.0)],
                       (0.0, 0.0, 0.0), inf, 1.0, 0.0, "x_scale ∞: a place f64 underflows to 0 is ∞, not NaN; 0·∞ NaN"),
     ]
+    for n, i, w, _ in P18_CIRCLE_TIES:
+        rows.append(_th_network_row([300.0 + k % 7 for k in range(n)], [[0, i]], [1.0], (0.0, 5.0, 0.0),
+                                    w * 2.0 ** -20, 2.0 ** -17,
+                                    f"probe P18's circle near-tie as node {i} of {n}; its cross's ends 2^-17 away"))
+    # Flux: a channel tie (|q| = a·M exactly, qy = 0) and, with qy = a·2^-30, |q| = a(1 + 2^-61) − …, just past it,
+    # which f64 rounds onto the tie; each band, the midpoint's even neighbour on the side the tie rounds away from.
+    lo_even, hi_even = 0.5 + 2.0 ** -25, 0.5 + 3 * 2.0 ** -25
+    for band, (k, q0, m) in enumerate(((4, 0, lo_even), (-4, 2, hi_even), (4, -2, lo_even), (-4, 4, hi_even)), 1):
+        a = (m - q0) / k
+        rows.append(_th_flux_row(2, 1, [(a, 0.0), (a, a * 2.0 ** -30)], (1.0, 1.0), 1.0, 1.0,
+                                 f"band {band}: the channel a midpoint (a tie), then just past it, which f64 drops"))
+    big = 2.0 ** 80
+    rows += [
+        _th_flux_row(2, 1, [(0.0, 0.0), (1.0, 2.0 ** -30)], (3 * 2.0 ** -24, 1.0), 0.0, 1.0,
+                     "the largest, so clamped: tip 3·2^-24 + (1 − 2^-61), just below a midpoint whose even neighbour "
+                     "is above (a zero vector beside it draws nothing)"),
+        _th_flux_row(2, 1, [(3.0, 4.0), (5.0, 2.0 ** -30)], (1.0, 1.0), math.nan, 1.0,
+                     "the largest of |q| = 5 and √(25 + 2^-60): the second, so the first is just unclamped"),
+        _th_flux_row(3, 1, [(EPS32, 0.0), (EPS32 * (1 - 2.0 ** -53), 0.0), (3 * 2.0 ** -25, 4 * 2.0 ** -25)],
+                     (1.0, 1.0), 1.0, 1.0, "|q| = f32::EPSILON (drawn), an ulp below (not), 5·2^-25 (drawn)"),
+        _th_flux_row(2, 1, [(1.0, 0.0), (0.0, 2e-10)], (1.0, 1.0), 1e-10, 1.0,
+                     "a stored maximum below f32::EPSILON, which floors it"),
+        _th_flux_row(2, 1, [(1e300, 1e300), (-3.0, 4.0)], (1.0, 1.0), math.inf, 2.0,
+                     "|q| = √2·10^300, finite (Rust's f32 skips it): the largest, past the fast path's range"),
+        _th_flux_row(2, 1, [(1e300, -1e300), (1e-300, 1e-300)], (2.0 ** -300, 2.0 ** 300), 1e300, 0.5,
+                     "magnitudes past the fast path's range both ways, spacings too"),
+        _th_flux_row(2, 2, [(0.0, 3.0), (-0.0, -3.0), (4.0, -0.0), (-4.0, 0.0)], (-1.0, -0.0), 4.0, -0.0,
+                     "zero components, spacings −1 and −0, scale −0: every term a zero; IEEE 754's signs"),
+        _th_flux_row(2, 2, [(1.0, 2.0), (3.0, -1.0), (-2.0, 0.5), (0.25, 0.0)], (math.inf, 0.75), 4.0, 1.0,
+                     "dx ∞: x a NaN at ix = 0 and ∞ past it; z exact"),
+        _th_flux_row(2, 1, [(1.0, 2.0), (0.0, -1.0)], (1.0, 1.0), 4.0, math.inf,
+                     "scale ∞: tips ±∞, and 0·∞ NaN where a component is zero"),
+        _th_flux_row(2, 1, [(big, big * 2.0 ** -40), (big * 3, 1.0)], (2.0 ** -24, 1.0), 0.0, 1.5,
+                     "2^80-sized vectors: the measured largest, and a tip 2^-24 + 1.5·(1 − 2^-81)"),
+        _th_flux_row(1, 1, [(0.0, float.fromhex("0x1.4000065400007p-2"))], (1.0, 1.0), 1.0, 1.0,
+                     "an arm's z qy·(1 − 0.2f32) by an f32 midpoint, which Rust's order in f64 rounds past"),
+        _th_flux_row(1, 1, [(float.fromhex("0x1.bb67ae8584cabp+0"), 1.0)], (1.0, 1.0), math.nan, 3 * 2.0 ** -149,
+                     "scale 3·2^-149: the tip's z just below ½·scale, a midpoint of f32's subnormals f64 rounds onto"),
+        _th_flux_row(2, 1, [(0.0, 0.0), (7.0, 24.0)], (-7 / 32, 1.0), 32.0, 1.0,
+                     "tip −7/32 + 7·1/32 exactly 0 (+0), where Rust's order in f64 reaches 2.8·10^-17"),
+        _th_flux_row(2, 1, [(1.0, 0.0), (1.5e308, -1.5e308)], (1.0, 1.0), 1.0, 1.0,
+                     "|q| past f64's range (its f64 ∞) under a stored largest of 1: clamped, its direction (1, −1)/√2"),
+        _th_flux_row(3, 1, [(1.5e308, 1.5e308), (1.5e308, 0.0), (1e300, 1.0)], (1.0, 1.0), math.nan, 1.0,
+                     "the largest |q| ≈ 2.1·10^308 past f64's range (its f64 ∞): the others' t 0.71 and 5·10^-9, not 0"),
+    ]
+    rows += [
+        _th_network_row([1.0, 2.0, 3.0, 4.0], [[0, 1], [2, 3]], [1.0, 1.0], (-2.0, 0.0, -0.0), 2.0, 0.0,
+                        "exact cos and sin (Niven): node 0's x −2 + 2 cancels to +0, z −0 + 2·(+0) is +0"),
+        _th_network_row([-0.0, 0.0, 1.0, 2.0], [[0, 1]], [1.0], (-0.0, -0.0, -0.0), -0.0, -0.0,
+                        "zeros: node 0 at (−0, −0, −0), its raised x −0 + 0 = +0, its cross's x −0 − (−0) = +0"),
+        _th_network_row([5.0] * 6, [[0, 1], [4, 5]], [2.0, 2.0], (1.0, 0.0, 0.0), 2.0 ** -23, 2.0 ** -23,
+                        "cos 60° = ½: x = 1 + 2^-24, a midpoint (ties to even), and the cross's 1 + 3·2^-24"),
+        _th_network_row([5.0] * 6, [], [], (1.0 + 2.0 ** -23, 0.0, 0.0), 2.0 ** -23, 2.0 ** -80,
+                        "cos 60° = ½ puts x on a midpoint; the cross's x − 2^-80 lies just below it, which f64 drops"),
+        _th_network_row([1.0, 2.0, 3.0, 4.0], [[0, 1]], [1.0], (0.0, 0.0, 0.0), math.inf, 1.0,
+                        "radius ∞: cos 90° is exactly 0, so ∞·0 is NaN (Rust's f32 cosine, −4.4·10^-8, gives −∞)"),
+        _th_network_row([math.nan, -0.0, 0.0, math.inf], [[0, 1], [1, 2], [2, 3]], [0.0, 1.0, math.nan], (0.0, 0.0, 0.0),
+                        1.0, 0.25, "temperatures NaN (skipped by the min and max), −0, +0 and ∞; a NaN conductance"),
+        _th_network_row([1.0, 1.0 + 2.0 ** -52], [[0, 1], [1, 0], [0, 0]], [3.0, 1.5 + 2.0 ** -52, 1.5],
+                        (0.0, 0.0, 0.0), 1.0, 0.25,
+                        "a range of f64::EPSILON exactly; conductances max/2 + an ulp (a second line) and max/2 (none)"),
+    ]
     return rows
 
 
 def check_thermo():
-    """Re-derives every `thermo` and `thermo_render` row; returns (rows that differ, the thermo_render.e.tsv rows of the
-    kept functions, {fn: (rows, differing)})."""
-    bad, erows, gains = 0, [], {}
-    bad += rederive_module("thermo", "each heat-map colour and default at its exact value "
-                           "(scripts/oracle/validate.py's m5_core_reference)", m5_core_reference,
-                           m5_heat_extra("thermo", "thermal_heat_map"))
-    path = os.path.join(GOLDEN, "thermo_render.tsv")
-    if not os.path.exists(path):
-        return bad, erows, gains
-    bad += rederive_module("thermo_render", "each output at its exact value rounded once (scripts/oracle/validate.py's "
-                           "thermo_render_reference); thermal_network_to_lines and heat_flux_to_arrows wait for their "
-                           "bite (Rust's outputs, thermo_render.e.tsv)", thermo_render_reference,
-                           thermo_render_extra(), keep=THERMO_KEEP)
-    _, body = rows(path)
-    for fn, _cls, ins, outs, note in body:
-        if fn not in THERMO_KEEP:
-            continue
-        rd, want = Rd(ins), g_values(outs)
-        if fn == "thermal_network_to_lines":
-            temps, ef, conds = rd.fs(), rd.ints(), rd.fs()
-            edges = [ef[k:k + 2] for k in range(0, len(ef), 2)]
-            center, radius, ns = rd.gs(), rd.g(), rd.g()
-            ok = network_rust_ok(temps, edges, conds, center, radius, ns, want)
-            once = network_lines(temps, edges, conds, center, radius, ns, False,
-                                 network_positions(len(temps), center, radius, False))
-        else:
-            dims = [rd.i(), rd.i()]
-            vf = rd.fs()
-            vecs = [vf[k:k + 2] for k in range(0, len(vf), 2)]
-            a = (dims, vecs, [rd.f(), rd.f()], rd.f(), rd.g(), rd.g())
-            ok = same(flux_lines(*a, True), want)
-            once = flux_lines(*a, False)
-        if not ok:
-            bad += 1
-            print(f"thermo_render: {fn} {note}: re-derived f32 outputs differ from the corpus")
-            continue
-        n, d = gains.get(fn, (0, 0))
-        if not same(once, want):
-            erows.append(f"{fn}\t{ins}\t{seq_tokens(once)}\t{note}: f64 once vs Rust f32")
-            d += 1
-        gains[fn] = (n + 1, d)
-    return bad, erows, gains
+    """Re-derives every `thermo` and `thermo_render` row (class A); returns the rows that differ."""
+    bad = rederive_module("thermo", "each heat-map colour and default at its exact value "
+                          "(scripts/oracle/validate.py's m5_core_reference)", m5_core_reference,
+                          m5_heat_extra("thermo", "thermal_heat_map"))
+    if os.path.exists(os.path.join(GOLDEN, "thermo_render.tsv")):
+        bad += rederive_module("thermo_render", "each output at its exact value rounded once "
+                               "(scripts/oracle/validate.py's thermo_render_reference: ushma's values exact, the casts, "
+                               "the f32 steps and soorat's sub-calls the functions' own steps, 2π exact)",
+                               thermo_render_reference, thermo_render_extra())
+    return bad
 
 
 # ── fluid (M5 part d): the core rows exact (A); the renderers in f64 once (E) ─────────────────────────────────
@@ -6953,13 +7187,9 @@ def main():
     failures += check_animation()
     acbad, acerows, acgain = check_acoustic()
     failures += acbad
-    thbad, therows, thgain = check_thermo()
-    failures += thbad
+    failures += check_thermo()
     flbad, flerows, flgain = check_fluid()
     failures += flbad
-    sides_e.append(("thermo_render.e.tsv", "class-E rows (ADR 0002 #4, #30, D4 rule b): Rust's formula in f64 from "
-                    "ushma's f64 inputs (cos and sin correctly rounded), rounded once to f32, where that differs from "
-                    "Rust's f32 outputs", therows))
     sides_e.append(("acoustic_render.e.tsv", "class-E rows (ADR 0002 #4, #29, D4 rule b): Rust's formula in f64 from "
                     "goonj's f64 inputs (exp and log10 correctly rounded), rounded once to f32, where that differs from "
                     "Rust's f32 outputs", acerows))
@@ -7004,8 +7234,6 @@ def main():
                 print(f"constants: {name} = {outs[2:]} in the corpus, {val} in rust-old/src")
 
     print("gltf: " + ", ".join(f"{v} {k}" for k, v in sorted(gltally.items())) + " (refusals and panics are the oracle's)")
-    for fn, (n, d) in sorted(thgain.items()):
-        print(f"thermo_render {fn:<29} class E rows {n:4d}: f64-once differs from Rust's f32 on {d:4d} ({100 * d / n:5.1f} %)")
     for fn, (n, d) in sorted(acgain.items()):
         print(f"acoustic_render {fn:<27} class E rows {n:4d}: f64-once differs from Rust's f32 on {d:4d} ({100 * d / n:5.1f} %)")
 

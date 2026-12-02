@@ -207,6 +207,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `src/viz.cyr`'s height-field builder, which gains a common height scale. **Changed:** a shallow-water dx past f32's
     range now builds its mesh (vertices at ±∞) where it returned none. `fluid/particles_quads_1000` 280 → 319 µs,
     `fluid/particles_billboards_1000` 258 → 453 µs, `fluid/shallow_water_64x64` 451 → 488 µs.
+  - **`thermo_render`'s networks and flux arrows re-derived from correctness** (Part 0c, M5), so all of
+    `thermo_render`: `validate.py`'s `network_exact` (node i at angle 2πi/n exactly, TAU being 2π under the constants
+    rule) and `flux_exact` (|q| = √(qx² + qy²) exactly). 30 emitted rows (probe P29). Rust 1.2.0 was wrong on 86 of 96
+    recorded rows and the previous f64-once port on 71 (ADR 0002 #54); `thermo_render.e.tsv` is removed.
+  - **The port's thermal networks and flux arrows are now correct** (`src/thermo_render.cyr`): nodes through
+    `src/debug_geom.cyr`'s exact circle path (its 2^-130 gap, plan §5) and colours as the profile's; flux coordinates
+    B + W/√R and heat-map channels in f64 with a bound, else by exact signs of squares of big numbers. **Changed:** a
+    network's angle is 2πi/n, not 2π_f32·i/n (positions move by up to ~1.7·10^-7 relative). `thermo/flux_32x32` 207 → 321 µs, `thermo/network_32` 14.9 → 16.2 µs.
   - **`thermo_render`'s grids, profiles and cycle diagrams re-derived from correctness** (Part 0c, M5):
     `validate.py`'s `thermo_render_reference`, exact end to end from ushma's f64 values (the casts, the f32 steps,
     `unit_t`, the heat map, `with_alpha` and `xz_heatmap_mesh` the functions' own steps). 43 emitted rows (probe P28).
