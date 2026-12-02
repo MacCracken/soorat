@@ -5,86 +5,86 @@
 
 **Rust column:** `rust-old/bench-history.csv`, run `2026-11-15T21:19:13Z` at `7f3213a`: the 1.2.0 release run (plan §4 step 8), criterion medians.
 
-**Cyrius column:** `bench-history.csv` at the repository root (`timestamp,commit,branch,benchmark,estimate_ns`, as the Rust history), its latest run: `2026-12-02T01:23:34Z` at `822a54f+wip`, `cyrius bench` means. `scripts/bench_record.py . --append <cyrius bench log>` adds a run.
+**Cyrius column:** `bench-history.csv` at the repository root (`timestamp,commit,branch,benchmark,estimate_ns`, as the Rust history), its latest run: `2026-12-02T01:51:53Z` at `f1893b0+wip`, `cyrius bench` means. `scripts/bench_record.py . --append <cyrius bench log>` adds a run.
 
 **35 Rust benches:** 34 twinned, 0 not applicable, 1 pending, 0 missing. Milestones done (plan §14): M0, M1, M2, M3, M4, M5.
 
 | Rust bench | Milestone | Rust 1.2.0 | Cyrius twin | Cyrius | Cyrius / Rust |
 |---|---|---:|---|---:|---:|
-| `color/from_hex` | M1 | 1.36 ns | `color/from_hex` | 20.27 ns | 14.9× |
-| `color/from_rgba8` | M1 | 3.30 ns | `color/from_rgba8` | 15.89 ns | 4.82× |
-| `color/lerp` | M1 | 1.05 ns | `color/lerp` | 86.10 ns | 81.7× |
-| `color/luminance` | M1 | 0.76 ns | `color/luminance` | 29.76 ns | 39.1× |
-| `color/to_array` | M1 | 0.52 ns | `color/to_array` | 5.00 ns | 9.65× |
-| `sprite/create` | M2 | 2.39 ns | `sprite/create` | 38.09 ns | 16.0× |
-| `sprite/create_full_builder` | M2 | 3.54 ns | `sprite/create_full_builder` | 44.62 ns | 12.6× |
-| `sprite/center_bounds` | M2 | 0.25 ns | `sprite/center_bounds` | 29.30 ns | 115× |
-| `sprite/batch_push_100` | M2 | 836.95 ns | `sprite/batch_push_100` | 4.88 µs | 5.83× |
-| `sprite/batch_push_100_prealloc` | M2 | 841.34 ns | `sprite/batch_push_100_prealloc` | 4.88 µs | 5.80× |
-| `sprite/batch_sort_100` | M2 | 73.57 ns | `sprite/batch_sort_100` | 321.00 ns | 4.36× |
-| `sprite/batch_push_1000` | M2 | 8.31 µs | `sprite/batch_push_1000` | 49.29 µs | 5.93× |
-| `sprite/batch_sort_1000` | M2 | 565.87 ns | `sprite/batch_sort_1000` | 3.48 µs | 6.15× |
-| `vertex/bytemuck_cast_100` | M1 | 0.77 ns | `vertex/byte_view_100` | 1.31 ns | 1.71× |
-| `vertex/quad_generation_100` | M2 | 633.72 ns | `vertex/quad_generation_100` | 5.82 µs | 9.18× |
-| `pipeline/batch_to_vertices_100` | M2 | 1.19 µs | `pipeline/batch_to_vertices_100` | 5.86 µs | 4.93× |
-| `pipeline/batch_to_vertices_1000` | M2 | 11.90 µs | `pipeline/batch_to_vertices_1000` | 59.38 µs | 4.99× |
-| `pipeline/batch_to_vertices_rotated_100` | M2 | 1.75 µs | `pipeline/batch_to_vertices_rotated_100` | 17.91 µs | 10.2× |
-| `pipeline/batch_to_vertices_into_1000` | M2 | 11.97 µs | `pipeline/batch_to_vertices_into_1000` | 59.77 µs | 4.99× |
-| `debug_draw/wire_box_100` | M2 | 3.01 µs | `debug_draw/wire_box_100` | 23.72 µs | 7.89× |
-| `debug_draw/wire_sphere_100` | M2 | 24.16 µs | `debug_draw/wire_sphere_100` | 207.63 µs | 8.59× |
-| `debug_draw/grid_10x10` | M2 | 83.16 ns | `debug_draw/grid_10x10` | 893.00 ns | 10.7× |
-| `terrain/generate_32x32` | M3 | 12.51 µs | `terrain/generate_32x32` | 102.04 µs | 8.16× |
-| `terrain/generate_64x64` | M3 | 48.08 µs | `terrain/generate_64x64` | 392.05 µs | 8.15× |
-| `terrain/generate_256x256` | M3 | 733.85 µs | `terrain/generate_256x256` | 6.26 ms | 8.53× |
-| `animation/compute_joints_16` | M3 | 282.74 ns | `animation/compute_joints_16` | 10.43 µs | 36.9× |
-| `animation/compute_joints_64` | M3 | 1.15 µs | `animation/compute_joints_64` | 42.12 µs | 36.6× |
-| `animation/compute_joints_64_unsorted` | M3 | 1.55 µs | `animation/compute_joints_64_unsorted` | 44.06 µs | 28.4× |
-| `animation/sample_rotation_64x32` | M3 | 3.42 µs | `animation/sample_rotation_64x32` | 56.15 µs | 16.4× |
-| `primitives/sphere_32x16` | M3 | 5.84 µs | `primitives/sphere_32x16` | 32.20 µs | 5.52× |
+| `color/from_hex` | M1 | 1.36 ns | `color/from_hex` | 18.89 ns | 13.9× |
+| `color/from_rgba8` | M1 | 3.30 ns | `color/from_rgba8` | 14.28 ns | 4.33× |
+| `color/lerp` | M1 | 1.05 ns | `color/lerp` | 78.01 ns | 74.0× |
+| `color/luminance` | M1 | 0.76 ns | `color/luminance` | 27.12 ns | 35.6× |
+| `color/to_array` | M1 | 0.52 ns | `color/to_array` | 4.60 ns | 8.88× |
+| `sprite/create` | M2 | 2.39 ns | `sprite/create` | 35.67 ns | 15.0× |
+| `sprite/create_full_builder` | M2 | 3.54 ns | `sprite/create_full_builder` | 41.30 ns | 11.7× |
+| `sprite/center_bounds` | M2 | 0.25 ns | `sprite/center_bounds` | 27.70 ns | 109× |
+| `sprite/batch_push_100` | M2 | 836.95 ns | `sprite/batch_push_100` | 4.59 µs | 5.49× |
+| `sprite/batch_push_100_prealloc` | M2 | 841.34 ns | `sprite/batch_push_100_prealloc` | 4.59 µs | 5.45× |
+| `sprite/batch_sort_100` | M2 | 73.57 ns | `sprite/batch_sort_100` | 298.00 ns | 4.05× |
+| `sprite/batch_push_1000` | M2 | 8.31 µs | `sprite/batch_push_1000` | 46.33 µs | 5.58× |
+| `sprite/batch_sort_1000` | M2 | 565.87 ns | `sprite/batch_sort_1000` | 3.20 µs | 5.65× |
+| `vertex/bytemuck_cast_100` | M1 | 0.77 ns | `vertex/byte_view_100` | 1.20 ns | 1.55× |
+| `vertex/quad_generation_100` | M2 | 633.72 ns | `vertex/quad_generation_100` | 5.37 µs | 8.48× |
+| `pipeline/batch_to_vertices_100` | M2 | 1.19 µs | `pipeline/batch_to_vertices_100` | 5.41 µs | 4.55× |
+| `pipeline/batch_to_vertices_1000` | M2 | 11.90 µs | `pipeline/batch_to_vertices_1000` | 55.51 µs | 4.66× |
+| `pipeline/batch_to_vertices_rotated_100` | M2 | 1.75 µs | `pipeline/batch_to_vertices_rotated_100` | 16.59 µs | 9.48× |
+| `pipeline/batch_to_vertices_into_1000` | M2 | 11.97 µs | `pipeline/batch_to_vertices_into_1000` | 57.11 µs | 4.77× |
+| `debug_draw/wire_box_100` | M2 | 3.01 µs | `debug_draw/wire_box_100` | 22.16 µs | 7.37× |
+| `debug_draw/wire_sphere_100` | M2 | 24.16 µs | `debug_draw/wire_sphere_100` | 190.88 µs | 7.90× |
+| `debug_draw/grid_10x10` | M2 | 83.16 ns | `debug_draw/grid_10x10` | 825.00 ns | 9.92× |
+| `terrain/generate_32x32` | M3 | 12.51 µs | `terrain/generate_32x32` | 98.17 µs | 7.85× |
+| `terrain/generate_64x64` | M3 | 48.08 µs | `terrain/generate_64x64` | 363.07 µs | 7.55× |
+| `terrain/generate_256x256` | M3 | 733.85 µs | `terrain/generate_256x256` | 5.84 ms | 7.96× |
+| `animation/compute_joints_16` | M3 | 282.74 ns | `animation/compute_joints_16` | 9.74 µs | 34.4× |
+| `animation/compute_joints_64` | M3 | 1.15 µs | `animation/compute_joints_64` | 38.88 µs | 33.8× |
+| `animation/compute_joints_64_unsorted` | M3 | 1.55 µs | `animation/compute_joints_64_unsorted` | 40.30 µs | 26.0× |
+| `animation/sample_rotation_64x32` | M3 | 3.42 µs | `animation/sample_rotation_64x32` | 52.05 µs | 15.2× |
+| `primitives/sphere_32x16` | M3 | 5.84 µs | `primitives/sphere_32x16` | 29.72 µs | 5.09× |
 | `screenshot/encode_png_256` | M8 | 461.65 µs | `screenshot/encode_png_256` — pending | — | — |
-| `shadow/directional_matrix` | M4 | 20.86 ns | `shadow/directional_matrix` | 228.00 ns | 10.9× |
-| `shadow/directional_matrix_centered` | M4 | 21.53 ns | `shadow/directional_matrix_centered` | 241.00 ns | 11.2× |
-| `shadow/cascade_splits_4` | M4 | 40.54 ns | `shadow/cascade_splits_4` | 702.00 ns | 17.3× |
-| `shadow/point_shadow_6_faces` | M4 | 213.44 ns | `shadow/point_shadow_6_faces` | 1.21 µs | 5.68× |
+| `shadow/directional_matrix` | M4 | 20.86 ns | `shadow/directional_matrix` | 211.00 ns | 10.1× |
+| `shadow/directional_matrix_centered` | M4 | 21.53 ns | `shadow/directional_matrix_centered` | 224.00 ns | 10.4× |
+| `shadow/cascade_splits_4` | M4 | 40.54 ns | `shadow/cascade_splits_4` | 868.00 ns | 21.4× |
+| `shadow/point_shadow_6_faces` | M4 | 213.44 ns | `shadow/point_shadow_6_faces` | 1.13 µs | 5.30× |
 
 ## Cyrius-only benches
 
 | Cyrius bench | What it measures | Cyrius |
 |---|---|---:|
-| `acoustic/balloon_32x64` | M5 (`acoustics`): a 32 × 64 directivity balloon (2,145 vertices, correctly rounded trig); no Rust bench | 1.78 ms |
-| `acoustic/coupled_decay_100` | M5 (`acoustics`): the default 100-step coupled decay curve (correctly rounded exp and log10); no Rust bench | 31.67 µs |
-| `acoustic/mode_pattern_32x32` | M5 (`acoustics`): a 32 × 32 goonj room-mode pattern as a height-field mesh; no Rust bench | 158.90 µs |
-| `acoustic/portal` | M5 (`acoustics`): one goonj portal drawn as 7 lines; no Rust bench | 324.00 ns |
-| `acoustic/pressure_slice_32x32` | M5 (`acoustics`): a 32 × 32 slice of a goonj pressure map as a heat-map mesh; no Rust bench | 192.52 µs |
-| `acoustic/ray_paths_64x8` | M5 (`acoustics`): 64 goonj ray paths of 8 bounces each, drawn as 512 lines; no Rust bench | 81.18 µs |
-| `color_optics/from_prakash` | M1 (`optics`): a prakash Rgb clamped and narrowed to a Color; no Rust bench | 19.78 ns |
-| `color_optics/from_temperature` | M1 (`optics`): a blackbody colour through prakash's fit; no Rust bench | 449.00 ns |
-| `color_optics/from_wavelength` | M1 (`optics`): a spectral colour through prakash; no Rust bench | 60.34 ns |
-| `env/face_mip_chain_128_srgb` | M4: a 128 × 128 sRGB face's CPU mip chain (decode, 7 box filters, encodes); no Rust bench | 1.48 ms |
-| `fluid/particles_billboards_1000` | M5 (`fluids`): 1,000 pravash particles as camera-facing billboards; no Rust bench | 279.21 µs |
-| `fluid/particles_quads_1000` | M5 (`fluids`): 1,000 pravash particles as velocity-coloured XZ quads; no Rust bench | 302.63 µs |
-| `fluid/shallow_water_64x64` | M5 (`fluids`): a 64 × 64 pravash shallow-water surface as a height-field mesh; no Rust bench | 489.98 µs |
-| `gltf/load_float_stress` | M3: both glTF loaders on float_stress.glb (125 KB of JSON, 400 joints); no Rust bench | 9.45 ms |
-| `gltf/load_rich` | M3: both glTF loaders on rich.glb (4.8 KB of JSON, every feature read); no Rust bench | 406.96 µs |
-| `json/color_from_json` | M1: a serde_json Color document, read (bayan's value tree); no Rust bench | 2.14 µs |
-| `json/color_to_json` | M1: Color's serde document, written (bayan's round-trip digits); no Rust bench | 4.00 µs |
-| `math/compose_trs` | M1: `compose_trs` in f64, rounded once; no Rust bench (animation's joint chains call it, M3) | 185.00 ns |
-| `math/look_at` | M1: `look_at` in f64, rounded once; no Rust bench (`shadow/directional_matrix` calls it, M4) | 81.60 ns |
-| `math/mul_mat4` | M1: `mul_mat4` in f64, rounded once (D4 rule b); no Rust bench (`shadow/*` call it, M4) | 123.00 ns |
-| `math/normal_to_basis` | M1: `normal_to_basis` in f64, rounded once; no Rust bench (acoustic and em call it, M5) | 76.39 ns |
-| `math/normalize3` | M1: `normalize3` in f64, rounded once; no Rust bench | 18.79 ns |
-| `math/perspective_90` | M1: `perspective_90` in f64, rounded once; no Rust bench (`shadow/point_shadow_6_faces`, M4) | 33.03 ns |
-| `noop` | the scaffold's harness check: an empty call, i.e. loop and call overhead (tests/soorat.bcyr) | 2.61 ns |
-| `pbr/brdf_lut_32x32_256` | M4 (`optics`): a 32 × 32 BRDF LUT at 256 samples a texel (prakash 2.15.2's integration); no Rust bench | 67.63 ms |
-| `render_graph/build_forward_with_effects` | M4: `forward_with_effects` built (7 passes, 8 dependencies) and dropped; no Rust bench | 2.00 µs |
-| `render_graph/order_forward_with_effects` | M4: `execution_order` of `forward_with_effects` (7 passes); no Rust bench | 320.00 ns |
-| `tables/f16_to_f32` | M1: binary16 → binary32 (bit manipulation); no Rust bench (environment's HDR faces, M4) | 7.06 ns |
-| `tables/f32_to_f16` | M1: binary32 → binary16, ties to even; no Rust bench (environment's HDR faces, M4) | 13.08 ns |
-| `tables/linear_to_srgb` | M1: sRGB encode, f32 with a correctly rounded pow; no Rust bench (environment, M4) | 236.00 ns |
-| `tables/srgb8_decode` | M1: a decode-table lookup (the generated table); no Rust bench (environment, M4) | 3.67 ns |
-| `tables/srgb_to_linear` | M1: sRGB decode, f32 with a correctly rounded pow; no Rust bench (environment, M4) | 225.00 ns |
-| `text/draw_text_40` | M2: a 40-character line as glyph sprites, each position and size correctly rounded (Part 0c); no Rust bench | 5.97 µs |
-| `thermo/flux_32x32` | M5 (`thermo`): a 32 × 32 ushma heat-flux field as arrows (3 lines each); no Rust bench | 207.93 µs |
-| `thermo/grid_32x32` | M5 (`thermo`): a 32 × 32 ushma thermal grid as a heat-map mesh; no Rust bench | 178.28 µs |
-| `thermo/network_32` | M5 (`thermo`): a 32-node ring network (correctly rounded cos and sin); no Rust bench | 15.22 µs |
-| `thermo/profile_100` | M5 (`thermo`): a 100-sample temperature profile as 99 lines; no Rust bench | 9.70 µs |
+| `acoustic/balloon_32x64` | M5 (`acoustics`): a 32 × 64 directivity balloon (2,145 vertices, correctly rounded trig); no Rust bench | 1.66 ms |
+| `acoustic/coupled_decay_100` | M5 (`acoustics`): the default 100-step coupled decay curve (correctly rounded exp and log10); no Rust bench | 29.20 µs |
+| `acoustic/mode_pattern_32x32` | M5 (`acoustics`): a 32 × 32 goonj room-mode pattern as a height-field mesh; no Rust bench | 145.97 µs |
+| `acoustic/portal` | M5 (`acoustics`): one goonj portal drawn as 7 lines; no Rust bench | 298.00 ns |
+| `acoustic/pressure_slice_32x32` | M5 (`acoustics`): a 32 × 32 slice of a goonj pressure map as a heat-map mesh; no Rust bench | 178.30 µs |
+| `acoustic/ray_paths_64x8` | M5 (`acoustics`): 64 goonj ray paths of 8 bounces each, drawn as 512 lines; no Rust bench | 75.23 µs |
+| `color_optics/from_prakash` | M1 (`optics`): a prakash Rgb clamped and narrowed to a Color; no Rust bench | 18.04 ns |
+| `color_optics/from_temperature` | M1 (`optics`): a blackbody colour through prakash's fit; no Rust bench | 422.00 ns |
+| `color_optics/from_wavelength` | M1 (`optics`): a spectral colour through prakash; no Rust bench | 55.01 ns |
+| `env/face_mip_chain_128_srgb` | M4: a 128 × 128 sRGB face's CPU mip chain (decode, 7 box filters, encodes); no Rust bench | 1.39 ms |
+| `fluid/particles_billboards_1000` | M5 (`fluids`): 1,000 pravash particles as camera-facing billboards; no Rust bench | 257.94 µs |
+| `fluid/particles_quads_1000` | M5 (`fluids`): 1,000 pravash particles as velocity-coloured XZ quads; no Rust bench | 280.50 µs |
+| `fluid/shallow_water_64x64` | M5 (`fluids`): a 64 × 64 pravash shallow-water surface as a height-field mesh; no Rust bench | 451.30 µs |
+| `gltf/load_float_stress` | M3: both glTF loaders on float_stress.glb (125 KB of JSON, 400 joints); no Rust bench | 8.81 ms |
+| `gltf/load_rich` | M3: both glTF loaders on rich.glb (4.8 KB of JSON, every feature read); no Rust bench | 378.57 µs |
+| `json/color_from_json` | M1: a serde_json Color document, read (bayan's value tree); no Rust bench | 2.01 µs |
+| `json/color_to_json` | M1: Color's serde document, written (bayan's round-trip digits); no Rust bench | 3.79 µs |
+| `math/compose_trs` | M1: `compose_trs` in f64, rounded once; no Rust bench (animation's joint chains call it, M3) | 171.00 ns |
+| `math/look_at` | M1: `look_at` in f64, rounded once; no Rust bench (`shadow/directional_matrix` calls it, M4) | 74.82 ns |
+| `math/mul_mat4` | M1: `mul_mat4` in f64, rounded once (D4 rule b); no Rust bench (`shadow/*` call it, M4) | 114.00 ns |
+| `math/normal_to_basis` | M1: `normal_to_basis` in f64, rounded once; no Rust bench (acoustic and em call it, M5) | 71.11 ns |
+| `math/normalize3` | M1: `normalize3` in f64, rounded once; no Rust bench | 17.42 ns |
+| `math/perspective_90` | M1: `perspective_90` in f64, rounded once; no Rust bench (`shadow/point_shadow_6_faces`, M4) | 30.43 ns |
+| `noop` | the scaffold's harness check: an empty call, i.e. loop and call overhead (tests/soorat.bcyr) | 2.24 ns |
+| `pbr/brdf_lut_32x32_256` | M4 (`optics`): a 32 × 32 BRDF LUT at 256 samples a texel (prakash 2.15.2's integration); no Rust bench | 62.34 ms |
+| `render_graph/build_forward_with_effects` | M4: `forward_with_effects` built (7 passes, 8 dependencies) and dropped; no Rust bench | 1.83 µs |
+| `render_graph/order_forward_with_effects` | M4: `execution_order` of `forward_with_effects` (7 passes); no Rust bench | 296.00 ns |
+| `tables/f16_to_f32` | M1: binary16 → binary32 (bit manipulation); no Rust bench (environment's HDR faces, M4) | 6.60 ns |
+| `tables/f32_to_f16` | M1: binary32 → binary16, ties to even; no Rust bench (environment's HDR faces, M4) | 12.05 ns |
+| `tables/linear_to_srgb` | M1: sRGB encode, f32 with a correctly rounded pow; no Rust bench (environment, M4) | 215.00 ns |
+| `tables/srgb8_decode` | M1: a decode-table lookup (the generated table); no Rust bench (environment, M4) | 3.34 ns |
+| `tables/srgb_to_linear` | M1: sRGB decode, f32 with a correctly rounded pow; no Rust bench (environment, M4) | 206.00 ns |
+| `text/draw_text_40` | M2: a 40-character line as glyph sprites, each position and size correctly rounded (Part 0c); no Rust bench | 5.48 µs |
+| `thermo/flux_32x32` | M5 (`thermo`): a 32 × 32 ushma heat-flux field as arrows (3 lines each); no Rust bench | 190.60 µs |
+| `thermo/grid_32x32` | M5 (`thermo`): a 32 × 32 ushma thermal grid as a heat-map mesh; no Rust bench | 165.62 µs |
+| `thermo/network_32` | M5 (`thermo`): a 32-node ring network (correctly rounded cos and sin); no Rust bench | 14.06 µs |
+| `thermo/profile_100` | M5 (`thermo`): a 100-sample temperature profile as 99 lines; no Rust bench | 9.08 µs |

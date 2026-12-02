@@ -1,5 +1,5 @@
 # shadow_math.tcyr — the ported tests of Rust 1.2.0's src/shadow.rs (M4 part a), all 23. Then soorat's own (ADR 0003):
-# the directional matrices' exact path agrees with the fast path on seeded inputs. The golden rows
+# the directional matrices' and the splits' exact paths agree with their fast paths on seeded inputs. The golden rows
 # (tests/golden/shadow.tsv, its .e.tsv) are replayed by tests/parity.tcyr.
 
 include "tests/lib.cyr"
@@ -153,6 +153,106 @@ fn test_dl_exact() {
         i = i + 1;
     }
     assert_eq(bad, 0, "200 directions within 2^-24 of 1e-10f32 long");
+    return 0;
+}
+
+# The splits of (near, far, count, λ) at the fast path's slack and at 2^-20 (every split down the exact comparator): 1
+# when the count + 1 outputs agree bit for bit.
+fn sp_agree(n, f, c, l, o1, o2): i64 {
+    var keep: f64 = _sr_sp_slack;
+    var k1 = sr_compute_practical_splits(n, f, c, l, o1);
+    var wide: f64 = 0x3EB0000000000000;
+    _sr_sp_slack = wide;
+    var k2 = sr_compute_practical_splits(n, f, c, l, o2);
+    _sr_sp_slack = keep;
+    if (k1 != k2) { return 0; }
+    var j = 0;
+    while (j < k1) {
+        if (load32(o1 + j * 4) != load32(o2 + j * 4)) { return 0; }
+        j = j + 1;
+    }
+    return 1;
+}
+
+# soorat's own: the splits' exact comparator (ADR 0003) against the fast path. At a slack of 2^-20 every split is
+# decided by _sr_sp_cmp's exact signs: W alone (λ = 0), a rational R (far/near a power of two, or 8 with count 3),
+# and the power comparison at doubling precision otherwise. Seeded inputs over wide magnitudes, counts 1–40, λ in
+# [0, 1] with its ends and 2^-149.
+fn test_sp_exact() {
+    test_group("splits_exact_path_agrees");
+    var o1 = alloc(200);
+    var o2 = alloc(200);
+    var bad = 0;
+    var i = 0;
+    while (i < 400) {
+        var n = dl_f32(100, 150) & 0x7FFFFFFF;
+        var f = dl_f32(100, 160) & 0x7FFFFFFF;
+        var c = 2 + (dl_rnd() % 11);
+        var l = dl_f32(120, 126) & 0x7FFFFFFF;
+        var k = i % 10;
+        if (k == 1) { l = 0; }
+        if (k == 2) { l = 0x3F800000; }
+        if (k == 3) { l = 1; }
+        if (k == 4) { f = n + ((1 + (dl_rnd() % 40)) << 23); }     # far/near a power of two: R rational at q | k
+        if (k == 5) { c = 13 + (dl_rnd() % 28); }
+        if (sp_agree(n, f, c, l, o1, o2) == 0) { bad = bad + 1; }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "400 seeded split sets: the exact comparator's bits");
+    bad = 0;
+    i = 0;
+    while (i < 40) {
+        var lt = dl_f32(110, 126) & 0x7FFFFFFF;
+        if (sp_agree(0x40400000, 0x41C00000, 3, lt, o1, o2) == 0) { bad = bad + 1; }
+        if (sp_agree(0x3F400000, 0x3F403003, 2, lt, o1, o2) == 0) { bad = bad + 1; }
+        if (sp_agree(0x41100000, 0x41C80000, 2, lt, o1, o2) == 0) { bad = bad + 1; }
+        if (sp_agree(0x41100000, 0x41C80000, 4, lt, o1, o2) == 0) { bad = bad + 1; }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "160 rational-R sets (far/near 8, (1 + 2^-11)² and 25/9: β = 3)");
+    # _sr_sp_root certifies and corrects an estimate of R = (far/near)^(p/q): from pow's value moved by 2^-40 … 2^-26,
+    # R1 comes back within its bound of pow's (itself an ulp or so from R), and the bound stays below 2^-40; an
+    # estimate off by a factor of 2 is refused (bound −1).
+    var zero: f64 = 0.0;
+    var one: f64 = 1.0;
+    var lim: f64 = 0x3D70000000000000;            # 2^-40
+    var ulp2: f64 = 0x3CC0000000000000;           # 2^-51
+    bad = 0;
+    var refused = 0;
+    i = 0;
+    while (i < 200) {
+        var nb2 = dl_f32(100, 140) & 0x7FFFFFFF;
+        var fb2 = dl_f32(120, 170) & 0x7FFFFFFF;
+        if (nb2 == 0) { nb2 = 0x3F800000; }        # near is positive after the guards
+        if (fb2 == 0 || _sr_f32_lt(fb2, nb2) == 1) { fb2 = nb2 + (3 << 23) + 12345; }
+        var nv: f64 = f32_to(nb2);
+        var fv: f64 = f32_to(fb2);
+        var qq = 2 + (dl_rnd() % 9);
+        var pp = 1 + (dl_rnd() % (qq - 1));
+        var fr: f64 = fv / nv;
+        var pf: f64 = f64_from(pp);
+        var qf: f64 = f64_from(qq);
+        var ex: f64 = pf / qf;
+        var rp: f64 = f64_pow(fr, ex);
+        var dsh = 26 + (dl_rnd() % 15);
+        var dl: f64 = 0.0;
+        store64(&dl, (1023 - dsh) << 52);
+        if ((i & 1) == 1) { dl = zero - dl; }
+        var r0: f64 = rp * (one + dl);
+        var mf, ef = _sr_sp_frexp(fr);
+        var r1, er = _sr_sp_root(r0, mf, ef, pp, qq);
+        var gap: f64 = r1 - rp;
+        gap = _sr_abs64(gap);
+        var allow: f64 = (er * r0) + (ulp2 * rp);
+        if (er < zero || er > lim || gap > allow) { bad = bad + 1; }
+        var two: f64 = 2.0;
+        var rw: f64 = rp * two;
+        var r2, e2 = _sr_sp_root(rw, mf, ef, pp, qq);
+        if (e2 < zero) { refused = refused + 1; }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "200 perturbed estimates: R1 within its bound, the bound below 2^-40");
+    assert_eq(refused, 200, "an estimate off by 2 is refused");
     return 0;
 }
 
@@ -346,6 +446,7 @@ fn main() {
     assert(inc == 1, "strictly increasing");
 
     test_dl_exact();
+    test_sp_exact();
     return assert_summary();
 }
 

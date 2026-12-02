@@ -22,11 +22,11 @@ We are porting **away from Rust to Cyrius**.
 ## Where things stand
 
 - **Rust 1.2.0** (tag `1.2.0`) is frozen in `rust-old/` as the functionality reference.
-- **The Cyrius port (2.0.0) has M0–M5 ported: the whole CPU track** (last commit `822a54f`, "shadow").
+- **The Cyrius port (2.0.0) has M0–M5 ported: the whole CPU track** (last commit `f1893b0`, "directional light").
   - **What "passing" means today is not yet correctness everywhere.** The corpus (29 golden modules) holds 26,975
-    rows recorded from Rust by a Rust generator, plus 391 that Part 0 emitted. After 0c's bites through M4's fourth
-    (`shadow`'s directional matrices), 4,938 of its 27,366 rows still expect **Rust's outputs**. The other 22,428
-    expect the correct value or a side table's:
+    rows recorded from Rust by a Rust generator, plus 403 that Part 0 emitted. After 0c's bites through M4 (`shadow`
+    complete), 2,232 of its 27,378 rows still expect **Rust's outputs**. The other 25,146 expect the correct value or
+    a side table's:
     - the 1,436 `math` rows, re-derived (0b);
     - the 3,439 `color` rows, re-derived (0c), 42 of them emitted;
     - the 1,077 `lights` rows, re-derived (0c), 11 of them emitted;
@@ -40,9 +40,8 @@ We are porting **away from Rust to Cyrius**.
     - the 17 `terrain` rows, re-derived (0c), 7 of them emitted;
     - the 1,844 `animation` rows, re-derived (0c), 67 emitted;
     - the 69 `pbr_material` and 214 `env` rows, re-derived (0c), 17 emitted;
-    - 3,513 of the 7,015 `shadow` rows (all but `compute_practical_splits`), re-derived (0c), 43 emitted;
-    - 1,741 swapped in from side tables: 1,666 class E, 1 correctly rounded, 49 adopted (R) and 25 under ADR 0002
-      #14. (Class E is Rust's formula in f64 with Rust's f32 constants: not yet the correct value.)
+    - the 7,027 `shadow` rows, re-derived (0c), 55 emitted;
+    - 945 swapped in from side tables: 870 class E, 1 correctly rounded, 49 adopted (R) and 25 under ADR 0002 #14. (Class E is Rust's formula in f64 with Rust's f32 constants: not yet the correct value.)
     - So "all pass" means that the port reproduces Rust where no side table overrides it.
     - Probe P2 found Rust's f32 matrix math correctly rounded on only 37–78 % of its outputs.
     - Re-deriving the corpus from correctness is **Part 0** below, and it comes before M6.
@@ -67,8 +66,17 @@ We are porting **away from Rust to Cyrius**.
   bites (`2023aa4`: brackets, linear interpolation, local transforms; `f09dcbb`: world transforms, joint matrices;
   `d177fcf`: slerp, rotation tracks; `9b92f5f`: clip sampling's time wrap), and M4's first three bites
   (`87ecb2b`: `pbr_material`, `env`'s codecs and box filter; `4ae7c79`: `env`'s mip chain; `822a54f`: `shadow`'s
-  point lights, atlas UVs and defaults).
-- **Uncommitted in this tree:** M4's fourth bite (ADR 0002 #50): `shadow`'s directional matrices.
+  point lights, atlas UVs and defaults; `f1893b0`: `shadow`'s directional matrices).
+- **Uncommitted in this tree:** M4's fifth bite (ADR 0002 #51): `shadow`'s cascade splits.
+  - `src/shadow_math.cyr`: `sr_compute_practical_splits` exact (`_sr_sp_slack` = 2^-49; `_sr_sp_frexp`,
+    `_sr_sp_pow`, `_sr_sp_root` certify `f64_pow`'s R), its comparator (`_sr_sp_cmp`, `_sr_sp_w`, `_sr_sp_term`,
+    `_sr_sp_rational`, `_sr_sp_iroot`, `_sr_sp_cmp_mp`, `_sr_sp_wbig`, `_sr_sp_powr`, `_sr_sp_trel`,
+    `_sr_sp_bsign`), rounded by the directional bite's `_sr_dl_round`.
+  - `validate.py`: `splits_sanitize`, `splits_cmp`, `splits_exact`, `P26_ROWS`; `check_shadow` is a plain
+    `rederive_module` (`SHADOW_KEEP` and `check_shadow_kept` removed), so `shadow.e.tsv` is retired.
+  - Probe P26 (`scripts/probes/math/p26_splits.py`); `tests/shadow_math.tcyr`'s `test_sp_exact`; `tests/parity.tcyr`'s
+    header; the golden files; the docs; a bench record (2026-12-02, `f1893b0+wip`).
+- **Committed in `f1893b0`:** M4's fourth bite (ADR 0002 #50): `shadow`'s directional matrices.
   - `src/shadow_math.cyr`: `sr_directional_light_matrix_at` exact (the numerators e, g, d in f64; each entry in f64
     with a bound, `_sr_dl_slack` = 2^-49), its exact path (`_sr_dl_short`, `_sr_dl_switch`, `_sr_dl_mono`,
     `_sr_dl_build`, `_sr_dl_cmp_zw`, `_sr_dl_round`, `_sr_dl_slow`, `_sr_dl_ty`, `_sr_dl_cmp_t`, `_sr_dl_tctx`,
@@ -419,13 +427,18 @@ This is large, so take small bites (CLAUDE.md, *Task Sizing*), each gated.
     midpoints). The port: f64 numerators, each entry in f64 with a bound, else `_sr_dl_round` bisects on exact signs
     (`src/crsum.cyr`'s accumulator). The guards and the switch are exact. No gap. `shadow/directional_matrix` 115 →
     228 ns, `_centered` 108 → 241 ns.
-  - **Next: M4, bite 5: `compute_practical_splits`**, λ·near·(far/near)^(i/n) + (1 − λ)·(near + (far − near)·i/n)
-    (near, far and λ sanitized first), decided exactly by raising to the n-th power: for a candidate m, compare
-    (m − (1 − λ)·u_i)/(λ·near) with (far/near)^(i/n), i.e. its n-th power with (far/near)^i, both rational (exact
-    ties where far/near is an n-th power). `shadow.e.tsv` then retires and `SHADOW_KEEP` empties.
-  - **Then** M4's `shadow` (6,972 rows: matrices through `look_at`/`normalize`, splits with `powf`, atlas tiles), and
-    M5's renderers. `pbr_optics` (`from_ior` through prakash, the class-R LUT) needs its own look: the composition
-    rule. `gltf`, `json`, `lod` and `render_graph` belong to 0e.
+  - **M4, bite 5: done 2026-12-01** (`shadow`'s cascade splits; ADR 0002 #51; `shadow` is class A throughout). With
+    i/n = p/q, a split's sign against a midpoint is W's (λ = 0 or W ≥ 0), a rational R's exact comparison, or
+    far^p·K^q against near^p·|W|^q at doubling precision (exact once it covers the operands). Rust wrong on 806 of
+    3,502 recorded rows; the f64-once port on 81 (near's 2^-138 share of a midpoint). The fast path certifies
+    `f64_pow` (R0^q against (far/near)^p, one Newton step). No gap. `shadow/cascade_splits_4` 705 → 868 ns.
+  - **Next: M5.** `acoustic` (81 rows), `thermo` (12) and `fluid` (8) are small (their rows still Rust's recorded values); then
+    the three renderers, whose class-E side tables (`acoustic_render.e.tsv` 564 rows, `thermo_render.e.tsv` 189,
+    `fluid_render.e.tsv` 117) retire as each is re-derived. Their inputs are goonj's, ushma's and pravash's f64
+    values: ADR 0003's composition rule narrows a dependency's correct value, and each renderer's own arithmetic
+    (the narrowing, its sin and cos, exp and log10) is then exact end to end. Each has its own replay harness
+    (`tests/parity_{acoustics,thermo,fluids}.tcyr`). `pbr_optics` (`from_ior` through prakash, the class-R LUT)
+    needs its own look: the composition rule. `gltf`, `json`, `lod` and `render_graph` belong to 0e.
   - Class C rows (`.cr.tsv`) become ordinary rows whose value is correctly rounded.
   - Class R (`pbr_optics.r.tsv`, prakash 2.15.2's LUT) is checked against the LUT integral, not against either
     implementation.

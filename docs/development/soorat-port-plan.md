@@ -503,8 +503,9 @@ Rules:
   - Nor do `env`'s codecs, box filter and mip chain (exact thresholds, the correct table, `_sr_cr_sum_f32`; the
     chain's f16 levels as exact integers, its sRGB ones in f64 with a bound and an arbitrary-precision fallback that
     always ends, since no level is on a threshold; port-parity §5.3).
-  - Nor do `shadow`'s point-light faces and atlas UVs (exact quotients), or its directional matrices (exact signs of
-    expanded products; the up switch is never an equality; port-parity §5.1).
+  - Nor do `shadow`'s point-light faces and atlas UVs (exact quotients), its directional matrices (exact signs of
+    expanded products; the up switch is never an equality) or its splits (a rational R exactly; an irrational one by
+    a power comparison that is exact once its precision covers the operands; port-parity §5.1).
 - **Class G belongs to one machine.** The render corpus is recorded on the dev box and replayed there. CI runs classes A–E and R, and the GPU smoke tests skip without an adapter. Class G is gated per milestone locally, as mabda's HW gates are.
 - **D4(a) wins ties.** If a value is both bound for the GPU and quantized (for example a u8 vertex colour), it is quantized from Rust's f32 sequence.
 

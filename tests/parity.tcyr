@@ -34,6 +34,8 @@
 #   MAX_QUADS, MAX_SEGMENTS, XZ_QUAD_INDICES.
 # - M3 part b: `animation`, every function class A against the correct value since ADR 0003 (animation.e.tsv is
 #   retired).
+# - M4: `shadow` (part a), `env` and `pbr_material` (part b), every function class A against the correct value since
+#   ADR 0003 (shadow.e.tsv and env.cr.tsv are retired); `render_graph` (part c).
 
 # The library first: a file that declares an `enum` (src/error.cyr) must be included before any top-level statement.
 include "tests/lib.cyr"

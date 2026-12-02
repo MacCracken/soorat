@@ -198,6 +198,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     1 + 2^-24), and `animation.e.tsv` is removed. Rust 1.2.0's f32 `rem_euclid` rounds the wrap, even to the duration
     itself; it is wrong on 23 recorded rows (ADR 0002 #46). `check_anim` and the Rust models only it used are removed;
     `animation_reference` derives the copies and constants itself.
+  - **`shadow`'s cascade splits re-derived from correctness** (Part 0c, M4): `validate.py`'s `splits_exact` rounds
+    each split's exact value once (i/n exact), by an exact comparator. 12 emitted rows (probe P26: near-ties at
+    λ = 2^-149, exact ties, counts 97, 100 and 300, extreme ranges). Rust 1.2.0 was wrong on 806 of 3,502 recorded
+    rows, and the previous f64-once port on 81, where near's share of 2^-138 decides a midpoint (ADR 0002 #51).
+    `shadow.e.tsv` is removed: every `shadow` function is class A.
+  - **The port's cascade splits are now correct** (`src/shadow_math.cyr`): `f64_pow`'s estimate certified and
+    corrected by one Newton step (`_sr_sp_root`), the split in f64 with a bound, else bisection on an exact
+    comparator (`_sr_sp_cmp`: W's sign or a rational R in `src/crsum.cyr`'s accumulator; otherwise far^p·K^q against
+    near^p·|W|^q at doubling precision, exact in the end). `shadow/cascade_splits_4`: 705 → 868 ns.
   - **`shadow`'s directional matrices re-derived from correctness** (Part 0c, M4): `validate.py`'s
     `directional_exact` (normalize cancels |d|, so each entry is z/√W for exact z and W; the z translation by an exact
     comparator; IEEE 754's zeros on the exact values). 34 emitted rows: probe P25's up switch within 2^-55 of

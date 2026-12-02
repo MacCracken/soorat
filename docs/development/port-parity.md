@@ -503,6 +503,24 @@ modelled as `fast_model`) needs its exact path:
 `validate.py`'s `P25_*` constants keep them as emitted rows; `P25_HAND` adds the hand-built ones (exact zeros, ties at
 |d| = 5 and 7, cancellations, far − near = 1e-10f32 − 2^-149, infinities, non-finite centres, overflow, subnormals).
 
+### 1.20 P26: cascade splits that f64 narrows wrong (`math/p26_splits.py`, Part 0c)
+
+A split is λ·near·R + (1 − λ)·U (R = (far/near)^(i/n), U = near + (far − near)·i/n). f64 gets an exact tie right (a
+midpoint is an f64, and its few roundings stay below half its ulp), so its failures are near-ties: a midpoint plus a
+share too small for f64 to keep.
+- **Recorded: 81 of 3,502 rows.** near 0.001 and far 3·10^38: (1 − λ)·far·i/n is an f32 midpoint, near's share lies
+  2^-138 above it, and f64 rounds the tie to even.
+- **λ = 2^-149, U a midpoint.** With n = 2, U = (near + far)/2 is a midpoint when near + far ends one bit below f32's
+  ulp; the split U − λ·(U − near·R) lies just below it (near·R ≤ U, AM–GM). far = 1 + 3·2^-23 over near 1 makes R
+  irrational (the comparator's power comparison); far/near = (1 + 2^-11)² rational (its exact branch). f64 rounds both
+  up to even.
+- **Ties.** near 3, far 24, count 3: R = 2, split 1 = 10 − 4λ, a midpoint for λ = 0.5 − (2k + 1)·2^-23: right in
+  f64, and the comparator must return the tie.
+- **Long and extreme rows.** far/near = 2^100 with count 100 (R = 2^i at every i), counts 97 and 300, near 2^-149 with
+  far at f32's largest, λ = 2^-149 and −0, far = near.
+
+`validate.py`'s `P26_ROWS` keeps the 12 as emitted rows.
+
 ### 1.5 P6, P7 and P8: the GPU path (`scripts/probes/gpu/`)
 
 **Setup.**
@@ -1622,6 +1640,27 @@ comparators and the cancellation path; the comparator's +1 for m ≤ 0 survives,
 Speed: `shadow/directional_matrix` 115 → 228 ns, `shadow/directional_matrix_centered` 108 → 241 ns (recorded on core 10,
 2026-12-02, about 11× Rust: the interval tests, a third square root and the exact guards; straight-line, since a loop
 over the entries cost a quarter more).
+
+**The cascade splits against the correct value (ADR 0003, 2026-12-01); `shadow` is now class A throughout.**
+`validate.py`'s `splits_exact` rounds λ·near·(far/near)^(i/n) + (1 − λ)·(near + (far − near)·i/n) once (i/n exact), by
+`splits_cmp`: with i/n = p/q and W = n·((1 − λ)·U − m), K = λ·near·n, the split's sign against a midpoint m is W's (λ
+= 0), +1 (W ≥ 0), or that of far^p·K^q − near^p·|W|^q, both sides raised to the q-th power. Rust 1.2.0 (ADR 0002 #51):
+
+| Rows | Rust wrong | The previous port wrong |
+|---|---|---|
+| 3,502 recorded | 806 (1,652 values: 903 by one ulp, up to 18; 637 infinite or NaN) | 81 (126 values) |
+| 12 emitted (probe P26, §1.20) | 8 (230 values) | 2 |
+
+The port (`src/shadow_math.cyr`): λ = 0 needs no R; otherwise `f64_pow`'s estimate is certified by r0^q against
+(far/near)^p in f64 with exact scaling and corrected by one Newton step (`_sr_sp_root`, a rigorous bound); the split's
+terms are positive, so its f64 value with a 2^-49 slack decides unless a midpoint is inside. There `_sr_dl_round`
+bisects on `_sr_sp_cmp`: W's sign and a rational R's comparison in `src/crsum.cyr`'s accumulator (R rational when
+far/near's odd parts are perfect q-th powers and q divides its power of two: ties land here), else the power
+comparison at doubling relative precision, truncated toward zero with a one-sided bound, exact once the precision
+covers the operands. `tests/shadow_math.tcyr` widens the slack to 2^-20 on 560 seeded sets and checks `_sr_sp_root`
+against perturbed estimates. Of 17 mutants, 12 fail rows or tests; the rational branch, the gcd and far = near's
+shortcut are equivalent (the power comparison is exact either way), and the multi-precision bound and R's bound in
+the interval are beyond any known input (`pow` stays within the slack). `shadow/cascade_splits_4` 705 → 868 ns.
 
 ### 5.2 Part a speed (`taskset -c 10 cyrius bench`; two runs agreed)
 

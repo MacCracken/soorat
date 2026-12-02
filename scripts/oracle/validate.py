@@ -4530,7 +4530,8 @@ def splits_ref(n, f, cnt, lam, q, pw):
 # - PointShadowMap::new: perspective_90(near, far) × look_at(position, axis, axis) per cube face, the projection and
 #   the view its own steps, so each entry is its exact value rounded once: Rust's operations on exact values, IEEE
 #   754's rules where an infinity or NaN enters (0·∞ = NaN), mul_mat4's zeros +0 (its sum starts at +0).
-# - directional_light_matrix(_at) and compute_practical_splits wait for their bites (`keep`, shadow.e.tsv).
+# - directional_light_matrix(_at): directional_exact (normalize cancels |d|: each entry z/√W for exact z and W).
+# - compute_practical_splits: splits_exact (each split its exact value rounded once by an exact comparator).
 
 def _xa(a, b):
     """a + b on exact values (Fractions) or IEEE specials (floats)."""
@@ -4719,6 +4720,45 @@ def _t2_inner_sign(pz, nz, af):
     return 1 if s < 0 else 0
 
 
+def splits_sanitize(near, far, cnt, lam):
+    """compute_practical_splits' guards (comparisons only): near (0.001f32 unless finite and positive), far (at least
+    near; near when not finite), λ (0.5 for NaN, else clamped to [0, 1], a −0 kept) and the count (at least 1)."""
+    n = near if (near > 0 and math.isfinite(near)) else F32_0_001
+    f = fmax(far, n) if math.isfinite(far) else n
+    lam = 0.5 if math.isnan(lam) else clamp32(lam, 0.0, 1.0)
+    return n, f, lam, max(cnt, 1)
+
+
+def splits_cmp(nq, fq, lq, n, i, m):
+    """sign(s_i − m) for split i of n, s_i = λ·near·(far/near)^(i/n) + (1 − λ)·(near + (far − near)·i/n) (exact
+    near, far, λ and a rational m): with W = n·((1 − λ)·U − m) and K = λ·near·n, s_i − m has the sign of K·R + W
+    (R = (far/near)^(p/q) > 0, i/n = p/q in lowest terms): W's when λ = 0, +1 when W ≥ 0 (and λ > 0), else that of
+    far^p·K^q − near^p·|W|^q (both sides raised to the q-th power)."""
+    w = (1 - lq) * (nq * n + (fq - nq) * i) - n * m
+    if lq == 0:
+        return _sgn(w, 0)
+    if w >= 0:
+        return 1
+    g = math.gcd(i, n)
+    p, q = i // g, n // g
+    k = lq * nq * n
+    return _sgn(fq ** p * k ** q, nq ** p * (-w) ** q)
+
+
+def splits_exact(near, far, cnt, lam):
+    """compute_practical_splits' max(count, 1) + 1 distances (ADR 0003): near, each split i at its exact value
+    λ·near·(far/near)^(i/n) + (1 − λ)·(near + (far − near)·i/n) rounded once (i/n exact: the casts are the function's
+    own steps; splits_cmp decides each midpoint, ties to even), and far, after Rust's guards (splits_sanitize)."""
+    n_, f_, l_, n = splits_sanitize(near, far, cnt, lam)
+    nq, fq, lq = _Q(n_), _Q(f_), _Q(l_)
+    out = [n_]
+    for i in range(1, n):
+        est = float(l_ * n_ * cr_pow(f_ / n_, i / n) + (1 - l_) * (n_ + (f_ - n_) * (i / n)))
+        out.append(_round_by_cmp(lambda m, i=i: splits_cmp(nq, fq, lq, n, i, m), est))
+    out.append(f_)
+    return out
+
+
 def shadow_reference(fn, ins, outs):
     """The correct outputs of one `shadow` row (ADR 0003)."""
     rd = Rd(ins)
@@ -4729,6 +4769,9 @@ def shadow_reference(fn, ins, outs):
     if fn == "PointShadowMap::new":
         p, n, f = rd.gs(), rd.g(), rd.g()
         return g_tokens(outs, point_shadow_exact(p, n, f))
+    if fn == "compute_practical_splits":
+        n, f, cnt, lam = rd.g(), rd.g(), rd.i(), rd.g()
+        return g_tokens(outs, splits_exact(n, f, cnt, lam))
     if fn in ("directional_light_matrix", "directional_light_matrix_at"):
         d = rd.gs()
         c = rd.gs() if fn == "directional_light_matrix_at" else [0.0, 0.0, 0.0]
@@ -4755,6 +4798,21 @@ def shadow_reference(fn, ins, outs):
 
 
 _TINY = from_bits(1)                                     # 2^-149
+# Probe P26's splits: (near, far, count, λ) bits and what each shows.
+P26_ROWS = [
+    (0x3f800000, 0x3f800003, 2, 0x00000001, "λ 2^-149, U = (near + far)/2 a midpoint, R irrational: just below it"),
+    (0x3f400000, 0x3f403003, 2, 0x00000001, "λ 2^-149, U a midpoint, R = 1 + 2^-11 rational: just below it"),
+    (0x40400000, 0x41c00000, 3, 0x3efffffc, "a tie: split 1 = 10 − 4λ exactly (R = 2), to even"),
+    (0x40400000, 0x41c00000, 3, 0x3efffff4, "a tie: split 1 = 10 − 4λ exactly (R = 2), to even"),
+    (0x3f800000, 0x71800000, 100, 0x3f400000, "far/near 2^100, count 100: R = 2^i, rational at every i"),
+    (0x3f800000, 0x40400000, 97, 0x3e99999a, "count 97: q prime"),
+    (0x3f000000, 0x49742400, 300, 0x3f666666, "count 300"),
+    (0x00000001, 0x7f7fffff, 8, 0x3f000000, "near 2^-149, far the largest f32"),
+    (0x00000001, 0x7f7fffff, 3, 0x3f800000, "near 2^-149, far the largest f32, λ 1"),
+    (0x3dcccccd, 0x42c80000, 4, 0x00000001, "λ 2^-149: 1 − λ inexact in f64"),
+    (0x3dcccccd, 0x42c80000, 4, 0x80000000, "λ −0 (clamp keeps it)"),
+    (0x40a00000, 0x40a00000, 4, 0x3f000000, "far = near: every split near"),
+]
 # Probe P25's directions (f32 bits; centre 0, extent 1, near 0, far 1): the up switch within 2^-55 of 0.99f32, |d|
 # within 2^-70 of 1e-10f32 (both below it, where f64 says above), right.x within 2^-50 of a midpoint.
 P25_SWITCH = [(0x3d974cb0, 0x3f04b9e6, 0x37003418), (0x3dc2b548, 0x3f2ace52, 0x36fd83e3),
@@ -4806,7 +4864,7 @@ P25_HAND = [
 def shadow_extra_rows():
     """Emitted `shadow` rows (ADR 0003): atlas UVs whose f32 casts and products round; point lights at a −0, an
     infinite and a huge position; directional lights at probe P25's near-ties and the hand-built exact zeros, ties,
-    cancellations, guards and infinities (P25_HAND)."""
+    cancellations, guards and infinities (P25_HAND); probe P26's splits (P26_ROWS)."""
     rows = []
     for cols, t, sz, i in ((3, 0x1000001, 0x3000001, 7), (5, 2049, 10247, 13), (1000, 3, 3001, 999 * 1000 + 777),
                            (65535, 65537, 0xFFFFFFFF, 0xFFFFFFFF)):
@@ -4836,6 +4894,9 @@ def shadow_extra_rows():
         ins = "v:3 " + " ".join(f"g:{x:08x}" for x in d) + f" g:3f800000 g:{n:08x} g:{f:08x}"
         rows.append(("directional_light_matrix", ins, out16,
                      f"{EMITTED}probe P25: d̂_x/(far − near) within 2^-58 of a midpoint, far − near inexact in f64"))
+    for nb, fb, cnt, lb, what in P26_ROWS:
+        rows.append(("compute_practical_splits", f"g:{nb:08x} g:{fb:08x} i:{cnt} g:{lb:08x}",
+                     f"v:{max(cnt, 1) + 1} " + " ".join(["g:0"] * (max(cnt, 1) + 1)), f"{EMITTED}probe P26: {what}"))
     for d, c, e, n, f, what in P25_HAND:
         ins = "v:3 " + " ".join(_gt(r32(x)) for x in d)
         if c is not None:
@@ -4847,97 +4908,11 @@ def shadow_extra_rows():
 
 
 def check_shadow():
-    """tests/golden/shadow.tsv against shadow_reference (rederive_module); the directional matrices and the splits
-    wait for their bites (`keep`, check_shadow_kept)."""
-    failures = rederive_module(
-        "shadow", "the uniforms, the atlas and the point-light matrices at their exact values rounded once "
-        "(scripts/oracle/validate.py's shadow_reference); directional_light_matrix(_at) and compute_practical_splits "
-        "are still Rust 1.2.0's, class E against shadow.e.tsv, until their bites", shadow_reference,
-        shadow_extra_rows(), keep=SHADOW_KEEP)
-    bad, erows, gains = check_shadow_kept()
-    return failures + bad, erows, gains
-
-
-SHADOW_KEEP = ("compute_practical_splits",)
-
-
-def check_shadow_kept():
-    """Re-derives the kept `shadow` rows; returns (rows that differ, its class-E rows, {fn: (rows, differing)})."""
-    path = os.path.join(GOLDEN, "shadow.tsv")
-    if not os.path.exists(path):
-        return 0, [], {}
-    _, body = rows(path)
-    bad, erows, gains = 0, [], {}
-    sat = lambda x: min(x, 0xFFFFFFFF)
-    f32u = lambda k: r32(float(k))
-    for fn, cls, ins, outs, note in body:
-        if fn not in SHADOW_KEEP:
-            continue
-        rd, want = Rd(ins), g_values(outs)
-        once, ok = None, True
-        if fn == "ShadowUniforms::default":
-            ok = same(want, IDENT16 * 2)
-        elif fn == "CascadeUniforms::default":
-            ok = same(want, [10.0, 30.0, 100.0, 500.0] + IDENT16 * 4)
-        elif fn in ("directional_light_matrix", "directional_light_matrix_at"):
-            d = rd.gs()
-            c = rd.gs() if fn == "directional_light_matrix_at" else [0.0, 0.0, 0.0]
-            e, n, f = rd.g(), rd.g(), rd.g()
-            ok = same(directional_ref(d, c, e, n, f, r32), want)
-            once = [r32(v) for v in directional_ref(d, c, e, n, f, ident)]
-        elif fn == "compute_practical_splits":
-            n, f, cnt, lam = rd.g(), rd.g(), rd.i(), rd.g()
-
-            def powf_alts(i, d):
-                return lambda x, y, k: ulp_step(r32(math.pow(x, y)) if not math.isinf(x) else math.inf, d if k == i else 0)
-            base = splits_ref(n, f, cnt, lam, r32, powf_alts(0, 0))
-            ok = len(base) == len(want)
-            for i in range(len(base)):
-                if ok and not same([base[i]], [want[i]]):
-                    ok = any(same([splits_ref(n, f, cnt, lam, r32, powf_alts(i, d))[i]], [want[i]]) for d in (-1, 1))
-            once = [r32(v) for v in splits_ref(n, f, cnt, lam, ident, lambda x, y, k: cr_pow(x, y))]
-        elif fn == "PointShadowMap::new":
-            p, n, f = rd.gs(), rd.g(), rd.g()
-            faces = [([1.0, 0.0, 0.0], [0.0, -1.0, 0.0]), ([-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]),
-                     ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0]), ([0.0, -1.0, 0.0], [0.0, 0.0, -1.0]),
-                     ([0.0, 0.0, 1.0], [0.0, -1.0, 0.0]), ([0.0, 0.0, -1.0], [0.0, -1.0, 0.0])]
-
-            def cube(q):
-                return [v for dr, up in faces for v in mul_mat4(perspective_90(n, f, q), look_at(p, dr, up, q), q)]
-            ok = same([r32(v) for v in cube(r32)], want)
-            once = [r32(v) for v in cube(ident)]
-        elif fn == "atlas_columns":
-            sz, t = rd.i(), rd.i()
-            ok = i_values(outs) == [max(sz // max(t, 1), 1)]
-        elif fn in ("tile_viewport_in", "tile_viewport", "tile_uv_in", "tile_uv"):
-            if fn in ("tile_viewport", "tile_uv"):
-                sz, t, i = rd.i(), rd.i(), rd.i()
-                cols = max(sz // max(t, 1), 1)
-            elif fn == "tile_viewport_in":
-                cols, t, i = rd.i(), rd.i(), rd.i()
-                sz = 0
-            else:
-                cols, t, sz, i = rd.i(), rd.i(), rd.i(), rd.i()
-            cols = max(cols, 1)
-            col, row = i % cols, i // cols
-            if fn.startswith("tile_viewport"):
-                ok = i_values(outs) == [sat(col * t), sat(row * t), t, t]
-            else:
-                scale = r32(f32u(t) / f32u(max(sz, 1)))
-                ok = same([r32(f32u(col) * scale), r32(f32u(row) * scale), scale, scale], want)
-        else:
-            ok = False
-            print(f"shadow: {fn}: no re-derivation in validate.py")
-        if not ok:
-            bad += 1
-            print(f"shadow: {fn} {note}: re-derived outputs differ from the corpus")
-        elif cls == "E" and once is not None:
-            n_, d_ = gains.get(fn, (0, 0))
-            if not same(once, want):
-                erows.append(f"{fn}\t{ins}\t{g_tokens(outs, once)}\t{note}: f64 once vs Rust f32")
-                d_ += 1
-            gains[fn] = (n_ + 1, d_)
-    return bad, erows, gains
+    """tests/golden/shadow.tsv against shadow_reference (rederive_module): every row at its exact value."""
+    return rederive_module(
+        "shadow", "the uniforms, the atlas, the point-light and directional matrices and the cascade splits at their "
+        "exact values rounded once (scripts/oracle/validate.py's shadow_reference)", shadow_reference,
+        shadow_extra_rows())
 
 
 # ── env, pbr_material, pbr_optics (M4 part b) ─────────────────────────────────────────────────────────────────
@@ -6459,10 +6434,7 @@ def main():
     failures += check_env()
     pbad, prrows = check_pbr()
     failures += pbad
-    shbad, sherows, shgain = check_shadow()
-    failures += shbad
-    sides_e.append(("shadow.e.tsv", "class-E rows (ADR 0002 #4, D4 rule b): Rust's formula in f64 (pow correctly "
-                    "rounded), rounded once to f32, where that differs from Rust's f32 outputs", sherows))
+    failures += check_shadow()
     glbad, glcr, gltally = check_gltf()
     failures += glbad
     failures += check_animation()
@@ -6521,8 +6493,6 @@ def main():
                 print(f"constants: {name} = {outs[2:]} in the corpus, {val} in rust-old/src")
 
     print("gltf: " + ", ".join(f"{v} {k}" for k, v in sorted(gltally.items())) + " (refusals and panics are the oracle's)")
-    for fn, (n, d) in sorted(shgain.items()):
-        print(f"shadow {fn:<30} class E rows {n:4d}: f64-once differs from Rust's f32 on {d:4d} ({100 * d / n:5.1f} %)")
     for fn, (n, d) in sorted(flgain.items()):
         print(f"fluid_render {fn:<30} class E rows {n:4d}: f64-once differs from Rust's f32 on {d:4d} ({100 * d / n:5.1f} %)")
     for fn, (n, d) in sorted(thgain.items()):
