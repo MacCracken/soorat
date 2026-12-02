@@ -40,7 +40,7 @@ Decisions: [ADR 0001](../adr/0001-cyrius-port-with-rust-oracle.md),
 | M5 part d: fluid renderers (`fluids`, pravash) | ✅ 2026-11-15 (below) |
 | M5 close: the gate on three targets; `em_render` to 2.1.0 (D7) | ✅ 2026-11-15: **M5 complete**, the CPU track done |
 | MB1–MB5 (mabda) | ✅ 2026-11-16 in mabda 4.3.0 and 4.3.1 |
-| Part 0 (ADR 0003): the corpus re-derived from correctness | 0a ✅ (Rust out of the test path), 0b ✅ (`math`), 0c: `color`, `lights`, `tables`, `color_optics` ✅ 2026-11-18/19, `sprite` ✅ 2026-11-20, `text` and `debug` ✅ 2026-12-01 (M2 done), `primitives`, `viz` and `terrain` ✅ 2026-12-01 (M3 part a done), `animation` ✅ 2026-12-01 (M3 part b done), `pbr_material` and `env` ✅ 2026-12-01, `shadow` ✅ 2026-12-01 (point lights, atlas and defaults; directional matrices; splits: M4 part a done), M5's `acoustic`, `thermo` and `fluid` ✅ 2026-12-01, `fluid_render` ✅ 2026-12-01, `thermo_render` ✅ 2026-12-01, `acoustic_render`'s rays, pressure slices and portals ✅ 2026-12-01, its room modes, balloons and decay curves ✅ 2026-12-02 (`acoustic_render` class A throughout), `pbr_optics` ✅ 2026-12-02 (0c done); 0d (the generated sources) next, 0e–0f ☐ |
+| Part 0 (ADR 0003): the corpus re-derived from correctness | 0a ✅ (Rust out of the test path), 0b ✅ (`math`), 0c: `color`, `lights`, `tables`, `color_optics` ✅ 2026-11-18/19, `sprite` ✅ 2026-11-20, `text` and `debug` ✅ 2026-12-01 (M2 done), `primitives`, `viz` and `terrain` ✅ 2026-12-01 (M3 part a done), `animation` ✅ 2026-12-01 (M3 part b done), `pbr_material` and `env` ✅ 2026-12-01, `shadow` ✅ 2026-12-01 (point lights, atlas and defaults; directional matrices; splits: M4 part a done), M5's `acoustic`, `thermo` and `fluid` ✅ 2026-12-01, `fluid_render` ✅ 2026-12-01, `thermo_render` ✅ 2026-12-01, `acoustic_render`'s rays, pressure slices and portals ✅ 2026-12-01, its room modes, balloons and decay curves ✅ 2026-12-02 (`acoustic_render` class A throughout), `pbr_optics` ✅ 2026-12-02 (0c done); 0d ✅ 2026-12-02 (`tables_data` and the GPU layouts); 0e (the non-numeric modules) next, 0f ☐ |
 | M6–M10 | ☐ (after Part 0: see [handoff.md](handoff.md)) |
 
 **M1.** 13,793 golden rows over nine modules pass:
@@ -196,9 +196,9 @@ so the cross-target builds use `--locked`.
     emitted), `debug` (163, 12 emitted), `debug_collider` (60), `primitives` (35, 7 emitted), `viz` (654, 55 emitted),
     `terrain` (17, 7 emitted), `animation` (1,844, 67 emitted), `pbr_material` (69), `env` (214, 17 emitted), `shadow`
     (7,027, 55 emitted), `acoustic` (82, 1 emitted), `thermo` (24, 12 emitted), `fluid` (22, 14 emitted), `fluid_render`
-    (169, 26 emitted), `thermo_render` (309, 73 emitted), `acoustic_render` (875, 123 emitted) and `pbr_optics` (132, 18
-    emitted). The rest (`constants`, `layout`, `gltf`, `json`, `lod` and `render_graph`, 1,831 rows) still expect the
-    Rust-recorded outputs (Part 0, handoff.md);
+    (169, 26 emitted), `thermo_render` (309, 73 emitted), `acoustic_render` (875, 123 emitted), `pbr_optics` (132, 18
+    emitted) and `layout` (19, from WGSL's layout rules). The rest (`constants`, `gltf`, `json`, `lod` and
+    `render_graph`, 1,812 rows) still expect the Rust-recorded outputs (Part 0, handoff.md);
   - `tests/parity.tcyr` with `parity_core.cyr`, `ulp.cyr` and the generated `layout_probe.cyr`: the replay;
   - `scripts/render_ref/`: the class-G scene definitions. The Rust renderer is deleted, and its renders in
     `tests/golden/render/` are not an oracle (ADR 0003);

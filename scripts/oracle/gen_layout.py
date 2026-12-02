@@ -1,18 +1,25 @@
 #!/usr/bin/env python3
-"""soorat's GPU layouts: generates src/layout.cyr and tests/layout_probe.cyr from one table (port plan §3.1, M1).
+"""soorat's GPU layouts: generates src/layout.cyr, tests/layout_probe.cyr and tests/golden/layout.tsv from one table
+(port plan §3.1, M1; ADR 0003, Part 0d).
 
-    python3 -I -B scripts/oracle/gen_layout.py .           # write both files
-    python3 -I -B scripts/oracle/gen_layout.py . --check   # exit 1 if either is stale or the table disagrees
+    python3 -I -B scripts/oracle/gen_layout.py .           # write the three files
+    python3 -I -B scripts/oracle/gen_layout.py . --check   # exit 1 if any is stale or the table disagrees
 
 TABLE lists every GPU-facing `#[repr(C)]` type of Rust 1.2.0 with its fields' Cyrius types, as probe P1 found them
-(port-parity §1.1: packed nested f32 structs reproduce all 217 offsets). Before writing anything the script lays the
-table out (packed, no padding: every field is 4-byte aligned already) and checks every size and offset against
-tests/golden/layout.tsv, the oracle's `size_of` / `offset_of` rows. The written files:
+(port-parity §1.1: packed nested f32 structs reproduce all 217 offsets). **The correct layout** (ADR 0003) is the
+GPU's, by an independent model (`model_rows`): a uniform or storage type is laid out by WGSL's memory layout rules
+(alignment and size of scalars, vectors, matrices, arrays and structs; the uniform address space's constraints) on
+its shader struct, as declared in SHADER_STRUCTS; a vertex type by its attributes' formats packed in order
+(VERTEX_FORMATS: WebGPU's offsets and stride, each format checked against the shader's `@location` input). While
+rust-old/ exists, SHADER_STRUCTS is checked member for member against its .wgsl files, the shaders M6 ports. Before
+writing anything the script lays the table out (packed, no padding: every field is 4-byte aligned already) and checks
+every size and offset against the model. The written files:
 - **src/layout.cyr**: the struct declarations. Cyrius has no array fields, so `joints: [[f32; 16]; 128]` becomes the
   indexed fields `joints_0` … `joints_127` (scripts/surface_parity.py's FIELD_RENAMES lists them).
 - **tests/layout_probe.cyr**: one function per type that measures it in Cyrius (P1's technique: a marker written
   into each field's first scalar, then found in the bytes), for tests/parity.tcyr's `layout` rows and
   tests/layout.tcyr. So the replay checks what the compiler lays out, not this table.
+- **tests/golden/layout.tsv**: the model's size and field offsets for each type (class A).
 Stdlib only.
 """
 import os
@@ -67,6 +74,284 @@ TABLE = [
 
 SIZES = {"f32": 4, "u32": 4}
 
+# ── The correct layout (ADR 0003): WGSL's memory layout, and the vertex formats ─────────────────────────────────────
+
+# The shader structs each uniform or storage type is bound to: (shader file, struct) → its members (name, WGSL type),
+# copied from the shaders (rust-old/src/*.wgsl, which M6 ports; checked against them while they exist). LightUniforms
+# and CascadeUniforms are bound by no shader there: their members are their Rust fields' WGSL types ([f32; 4] a
+# vec4<f32>, [f32; 16] a mat4x4<f32>, [[f32; 16]; 4] an array<mat4x4<f32>, 4>), file None.
+SHADER_STRUCTS = {
+    ("gpu_particles.wgsl", "Particle"): [("position", "vec4<f32>"), ("velocity", "vec4<f32>"), ("color", "vec4<f32>")],
+    ("gpu_particles.wgsl", "SimParams"): [("delta_time", "f32"), ("gravity_y", "f32"), ("damping", "f32"),
+                                          ("particle_count", "u32")],
+    ("postprocess.wgsl", "PostProcessUniforms"): [("params", "vec4<f32>")],
+    ("pbr_skinned.wgsl", "JointUniforms"): [("joint_count", "vec4<f32>"), ("joints", "array<mat4x4<f32>, 128>")],
+    ("bloom.wgsl", "BloomUniforms"): [("params", "vec4<f32>"), ("texel_size", "vec4<f32>")],
+    ("pbr.wgsl", "GpuLight"): [("position_type", "vec4<f32>"), ("direction_range", "vec4<f32>"),
+                               ("color_intensity", "vec4<f32>"), ("spot_params", "vec4<f32>")],
+    ("pbr.wgsl", "LightArrayUniforms"): [("ambient", "vec4<f32>"), ("light_count", "vec4<f32>"),
+                                         ("lights", "array<GpuLight, 8>")],
+    ("pbr.wgsl", "MaterialUniforms"): [("base_color_factor", "vec4<f32>"), ("metallic", "f32"), ("roughness", "f32"),
+                                       ("_pad0", "f32"), ("_pad1", "f32")],
+    ("ssao.wgsl", "SsaoUniforms"): [("params", "vec4<f32>"), ("projection", "mat4x4<f32>"),
+                                    ("inv_projection", "mat4x4<f32>")],
+    ("pbr.wgsl", "CameraUniforms"): [("view_proj", "mat4x4<f32>"), ("model", "mat4x4<f32>"), ("camera_pos", "vec4<f32>"),
+                                     ("normal_matrix_0", "vec4<f32>"), ("normal_matrix_1", "vec4<f32>"),
+                                     ("normal_matrix_2", "vec4<f32>")],
+    (None, "LightUniforms"): [("ambient_color", "vec4<f32>"), ("light_direction", "vec4<f32>"),
+                              ("light_color", "vec4<f32>"), ("light_view_proj", "mat4x4<f32>")],
+    ("pbr.wgsl", "ShadowUniforms"): [("light_view_proj", "mat4x4<f32>"), ("shadow_map_size", "vec4<f32>")],
+    ("shadow.wgsl", "ShadowUniforms"): [("light_view_proj", "mat4x4<f32>"), ("model", "mat4x4<f32>")],
+    (None, "CascadeUniforms"): [("splits", "vec4<f32>"), ("matrices", "array<mat4x4<f32>, 4>")],
+}
+
+# Each vertex type's attributes in shader-location order, (field, WebGPU format, attribute count), and the shader
+# whose `VertexInput` reads it: mabda's vertex layout presets (GPU_VERTEX_LAYOUT_2D, _3D, _SKINNED_3D, _LINE, field
+# for field Rust mabda 1.0's) and mabda 1.0's per-instance layout (the model matrix's four columns, then the colour;
+# no shader of rust-old's reads it).
+VERTEX_FORMATS = {
+    "Vertex2D": ("sprite.wgsl", [("position", "float32x2", 1), ("tex_coords", "float32x2", 1),
+                                 ("color", "float32x4", 1)]),
+    "Vertex3D": ("pbr.wgsl", [("position", "float32x3", 1), ("normal", "float32x3", 1), ("tex_coords", "float32x2", 1),
+                              ("color", "float32x4", 1)]),
+    "SkinnedVertex3D": ("pbr_skinned.wgsl", [("position", "float32x3", 1), ("normal", "float32x3", 1),
+                                             ("tex_coords", "float32x2", 1), ("color", "float32x4", 1),
+                                             ("tangent", "float32x4", 1), ("joints", "uint32x4", 1),
+                                             ("weights", "float32x4", 1)]),
+    "LineVertex": ("line.wgsl", [("position", "float32x3", 1), ("color", "float32x4", 1)]),
+    "InstanceData": (None, [("model", "float32x4", 4), ("color", "float32x4", 1)]),
+}
+
+# Each type's binding: ("uniform" | "storage", (shader file, struct)), or ("vertex", None).
+MODEL = {
+    "GpuParticle": ("storage", ("gpu_particles.wgsl", "Particle")),
+    "SimParams": ("uniform", ("gpu_particles.wgsl", "SimParams")),
+    "PostProcessUniforms": ("uniform", ("postprocess.wgsl", "PostProcessUniforms")),
+    "JointUniforms": ("storage", ("pbr_skinned.wgsl", "JointUniforms")),
+    "BloomUniforms": ("uniform", ("bloom.wgsl", "BloomUniforms")),
+    "LineVertex": ("vertex", None),
+    "GpuLight": ("uniform", ("pbr.wgsl", "GpuLight")),
+    "LightArrayUniforms": ("uniform", ("pbr.wgsl", "LightArrayUniforms")),
+    "MaterialUniforms": ("uniform", ("pbr.wgsl", "MaterialUniforms")),
+    "SsaoUniforms": ("uniform", ("ssao.wgsl", "SsaoUniforms")),
+    "CameraUniforms": ("uniform", ("pbr.wgsl", "CameraUniforms")),
+    "LightUniforms": ("uniform", (None, "LightUniforms")),
+    "ShadowPassUniforms": ("uniform", ("pbr.wgsl", "ShadowUniforms")),
+    "ShadowUniforms": ("uniform", ("shadow.wgsl", "ShadowUniforms")),
+    "CascadeUniforms": ("uniform", (None, "CascadeUniforms")),
+    "Vertex2D": ("vertex", None),
+    "Vertex3D": ("vertex", None),
+    "SkinnedVertex3D": ("vertex", None),
+    "InstanceData": ("vertex", None),
+}
+
+FORMAT_SIZE = {"float32x2": 8, "float32x3": 12, "float32x4": 16, "uint32x4": 16}
+FORMAT_WGSL = {"float32x2": "vec2<f32>", "float32x3": "vec3<f32>", "float32x4": "vec4<f32>", "uint32x4": "vec4<u32>"}
+
+
+def _round_up(k, n):
+    return (n + k - 1) // k * k
+
+
+def wgsl_align_size(t, file, problems, space, where, structs=None):
+    """WGSL's (AlignOf, SizeOf) of the type t (WGSL spec, memory layout): 4-byte scalars; vecN<T> 8, 16, 16 aligned and
+    8, 12, 16 bytes; matCxR<f32> the array of C column vecR; array<E, N> E's alignment, N times its stride
+    roundUp(AlignOf(E), SizeOf(E)); a struct by struct_layout. In the uniform address space an array's stride must be
+    a multiple of 16 (an address-space constraint: a shader that breaks it is invalid), reported as problems."""
+    t = t.replace(" ", "")
+    if t in ("f32", "u32", "i32"):
+        return 4, 4
+    if t.startswith("vec") and t[3] in "234":
+        n = int(t[3])
+        return {2: (8, 8), 3: (16, 12), 4: (16, 16)}[n]
+    if t.startswith("mat") and t[3] in "234" and t[5] in "234":
+        c, r = int(t[3]), int(t[5])
+        a, sz = wgsl_align_size(f"vec{r}<f32>", file, problems, space, where, structs)
+        return a, c * _round_up(a, sz)
+    if t.startswith("array<") and t.endswith(">"):
+        inner = t[6:-1]
+        depth, cut = 0, None
+        for k, ch in enumerate(inner):
+            depth += ch == "<"
+            depth -= ch == ">"
+            if ch == "," and depth == 0:
+                cut = k
+        e, n = (inner, None) if cut is None else (inner[:cut], int(inner[cut + 1:]))
+        a, sz = wgsl_align_size(e, file, problems, space, where, structs)
+        stride = _round_up(a, sz)
+        if space == "uniform" and stride % 16 != 0:
+            problems.append(f"{where}: {t} in the uniform address space has stride {stride}, not a multiple of 16")
+        return a, stride * (n if n is not None else 1)
+    if (file, t) in (structs or SHADER_STRUCTS):
+        a, sz, _offs = struct_layout(file, t, problems, space, structs)
+        return a, sz
+    raise KeyError(f"{where}: WGSL type {t}")
+
+
+def struct_layout(file, name, problems, space, structs=None):
+    """(AlignOf, SizeOf, member offsets) of a WGSL struct: each member at the next multiple of its alignment, the
+    struct aligned to its largest member's alignment and sized to a multiple of it. In the uniform address space a
+    member of struct type must sit at a multiple of 16, and the next member at least roundUp(16, its size) past it
+    (WGSL's address-space layout constraints), reported as problems."""
+    at, align, offs, need = 0, 1, [], 0
+    table = structs or SHADER_STRUCTS
+    for m, t in table[(file, name)]:
+        where = f"{file or 'no shader'}: {name}.{m}"
+        a, sz = wgsl_align_size(t, file, problems, space, where, structs)
+        at = _round_up(a, at)
+        if space == "uniform" and at < need:
+            problems.append(f"{where}: at {at}, before the 16-rounded end {need} of the struct member before it")
+        need = 0
+        if space == "uniform" and (file, t.replace(" ", "")) in table:
+            if at % 16 != 0:
+                problems.append(f"{where}: struct {t} at offset {at} in the uniform address space, not a multiple of 16")
+            need = at + _round_up(16, sz)
+        offs.append(at)
+        at += sz
+        align = max(align, a)
+    return align, _round_up(align, at), offs
+
+
+def vertex_layout(name, problems):
+    """(stride, field offsets) of a vertex type: its attributes packed in order, each at a multiple of 4 (WebGPU:
+    min(4, the format's size)), the stride their end rounded to 4; a field of several attributes (a matrix's columns)
+    at its first."""
+    at, offs = 0, []
+    for f, fmt, n in VERTEX_FORMATS[name][1]:
+        at = _round_up(4, at)
+        offs.append(at)
+        at += FORMAT_SIZE[fmt] * n
+    return _round_up(4, at), offs
+
+
+def _wgsl_members(path, struct):
+    """The members (name, type, @location or None) of `struct` in the WGSL file at path, comments and attributes
+    stripped, or None."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+    except FileNotFoundError:
+        return None
+    lines = [ln.split("//")[0] for ln in text.splitlines()]
+    body, inside = [], False
+    for ln in lines:
+        if not inside and ln.strip().startswith(f"struct {struct} {{"):
+            inside = True
+            continue
+        if inside:
+            if ln.strip().startswith("}"):
+                break
+            body.append(ln)
+    if not inside:
+        return None
+    parts, depth, cur = [], 0, ""
+    for ch in " ".join(body):                     # members split at commas outside <…> (array<T, N>)
+        depth += ch == "<"
+        depth -= ch == ">"
+        if ch == "," and depth == 0:
+            parts.append(cur)
+            cur = ""
+        else:
+            cur += ch
+    parts.append(cur)
+    out = []
+    for part in parts:
+        part = part.strip()
+        if not part:
+            continue
+        loc = None
+        while part.startswith("@"):
+            attr, _, part = part.partition(" ")
+            if attr.startswith("@location("):
+                loc = int(attr[len("@location("):-1])
+            part = part.strip()
+        m, _, t = part.partition(":")
+        out.append((m.strip(), t.replace(" ", ""), loc))
+    return out
+
+
+def check_shaders(structs=None, vformats=None):
+    """SHADER_STRUCTS and VERTEX_FORMATS against rust-old/src's shaders, while rust-old/ exists: each struct's members
+    and types, and each vertex attribute's format against its `@location` input's type."""
+    problems = []
+    src = os.path.join(ROOT, "rust-old", "src")
+    if not os.path.isdir(src):
+        return problems
+    for (file, name), members in (structs or SHADER_STRUCTS).items():
+        if file is None:
+            continue
+        got = _wgsl_members(os.path.join(src, file), name)
+        if got is None or [(m, t) for m, t, _l in got] != [(m, t.replace(" ", "")) for m, t in members]:
+            problems.append(f"{file}: struct {name} differs from SHADER_STRUCTS ({got})")
+    for name, (file, attrs) in (vformats or VERTEX_FORMATS).items():
+        if file is None:
+            continue
+        got = _wgsl_members(os.path.join(src, file), "VertexInput")
+        want, loc = [], 0
+        for f, fmt, n in attrs:
+            for k in range(n):
+                want.append((f, FORMAT_WGSL[fmt], loc))
+                loc += 1
+        if got != want:
+            problems.append(f"{file}: VertexInput {got} doesn't read {name}'s attributes {want}")
+    return problems
+
+
+# The WGSL specification's worked layout example (memory layout, "implicit member sizes and alignments"): A is
+# 8-aligned, 24 bytes, members at 0, 4, 8, 16; B 16-aligned, 160 bytes, members at 0, 16, 28, 32, 40, 64, 80, 152 (its
+# array<A, 3> strides 24). In the uniform address space B breaks the constraints three times. Plus
+# a vec3 array (stride 16), mat3x3 (16-aligned, 48 bytes) and mat2x2 (8-aligned, 16 bytes): C is 112 bytes, its last
+# member at 96; D's three vec3s stride 16, so its f32 is at 48.
+_SPEC_STRUCTS = {
+    ("spec", "A"): [("u", "f32"), ("v", "f32"), ("w", "vec2<f32>"), ("x", "f32")],
+    ("spec", "B"): [("a", "vec2<f32>"), ("b", "vec3<f32>"), ("c", "f32"), ("d", "f32"), ("e", "A"), ("f", "vec3<f32>"),
+                    ("g", "array<A, 3>"), ("h", "i32")],
+    ("spec", "C"): [("p", "array<vec3<f32>, 2>"), ("m", "mat3x3<f32>"), ("n", "mat2x2<f32>"), ("q", "f32")],
+    ("spec", "D"): [("p", "array<vec3<f32>, 3>"), ("q", "f32")],
+}
+_SPEC_WANT = {"A": (8, 24, [0, 4, 8, 16]), "B": (16, 160, [0, 16, 28, 32, 40, 64, 80, 152]),
+              "C": (16, 112, [0, 32, 80, 96]), "D": (16, 64, [0, 48])}
+
+
+def self_test():
+    """The layout rules against the WGSL specification's example and the uniform constraints; returns problems."""
+    problems = []
+    for name, want in _SPEC_WANT.items():
+        got = struct_layout("spec", name, [], "storage", _SPEC_STRUCTS)
+        if got != want:
+            problems.append(f"WGSL rules: struct {name} lays out as {got}, the specification says {want}")
+    uni = []
+    struct_layout("spec", "B", uni, "uniform", _SPEC_STRUCTS)
+    if [u.split(": ")[1] for u in uni] != ["B.e", "B.f", "B.g"]:
+        problems.append(f"WGSL rules: B in the uniform address space breaks the constraints at e (A at 40), f (at 64, "
+                        f"inside A's 16-rounded end 72) and g (stride 24): {uni}")
+    if os.path.isdir(os.path.join(ROOT, "rust-old", "src")):   # the shader checks see a wrong declaration
+        bad = dict(SHADER_STRUCTS)
+        bad[("gpu_particles.wgsl", "Particle")] = [("position", "vec3<f32>"), ("velocity", "vec4<f32>"),
+                                                   ("color", "vec4<f32>")]
+        badv = dict(VERTEX_FORMATS)
+        badv["Vertex2D"] = ("sprite.wgsl", [("position", "float32x3", 1), ("tex_coords", "float32x2", 1),
+                                            ("color", "float32x4", 1)])
+        found = check_shaders(bad, badv)
+        if len(found) != 2:
+            problems.append(f"shader checks: a wrong struct and a wrong vertex format should give 2 problems ({found})")
+    return problems
+
+
+def model_rows():
+    """{type: (size, [field offsets], what)}: each type's correct layout, and problems."""
+    problems, rows = [], {}
+    for name, (kind, key) in MODEL.items():
+        if kind == "vertex":
+            stride, offs = vertex_layout(name, problems)
+            file = VERTEX_FORMATS[name][0]
+            rows[name] = (stride, offs, f"vertex attributes ({file or 'mabda 1.0 instancing'})")
+        else:
+            _a, sz, offs = struct_layout(key[0], key[1], problems, kind)   # sz is a multiple of the alignment,
+            src = f"{key[0]} {key[1]}" if key[0] else f"{key[1]}, no shader"
+            rows[name] = (sz, offs, f"WGSL {kind} ({src})")              # so a storage array strides sz
+    return rows, problems
+
 
 def size_of(t):
     if t in SIZES:
@@ -97,25 +382,13 @@ def first_scalar(t):
     raise KeyError(t)
 
 
-def golden_rows():
-    """{type: (size, [offsets])} from tests/golden/layout.tsv."""
-    out = {}
-    with open(os.path.join(ROOT, "tests", "golden", "layout.tsv"), encoding="utf-8") as f:
-        for line in f:
-            if line.startswith("#") or not line.strip():
-                continue
-            fn, _cls, _ins, outs, _note = line.rstrip("\n").split("\t")
-            toks = outs.split(" ")
-            out[fn.split("::")[1]] = (int(toks[0][2:]), [int(t[2:]) for t in toks[2:]])
-    return out
-
-
 def check_table():
-    problems = []
-    rows = golden_rows()
+    rows, problems = model_rows()
+    problems += self_test() + check_shaders()
+    rows = {k: (v[0], v[1]) for k, v in rows.items()}
     names = [t for t, _m, _f in TABLE]
     if sorted(names) != sorted(rows):
-        problems.append(f"TABLE has {sorted(set(names) ^ set(rows))} where layout.tsv differs")
+        problems.append(f"TABLE has {sorted(set(names) ^ set(rows))} where the model differs")
     for name, _mod, fields in TABLE:
         if name not in rows:
             continue
@@ -125,7 +398,7 @@ def check_table():
             mine.append(at)
             at += size_of(ft) * max(n, 1)
         if at != size or mine != offs:
-            problems.append(f"{name}: the table lays out size {at}, offsets {mine}; layout.tsv says {size}, {offs}")
+            problems.append(f"{name}: the table lays out size {at}, offsets {mine}; the model says {size}, {offs}")
     return problems
 
 
@@ -157,16 +430,34 @@ def wrap_struct(name, decls):
     return lines
 
 
+def golden_tsv():
+    """tests/golden/layout.tsv from the model: one row a type, in TABLE's order (size, then each field's offset)."""
+    rows, _p = model_rows()
+    out = ["# soorat golden corpus, format 1: layout",
+           "# expected: the correct value (ADR 0003): each GPU type's size and field offsets, WGSL's memory layout of its "
+           "shader struct or its vertex attributes' formats packed (scripts/oracle/gen_layout.py's model)",
+           "# regenerate: python3 -I -B scripts/oracle/gen_layout.py . (never patch a row)",
+           "# columns: fn<TAB>class<TAB>inputs<TAB>outputs<TAB>note (tokens: scripts/oracle/README.md)",
+           f"# rows: {len(TABLE)}"]
+    for name, _mod, fields in TABLE:
+        size, offs, what = rows[name]
+        toks = [f"i:{size}", f"v:{len(offs)}"] + [f"i:{o}" for o in offs]
+        out.append(f"layout::{name}\tA\t-\t{' '.join(toks)}\tsize {size}; {' '.join(f for f, _t, _n in fields)}; "
+                   f"{what}")
+    return "\n".join(out) + "\n"
+
+
 def layout_cyr():
     out = [
         "# layout.cyr — the GPU-facing `#[repr(C)]` types of Rust 1.2.0 (M1 part b): GENERATED by",
-        "# scripts/oracle/gen_layout.py from its table, which it checks against tests/golden/layout.tsv. Do not edit.",
+        "# scripts/oracle/gen_layout.py from its table, which it checks against the GPU's layout (WGSL's memory layout of",
+        "# each type's shader struct, or its vertex attributes' formats: ADR 0003). Do not edit.",
         "#",
         "# Each type is a packed nested f32 struct with Rust's size and field offsets (probe P1, port-parity §1.1).",
         "# `[f32; 2 | 3 | 4]` is SrV2 / SrV3 / SrV4, `[u32; 4]` SrU4 and a 4×4 matrix SrM4 (four SrV4 columns). Cyrius",
         "# has no array fields, so an array field `f: [T; n]` is the indexed fields `f_0` … `f_<n−1>`. A vertex or",
         "# uniform buffer is bytes: write an f32 field with store32 at its offset (`sizeof(SrVertex3D)` is the stride);",
-        "# tests/layout_probe.cyr measures every offset, and tests/parity.tcyr checks them against Rust's.",
+        "# tests/layout_probe.cyr measures every offset, and tests/parity.tcyr checks them against the model's rows.",
         "",
     ]
     for name, fields in BASE:
@@ -239,7 +530,8 @@ def main():
     if problems:
         return 1
     outputs = {os.path.join(ROOT, "src", "layout.cyr"): layout_cyr(),
-               os.path.join(ROOT, "tests", "layout_probe.cyr"): probe_cyr()}
+               os.path.join(ROOT, "tests", "layout_probe.cyr"): probe_cyr(),
+               os.path.join(ROOT, "tests", "golden", "layout.tsv"): golden_tsv()}
     stale = 0
     for path, text in outputs.items():
         rel = os.path.relpath(path, ROOT)
@@ -257,7 +549,7 @@ def main():
                 f.write(text)
             print(f"wrote {rel}")
     print("gen_layout:", "ok" if stale == 0 else f"{stale} stale file(s)",
-          f"({len(TABLE)} types checked against tests/golden/layout.tsv)")
+          f"({len(TABLE)} types checked against WGSL's layout and the vertex formats)")
     return 1 if stale else 0
 
 

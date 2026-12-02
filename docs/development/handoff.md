@@ -24,9 +24,9 @@ We are porting **away from Rust to Cyrius**.
 - **Rust 1.2.0** (tag `1.2.0`) is frozen in `rust-old/` as the functionality reference.
 - **The Cyrius port (2.0.0) has M0–M5 ported: the whole CPU track** (last commit `f183f77`, "balloons").
   - **What "passing" means today is not yet correctness everywhere.** The corpus (29 golden modules) holds 26,975
-    rows recorded from Rust by a Rust generator, plus 670 that Part 0 emitted. With Part 0c complete, the 1,831 rows of
-    `constants`, `layout`, `gltf`, `json`, `lod` and `render_graph` still expect **Rust's outputs**, less those a side
-    table overrides (0d and 0e). The other 25,814 expect the correct value:
+    rows recorded from Rust by a Rust generator, plus 670 that Part 0 emitted. With Parts 0c and 0d complete, the 1,812
+    rows of `constants`, `gltf`, `json`, `lod` and `render_graph` still expect **Rust's outputs**, less those a side
+    table overrides (0e). The other 25,833 expect the correct value:
     - the 1,436 `math` rows, re-derived (0b);
     - the 3,439 `color` rows, re-derived (0c), 42 of them emitted;
     - the 1,077 `lights` rows, re-derived (0c), 11 of them emitted;
@@ -46,9 +46,10 @@ We are porting **away from Rust to Cyrius**.
     - the 309 `thermo_render` rows, re-derived (0c), 73 emitted;
     - the 875 `acoustic_render` rows, re-derived (0c), 123 emitted;
     - the 132 `pbr_optics` rows, re-derived (0c), 18 emitted;
+    - the 19 `layout` rows, from WGSL's layout rules (0d);
     - and side tables override 26 of the Rust-recorded rows: 1 correctly rounded and 25 under ADR 0002 #14. No class E
       (Rust's formula in f64 with its f32 constants) or R (an adopted formula's table) is left.
-    - So for those 1,831 rows "all pass" means that the port reproduces Rust where no side table overrides it.
+    - So for those 1,812 rows "all pass" means that the port reproduces Rust where no side table overrides it.
     - Probe P2 found Rust's f32 matrix math correctly rounded on only 37–78 % of its outputs.
     - Re-deriving the corpus from correctness is **Part 0** below, and it comes before M6.
   - The Rust-test ledger counts 502 tests: 316 ported, 28 n/a, 40 deferred and 118 pending (M6 64, M7 4, M8 35, M9
@@ -525,15 +526,19 @@ This is large, so take small bites (CLAUDE.md, *Task Sizing*), each gated.
     emitted (its three-rounding f64), the previous port on the same 4; the LUT rows agree with the retired R table. The
     LUT inherits prakash's f64 integration, not correctly rounded (plan §5's gap; no texel of the rows is affected).
     `pbr/from_ior_256` (new) 5.9 → 8.1 µs; the LUT unchanged.
-  - **Next: 0d, the generated sources** (below), then 0e (`gltf`, `json`, `lod`, `render_graph`) and 0f.
+  - **Next: 0e, the non-numeric modules** (below), then 0f. 0d is done.
   - Class C rows (`.cr.tsv`) become ordinary rows whose value is correctly rounded: the one left, `gltf.cr.tsv`,
     folds in with `gltf` (0e).
   - Class R: done (`pbr_optics.r.tsv` retired, #60; the LUT rows hold its formula's exact value).
 - **0d. The generated sources taken from Rust's values.**
   - `src/tables_data.cyr`: done in `tables`' bite (2026-11-18): `gen_tables.py` writes the correctly rounded sRGB
     EOTF of each byte and the exact encode thresholds.
-  - `src/layout.cyr`: today it holds Rust's measured `#[repr(C)]` offsets. Check it against the WGSL layout rules
-    for each GPU-facing struct, in `gen_layout.py`.
+  - `src/layout.cyr`: **done 2026-12-02** (port-parity §6.20). `gen_layout.py` checks its table against an
+    independent model, WGSL's memory layout of each type's shader struct (with the uniform address space's
+    constraints) or its vertex attributes' formats, self-tested on the WGSL specification's layout example and
+    cross-checked against rust-old/'s shaders, and writes `tests/golden/layout.tsv` from it. Rust right on all 19
+    types. When M6 ports the shaders, point the cross-check at soorat's own. Noticed: mabda 4.5.0's `vertex.cyr`
+    header misdescribes SkinnedVertex3D (its preset is right).
 - **0e. The non-numeric modules, against their specifications.**
   - `render_graph`: validate.py already has an independent model.
   - `gltf`: the glTF 2.0 specification, with L23 and ADR 0002 #14 on Rust's panics.

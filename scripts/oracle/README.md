@@ -16,7 +16,7 @@ Rust's recorded value is wrong is listed as a Rust defect. The tracking is in `d
 ```sh
 python3 -I -B scripts/oracle/validate.py .                                         # re-derive every row; check the side tables
 python3 -I -B scripts/oracle/validate.py . --write                                 # (re)write the .e.tsv, .cr.tsv and .r.tsv side tables
-python3 -I -B scripts/oracle/gen_layout.py . [--check]                              # (re)write src/layout.cyr, tests/layout_probe.cyr
+python3 -I -B scripts/oracle/gen_layout.py . [--check]                              # (re)write src/layout.cyr, tests/layout_probe.cyr, golden/layout.tsv
 python3 -I -B scripts/oracle/gen_tables.py . [--check]                              # (re)write src/tables_data.cyr
 cyrius test --bounds tests/parity.tcyr                                             # replay the corpus against the port
 ```
@@ -39,7 +39,7 @@ turn.
 | Module | Milestone | Rows | What |
 |---|---|---|---|
 | `constants` | M0 | 18 | public constants (`MAX_*`, `IDENTITY_MAT4`, the `Color` constants, `UvRect::FULL`) and the oracle's `MAX_SEGMENTS`, `MAX_QUADS`, `XZ_QUAD_INDICES`. `validate.py` checks the integers against the literals in `rust-old/src` |
-| `layout` | M0 | 19 | size and field offsets of every GPU-facing `#[repr(C)]` type (probe P1) |
+| `layout` | M0 | 19 | size and field offsets of every GPU-facing `#[repr(C)]` type (probe P1). Re-derived (ADR 0003, Part 0d) by `gen_layout.py`'s model: WGSL's memory layout of each type's shader struct, or its vertex attributes' formats |
 | `math` | M0 | 1,436 | `math_util` on probe P2's grid: `mul_mat4`, `normalize3`, `cross`, `perspective_90`, `look_at`, `compose_trs`, `normal_to_basis` and `flatten_mat4`. **Re-derived (Part 0b, 2026-11-18)**: class A, every output the correct value from `math_reference`. Rust 1.2.0 was wrong on 1,149 rows (ADR 0002 #32) |
 | `color` | M1 | 3,439 | `Color` without its `optics` half: every byte in `from_rgba8`; `to_rgba8` at every k/510 and every halfway point (Rust rounds half away from zero); the colour maps across and beyond their domain, each stop ± 1 ulp, ±0, ±∞, NaN. **Re-derived (Part 0c, 2026-11-18)**: class A from `color_reference`, plus 42 emitted rows for the exact path of `src/crsum.cyr`. Rust 1.2.0 was wrong on 239 rows (ADR 0002 #33) |
 | `color_optics` | M1 | 1,762 | `Color`'s `optics` half: `from_prakash` at f32 midpoints and the clamp's edges, `to_prakash`, `from_temperature` every 100 K, `from_wavelength` every 0.5 nm, `n:` for `None`. Replayed by tests/parity_features.tcyr. **Re-derived (Part 0c, 2026-11-19)**: class A from `color_optics_reference` under ADR 0003's composition rule, with Tanner Helland's published coefficients. 58 emitted rows cover midpoints, branch edges and near-ties. Rust 1.2.0 was wrong on 3 rows (ADR 0002 #36). 7 rows wait on prakash as `Color::from_*_prakash`, pending (ledger L26, L27) |
@@ -133,7 +133,7 @@ rounded once to f32 **is** the f32 operation (f64 carries more than 2·24 + 2 bi
 - derives the class-E outputs: the same formula with the f32 inputs and constants widened exactly, no
   intermediate rounding, and the result rounded once.
 
-It re-derives every module's rows but `layout`'s (gen_layout.py checks those), the glTF documents from their fixture
+It re-derives every module's rows but `layout`'s (gen_layout.py writes and checks those), the glTF documents from their fixture
 bytes; checks `constants` against `rust-old/src`; and writes the side tables:
 - class E: none is left (the last, `acoustic_render.e.tsv`, retired with the decay curves, 2026-12-02);
 - correctly rounded, where a glibc f32 function misrounds (ADR 0002 #16): `gltf.cr.tsv` (a JSON decimal serde_json
@@ -152,6 +152,11 @@ rows are checked against Python's IEEE half (`struct` format `e`).
 ## `gen_layout.py`
 
 `src/layout.cyr` is generated: one table of the 19 GPU-facing `#[repr(C)]` types with their fields' Cyrius types
-(probe P1's), checked against `layout.tsv`'s sizes and offsets before anything is written. It also writes
+(probe P1's), checked before anything is written against the correct layout (ADR 0003): an independent model, WGSL's
+memory layout rules (alignment and size of scalars, vectors, matrices, arrays and structs, and the uniform address
+space's constraints) on each type's shader struct (SHADER_STRUCTS), or its vertex attributes' formats packed in order
+(VERTEX_FORMATS, each against the shader's `@location` type). The rules are self-tested on the WGSL specification's
+layout example, and the declarations against rust-old/'s shaders while they exist. It also writes
 `tests/layout_probe.cyr`, which measures each compiled struct with P1's marker technique, so the replay checks what
-the compiler lays out rather than the table. `--check` (CI) fails when either file is stale.
+the compiler lays out rather than the table, and `tests/golden/layout.tsv`, the model's rows. `--check` (CI) fails
+when any of the three is stale.

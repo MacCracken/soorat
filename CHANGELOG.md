@@ -207,6 +207,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `src/viz.cyr`'s height-field builder, which gains a common height scale. **Changed:** a shallow-water dx past f32's
     range now builds its mesh (vertices at ±∞) where it returned none. `fluid/particles_quads_1000` 280 → 319 µs,
     `fluid/particles_billboards_1000` 258 → 453 µs, `fluid/shallow_water_64x64` 451 → 488 µs.
+  - **The GPU layouts re-derived from WGSL's layout rules** (Part 0d): `gen_layout.py` checks `src/layout.cyr`'s table
+    against an independent model, WGSL's memory layout of each type's shader struct (and the uniform address space's
+    constraints) or its vertex attributes' formats, self-tested on the WGSL specification's example, and writes
+    `tests/golden/layout.tsv` from it. Rust 1.2.0 was right on all 19 types; only the generated headers change.
   - **`pbr_optics` re-derived from correctness** (Part 0c, M4; ADR 0002 #60): `validate.py`'s `pbr_optics_reference`.
     Through ADR 0003's composition rule, F0 is prakash 1.2.0's ((1 − n)/(1 + n))² rounded once to f64 and narrowed,
     and a LUT byte the exact quantization of prakash 2.15.2's integration rounded once to f64 (evaluated as decimal

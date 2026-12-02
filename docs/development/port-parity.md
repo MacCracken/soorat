@@ -2477,3 +2477,30 @@ precision) around an f32 midpoint or the f64 midpoint beside one. HEAD's port fa
 11 mutants: 9 fail rows or tests, one marked code that could not change an output (removed), one equivalent (ADR 0002
 #60). Speed: `pbr/from_ior_256` (new: 256 materials, n from 1 to 4) 5.9 → 8.1 µs, 24 → 32 ns a material for the bound
 (the first cut computed the TwoSum pairs every call: 42 ns); `pbr/brdf_lut_32x32_256` unchanged, 67.4 ms.
+
+### 6.20 Part 0d: the GPU layouts against WGSL's layout rules (2026-12-02)
+
+`src/layout.cyr` and `tests/golden/layout.tsv` held Rust 1.2.0's measured `size_of` / `offset_of`. Their correct value
+is the GPU's layout, and `scripts/oracle/gen_layout.py` now derives it independently: a uniform or storage type by
+WGSL's memory layout rules on the shader struct it binds to (scalars 4-aligned; vec2, vec3, vec4 8-, 16-, 16-aligned at
+8, 12, 16 bytes; matCxR as C columns; array<E, N> at stride roundUp(AlignOf(E), SizeOf(E)); a struct at its largest
+alignment, sized to a multiple of it), with the uniform address space's constraints (array strides a multiple of 16; a
+struct member at a multiple of 16, the next at least roundUp(16, its size) past it); a vertex type by its attributes'
+formats packed in shader-location order (WebGPU's 4-byte offsets and stride), each format against the shader's
+`@location` type. The bindings: `Particle` (storage, `array<Particle>`), `SimParams`, `PostProcessUniforms`,
+`JointUniforms` (storage), `BloomUniforms`, `GpuLight` and `LightArrayUniforms`, `MaterialUniforms`, `SsaoUniforms`,
+`CameraUniforms`, pbr.wgsl's `ShadowUniforms` for `ShadowPassUniforms` and shadow.wgsl's for `ShadowUniforms`;
+`LightUniforms` and `CascadeUniforms`, which no shader binds, by their Rust fields' WGSL types; the vertex types by
+mabda's presets (2D, 3D, skinned, line) and mabda 1.0's per-instance layout. The model's declarations are checked
+member for member against rust-old/'s shaders (the ones M6 ports), and its rules against the WGSL specification's layout
+example (structs A and B, 24 and 160 bytes, B's array<A, 3> striding 24 and breaking the uniform constraints at three
+members) plus vec3 arrays, mat3x3 and mat2x2.
+
+Rust 1.2.0 is right on all 19 types (no ADR 0002 row): its `#[repr(C)]` structs pad nothing because every field is
+already at its WGSL offset, so `src/layout.cyr` changes only its header. Mutation: 12 changes to the model (vec3's
+alignment, array strides, struct sizes, member alignment, matrix columns, a vertex format's size, both uniform
+constraints and the stride check, and the two shader cross-checks): 11 fail the check; the twelfth was a storage-stride
+check that can't fire (a WGSL struct's size is already a multiple of its alignment), now removed. Noticed on the way:
+mabda 4.5.0's `src/vertex.cyr` header describes SkinnedVertex3D as joints f32x4 at +48, weights at +64 and tangent at
++80, where its own pipeline preset (`gpu_pipeline_desc_vertex_preset`, `GPU_VERTEX_LAYOUT_SKINNED_3D`) and the shader
+use tangent f32x4 at +48, joints u32x4 at +64 and weights at +80; the preset is right, the comment stale.
