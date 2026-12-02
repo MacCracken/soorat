@@ -64,9 +64,14 @@ We are porting **away from Rust to Cyrius**.
   (`2aab2ef`), `tables` (`358e5b5`), `color_optics` (`0d64c7e`), `sprite` (`73ee854`), `text` (`2500ba5`), `debug`
   (`556a4f7`), `primitives` (`70f4573`), `viz` (`2528699`), `terrain` (`d1cd765`) and `animation`'s four
   bites (`2023aa4`: brackets, linear interpolation, local transforms; `f09dcbb`: world transforms, joint matrices;
-  `d177fcf`: slerp, rotation tracks; `9b92f5f`: clip sampling's time wrap), and M4's first bite (`87ecb2b`:
-  `pbr_material`, `env`'s codecs and box filter).
-- **Uncommitted in this tree:** M4's second bite (ADR 0002 #48): `env`'s exact mip chain. `src/env_cpu.cyr`'s chain
+  `d177fcf`: slerp, rotation tracks; `9b92f5f`: clip sampling's time wrap), and M4's first two bites
+  (`87ecb2b`: `pbr_material`, `env`'s codecs and box filter; `4ae7c79`: `env`'s mip chain).
+- **Uncommitted in this tree:** M4's third bite (ADR 0002 #49): `shadow`'s point-light faces, atlas UVs and
+  defaults. `src/shadow_math.cyr`'s `SrPointShadowMap_new` (exact entries through `_sr_rq32`; `_sr_pt_sv`,
+  `_sr_unit_sign`, `_sr_pt_dot`, `_sr_pt_sgn`) and `sr_tile_uv_in`; `validate.py`'s `shadow_reference`,
+  `point_shadow_exact` (`_xa`, `_xm`), `shadow_extra_rows`, `check_shadow` on `rederive_module` with
+  `keep=SHADOW_KEEP` (`check_shadow_kept` for the directional matrices and splits, with `shadow.e.tsv`).
+- **Committed in `4ae7c79`:** M4's second bite (ADR 0002 #48): `env`'s exact mip chain. `src/env_cpu.cyr`'s chain
   section (`_sr_ch_*`, `_sr_f16_from_n`), `src/crsum.cyr`'s `_sr_mp_root5`, `src/tables_data.cyr`'s f64 tables
   (`_SR_SRGB8_DEC64`, `_SR_SRGB8_THR64`, from `gen_tables.py`), the `rs` paths and Rust's f32-sequence sRGB helpers
   removed (`tables.cyr`, `color.cyr`); `validate.py`'s `env_chain_exact` (`check_env` with no `keep`;
@@ -392,6 +397,14 @@ This is large, so take small bites (CLAUDE.md, *Task Sizing*), each gated.
     rows, wrong on 6 of 13 emitted (probe P24). f16 levels are exact two-limb integers; sRGB colour levels f64 with a
     bound and an arbitrary-precision fallback that always ends (no tie, by Besicovitch), or ⌊X + ½⌋ while every
     byte is ≤ 10; alpha ⌊X + ½⌋. `env/face_mip_chain_128_srgb` 1.44 → 1.46 ms. `env` and `pbr_material` are done.
+  - **M4, bite 3: done 2026-12-01** (`shadow`'s point lights, atlas UVs, defaults; ADR 0002 #49). Rust wrong on 31
+    point-light, 333 `tile_uv_in` and 1 `tile_uv` rows; the f64-once point faces were right but unproven.
+  - **Next: M4, bite 4: `directional_light_matrix(_at)`.** Its entries are z/√w (normalize3 cancels |d|: right =
+    e/√B with e = d × up_ref, up = (e × d)/√(A·B), sz·d = d/((far − near)√A), translations −(e·c)/(extent√B) etc.),
+    `_out`-style exact rounding by squares; the z translation is −(d·c)/(span·√A) − near/span, a rational plus a
+    root, decided by squaring with signs. The up switch |d_y| > 0.99f32 is d_y² > 0.99f32²·|d|², exact; the guards
+    on the exact span and extent. Then bite 5: `compute_practical_splits`, λ·near·(far/near)^(i/n) + (1 − λ)·(near +
+    (far − near)·i/n), decided exactly by raising to the n-th power (exact ties where far/near is an n-th power).
   - **Then** M4's `shadow` (6,972 rows: matrices through `look_at`/`normalize`, splits with `powf`, atlas tiles), and
     M5's renderers. `pbr_optics` (`from_ior` through prakash, the class-R LUT) needs its own look: the composition
     rule. `gltf`, `json`, `lod` and `render_graph` belong to 0e.

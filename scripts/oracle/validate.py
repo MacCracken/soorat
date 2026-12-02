@@ -4523,8 +4523,138 @@ def splits_ref(n, f, cnt, lam, q, pw):
     return out
 
 
+# ── shadow: the correctness reference (ADR 0003) ────────────────────────────────────────────────────────────
+# - The uniforms' defaults are constants; atlas_columns and tile_viewport(_in) integers.
+# - tile_uv(_in): [col·t/s, row·t/s, t/s, t/s] (s = max(size, 1)), each exact value rounded once: the u32 → f32 casts
+#   and the scale are the function's own steps.
+# - PointShadowMap::new: perspective_90(near, far) × look_at(position, axis, axis) per cube face, the projection and
+#   the view its own steps, so each entry is its exact value rounded once: Rust's operations on exact values, IEEE
+#   754's rules where an infinity or NaN enters (0·∞ = NaN), mul_mat4's zeros +0 (its sum starts at +0).
+# - directional_light_matrix(_at) and compute_practical_splits wait for their bites (`keep`, shadow.e.tsv).
+
+def _xa(a, b):
+    """a + b on exact values (Fractions) or IEEE specials (floats)."""
+    if isinstance(a, float) or isinstance(b, float):
+        return float(a) + float(b)
+    return a + b
+
+
+def _xm(a, b):
+    """a·b on exact values or IEEE specials (0·∞ is NaN)."""
+    if isinstance(a, float) or isinstance(b, float):
+        return float(a) * float(b)
+    return a * b
+
+
+def _xv(x):
+    return x if not math.isfinite(x) else _Q(x)
+
+
+def _xout(x):
+    return r32(x) if isinstance(x, float) else _rn32_q(x)
+
+
+def point_shadow_exact(p, n, f):
+    """PointShadowMap::new's six face matrices (96 f32), each entry its exact value rounded once."""
+    nn, ff, pp = _xv(n), _xv(f), [_xv(x) for x in p]
+    d = _xa(nn, _xm(ff, _Q(-1)) if not isinstance(ff, float) else -ff)
+    if isinstance(d, float) or abs(d) >= _Q(F32_1E_10):
+        if isinstance(d, float) or isinstance(nn, float) or isinstance(ff, float):
+            nf = 1.0 / float(d) if float(d) != 0.0 else math.copysign(math.inf, float(d))
+            a10, a14 = float(ff) * nf, (float(nn) * float(ff)) * nf
+        else:
+            a10, a14 = ff / d, nn * ff / d
+        proj = [_Q(1), _Q(0), _Q(0), _Q(0), _Q(0), _Q(1), _Q(0), _Q(0), _Q(0), _Q(0), a10, _Q(-1), _Q(0), _Q(0), a14, _Q(0)]
+    else:
+        proj = [_Q(1) if i % 5 == 0 else _Q(0) for i in range(16)]
+    faces = [([1, 0, 0], [0, -1, 0]), ([-1, 0, 0], [0, -1, 0]), ([0, 1, 0], [0, 0, 1]),
+             ([0, -1, 0], [0, 0, -1]), ([0, 0, 1], [0, -1, 0]), ([0, 0, -1], [0, -1, 0])]
+    out = []
+    for fd, up in faces:
+        fv = [_Q(x) for x in fd]
+        sv = [fv[1] * up[2] - fv[2] * up[1], fv[2] * up[0] - fv[0] * up[2], fv[0] * up[1] - fv[1] * up[0]]
+        uv = [sv[1] * fv[2] - sv[2] * fv[1], sv[2] * fv[0] - sv[0] * fv[2], sv[0] * fv[1] - sv[1] * fv[0]]
+
+        def dot(a, b):
+            return _xa(_xa(_xm(a[0], b[0]), _xm(a[1], b[1])), _xm(a[2], b[2]))
+        ds, du, df = dot(sv, pp), dot(uv, pp), dot(fv, pp)
+        neg = lambda x: -x
+        view = [sv[0], uv[0], -fv[0], _Q(0), sv[1], uv[1], -fv[1], _Q(0), sv[2], uv[2], -fv[2], _Q(0),
+                neg(ds), neg(du), df, _Q(1)]
+        for col in range(4):
+            for row in range(4):
+                acc = _Q(0)
+                for k in range(4):
+                    acc = _xa(acc, _xm(proj[k * 4 + row], view[col * 4 + k]))
+                out.append(_xout(acc))
+    return out
+
+
+def shadow_reference(fn, ins, outs):
+    """The correct outputs of one `shadow` row (ADR 0003)."""
+    rd = Rd(ins)
+    if fn == "ShadowUniforms::default":
+        return g_tokens(outs, IDENT16 * 2)
+    if fn == "CascadeUniforms::default":
+        return g_tokens(outs, [10.0, 30.0, 100.0, 500.0] + IDENT16 * 4)
+    if fn == "PointShadowMap::new":
+        p, n, f = rd.gs(), rd.g(), rd.g()
+        return g_tokens(outs, point_shadow_exact(p, n, f))
+    if fn == "atlas_columns":
+        sz, t = rd.i(), rd.i()
+        return f"i:{max(sz // max(t, 1), 1)}"
+    if fn in ("tile_viewport", "tile_uv"):
+        sz, t, i = rd.i(), rd.i(), rd.i()
+        cols = max(sz // max(t, 1), 1)
+    elif fn == "tile_viewport_in":
+        cols, t, i = rd.i(), rd.i(), rd.i()
+        sz = 0
+    else:
+        cols, t, sz, i = rd.i(), rd.i(), rd.i(), rd.i()
+    cols = max(cols, 1)
+    col, row = i % cols, i // cols
+    if fn.startswith("tile_viewport"):
+        sat = lambda x: min(x, 0xFFFFFFFF)
+        return " ".join(f"i:{v}" for v in (sat(col * t), sat(row * t), t, t))
+    sc = _Q(t, max(sz, 1))
+    return g_tokens(outs, [_rn32_q(col * sc), _rn32_q(row * sc), _rn32_q(sc), _rn32_q(sc)])
+
+
+def shadow_extra_rows():
+    """Emitted `shadow` rows (ADR 0003): atlas UVs whose f32 casts and products round, and point lights at a −0, an
+    infinite and a huge position."""
+    rows = []
+    for cols, t, sz, i in ((3, 0x1000001, 0x3000001, 7), (5, 2049, 10247, 13), (1000, 3, 3001, 999 * 1000 + 777),
+                           (65535, 65537, 0xFFFFFFFF, 0xFFFFFFFF)):
+        rows.append(("tile_uv_in", f"i:{cols} i:{t} i:{sz} i:{i}", "v:4 g:0 g:0 g:0 g:0",
+                     f"{EMITTED}casts above 2^24, or a product col·(t/s) Rust rounds twice"))
+    for p, n, f, what in (([-0.0, 0.0, -0.0], 0.5, 100.0, "a −0 position: +0 entries"),
+                          ([math.inf, 1.0, 2.0], 0.1, 10.0, "an infinite x: the translations NaN or ±∞"),
+                          ([1e30, -1e30, 3.0], 0.25, 3e38, "huge position and far"),
+                          ([1.0, 2.0, 3.0], 0.0, F32_1E_10, "near − far = −1e-10f32 exactly: not below it, projected"),
+                          ([1.0, 2.0, 3.0], 0.0, _next32(F32_1E_10, -1), "|near − far| an ulp below 1e-10f32: identity")):
+        rows.append(("PointShadowMap::new", "v:3 " + " ".join(_gt(r32(x)) for x in p) + f" {_gt(r32(n))} {_gt(r32(f))}",
+                     "v:96 " + " ".join(["g:0"] * 96), f"{EMITTED}{what}"))
+    return rows
+
+
 def check_shadow():
-    """Re-derives every `shadow` row; returns (rows that differ, its class-E rows, {fn: (rows, differing)})."""
+    """tests/golden/shadow.tsv against shadow_reference (rederive_module); the directional matrices and the splits
+    wait for their bites (`keep`, check_shadow_kept)."""
+    failures = rederive_module(
+        "shadow", "the uniforms, the atlas and the point-light matrices at their exact values rounded once "
+        "(scripts/oracle/validate.py's shadow_reference); directional_light_matrix(_at) and compute_practical_splits "
+        "are still Rust 1.2.0's, class E against shadow.e.tsv, until their bites", shadow_reference,
+        shadow_extra_rows(), keep=SHADOW_KEEP)
+    bad, erows, gains = check_shadow_kept()
+    return failures + bad, erows, gains
+
+
+SHADOW_KEEP = ("directional_light_matrix", "directional_light_matrix_at", "compute_practical_splits")
+
+
+def check_shadow_kept():
+    """Re-derives the kept `shadow` rows; returns (rows that differ, its class-E rows, {fn: (rows, differing)})."""
     path = os.path.join(GOLDEN, "shadow.tsv")
     if not os.path.exists(path):
         return 0, [], {}
@@ -4533,6 +4663,8 @@ def check_shadow():
     sat = lambda x: min(x, 0xFFFFFFFF)
     f32u = lambda k: r32(float(k))
     for fn, cls, ins, outs, note in body:
+        if fn not in SHADOW_KEEP:
+            continue
         rd, want = Rd(ins), g_values(outs)
         once, ok = None, True
         if fn == "ShadowUniforms::default":

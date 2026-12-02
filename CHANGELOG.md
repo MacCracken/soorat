@@ -198,6 +198,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     1 + 2^-24), and `animation.e.tsv` is removed. Rust 1.2.0's f32 `rem_euclid` rounds the wrap, even to the duration
     itself; it is wrong on 23 recorded rows (ADR 0002 #46). `check_anim` and the Rust models only it used are removed;
     `animation_reference` derives the copies and constants itself.
+  - **`shadow`'s point lights, atlas and defaults re-derived from correctness** (Part 0c, M4): `validate.py`'s
+    `shadow_reference` (Rust's operation structure on exact values, IEEE 754's specials where they enter). 9 emitted
+    rows. Rust 1.2.0 was wrong on 31 point-light rows and 334 atlas UV rows (ADR 0002 #49).
+  - **The port's point-light faces and atlas UVs are now correct** (`src/shadow_math.cyr`): each face entry exact
+    (0, ±1, ±p_k, or a quotient through `_sr_rq32`), the UVs `_sr_rq32` of exact integer quotients. The directional
+    matrices and splits stay class E until their bites.
   - **`env`'s mip chain re-derived from correctness** (Part 0c, M4): each level the exact average of the exactly
     decoded texels, encoded once (`validate.py`'s `env_chain_exact`); 13 emitted rows (probe P24's levels near a
     threshold, ties, signed zeros, NaN), and `env.cr.tsv` is removed. Rust 1.2.0 was right on the 20 recorded chains

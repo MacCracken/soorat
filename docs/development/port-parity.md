@@ -1549,6 +1549,29 @@ How far Rust's f32 sits from the f64-once value:
   it on every one of the 3,502 split rows once narrowed, so kimiya's `pow` was not vendored. Vendoring it would add 24
   functions and ~33 KB of tables to every binary.
 
+**The point-light faces and the atlas UVs against the correct value (ADR 0003, 2026-12-01).** `validate.py`'s
+`shadow_reference` follows Rust's operation structure on exact values (Fractions, with IEEE 754's specials where an
+infinity or NaN enters): `perspective_90`, the axis `look_at` and `mul_mat4` for each face, and col·t/s, row·t/s, t/s
+for the UVs (the casts and the scale are the function's own steps). Rust 1.2.0 (ADR 0002 #49):
+
+| Function | Rows | Rust wrong | The previous port wrong |
+|---|---|---|---|
+| `PointShadowMap::new` | 42 | 31 of 37 recorded (199 values) | 0 (f64 once; unproven) |
+| `tile_uv_in` | 1,504 | 333 of 1,500 recorded (837 values) | the same (Rust's f32) |
+| `tile_uv` | 60 | 1 | the same |
+| defaults, `atlas_columns`, `tile_viewport(_in)` | 425 | 0 | 0 |
+
+The port's faces are their exact entries: with f the face direction, s = f × up and u = s × f (axis vectors), column
+c < 3 is (s_c, u_c, −f_c·far/(near − far), f_c) and column 3 (−s·p, −u·p, far·(f·p + near)/(near − far), −f·p), the
+quotients through `src/animation.cyr`'s `_sr_rq32`, every zero +0 (`mul_mat4`'s sum starts at +0). Within 1e-10f32 of
+near = far (decided on TwoSum's exact difference) a face is its view. An entry an infinity or NaN enters takes the
+f64 structure, which is exact there: such an entry is ±∞ or NaN, or one of the exact copies. The UVs are `_sr_rq32`
+of col·t (TwoProduct), row·t and t over s. The 9 emitted rows: UVs with casts past 2^24 and double roundings; a −0, an
+infinite and a huge position; near − far at −1e-10f32 exactly (projected) and an ulp inside it (identity). Mutation
+checks fail 74 and 240 rows for Rust's UV product and scale, 1 for the guard as ≤, 4 for a kept −0, 36 for a dropped
+far·near and 2 for a wrong identity entry. One f64 division in place of the exact quotient survives: no point-light
+input is known within 2^-53 of a midpoint. `shadow/point_shadow_6_faces` 1.28 → 1.26 µs (load average 8).
+
 ### 5.2 Part a speed (`taskset -c 10 cyrius bench`; two runs agreed)
 
 | Bench | Rust | Cyrius | Ratio | Plan §11 |

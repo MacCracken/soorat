@@ -2,11 +2,10 @@
 # cascade splits, the point-light cube faces, the atlas tile math, and the uniforms' defaults. The depth maps, the
 # atlas texture, the cascaded maps and the pass are GPU objects (M7).
 #
-# **Precision** (D4, plan §7). The matrices and the splits are class E: Rust's formula in f64 from the f32 inputs
-# (constants widened exactly), rounded once. A directional matrix normalizes, crosses and dots in f64; a point light's
-# face is perspective_90 · look_at, both in f64, multiplied in f64 and rounded once; a split's `powf` is ganita's f64
-# pow. The guards decide as Rust's do (an f32 difference is below 1e-10f32 exactly when the f64 one is). The atlas math
-# is u32 and f32 as Rust's (class A).
+# **Precision.** The point-light faces and the atlas UVs are their exact values rounded once (ADR 0003, ADR 0002
+# #49): see their sections. The directional matrices and the splits are still class E (Rust's formula in f64 from the
+# f32 inputs, constants widened exactly, rounded once; a split's `powf` is ganita's f64 pow) until their bites; their
+# guards decide as Rust's do (an f32 difference is below 1e-10f32 exactly when the f64 one is).
 
 # Default shadow map resolution. Mirrors `DEFAULT_SHADOW_MAP_SIZE`.
 var SR_DEFAULT_SHADOW_MAP_SIZE = 2048;
@@ -383,21 +382,158 @@ fn _sr_face_set(p, dx, dy, dz, ux, uy, uz) {
     return p;
 }
 
+# The f32 bits of σ·x for σ in {−1, 0, 1} and the f32 bits x: an exact zero is +0 (mul_mat4's sum starts at +0).
+#must_use
+fn _sr_pt_sv(sg, x): i64 {
+    if (sg == 0 || ((x << 1) & 0xFFFFFFFF) == 0) { return 0; }
+    if (sg < 0) { return (x ^ 0x80000000) & 0xFFFFFFFF; }
+    return x & 0xFFFFFFFF;
+}
+
 # The six cube-face view-projection matrices of a point light at position (3 f32) with depth range [near, far]
 # (f32 bits), into out (an SrPointShadowMap): perspective_90(near, far) · look_at(position, face, up) for +X, −X, +Y,
-# −Y, +Z, −Z, both factors and the product in f64, rounded once (class E). Mirrors `PointShadowMap::new`.
+# −Y, +Z, −Z, each entry its exact value rounded once (ADR 0003: the projection, the view and their product are the
+# function's own steps). The faces are axis vectors, so with f the direction, s = f × up and u = s × f (each 0 or ±1
+# a component), column c < 3 is (s_c, u_c, −f_c·far/(near − far), f_c) and column 3 is (−s·p, −u·p,
+# far·(f·p + near)/(near − far), −f·p), every zero +0 (mul_mat4's sum starts at +0); within 1e-10f32 of near = far
+# (exactly) the projection is the identity, so each face is its view. The quotients go through src/animation.cyr's
+# _sr_rq32. Where an infinity or NaN enters an entry, Rust's operations in f64 give it (exact there: such an entry is
+# ±∞ or NaN, or one of the exact copies). Mirrors `PointShadowMap::new`.
 fn SrPointShadowMap_new(position, near, far, out) {
-    var proj[128];
-    var view[128];
-    _sr_persp90_64(near, far, &proj);
+    var nb = near & 0xFFFFFFFF;
+    var fb = far & 0xFFFFFFFF;
+    var finnf = 1;
+    if ((nb & 0x7F800000) == 0x7F800000 || (fb & 0x7F800000) == 0x7F800000) { finnf = 0; }
+    var finp = finnf;
+    var k = 0;
+    while (k < 3) {
+        if ((load32(position + k * 4) & 0x7F800000) == 0x7F800000) { finp = 0; }
+        k = k + 1;
+    }
     var i = 0;
+    if (finp == 0) {
+        var proj[128];
+        var view[128];
+        _sr_persp90_64(near, far, &proj);
+        while (i < 6) {
+            var fp = _SR_CUBE_FACES + i * 24;
+            _sr_look_at64(position, fp, fp + 12, &view);
+            _sr_mul64x64_round(&proj, &view, out + i * 64);
+            i = i + 1;
+        }
+        if (finnf == 0) { return out; }
+    }
+    var zero: f64 = 0.0;
+    var nv: f64 = f32_to(nb);
+    var fv: f64 = f32_to(fb);
+    var mf: f64 = zero - fv;
+    var d1: f64 = nv + mf;                         # near − far, exactly (TwoSum)
+    var bd: f64 = d1 - nv;
+    var d2: f64 = (nv - (d1 - bd)) + (mf - bd);
+    var lim: f64 = f32_to(0x2EDBE6FF);             # 1e-10f32
+    var ad: f64 = d1;
+    if (ad < zero) { ad = zero - ad; }
+    var ident = 0;
+    if (ad < lim || (ad == lim && ((d1 > zero && d2 < zero) || (d1 < zero && d2 > zero)))) { ident = 1; }
+    if (ident == 1) {
+        _sr_warn("soorat::math_util: perspective_90: near ≈ far — returning identity matrix");
+    }
+    var tm[16];
+    i = 0;
     while (i < 6) {
-        var fp = _SR_CUBE_FACES + i * 24;
-        _sr_look_at64(position, fp, fp + 12, &view);
-        _sr_mul64x64_round(&proj, &view, out + i * 64);
+        var fp2 = _SR_CUBE_FACES + i * 24;
+        var f0 = _sr_unit_sign(load32(fp2));
+        var f1 = _sr_unit_sign(load32(fp2 + 4));
+        var f2 = _sr_unit_sign(load32(fp2 + 8));
+        var w0 = _sr_unit_sign(load32(fp2 + 12));
+        var w1 = _sr_unit_sign(load32(fp2 + 16));
+        var w2 = _sr_unit_sign(load32(fp2 + 20));
+        var s0 = f1 * w2 - f2 * w1;
+        var s1 = f2 * w0 - f0 * w2;
+        var s2 = f0 * w1 - f1 * w0;
+        var u0 = s1 * f2 - s2 * f1;
+        var u1 = s2 * f0 - s0 * f2;
+        var u2 = s0 * f1 - s1 * f0;
+        var o = out + i * 64;
+        var c = 0;
+        while (c < 3) {
+            var sc = s0;
+            var uc = u0;
+            var fc = f0;
+            if (c == 1) {
+                sc = s1;
+                uc = u1;
+                fc = f1;
+            }
+            if (c == 2) {
+                sc = s2;
+                uc = u2;
+                fc = f2;
+            }
+            store32(o + c * 16, _sr_pt_sv(sc, 0x3F800000));
+            store32(o + c * 16 + 4, _sr_pt_sv(uc, 0x3F800000));
+            if (ident == 1) {
+                store32(o + c * 16 + 8, _sr_pt_sv(0 - fc, 0x3F800000));
+                store32(o + c * 16 + 12, 0);
+            } else {
+                var q = 0;
+                if (fc != 0) {
+                    var nfv: f64 = f32_to(_sr_pt_sv(0 - fc, fb));
+                    store64(&tm, nfv);
+                    q = _sr_rq32(&tm, 1, d1, d2);
+                }
+                store32(o + c * 16 + 8, q);
+                store32(o + c * 16 + 12, _sr_pt_sv(fc, 0x3F800000));
+            }
+            c = c + 1;
+        }
+        if (finp == 1) {
+            var sp = _sr_pt_dot(s0, s1, s2, position);
+            var up = _sr_pt_dot(u0, u1, u2, position);
+            var fpd = _sr_pt_dot(f0, f1, f2, position);
+            store32(o + 48, _sr_pt_sv(0 - 1, sp));
+            store32(o + 52, _sr_pt_sv(0 - 1, up));
+            if (ident == 1) {
+                store32(o + 56, _sr_pt_sv(1, fpd));
+                store32(o + 60, 0x3F800000);
+            } else {
+                var fpv: f64 = f32_to(fpd);
+                var t1: f64 = fv * fpv;
+                var t2: f64 = fv * nv;
+                store64(&tm, t1);
+                store64(&tm + 8, t2);
+                store32(o + 56, _sr_rq32(&tm, 2, d1, d2));
+                store32(o + 60, _sr_pt_sv(0 - 1, fpd));
+            }
+        }
         i = i + 1;
     }
     return out;
+}
+
+# −1, 0 or 1 for the f32 bits of −1, ±0 or 1 (a cube face's component).
+#must_use
+fn _sr_unit_sign(b): i64 {
+    var x = b & 0xFFFFFFFF;
+    if (((x << 1) & 0xFFFFFFFF) == 0) { return 0; }
+    if ((x >> 31) == 1) { return 0 - 1; }
+    return 1;
+}
+
+# The f32 bits of a·p for the axis vector a = (a0, a1, a2) (one of them ±1, the others 0) and the point p (3 f32):
+# ±p's one component, exactly (its zero as given).
+#must_use
+fn _sr_pt_dot(a0, a1, a2, p): i64 {
+    if (a0 != 0) { return _sr_pt_sgn(a0, load32(p)); }
+    if (a1 != 0) { return _sr_pt_sgn(a1, load32(p + 4)); }
+    return _sr_pt_sgn(a2, load32(p + 8));
+}
+
+# The f32 bits of σ·x for σ = ±1 (a zero keeps its sign rule's input: −(+0) is −0).
+#must_use
+fn _sr_pt_sgn(sg, x): i64 {
+    if (sg < 0) { return (x ^ 0x80000000) & 0xFFFFFFFF; }
+    return x & 0xFFFFFFFF;
 }
 
 # ── the atlas ────────────────────────────────────────────────────────────────────────
@@ -433,17 +569,32 @@ fn sr_tile_viewport_in(columns, tile_size, index, out) {
     return out;
 }
 
-# The UV rectangle (u, v, w, h) of tile index, as 4 f32 at out: scale = tile_size / max(size, 1) and (col·scale,
-# row·scale, scale, scale), in f32 as Rust's (`as f32` one rounding each). Mirrors `tile_uv_in`.
+# The UV rectangle (u, v, w, h) of tile index, as 4 f32 at out: (col·t/s, row·t/s, t/s, t/s) for t = tile_size and
+# s = max(size, 1), each its exact value rounded once (ADR 0003: the `as f32` casts and the scale are the function's
+# own steps): an exact quotient of integers through src/animation.cyr's _sr_rq32 (col·t split exactly by TwoProduct).
+# Mirrors `tile_uv_in`.
 fn sr_tile_uv_in(columns, tile_size, size, index, out) {
     var c = columns & 0xFFFFFFFF;
     if (c < 1) { c = 1; }
     var s = size & 0xFFFFFFFF;
     if (s < 1) { s = 1; }
     var i = index & 0xFFFFFFFF;
-    var scale = _sr_f32_div(_sr_i64_to_f32(tile_size & 0xFFFFFFFF), _sr_i64_to_f32(s));
-    store32(out, _sr_f32_mul(_sr_i64_to_f32(i % c), scale));
-    store32(out + 4, _sr_f32_mul(_sr_i64_to_f32(i / c), scale));
+    var tv: f64 = f64_from(tile_size & 0xFFFFFFFF);
+    var sv: f64 = f64_from(s);
+    var zero: f64 = 0.0;
+    var tm[16];
+    store64(&tm, tv);
+    var scale = _sr_rq32(&tm, 1, sv, zero);
+    var colv: f64 = f64_from(i % c);
+    var rowv: f64 = f64_from(i / c);
+    var h1, l1 = _sr_km_two_prod(colv, tv);
+    store64(&tm, h1);
+    store64(&tm + 8, l1);
+    store32(out, _sr_rq32(&tm, 2, sv, zero));
+    var h2, l2 = _sr_km_two_prod(rowv, tv);
+    store64(&tm, h2);
+    store64(&tm + 8, l2);
+    store32(out + 4, _sr_rq32(&tm, 2, sv, zero));
     store32(out + 8, scale);
     store32(out + 12, scale);
     return out;
