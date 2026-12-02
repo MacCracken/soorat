@@ -206,59 +206,489 @@ fn _sr_ac_pt(x: f64, y: f64, z: f64, out) {
     return out;
 }
 
+# ── portals (ADR 0003) ────────────────────────────────────────────────────────────────
+# normal_to_basis's right is r/max(√R, ε) and its up w/(rlen·max(|u|, ε)), r = n × ref and w = r × n exact
+# polynomials in n (|u|² = R·N/rlen², r ⊥ n). So a corner's coordinate is p ± r·hw·ρ ± w·hh·υ, ρ = 1/√R or 1/ε and
+# υ = 1/√(RN), 1/(ε√R) or 1/ε², and an arm's p + n·(len − hs) ± r·hs·ρ: a rational part and up to two terms k/√s,
+# whose sign against a midpoint two squarings decide exactly. A portal's data (_sr_po_*'s pd, 256 bytes): a built flag
+# at 0, p at 8, n at 32, r at 56, hw, hh, len and hs at 80–104, the fast flag at 112; once built, the bigs R at 120, N
+# at 128, w at 136–152, ρ's kind at 160 (0 radical, 1 rational), υ's at 168 (0: 1/√(RN), 1: 1/(ε√R), 2: 1/ε²), R·N
+# at 176; then the comparator's context from 184: m, the rational part, k1, s1, k2, s2 (bigs; k 0 for none).
+
+# The sign of c + k/√s (bigs, s > 0; k 0 for none): one squaring where the signs differ (0 when an allocation fails).
+#must_use
+fn _sr_po_sgn1(c, k, s): i64 {
+    var sc = _sr_sp_bsign(c);
+    if (k == 0) { return sc; }
+    var sk = _sr_sp_bsign(k);
+    if (sk == 0) { return sc; }
+    if (sc == 0 || sc == sk) { return sk; }
+    var c2 = _sr_bn_mul(c, c);
+    var k2 = _sr_bn_mul(k, k);
+    var sg = 0;
+    if (c2 != 0 && k2 != 0) {
+        var cs = _sr_bn_mul(c2, s);
+        if (cs != 0) {
+            var d = _sr_bn_add(cs, k2, 1);
+            if (d != 0) { sg = sc * _sr_sp_bsign(d); }
+            _sr_bn_free(d);
+        }
+        _sr_bn_free(cs);
+    }
+    _sr_bn_free3(c2, k2, 0);
+    return sg;
+}
+
+# The sign of c + k1/√s1 + k2/√s2 (k2 0 for none): u = c + k1/√s1 by one squaring; where u and k2 differ in sign,
+# sign(u)·sign(u² − k2²/s2), that being P + Q·√s1 after clearing s1·s2: P = c²s1s2 + k1²s2 − k2²s1, Q = 2c·k1·s2.
+#must_use
+fn _sr_po_sgn(c, k1, s1, k2, s2): i64 {
+    if (k1 == 0) { return _sr_po_sgn1(c, k2, s2); }
+    var su = _sr_po_sgn1(c, k1, s1);
+    if (k2 == 0) { return su; }
+    var sy = _sr_sp_bsign(k2);
+    if (sy == 0) { return su; }
+    if (su == 0) { return sy; }
+    if (su == sy) { return su; }
+    var c2 = _sr_bn_mul(c, c);
+    var a1 = _sr_bn_mul(c2, s1);
+    var pa = _sr_bn_mul(a1, s2);
+    var k12 = _sr_bn_mul(k1, k1);
+    var pb = _sr_bn_mul(k12, s2);
+    var k22 = _sr_bn_mul(k2, k2);
+    var pc = _sr_bn_mul(k22, s1);
+    var sg = 0;
+    if (pa != 0 && pb != 0 && pc != 0) {
+        var p1 = _sr_bn_add(pa, pb, 0);
+        var pp = 0;
+        if (p1 != 0) { pp = _sr_bn_add(p1, pc, 1); }
+        var ck = _sr_bn_mul(c, k1);
+        var q1 = 0;
+        if (ck != 0) { q1 = _sr_bn_mul(ck, s2); }
+        var qq = 0;
+        if (q1 != 0) { qq = _sr_bn_ldexp(q1, 1); }
+        var qs = 0;
+        if (qq != 0) { qs = _sr_bn_mul(qq, s1); }
+        if (pp != 0 && qs != 0) { sg = su * _sr_po_sgn1(pp, qs, s1); }
+        _sr_bn_free3(p1, pp, ck);
+        _sr_bn_free3(q1, qq, qs);
+    }
+    _sr_bn_free3(c2, a1, pa);
+    _sr_bn_free3(k12, pb, k22);
+    _sr_bn_free(pc);
+    return sg;
+}
+
+# _sr_dl_round's comparator: the sign of (rational part − m) + k1/√s1 + k2/√s2 (context from pd + 184).
+#must_use
+fn _sr_po_cmp(ctx): i64 {
+    var m: f64 = load64(ctx);
+    var bm = _sr_bn_f64(m);
+    var cm = 0;
+    if (bm != 0) { cm = _sr_bn_add(load64(ctx + 8), bm, 1); }
+    var sg = 0;
+    if (cm != 0) { sg = _sr_po_sgn(cm, load64(ctx + 16), load64(ctx + 24), load64(ctx + 32), load64(ctx + 40)); }
+    _sr_bn_free3(bm, cm, 0);
+    return sg;
+}
+
+# The big a·b·c (f64 factors), or 0.
+fn _sr_po_prod(a: f64, b: f64, c: f64): i64 {
+    var x = _sr_bn_f64(a);
+    var y = _sr_bn_f64(b);
+    var z = _sr_bn_f64(c);
+    var r = 0;
+    if (x != 0 && y != 0 && z != 0) {
+        var xy = _sr_bn_mul(x, y);
+        if (xy != 0) { r = _sr_bn_mul(xy, z); }
+        _sr_bn_free(xy);
+    }
+    _sr_bn_free3(x, y, z);
+    return r;
+}
+
+# x + y, freeing both (bigs; 0 when either is 0).
+fn _sr_po_addf(x, y): i64 {
+    var r = 0;
+    if (x != 0 && y != 0) { r = _sr_bn_add(x, y, 0); }
+    _sr_bn_free3(x, y, 0);
+    return r;
+}
+
+# Builds pd's bigs: R, N, w = r × n, ρ's and υ's kinds (exact comparisons with ε² and ε⁴), R·N. 1, or 0 when an
+# allocation fails.
+fn _sr_po_build(pd): i64 {
+    var one: f64 = 1.0;
+    var zero: f64 = 0.0;
+    var rr = _sr_bn_new(0);
+    var nn = _sr_bn_new(0);
+    var k = 0;
+    while (k < 3) {
+        var rk: f64 = load64(pd + 56 + k * 8);
+        var nk: f64 = load64(pd + 32 + k * 8);
+        rr = _sr_po_addf(rr, _sr_po_prod(rk, rk, one));
+        nn = _sr_po_addf(nn, _sr_po_prod(nk, nk, one));
+        k = k + 1;
+    }
+    store64(pd + 120, rr);
+    store64(pd + 128, nn);
+    k = 0;
+    while (k < 3) {
+        var j = (k + 1) % 3;
+        var l = (k + 2) % 3;
+        var rj: f64 = load64(pd + 56 + j * 8);
+        var rl: f64 = load64(pd + 56 + l * 8);
+        var nj: f64 = load64(pd + 32 + j * 8);
+        var nl: f64 = load64(pd + 32 + l * 8);
+        var m1: f64 = zero - one;
+        store64(pd + 136 + k * 8, _sr_po_addf(_sr_po_prod(rj, nl, one), _sr_po_prod(rl, nj, m1)));
+        k = k + 1;
+    }
+    var rn = 0;
+    if (rr != 0 && nn != 0) { rn = _sr_bn_mul(rr, nn); }
+    store64(pd + 176, rn);
+    store64(pd, 1);
+    if (rr == 0 || nn == 0 || rn == 0 || load64(pd + 136) == 0 || load64(pd + 144) == 0 || load64(pd + 152) == 0) {
+        return 0;
+    }
+    var e2 = _sr_bn_pow2(0 - 46, 0);
+    var e4 = _sr_bn_pow2(0 - 92, 0);
+    var dr = _sr_bn_add(rr, e2, 1);
+    var dn = _sr_bn_add(nn, e2, 1);
+    var drn = _sr_bn_add(rn, e4, 1);
+    var rho = 1;
+    var ups = 2;
+    if (dr != 0 && _sr_sp_bsign(dr) >= 0) {
+        rho = 0;
+        ups = 1;
+        if (dn != 0 && _sr_sp_bsign(dn) >= 0) { ups = 0; }
+    } elif (drn != 0 && _sr_sp_bsign(drn) >= 0) {
+        ups = 0;
+    }
+    store64(pd + 160, rho);
+    store64(pd + 168, ups);
+    _sr_bn_free3(e2, e4, dr);
+    _sr_bn_free3(dn, drn, 0);
+    return 1;
+}
+
+# Frees pd's bigs.
+fn _sr_po_free(pd) {
+    if (load64(pd) == 0) { return pd; }
+    _sr_bn_free3(load64(pd + 120), load64(pd + 128), load64(pd + 136));
+    _sr_bn_free3(load64(pd + 144), load64(pd + 152), load64(pd + 176));
+    return pd;
+}
+
+# 1 when an arm's rational steps were exact in f64: tx = p + n·len and bk = tx − n·hs, each product's and sum's error
+# zero (TwoProduct and TwoSum, the values within 2^±900; zeros are exact): bk is then the value, a tie included.
+#must_use
+fn _sr_po_arm_ok(p: f64, n: f64, ln: f64, hs: f64, nl: f64, tx: f64, nh: f64, bk: f64): i64 {
+    var zero: f64 = 0.0;
+    if (n != zero && ln != zero) {
+        if (_sr_xq_quot_ok(nl, ln, n) == 0) { return 0; }
+    }
+    if (n != zero && hs != zero) {
+        if (_sr_xq_quot_ok(nh, hs, n) == 0) { return 0; }
+    }
+    if (_sr_xq_sub_ok(tx, nh) == 0) { return 0; }
+    var mnl: f64 = zero - nl;
+    if (_sr_xq_sub_ok(p, mnl) == 0) { return 0; }
+    return 1;
+}
+
+# A portal coordinate rounded once (f32 bits): kind 0 a corner's (axis i, signs a and b for right and up), kind 1 an
+# arm's (sign a). x is Rust's order in f64 and mag its terms' magnitudes; zt 1 when x is exact (a corner whose two terms
+# are zeros, an arm with no radical term and exact steps), IEEE 754's zero included. With finite inputs (pd's fast flag;
+# ε's floors are continuous, so f64 deciding one differently moves x by less than its bound) x lies within 2^-48 of mag
+# plus |x| of the value, so 4 times that deciding one nonzero f32 gives it; else _sr_dl_round on _sr_po_cmp, a zero
+# there taking the exact value's sign or, when exact, a cancellation's +0 (a zero of zeros has zt 1). A non-finite input
+# (pd's fast flag 2): x itself, Rust's operations in f64 being exact there (a finite coordinate is then p plus zeros).
+#must_use
+fn _sr_po_coord(pd, kind, i, a, b, x: f64, mag: f64, zt): i64 {
+    var fast = load64(pd + 112);
+    if (fast == 2 || zt == 1) { return f32_from(x); }
+    var zero: f64 = 0.0;
+    var sixteen: f64 = 16.0;
+    var r = f32_from(x);
+    var ax: f64 = x;
+    if (ax < zero) { ax = zero - ax; }
+    var eb: f64 = ((mag + ax) * (_sr_xq_slack * sixteen)) + _SR_XQ_TINY;
+    var xl: f64 = x - eb;
+    var xh: f64 = x + eb;
+    if (fast == 1 && (r & 0x7FFFFFFF) != 0 && f32_from(xl) == r && f32_from(xh) == r) { return r; }
+    if (load64(pd) == 0) { _sr_po_build(pd); }
+    var p: f64 = load64(pd + 8 + i * 8);
+    var nv: f64 = load64(pd + 32 + i * 8);
+    var rv: f64 = load64(pd + 56 + i * 8);
+    var hw: f64 = load64(pd + 80);
+    var hh: f64 = load64(pd + 88);
+    var ln: f64 = load64(pd + 96);
+    var hs: f64 = load64(pd + 104);
+    var one: f64 = 1.0;
+    var sa: f64 = f64_from(a);
+    var cb = _sr_bn_f64(p);
+    var k1 = 0;
+    var k2 = 0;
+    var s1 = load64(pd + 120);
+    var s2 = 0;
+    if (kind == 0) {
+        var rk = _sr_po_prod(rv, hw, sa);
+        if (load64(pd + 160) == 1) {
+            cb = _sr_po_addf(cb, _sr_bn_ldexp(rk, 23));
+            _sr_bn_free(rk);
+        } else {
+            k1 = rk;
+        }
+        var sb: f64 = f64_from(b);
+        var bh = _sr_po_prod(sb, hh, one);
+        var wk = 0;
+        if (bh != 0) { wk = _sr_bn_mul(load64(pd + 136 + i * 8), bh); }
+        _sr_bn_free(bh);
+        var ups = load64(pd + 168);
+        if (ups == 0) {
+            k2 = wk;
+            s2 = load64(pd + 176);
+        } elif (ups == 2) {
+            cb = _sr_po_addf(cb, _sr_bn_ldexp(wk, 46));
+            _sr_bn_free(wk);
+        } else {
+            var wk23 = _sr_bn_ldexp(wk, 23);
+            _sr_bn_free(wk);
+            if (k1 != 0) {
+                k1 = _sr_po_addf(k1, wk23);
+            } else {
+                k1 = wk23;
+            }
+        }
+    } else {
+        var m1: f64 = zero - one;
+        cb = _sr_po_addf(cb, _sr_po_prod(nv, ln, one));
+        cb = _sr_po_addf(cb, _sr_po_prod(nv, hs, m1));
+        var rk2 = _sr_po_prod(rv, hs, sa);
+        if (load64(pd + 160) == 1) {
+            cb = _sr_po_addf(cb, _sr_bn_ldexp(rk2, 23));
+            _sr_bn_free(rk2);
+        } else {
+            k1 = rk2;
+        }
+    }
+    var ctx = pd + 184;
+    store64(ctx + 8, cb);
+    store64(ctx + 16, k1);
+    store64(ctx + 24, s1);
+    store64(ctx + 32, k2);
+    store64(ctx + 40, s2);
+    var lo = 0xFF800000;
+    var hi = 0x7F800000;
+    if (fast == 1) {
+        lo = f32_from(xl);
+        hi = f32_from(xh);
+    }
+    var rr = 0;
+    if (cb != 0) { rr = _sr_dl_round(lo, hi, &_sr_po_cmp, ctx); }
+    if ((rr & 0x7FFFFFFF) == 0) {
+        store64(ctx, zero);
+        var s0 = 0;
+        if (cb != 0) { s0 = _sr_po_cmp(ctx); }
+        rr = 0;
+        if (s0 < 0) { rr = 0x80000000; }
+    }
+    _sr_bn_free3(cb, k1, k2);
+    return rr;
+}
+
 # Draws portal (a goonj Portal) into batch as a width × height rectangle centred on its position in the plane of its
 # normal (right and up from normal_to_basis), then an arrow arrow_length (f32 bits) along the normal with a head
-# 0.2 · arrow_length long: 7 lines, in Rust's order. The corners, tip and head are computed in f64 and rounded once.
-# 1, or 0 when an allocation fails. Mirrors `portal_to_lines`.
+# 0.2 · arrow_length long: 7 lines, in Rust's order. Each corner, the tip and the head's ends are their exact values
+# rounded once (ADR 0003; _sr_po_coord, _sr_xq_lin): normal_to_basis is soorat's own step, its two normalizations
+# part of the formula. 1, or 0 when an allocation fails. Mirrors `portal_to_lines`.
 fn sr_portal_to_lines(portal, color, arrow_length, batch): i64 {
     var pos = Portal_position(portal);
-    var nv = Portal_normal(portal);
-    var p0: f64 = load64(pos);
-    var p1: f64 = load64(pos + 8);
-    var p2: f64 = load64(pos + 16);
-    var n0: f64 = load64(nv);
-    var n1: f64 = load64(nv + 8);
-    var n2: f64 = load64(nv + 16);
+    var nvp = Portal_normal(portal);
+    var pd[256];
+    store64(&pd, 0);
+    var zero: f64 = 0.0;
+    var one: f64 = 1.0;
+    var half: f64 = 0.5;
+    var fsum: f64 = zero;
+    var k = 0;
+    while (k < 3) {
+        var pk: f64 = load64(pos + k * 8);
+        var nk: f64 = load64(nvp + k * 8);
+        store64(&pd + 8 + k * 8, pk);
+        store64(&pd + 32 + k * 8, nk);
+        fsum = (fsum + (pk - pk)) + (nk - nk);
+        k = k + 1;
+    }
+    var n0: f64 = load64(&pd + 32);
+    var n1: f64 = load64(&pd + 40);
+    var n2: f64 = load64(&pd + 48);
+    var f0: f64 = one;
+    var f1: f64 = zero;
+    var f2: f64 = zero;
+    var an1: f64 = n1;
+    if (an1 < zero) { an1 = zero - an1; }
+    if (an1 < _SR_0_99) {
+        f0 = zero;
+        f1 = one;
+    }
+    var rx: f64 = (n1 * f2) - (n2 * f1);           # exact: products by 0 and 1
+    var ry: f64 = (n2 * f0) - (n0 * f2);
+    var rz: f64 = (n0 * f1) - (n1 * f0);
+    store64(&pd + 56, rx);
+    store64(&pd + 64, ry);
+    store64(&pd + 72, rz);
     var bas[48];
     _sr_normal_to_basis64(n0, n1, n2, &bas);
-    var r0: f64 = load64(&bas);
-    var r1: f64 = load64(&bas + 8);
-    var r2: f64 = load64(&bas + 16);
-    var u0: f64 = load64(&bas + 24);
-    var u1: f64 = load64(&bas + 32);
-    var u2: f64 = load64(&bas + 40);
-    var half: f64 = 0.5;
     var wd: f64 = Portal_width(portal);
     var ht: f64 = Portal_height(portal);
     var hw: f64 = wd * half;
     var hh: f64 = ht * half;
+    var ln: f64 = f32_to(arrow_length);
+    var hs: f64 = ln * _SR_AC_0_2;                  # exact: two f32
+    store64(&pd + 80, hw);
+    store64(&pd + 88, hh);
+    store64(&pd + 96, ln);
+    store64(&pd + 104, hs);
+    fsum = ((fsum + (wd - wd)) + (ht - ht)) + (ln - ln);
+    var fast = 2;
+    if (fsum == zero) { fast = 1; }                   # max(·, ε) is continuous: f64's bound holds across ε's floors
+    store64(&pd + 112, fast);
+    var k33: f64 = _sr_xq_slack * 33.0;
     var c[64];
-    _sr_ac_pt((p0 - (r0 * hw)) - (u0 * hh), (p1 - (r1 * hw)) - (u1 * hh), (p2 - (r2 * hw)) - (u2 * hh), &c);
-    _sr_ac_pt((p0 + (r0 * hw)) - (u0 * hh), (p1 + (r1 * hw)) - (u1 * hh), (p2 + (r2 * hw)) - (u2 * hh), &c + 12);
-    _sr_ac_pt((p0 + (r0 * hw)) + (u0 * hh), (p1 + (r1 * hw)) + (u1 * hh), (p2 + (r2 * hw)) + (u2 * hh), &c + 24);
-    _sr_ac_pt((p0 - (r0 * hw)) + (u0 * hh), (p1 - (r1 * hw)) + (u1 * hh), (p2 - (r2 * hw)) + (u2 * hh), &c + 36);
+    var m1: f64 = zero - one;
+    var i = 0;
+    while (i < 3) {                                  # per axis: the terms and the bound once, then 4 corners
+        var p: f64 = load64(&pd + 8 + i * 8);
+        var rt: f64 = load64(&bas + i * 8);
+        var up: f64 = load64(&bas + 24 + i * 8);
+        var rh: f64 = rt * hw;
+        var uh: f64 = up * hh;
+        var tp: f64 = p + rh;                        # p + a·rh for a = 1 and −1 (a·rh exact, its zero's sign kept)
+        var nrh: f64 = m1 * rh;
+        var tm: f64 = p + nrh;
+        var nuh: f64 = m1 * uh;
+        var ap: f64 = p;
+        if (ap < zero) { ap = zero - ap; }
+        var arh: f64 = rh;
+        if (arh < zero) { arh = zero - arh; }
+        var auh: f64 = uh;
+        if (auh < zero) { auh = zero - auh; }
+        var mg: f64 = (ap + arh) + auh;
+        var eb: f64 = (mg * k33) + _SR_XQ_TINY;      # |x| ≤ mg·(1 + 7u): above _sr_po_coord's (mg + |x|)·k16
+        var j = i + 1;
+        if (j == 3) { j = 0; }
+        var l = j + 1;
+        if (l == 3) { l = 0; }
+        var rj: f64 = load64(&pd + 56 + j * 8);
+        var rl: f64 = load64(&pd + 56 + l * 8);
+        var nj: f64 = load64(&pd + 32 + j * 8);
+        var nl: f64 = load64(&pd + 32 + l * 8);
+        var ri: f64 = load64(&pd + 56 + i * 8);
+        var zt = 0;                                  # w_i = r_j·n_l − r_l·n_j never cancels: zero by its factors
+        if (ri == zero || hw == zero) {
+            if (hh == zero || ((rj == zero || nl == zero) && (rl == zero || nj == zero))) { zt = 1; }
+        }                                            # both terms zero: x = p ± 0 ± 0, exact
+        if (fast == 2) { zt = 1; }
+        var cn = 0;
+        while (cn < 4) {
+            var a = 0 - 1;
+            var t: f64 = tm;
+            if (cn == 1 || cn == 2) {
+                a = 1;
+                t = tp;
+            }
+            var b = 0 - 1;
+            var u: f64 = nuh;
+            if (cn >= 2) {
+                b = 1;
+                u = uh;
+            }
+            var x: f64 = t + u;                      # (p + a·rh) + b·uh, Rust's order
+            var rc = f32_from(x);                    # the fast check inline; _sr_po_coord when it can't decide
+            if (zt == 0) {
+                var xl: f64 = x - eb;
+                var xh: f64 = x + eb;
+                if ((rc & 0x7FFFFFFF) == 0 || f32_from(xl) != rc || f32_from(xh) != rc) {
+                    rc = _sr_po_coord(&pd, 0, i, a, b, x, mg, 0);
+                }
+            }
+            store32(&c + cn * 12 + i * 4, rc);
+            cn = cn + 1;
+        }
+        i = i + 1;
+    }
     var ok = SrLineBatch_line(batch, &c, &c + 12, color);
     ok = ok & SrLineBatch_line(batch, &c + 12, &c + 24, color);
     ok = ok & SrLineBatch_line(batch, &c + 24, &c + 36, color);
     ok = ok & SrLineBatch_line(batch, &c + 36, &c, color);
-    var len: f64 = f32_to(arrow_length);
-    var t0: f64 = p0 + (n0 * len);
-    var t1: f64 = p1 + (n1 * len);
-    var t2: f64 = p2 + (n2 * len);
-    var hs: f64 = len * _SR_AC_0_2;
-    var b0: f64 = t0 - (n0 * hs);
-    var b1: f64 = t1 - (n1 * hs);
-    var b2: f64 = t2 - (n2 * hs);
     var ctr[16];
     var tip[16];
     var arm[16];
-    _sr_ac_pt(p0, p1, p2, &ctr);
-    _sr_ac_pt(t0, t1, t2, &tip);
+    var arm2[16];
+    var i2 = 0;
+    while (i2 < 3) {
+        var p2: f64 = load64(&pd + 8 + i2 * 8);
+        var nv: f64 = load64(&pd + 32 + i2 * 8);
+        var rt2: f64 = load64(&bas + i2 * 8);
+        var ri2: f64 = load64(&pd + 56 + i2 * 8);
+        store32(&ctr + i2 * 4, f32_from(p2));
+        var nl2: f64 = nv * ln;
+        var tx: f64 = p2 + nl2;
+        var rt3 = f32_from(tx);
+        var ap2: f64 = p2;
+        if (ap2 < zero) { ap2 = zero - ap2; }
+        var anl: f64 = nl2;
+        if (anl < zero) { anl = zero - anl; }
+        if (fast == 1) {                             # _sr_xq_lin's fast check inline (k = 1: its q is ln, p nl2)
+            var atx: f64 = tx;
+            if (atx < zero) { atx = zero - atx; }
+            var et: f64 = ((anl + atx) * _sr_xq_slack) + _SR_XQ_TINY;
+            var tl: f64 = tx - et;
+            var th: f64 = tx + et;
+            if ((rt3 & 0x7FFFFFFF) == 0 || f32_from(tl) != rt3 || f32_from(th) != rt3) {
+                rt3 = _sr_xq_lin(p2, nv, 1, ln);
+            }
+        }
+        store32(&tip + i2 * 4, rt3);
+        var nh: f64 = nv * hs;
+        var bk: f64 = tx - nh;
+        var rh2: f64 = rt2 * hs;
+        var x1: f64 = bk + rh2;
+        var x2: f64 = bk - rh2;
+        var r1 = f32_from(x1);
+        var r2 = f32_from(x2);
+        if (fast == 1) {                             # the bound per axis: |x| ≤ mg·(1 + 7u)
+            var anh: f64 = nh;
+            if (anh < zero) { anh = zero - anh; }
+            var arh2: f64 = rh2;
+            if (arh2 < zero) { arh2 = zero - arh2; }
+            var mg2: f64 = ((ap2 + anl) + anh) + arh2;
+            var e2: f64 = (mg2 * k33) + _SR_XQ_TINY;
+            var l1: f64 = x1 - e2;
+            var h1: f64 = x1 + e2;
+            var l2: f64 = x2 - e2;
+            var h2: f64 = x2 + e2;
+            var d1 = 0;
+            if ((r1 & 0x7FFFFFFF) != 0 && f32_from(l1) == r1 && f32_from(h1) == r1) { d1 = 1; }
+            var d2 = 0;
+            if ((r2 & 0x7FFFFFFF) != 0 && f32_from(l2) == r2 && f32_from(h2) == r2) { d2 = 1; }
+            var ex = d1 & d2;                        # no radical term and every f64 step exact: x is the value
+            if (ex == 0 && (ri2 == zero || hs == zero)) { ex = _sr_po_arm_ok(p2, nv, ln, hs, nl2, tx, nh, bk); }
+            if (ex == 0) {
+                if (d1 == 0) { r1 = _sr_po_coord(&pd, 1, i2, 1, 0, x1, mg2, 0); }
+                if (d2 == 0) { r2 = _sr_po_coord(&pd, 1, i2, 0 - 1, 0, x2, mg2, 0); }
+            }
+        }
+        store32(&arm + i2 * 4, r1);
+        store32(&arm2 + i2 * 4, r2);
+        i2 = i2 + 1;
+    }
+    _sr_po_free(&pd);
     ok = ok & SrLineBatch_line(batch, &ctr, &tip, color);
-    _sr_ac_pt(b0 + (r0 * hs), b1 + (r1 * hs), b2 + (r2 * hs), &arm);
     ok = ok & SrLineBatch_line(batch, &tip, &arm, color);
-    _sr_ac_pt(b0 - (r0 * hs), b1 - (r1 * hs), b2 - (r2 * hs), &arm);
-    ok = ok & SrLineBatch_line(batch, &tip, &arm, color);
+    ok = ok & SrLineBatch_line(batch, &tip, &arm2, color);
     return ok;
 }
 

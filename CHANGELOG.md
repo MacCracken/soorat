@@ -207,6 +207,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `src/viz.cyr`'s height-field builder, which gains a common height scale. **Changed:** a shallow-water dx past f32's
     range now builds its mesh (vertices at ±∞) where it returned none. `fluid/particles_quads_1000` 280 → 319 µs,
     `fluid/particles_billboards_1000` 258 → 453 µs, `fluid/shallow_water_64x64` 451 → 488 µs.
+  - **`acoustic_render`'s portals re-derived from correctness** (Part 0c, M5): `validate.py`'s `portal_exact`
+    (`normal_to_basis`'s two normalizations exact). 5 emitted rows. Rust 1.2.0 was wrong on 206 of 219 recorded rows;
+    the previous f64-once port on none (ADR 0002 #56).
+  - **The port's portals are exact** (`src/acoustic_render.cyr`): Rust's order in f64 within a bound, else the exact
+    sign of a rational part plus two radical terms on big numbers. `acoustic/portal` 315 → 702 ns (2.2×; the first exact
+    cut ran 2.3 µs before a per-axis bound, the exact tiers and `_sr_xq_narrow`).
   - **`acoustic_render`'s ray paths and pressure slices re-derived from correctness** (Part 0c, M5):
     `validate.py`'s `ray_exact` and `pressure_slice_exact` (each colour channel, edge and height exact, rounded once).
     7 emitted rows (probe P30). Rust 1.2.0 was wrong on 203 of 289 recorded rows and the previous f64-once port on 186

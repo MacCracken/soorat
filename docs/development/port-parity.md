@@ -574,7 +574,7 @@ alone moves nearly every position, so its 44 wrong recorded rows are Rust's too.
 `thermo_render_extra` adds these rows and the hand-built ones (Niven ties and zeros, a radius ∞, nearly equal maxima,
 the EPSILON guard, vectors past f64's √ range and range, zero signs, non-finite spacing and scale).
 
-### 1.24 P30: acoustic ray colours and pressure slices (`math/p30_acoustic.py`, Part 0c)
+### 1.24 P30: acoustic ray colours, pressure slices and portals (`math/p30_acoustic.py`, Part 0c)
 
 The rows carry f32 inputs (goonj 1.4's), so a near-tie needs an f32 far below its neighbours:
 - **A ray colour** a + (b − a)·(1 − e), e = Σ energies / 8. Energies (4 − 3·2^-22, 2^-60, 0, …) give
@@ -583,7 +583,11 @@ The rows carry f32 inputs (goonj 1.4's), so a near-tie needs an f32 far below it
 - **A slice's colour** can't be brought within f64's reach of a midpoint with f32 values (v/(max − min) would need a
   25-bit significand), so its rows test the band edges exactly, signed zeros and non-finite values.
 
-`validate.py`'s `acoustic_render_extra` holds the 7 rows.
+- **A portal corner** p ± r·hw·ρ ± w·hh·υ: with f32 inputs no search found one f64 misrounds (RN(0.8)'s error stays
+  below half an f64 ulp at these scales, so f64 lands exactly on a tie), so its rows pin the exact path through exact
+  ties (normal (0, 3, 4): right (0, ⅘, −⅗), up (1, 0, 0)), both ε floors, a floor with one radical left, and zeros.
+
+`validate.py`'s `acoustic_render_extra` holds the 12 rows.
 
 ### 1.5 P6, P7 and P8: the GPU path (`scripts/probes/gpu/`)
 
@@ -2253,3 +2257,34 @@ by the interior formula, exact there too; and an exact zero's sign rule was remo
 −0). Speed (recorded on core 10, 2026-12-02): `acoustic/ray_paths_64x8` 78.5 → 129 µs, `acoustic/pressure_slice_32x32`
 188 → 168 µs. The first version took 580 µs on the rays: green to red keeps blue at 0, so every segment's blue was an
 exact 0 and went to the exact path; a channel equal at both ends now returns its exact f64 sequence.
+
+### 6.15 Part 0c: acoustic portals against the correct value (2026-12-01)
+
+`validate.py`'s `portal_exact` takes `normal_to_basis` exactly: r = n × ref and w = r × n are polynomials in n, right
+is r/max(√R, ε) and up w/(rlen·max(|u|, ε)) with |u|² = R·N/rlen² (r ⊥ n), so a coordinate is a rational part plus up
+to two terms k/√s, whose sign against a midpoint `_sgn_rad` decides by two squarings. Rust 1.2.0 is wrong on 206 of
+219 recorded rows (3,137 values; ADR 0002 #56); the previous port (the same steps in f64, rounded once) is right on all
+of them and on the 5 emitted rows, where Rust is wrong on 3.
+
+The port keeps Rust's order in f64 as the fast path while the inputs are finite, with one bound per axis of 33 slacks of
+the terms' magnitudes mg (|x| ≤ mg·(1 + 7u), so it covers 16 slacks of mg + |x|; ε's floors are continuous, so f64
+taking one differently moves x by less than that). Two exact tiers skip the bound: a corner whose right and up terms are
+zeros by their exact factors is p ± 0 ± 0, and an arm with no radical term (r_i or hs zero) whose f64 steps TwoProduct
+and TwoSum find exact is its f64 value, a tie included. Otherwise, or where the bound straddles a midpoint, it builds
+the exact data once per portal (R, N, w and the floors' cases as big numbers) and bisects on the exact sign
+(`_sr_po_sgn`). The tip is `_sr_xq_lin`'s, its fast check inline. Zero signs come from Rust's chain when every term is a
+zero, decided by exact factors (w's components are single products or sums of squares, so they never cancel).
+`_sr_xq_lin_ok` and `_sr_xq_quot_ok` now skip TwoProduct when both factors have at most 26 significant bits
+(`_sr_xq_narrow`: any f32 widened), so an f32-sourced tie costs a TwoSum. `tests/acoustic_render.tcyr` widens the slack
+to 2^-20 on 300 seeded portals (normals below ε, at the 0.99 switch, wide) and requires the same bits, and checks
+against `portal_exact`'s values two tips (1 + 3·2^-24 less 2^-61, a midpoint f64 rounds the wrong way; 1 + fl(3n)
+cancelling to about 2^-31, 3n's rounding error past the midpoint spacing) and six coordinates that cancel to near a
+midpoint, one per bound or tier: a corner and an arm of normal (3, 0, 4) (fl(0.8)'s error), a corner whose right term is
+zero and up term not, and three radical-free arms each with one inexact step (p + n·len, tx − n·hs, n·hs).
+`tests/thermo_render.tcyr` puts an inexact product of two 27-bit factors on a midpoint (`_sr_xq_narrow`'s width).
+Mutation, in two rounds, the second on the final tiers: every mutant killed but four equivalents (the floors in the fast
+condition, removed: max is continuous; the zero check before a bound: an interval off zero fixes the zero's sign and
+`_SR_XQ_TINY` makes an exact zero straddle; n·len's exactness in the arm tier, implied by n·hs's as hs = len·0.2f only
+adds bits; `_sr_xq_quot_ok`'s narrow branch answering 1: an exact q·b with q = RN(a/b) is a, none in 1.8 million near
+misses). Speed: `acoustic/portal` 315 → 702 ns (2.2×; the first exact cut ran 2.3 µs before a per-axis bound, the exact
+tiers and `_sr_xq_narrow`).

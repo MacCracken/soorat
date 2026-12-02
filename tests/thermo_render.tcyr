@@ -373,6 +373,12 @@ fn test_th_exact() {
         bad = bad + 1 - th_lin_agree(m, one, 1 + i % 7, de);
         i = i + 1;
     }
+    # e = d = 2 − 2^-26 (27 significant bits each, too wide for _sr_xq_narrow): e·d = 4 − 2^-24 + 2^-52 rounds to
+    # 4 − 2^-24 in f64, so x = o + e·d with o = −5·2^-24 is the f32 midpoint 4 − 3·2^-23 exactly; the value is 2^-52
+    # above it and rounds up to 0x407FFFFF, where taking x would tie to even, 0x407FFFFE.
+    var nw: f64 = 0x3FFFFFFFFC000000;
+    var no: f64 = 0xBE94000000000000;
+    assert_eq(_sr_xq_lin(no, nw, 1, nw), 0x407FFFFF, "an inexact product of two 27-bit factors on a midpoint");
     # Whole diagrams: 40 seeded cycles of 30 points (moderate and wide magnitudes, near-tie places), f32 origins,
     # scales and offsets.
     var cm = alloc(sizeof(UsCycleDiagramData));

@@ -24,9 +24,10 @@ We are porting **away from Rust to Cyrius**.
 - **Rust 1.2.0** (tag `1.2.0`) is frozen in `rust-old/` as the functionality reference.
 - **The Cyrius port (2.0.0) has M0–M5 ported: the whole CPU track** (last commit `e0e567c`, "more thermo").
   - **What "passing" means today is not yet correctness everywhere.** The corpus (29 golden modules) holds 26,975
-    rows recorded from Rust by a Rust generator, plus 530 that Part 0 emitted. After 0c's bites through M4, M5's
-    producer-free modules, `fluid_render`, `thermo_render` and `acoustic_render`'s rays and pressure slices, 1,899
-    of its 27,505 rows still expect **Rust's outputs**. The other 25,606 expect the correct value or a side table's:
+    rows recorded from Rust by a Rust generator, plus 535 that Part 0 emitted. After 0c's bites through M4, M5's
+    producer-free modules, `fluid_render`, `thermo_render` and `acoustic_render`'s rays, pressure slices and portals,
+    1,886 of its 27,510 rows still expect **Rust's outputs**. The other 25,624 expect the correct value or a side
+    table's:
     - the 1,436 `math` rows, re-derived (0b);
     - the 3,439 `color` rows, re-derived (0c), 42 of them emitted;
     - the 1,077 `lights` rows, re-derived (0c), 11 of them emitted;
@@ -44,8 +45,8 @@ We are porting **away from Rust to Cyrius**.
     - the 82 `acoustic`, 24 `thermo` and 22 `fluid` rows, re-derived (0c), 27 emitted;
     - the 163 `fluid_render` rows, re-derived (0c), 20 emitted;
     - the 309 `thermo_render` rows, re-derived (0c), 73 emitted;
-    - the 296 `acoustic_render` ray-path and pressure-slice rows, re-derived (0c), 7 emitted;
-    - 509 swapped in from side tables: 434 class E, 1 correctly rounded, 49 adopted (R) and 25 under ADR 0002 #14. (Class E is Rust's formula in f64 with Rust's f32 constants: not yet the correct value.)
+    - the 520 `acoustic_render` ray-path, pressure-slice and portal rows, re-derived (0c), 12 emitted;
+    - 303 swapped in from side tables: 228 class E, 1 correctly rounded, 49 adopted (R) and 25 under ADR 0002 #14. (Class E is Rust's formula in f64 with Rust's f32 constants: not yet the correct value.)
     - So "all pass" means that the port reproduces Rust where no side table overrides it.
     - Probe P2 found Rust's f32 matrix math correctly rounded on only 37–78 % of its outputs.
     - Re-deriving the corpus from correctness is **Part 0** below, and it comes before M6.
@@ -481,9 +482,14 @@ This is large, so take small bites (CLAUDE.md, *Task Sizing*), each gated.
     ray's colour is start.lerp(end, 1 − Σe/8) per channel, (8b + (a − b)·Σe)/8 exactly, its clamp's ends compared
     exactly; a slice's edges and height are exact from goonj's f64 values and its colour the heat map of the exact
     unit_t. Rust wrong on 203 of 289 recorded rows, the f64-once port on 186. No gap. `acoustic/ray_paths_64x8` 78.5 → 129 µs, `acoustic/pressure_slice_32x32` 188 → 168 µs.
-  - **Next: `acoustic_render`'s portals, room modes, balloons and decay curves**, one bite each (`acoustic_render.e.tsv`,
-    434 rows, retires with the last). Portals: `normal_to_basis` normalizes twice, so a corner carries √|r|² and
-    √(|r|²·|n|²): directional's sign split with two squarings. Room modes: `heightfield_mesh` with the height scale as
+  - **M5, bite 6: done 2026-12-01** (`acoustic_render`'s portals; ADR 0002 #56). `normal_to_basis` is soorat's own step:
+    right = r/max(√R, ε) and up = w/(rlen·max(|u|, ε)) with r = n × ref and w = r × n exact, so a coordinate is a
+    rational part plus up to two terms k/√s (√R, √(R·N), or ε's floors), signed exactly by two squarings on big numbers
+    (`_sr_po_*`). Rust wrong on 206 of 219 recorded rows; the f64-once port right on all of them (its f64 ties land
+    exactly). No gap. `acoustic/portal` 315 → 702 ns (2.2×; the first exact cut ran 2.3 µs before a per-axis bound, the
+    exact tiers and `_sr_xq_narrow`).
+  - **Next: `acoustic_render`'s room modes, balloons and decay curves**, one bite each (`acoustic_render.e.tsv`, 228
+    rows, retires with the last). Room modes: `heightfield_mesh` with the height scale as
     g (`_sr_hf_build`, as the water) and colours of v/2 + ½. Balloons: sin and cos of πi/n and 2πj/n (π exact;
     primitives' `_sr_trig_prod`), acos of a dot product for the nearest azimuth (compare cos of midpoints). Decay:
     exp(−t/τ) = 10^(−6t/RT60) exactly (τ = RT60/(6 ln 10), ln 10 exact), then log10 of a sum: transcendental, the slerp

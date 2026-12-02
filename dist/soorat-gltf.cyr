@@ -8326,7 +8326,8 @@ fn _sr_xq_wide(lo: f64, hi: f64): i64 {
 # o + e·(k·d) rounded once to f32 (bits), for finite f64 o, e and d and an integer 0 ≤ k < 2^53. A zero product (k, e
 # or d zero) gives o plus its signed zero (the sign of e·d), exact in f64: IEEE 754's sign on the formula. Else a finite
 # f64 evaluation x is within 2^-52·|e·k·d| + 2^-53·|x| (+ 2^-1074 for a subnormal product) of the exact value, a
-# quarter of the slack: when that interval narrows to one nonzero f32, it is x's. Else (k·d may overflow) the exact
+# quarter of the slack: when that interval narrows to one nonzero f32, it is x's; when every step was exact
+# (_sr_xq_lin_ok), x is the value. Else (k·d may overflow) the exact
 # terms through _sr_xq_round, a zero there a cancellation's +0; except that with |e·d| ≥ 2^1100 the value is ±∞
 # (|o| < 2^1024 can't cancel it), of the product's sign.
 #must_use
@@ -8357,6 +8358,7 @@ fn _sr_xq_lin(o: f64, e: f64, k, d: f64): i64 {
     var xh: f64 = x + eb;
     var fx: f64 = x - x;
     if (fx == zero && (r & 0x7FFFFFFF) != 0 && f32_from(xl) == r && f32_from(xh) == r) { return r; }
+    if (fx == zero && _sr_xq_lin_ok(o, e, fk, d, q, p, x) == 1) { return r; }
     if (((be >> 52) & 0x7FF) + ((bd >> 52) & 0x7FF) >= 3146) {
         if ((((be ^ bd) >> 63) & 1) == 1) { return 0xFF800000; }
         return 0x7F800000;
@@ -8370,6 +8372,47 @@ fn _sr_xq_lin(o: f64, e: f64, k, d: f64): i64 {
     var br[16];
     _sr_xq_bracket(x, eb, &br);
     return _sr_xq_round(&ctx, load64(&br), load64(&br + 8), 0);
+}
+
+# 1 when a and b each have at most 26 significant bits (their low 27 mantissa bits zero, as any f32 widened): their
+# product then has at most 52, exact in f64 for normal operands and result (callers check the range).
+#must_use
+fn _sr_xq_narrow(a: f64, b: f64): i64 {
+    var av: f64 = a;
+    var bv: f64 = b;
+    if (((load64(&av) | load64(&bv)) & 0x7FFFFFF) == 0) { return 1; }
+    return 0;
+}
+
+# 1 when the f64 steps q = k·d, p = e·q and x = o + p of _sr_xq_lin were all exact (TwoProduct's and TwoSum's errors
+# zero, or skipped when _sr_xq_narrow; the products' factors and results within 2^±900, so neither the split overflows
+# nor a low part underflows): x is then the value, and its f32 the answer, a tie to even included (f32 sums at different
+# exponents tie often).
+#must_use
+fn _sr_xq_lin_ok(o: f64, e: f64, fk: f64, d: f64, q: f64, p: f64, x: f64): i64 {
+    var zero: f64 = 0.0;
+    var ad: f64 = d;
+    if (ad < zero) { ad = zero - ad; }
+    var ae: f64 = e;
+    if (ae < zero) { ae = zero - ae; }
+    var aq: f64 = q;
+    if (aq < zero) { aq = zero - aq; }
+    var ap: f64 = p;
+    if (ap < zero) { ap = zero - ap; }
+    if (ad < _SR_XQ_SMALL || ad > _SR_XQ_BIG || ae < _SR_XQ_SMALL || ae > _SR_XQ_BIG) { return 0; }
+    if (aq < _SR_XQ_SMALL || aq > _SR_XQ_BIG || ap < _SR_XQ_SMALL || ap > _SR_XQ_BIG) { return 0; }
+    if (_sr_xq_narrow(fk, d) == 0) {
+        var h1, l1 = _sr_km_two_prod(fk, d);
+        if (l1 != zero) { return 0; }
+    }
+    if (_sr_xq_narrow(e, q) == 0) {
+        var h2, l2 = _sr_km_two_prod(e, q);
+        if (l2 != zero) { return 0; }
+    }
+    var bv: f64 = x - o;
+    var er: f64 = (o - (x - bv)) + (p - bv);
+    if (er != zero) { return 0; }
+    return 1;
 }
 
 # 1 when a − b is exact in f64 (finite, TwoSum's error zero).
@@ -8387,7 +8430,8 @@ fn _sr_xq_sub_ok(a: f64, b: f64): i64 {
 }
 
 # 1 when q, the f64 quotient a/b, is exact: TwoProduct(q, b) = (a, 0), where |a|, |b| and |q| lie in (2^-900, 2^900)
-# (Dekker's split can't overflow nor the low part underflow); 0 otherwise.
+# (Dekker's split can't overflow nor the low part underflow; with _sr_xq_narrow, q·b is exact and must be a); 0
+# otherwise.
 #must_use
 fn _sr_xq_quot_ok(a: f64, b: f64, q: f64): i64 {
     var aa: f64 = _sr_abs64(a);
@@ -8395,6 +8439,11 @@ fn _sr_xq_quot_ok(a: f64, b: f64, q: f64): i64 {
     var aq: f64 = _sr_abs64(q);
     if (aa < _SR_XQ_SMALL || ab < _SR_XQ_SMALL || aq < _SR_XQ_SMALL) { return 0; }
     if (aa > _SR_XQ_BIG || ab > _SR_XQ_BIG || aq > _SR_XQ_BIG) { return 0; }
+    if (_sr_xq_narrow(q, b) == 1) {
+        var hn: f64 = q * b;
+        if (hn == a) { return 1; }
+        return 0;
+    }
     var h, l = _sr_km_two_prod(q, b);
     var zero: f64 = 0.0;
     if (h == a && l == zero) { return 1; }

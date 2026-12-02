@@ -5790,10 +5790,12 @@ def m5_heat_extra(module, fn):
 #   [0, 1] (0 when not finite) exactly: a + (b − a)·(1 − e) = (8b + (a − b)·Σe)/8.
 # - pressure_map_slice: the slice's height origin.y + y·spacing and its edges origin + i·spacing exact; a colour the
 #   heat map of unit_t's exact quotient, or signed_rgba(signed_t) (one rounding already).
-# - portal_to_lines, mode_pattern_to_mesh, directivity_balloon_to_mesh and coupled_decay_to_lines wait for their bites
-#   (`keep`, acoustic_render.e.tsv).
+# - portal_to_lines: normal_to_basis's two normalizations exact (portal_exact: a coordinate is a rational part and up to
+#   two terms k/√s, signed by two squarings).
+# - mode_pattern_to_mesh, directivity_balloon_to_mesh and coupled_decay_to_lines wait for their bites (`keep`,
+#   acoustic_render.e.tsv).
 
-ACOUSTIC_KEEP = ("portal_to_lines", "mode_pattern_to_mesh", "directivity_balloon_to_mesh", "coupled_decay_to_lines")
+ACOUSTIC_KEEP = ("mode_pattern_to_mesh", "directivity_balloon_to_mesh", "coupled_decay_to_lines")
 
 
 def _ac_lerp(a, b, t):
@@ -5863,6 +5865,123 @@ def pressure_slice_exact(dims, vals, org, sp, y, mode, alpha):
     return vs, idx
 
 
+def _sgq(x):
+    """The sign of a Fraction: −1, 0 or 1."""
+    return (x > 0) - (x < 0)
+
+
+def _sgn_r1(c, k, s):
+    """The sign of c + k/√s (Fractions, s > 0), exactly."""
+    sc, sk = _sgq(c), _sgq(k)
+    if sk == 0 or sc == sk:
+        return sc if sc != 0 else sk
+    if sc == 0:
+        return sk
+    return sc * _sgq(c * c * s - k * k)
+
+
+def _sgn_rad(c, terms):
+    """The sign of c + Σ k/√s over up to two terms (k, s) (Fractions, s > 0), exactly: u = c + k1/√s1 by one squaring,
+    then u + k2/√s2 by comparing u² with k2²/s2, P + Q·√s1 after clearing s1·s2."""
+    terms = [(k, q) for k, q in terms if k != 0]
+    if not terms:
+        return _sgq(c)
+    if len(terms) == 1:
+        return _sgn_r1(c, *terms[0])
+    (k1, s1), (k2, s2) = terms
+    su, sy = _sgn_r1(c, k1, s1), _sgq(k2)
+    if su == 0 or su == sy:
+        return sy if su == 0 else su
+    pp = c * c * s1 * s2 + k1 * k1 * s2 - k2 * k2 * s1
+    qq = 2 * c * k1 * s2
+    return su * _sgn_r1(pp, qq * s1, s1)
+
+
+def _portal_coord(c0, terms, chain_zero):
+    """c0 + Σ k/√s rounded once to f32: chain_zero is the IEEE 754 zero of Rust's chain when every term is a zero, else
+    None (an exact zero then is a cancellation's +0)."""
+    if all(k == 0 for k, _ in terms) and c0 == 0:
+        return _out(chain_zero) if chain_zero is not None else 0.0
+    return _rn32_by_sign(lambda m: _sgn_rad(c0 - m, terms))
+
+
+def portal_exact(pos, n, w, h, col, length):
+    """portal_to_lines at its exact values: normal_to_basis's right = r/max(√R, ε) and up = w/(rlen·max(|u|, ε)), r =
+    n × ref and w = r × n exact (|u|² = R·N/rlen², as r ⊥ n), so a corner coordinate is p ± r·hw·ρ ± w·hh·υ with ρ and
+    υ among 1/√R, 1/√(RN), 1/(ε√R) and rationals; the tip p + n·len and the arms p + n·(len − hs) ± r·hs·ρ. Each rounded
+    once by exact signs (_sgn_rad). A non-finite input: the f64 evaluation in Rust's order, exact there."""
+    if not all(math.isfinite(x) for x in list(pos) + list(n) + [w, h, length]):
+        return portal_lines(pos, n, w, h, col, length, ident)
+    e = _Q(F32_EPS)
+    e2 = e * e
+    rf = [_Z0, _Z1, _Z0] if abs(_Q(n[1])) < _Q_0_99 else [_Z1, _Z0, _Z0]
+    nz = [_z(x) for x in n]
+    rz = [_zsub(_zmul(nz[1], rf[2]), _zmul(nz[2], rf[1])), _zsub(_zmul(nz[2], rf[0]), _zmul(nz[0], rf[2])),
+          _zsub(_zmul(nz[0], rf[1]), _zmul(nz[1], rf[0]))]
+    r = [z[0] for z in rz]
+    nq = [_Q(x) for x in n]
+    R = sum(x * x for x in r)
+    N = sum(x * x for x in nq)
+    wv = [r[1] * nq[2] - r[2] * nq[1], r[2] * nq[0] - r[0] * nq[2], r[0] * nq[1] - r[1] * nq[0]]
+    # up's zero signs: u_i = right_j·n_k − right_k·n_j, right keeping r's signs; a zero w_i has two zero products
+    uz = []
+    for i, (j, k) in enumerate(((1, 2), (2, 0), (0, 1))):
+        uz.append(_zsub(_zmul((_Q(0), rz[j][1]), nz[k]), _zmul((_Q(0), rz[k][1]), nz[j])) if wv[i] == 0 else None)
+    rho = ("r", R) if R >= e2 else ("q", 1 / e)
+    if R >= e2:
+        ups = ("r", R * N) if N >= e2 else ("rk", R, 1 / e)
+    else:
+        ups = ("r", R * N) if R * N >= e2 * e2 else ("q", 1 / e2)
+
+    def term(k, f):
+        """k times the factor f: (rational part, [radical terms])."""
+        if f[0] == "q":
+            return k * f[1], []
+        if f[0] == "r":
+            return _Q(0), [(k, f[1])]
+        return _Q(0), [(k * f[2], f[1])]
+    hw, hh = _Q(w) / 2, _Q(h) / 2
+    hwz, hhz = _zmul(_z(w), _ZHALF), _zmul(_z(h), _ZHALF)
+    corners = []
+    for a, b in ((-1, -1), (1, -1), (1, 1), (-1, 1)):
+        pt = []
+        for i in range(3):
+            c1, t1 = term(a * r[i] * hw, rho)
+            c2, t2 = term(b * wv[i] * hh, ups)
+            p = _Q(pos[i])
+            terms = t1 + t2
+            if len(terms) == 2 and terms[0][1] == terms[1][1]:
+                terms = [(terms[0][0] + terms[1][0], terms[0][1])]
+            # Rust's chain (p ∓ right·hw) ∓ up·hh on zeros
+            ch = None
+            if (r[i] == 0 or hw == 0) and (wv[i] == 0 or hh == 0) and pos[i] == 0:
+                t1z = _zmul((_Q(0), rz[i][1]), hwz)
+                t2z = _zmul(uz[i] if uz[i] is not None else (_Q(0), 0), hhz)
+                z = (_zadd if a > 0 else _zsub)(_z(pos[i]), t1z)
+                ch = (_zadd if b > 0 else _zsub)(z, t2z)
+            pt.append(_portal_coord(p + c1 + c2, terms, ch))
+        corners.append(pt)
+    lz = _z(length)
+    hsz = _zmul(lz, _z(F32_0_2))
+    tipz = [_zadd(_z(pos[i]), _zmul(nz[i], lz)) for i in range(3)]
+    tip = [_out(z) for z in tipz]
+    arms = []
+    for sg in (1, -1):
+        pt = []
+        for i in range(3):
+            backz = _zsub(tipz[i], _zmul(nz[i], hsz))
+            c1, t1 = term(sg * r[i] * hsz[0], rho)
+            ch = None
+            if backz[0] == 0 and (r[i] == 0 or hsz[0] == 0):
+                ch = (_zadd if sg > 0 else _zsub)(backz, _zmul((_Q(0), rz[i][1]), hsz))
+            pt.append(_portal_coord(backz[0] + c1, t1, ch))
+        arms.append(pt)
+    pos32 = [r32(x) for x in pos]
+    segs = [(corners[0], corners[1]), (corners[1], corners[2]), (corners[2], corners[3]), (corners[3], corners[0]),
+            (pos32, tip), (tip, arms[0]), (tip, arms[1])]
+    return [v for a, b in segs for v in [*a, *col, *b, *col]]
+
+
 def acoustic_render_reference(fn, ins, outs):
     """The correct outputs of one `acoustic_render` row (ADR 0003), as a fresh token list."""
     rd = Rd(ins)
@@ -5876,6 +5995,8 @@ def acoustic_render_reference(fn, ins, outs):
         dims = [rd.i(), rd.i(), rd.i()]
         vs, idx = pressure_slice_exact(dims, rd.gs(), rd.gs(), rd.g(), rd.i(), rd.i(), rd.g())
         return seq_tokens(flat(vs), idx)
+    if fn == "portal_to_lines":
+        return seq_tokens(portal_exact(rd.gs(), rd.gs(), rd.g(), rd.g(), rd.gs(), rd.g()))
     raise KeyError(fn)
 
 
@@ -5893,6 +6014,12 @@ def _ac_slice_row(dims, vals, org, sp, y, mode, alpha, what):
     toks = [f"i:{d}" for d in dims] + [f"v:{len(vals)}"] + [_gt(v) for v in vals] + ["v:3"] + [_gt(x) for x in org]
     toks += [_gt(sp), f"i:{y}", f"i:{mode}", _gt(alpha)]
     return ("pressure_map_slice", " ".join(toks), "v:0 v:0", f"{EMITTED}probe P30: {what}")
+
+
+def _ac_portal_row(pos, n, w, h, length, what):
+    toks = ["v:3"] + [_gt(x) for x in pos] + ["v:3"] + [_gt(x) for x in n] + [_gt(w), _gt(h), "v:4"]
+    toks += [_gt(x) for x in (1.0, 0.5, 0.25, 1.0)] + [_gt(length)]
+    return ("portal_to_lines", " ".join(toks), "v:0", f"{EMITTED}probe P30: {what}")
 
 
 def acoustic_render_extra():
@@ -5918,6 +6045,16 @@ def acoustic_render_extra():
         _ac_ray_row((0.0, 0.0, 0.0), [[(pt, [3e38] * 8), (pt, [-3e38] * 4 + [3e38] * 4), (pt, [1e-45] * 8)]],
                     (0.0, 0.5, 1.0, 1.0), (1.0, 0.5, 0.0, 1.0), "energies past f32's sum (exact: e = 1), cancelling, "
                     "and subnormal"),
+        _ac_portal_row((0.0, 1.0, 1.0), (0.0, 3.0, 4.0), 5 * 2.0 ** -25, 2.0 ** -23, 1.0,
+                       "normal (0, 3, 4): right (0, ⅘, −⅗) and up (1, 0, 0) rational; corner y 1 + 2^-24 a tie"),
+        _ac_portal_row((0.0, 1.0 + 2.0 ** -23, 1.0), (0.0, 3.0, 4.0), 5 * 2.0 ** -25, 2.0 ** -23, 0.75,
+                       "corner y 1 + 3·2^-24 a tie (to even, up)"),
+        _ac_portal_row((0.5, -0.25, 2.0), (1e-8, 0.0, 2e-8), 1.0, 1.0, 1.0,
+                       "|n| below f32::EPSILON: right r/ε and up w/ε², both floors (rational)"),
+        _ac_portal_row((0.5, -0.25, 2.0), (1e-9, 0.5, 1e-9), 3.0, 0.75, 1.0,
+                       "|r| below ε, |u| = |r||n|/ε above it: right r/ε, up w/√(R·N)"),
+        _ac_portal_row((-0.0, -0.0, -0.0), (-0.0, 0.0, 1.0), 2.0, -0.0, -0.0,
+                       "zeros: a −0 position, normal (−0, 0, 1), height −0 and arrow −0"),
         _ac_slice_row([5, 1, 1], [0.0, 1.0, 2.0, 3.0, 4.0], (0.0, 0.0, 0.0), 1.0, 0, 0, 1.0,
                       "t at 0, ¼, ½, ¾ and 1 exactly: every band's edge"),
         _ac_slice_row([3, 1, 1], [-0.0, 0.0, 1.0], (-0.0, -0.0, -0.0), -0.0, 0, 1, 0.5,
@@ -5939,20 +6076,15 @@ def check_acoustic():
     if not os.path.exists(path):
         return bad, erows, gains
     bad += rederive_module("acoustic_render", "each output at its exact value rounded once (scripts/oracle/validate.py's "
-                           "acoustic_render_reference); portal_to_lines, mode_pattern_to_mesh, "
-                           "directivity_balloon_to_mesh and coupled_decay_to_lines wait for their bites (Rust's outputs, "
-                           "acoustic_render.e.tsv)", acoustic_render_reference, acoustic_render_extra(),
+                           "acoustic_render_reference); mode_pattern_to_mesh, directivity_balloon_to_mesh and "
+                           "coupled_decay_to_lines wait for their bites (Rust's outputs, acoustic_render.e.tsv)", acoustic_render_reference, acoustic_render_extra(),
                            keep=ACOUSTIC_KEEP)
     _, body = rows(path)
     for fn, _cls, ins, outs, note in body:
         if fn not in ACOUSTIC_KEEP:
             continue
         rd, want = Rd(ins), g_values(outs)
-        if fn == "portal_to_lines":
-            pos, n, w, h, col, ln = rd.gs(), rd.gs(), rd.g(), rd.g(), rd.gs(), rd.g()
-            ok = same(portal_lines(pos, n, w, h, col, ln, r32), want)
-            once = portal_lines(pos, n, w, h, col, ln, ident)
-        elif fn == "coupled_decay_to_lines":
+        if fn == "coupled_decay_to_lines":
             dc_in = [rd.g(), rd.g(), rd.g(), rd.g()]
             prm = (rd.gs(), rd.g(), rd.g(), rd.g(), rd.g(), rd.i(), rd.gs(), rd.gs())
             ok = decay_rust_ok(dc_in, prm, want)

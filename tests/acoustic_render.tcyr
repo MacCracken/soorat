@@ -151,6 +151,118 @@ fn ac_ray_agree(eb, ca, cb): i64 {
     return 0;
 }
 
+# 1 when a portal's 7 lines (sr_portal_to_lines) are the same at the slack and at 2^-20.
+fn ac_portal_agree(portal, len): i64 {
+    var l1 = SrLineBatch_new();
+    var l2 = SrLineBatch_new();
+    var col[16];
+    _sr_color_set(&col, 0x3F800000, 0x3F000000, 0x3E800000, 0x3F800000);
+    var keep: f64 = _sr_xq_slack;
+    sr_portal_to_lines(portal, &col, len, l1);
+    var wide: f64 = 0x3EB0000000000000;
+    _sr_xq_slack = wide;
+    sr_portal_to_lines(portal, &col, len, l2);
+    _sr_xq_slack = keep;
+    var same = 1;
+    if (SrLineBatch_line_count(l1) != SrLineBatch_line_count(l2)) { same = 0; }
+    var k = 0;
+    while (same == 1 && k < SrLineBatch_line_count(l1) * 14) {
+        if (load32(load64(l1) + k * 4) != load32(load64(l2) + k * 4)) { same = 0; }
+        k = k + 1;
+    }
+    SrLineBatch_drop(l1);
+    SrLineBatch_drop(l2);
+    return same;
+}
+
+# Float k of the 7 lines of a 2 × 2 portal at (px, py, 0) with normal (nx, ny, nz) and a unit arrow (f32 bits).
+fn ac_portal_at(px: f64, py: f64, nx: f64, ny: f64, nz: f64, k): i64 {
+    var zero: f64 = 0.0;
+    var two: f64 = 2.0;
+    var lb = SrLineBatch_new();
+    var cl[16];
+    sr_portal_to_lines(portal_new(hvec3_new(px, py, zero), hvec3_new(nx, ny, nz), two, two), &cl, 0x3F800000, lb);
+    var r = load32(load64(lb) + k * 4);
+    SrLineBatch_drop(lb);
+    return r;
+}
+
+# soorat's own: a portal's exact path (ADR 0003: two radicals, two squarings) against its fast path, on 300 seeded
+# portals: normals of every size (below ε, near the 0.99 switch, wide), positions, sizes and arrows over wide
+# magnitudes and ±0.
+fn test_ac_portal() {
+    test_group("portal_exact_path_agrees");
+    var bad = 0;
+    var i = 0;
+    while (i < 300) {
+        var lo = 1015;
+        var hi = 1030;
+        if (i % 3 == 1) {
+            lo = 980;
+            hi = 1010;
+        }
+        if (i % 3 == 2) {
+            lo = 900;
+            hi = 1100;
+        }
+        var n0: f64 = ac_f64(lo, hi);
+        var n1: f64 = ac_f64(lo, hi);
+        var n2: f64 = ac_f64(lo, hi);
+        if (i % 10 == 7) { n1 = _SR_0_99; }
+        var q0: f64 = ac_f64(1015, 1030);
+        var q1: f64 = ac_f64(1015, 1030);
+        var q2: f64 = ac_f64(1015, 1030);
+        var pos = hvec3_new(q0, q1, q2);
+        var nrm = hvec3_new(n0, n1, n2);
+        var wd: f64 = ac_f64(1015, 1030);
+        var ht: f64 = ac_f64(1015, 1030);
+        bad = bad + 1 - ac_portal_agree(portal_new(pos, nrm, wd, ht), ac_f32());
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "corners, tips and arms: the same bits on both paths");
+    # goonj's f64 position 1 + 3·2^-24, an f32 midpoint, less n·len = 2^-61: the tip rounds down, where f64 drops
+    # the 2^-61 and rounds the tie up.
+    var px: f64 = 0x3FF0000030000000;
+    var nx: f64 = 0xBE10000000000000;
+    var zero: f64 = 0.0;
+    var one: f64 = 1.0;
+    var lt = SrLineBatch_new();
+    var cl[16];
+    sr_portal_to_lines(portal_new(hvec3_new(px, zero, zero), hvec3_new(nx, one, zero), one, one), &cl, 0x30000000, lt);
+    assert_eq(load32(load64(lt) + (4 * 14 + 7) * 4), 0x3F800001, "the tip: p + n·len rounded once");
+    SrLineBatch_drop(lt);
+    # p = 1, len = 3 and n ≈ −1/3: x = 1 + fl(3n) cancels to ≈ 2^-31, where f32's midpoints are 2^-55 apart and 3n's
+    # rounding error reaches 2^-54, so f64's x (an f32, 0x30000190) lies an f32 below the value's rounding.
+    var n3: f64 = 0xBFD55555552AAA25;
+    var l3 = SrLineBatch_new();
+    sr_portal_to_lines(portal_new(hvec3_new(one, zero, zero), hvec3_new(n3, one, zero), one, one), &cl, 0x40400000, l3);
+    assert_eq(load32(load64(l3) + (4 * 14 + 7) * 4), 0x30000191, "the tip after a cancellation: its error bound");
+    SrLineBatch_drop(l3);
+    # Coordinates cancelling to near an f32 midpoint (each value from validate.py's portal_exact), where f64 rounds
+    # wrongly. Normal (3, 0, 4): right = (−0.8, 0, 0.6), fl(0.8)'s error past the midpoints' spacing at 2^-31 for a
+    # corner x (float 7) and at 9·10^-17 for an arm x (float 77).
+    var three: f64 = 3.0;
+    var four: f64 = 4.0;
+    var half: f64 = 0.5;
+    var c1: f64 = 0x3FE9999999D9999A;
+    var a1: f64 = 0xC001EB851D333333;
+    assert_eq(ac_portal_at(c1, zero, three, zero, four, 7), 0x30000001, "a corner's bound");
+    assert_eq(ac_portal_at(a1, zero, three, zero, four, 77), 0x24CCCCCD, "an arm's bound, past a decided twin");
+    # Normal (1, 0.5, 0): right's y is 0 and up's y 1/√1.25, so the corner y (float 8) is p − up·hh with no right term.
+    var c3: f64 = 0x3FEC9F25C5FFEDD9;
+    assert_eq(ac_portal_at(zero, c3, one, half, zero, 8), 0x2FFFFFFF, "a corner with right's term zero, up's not");
+    # Arms with no radical (right's y 0) whose f64 lands on an f32 midpoint (float 78), each with one inexact step:
+    # p + n·len, (p + n·len) − n·hs, and n·hs.
+    var t4: f64 = 0x3E67FFFFFFFFFFFF;
+    assert_eq(ac_portal_at(zero, t4, zero, one, zero, 78), 0x3F4CCCCD, "an arm's p + n·len inexact");
+    var t5: f64 = 0x3FF000002FFFF333;
+    var n5: f64 = 0x3D70000000000000;
+    assert_eq(ac_portal_at(zero, t5, one, n5, zero, 78), 0x3F800001, "an arm's tx − n·hs inexact");
+    var t6: f64 = 0xC0278E37EE2DB879;
+    var n6: f64 = 0x40307C1A552454F1;
+    assert_eq(ac_portal_at(zero, t6, zero, n6, zero, 78), 0x3FB47C8D, "an arm's n·hs inexact");
+}
+
 # soorat's own: a ray colour's exact path against its fast path. Widening the slack to 2^-20 sends every channel and
 # the clamp's tests through the exact comparisons; where the fast path decides, both must give the same bits. Seeded
 # energies: moderate, summing to within 2^-60 of 0 or 8, over wide magnitudes (past f64's largest summed), and at a
@@ -594,6 +706,7 @@ fn main() {
     SrLineBatch_drop(lb);
 
     test_ac_exact();
+    test_ac_portal();
     return assert_summary();
 }
 
