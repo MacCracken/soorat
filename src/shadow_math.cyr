@@ -2,10 +2,9 @@
 # cascade splits, the point-light cube faces, the atlas tile math, and the uniforms' defaults. The depth maps, the
 # atlas texture, the cascaded maps and the pass are GPU objects (M7).
 #
-# **Precision.** The point-light faces and the atlas UVs are their exact values rounded once (ADR 0003, ADR 0002
-# #49): see their sections. The directional matrices and the splits are still class E (Rust's formula in f64 from the
-# f32 inputs, constants widened exactly, rounded once; a split's `powf` is ganita's f64 pow) until their bites; their
-# guards decide as Rust's do (an f32 difference is below 1e-10f32 exactly when the f64 one is).
+# **Precision.** The directional matrices, the point-light faces and the atlas UVs are their exact values rounded once
+# (ADR 0003, ADR 0002 #49, #50): see their sections. The splits are still class E (Rust's formula in f64 from the f32
+# inputs, constants widened exactly, rounded once; a split's `powf` is ganita's f64 pow) until their bite.
 
 # Default shadow map resolution. Mirrors `DEFAULT_SHADOW_MAP_SIZE`.
 var SR_DEFAULT_SHADOW_MAP_SIZE = 2048;
@@ -55,27 +54,780 @@ fn sr_directional_light_matrix(direction, extent, near, far, out) {
     return sr_directional_light_matrix_at(direction, &c, extent, near, far, out);
 }
 
+# The relative slack of the fast path's intervals and guards: 2^-49, 16 times f64's unit roundoff (an entry is a few
+# roundings deep, a guard's sum two). Any larger slack is as correct, only slower: tests/shadow_math.tcyr widens it to
+# drive every entry down the exact path. A distilled sum's slack (src/crsum.cyr's 2^-40, with the division's) is added.
+var _sr_dl_slack: f64 = 0x3CE0000000000000;     # 2^-49
+var _SR_DL_U37: f64 = 0x3DA0000000000000;       # 2^-37
+var _SR_DL_C2: f64 = _SR_0_99 * _SR_0_99;       # 0.99f32², exact in f64
+
 # The orthographic light-space matrix (16 f32, column-major) of a directional light looking along direction (3 f32,
 # not necessarily unit), its frustum centred on center (3 f32) with half-size extent and depth range [near, far]
 # along the direction (f32 bits), into out. The identity, with a WARN event, for an extent that is NaN or ≤ 0, or
-# |far − near| NaN or below 1e-10. The basis: d = normalize3(direction); right = normalize3(d × up_ref), up_ref the
-# X axis when |d.y| > 0.99 and Y otherwise; up = right × d; the matrix is proj · view built directly (rows right/extent,
-# up/extent, d/(far − near), translated by −center). In f64, rounded once (class E). Mirrors
-# `directional_light_matrix_at`.
+# |far − near| NaN or below 1e-10f32 (exactly: TwoSum). The basis: d̂ = normalize3(direction) (Z when |d| < 1e-10f32);
+# right = normalize3(d̂ × up_ref), up_ref X when |d̂.y| > 0.99f32 and Y otherwise; up = right × d̂; the matrix is
+# proj · view built directly (rows right/extent, up/extent, d̂/(far − near), translated by −center).
+#
+# **Each entry is its exact value rounded once** (ADR 0003, ADR 0002 #50). Normalizing cancels |d|, so with A = |d|²,
+# e = d × up_ref, B = |e|² and g = e × d (exact products of the f32 inputs): right/extent = e/(extent·√B), up/extent =
+# g/(extent·√(A·B)), d̂/(far − near) = d/((far − near)·√A), the x and y translations −(e·c)/(extent·√B) and
+# −(g·c)/(extent·√(A·B)), and the z translation (−(d·c)/√A − near)/(far − near). Rust's zero signs follow from the
+# exact values (IEEE 754's rules on them). The guards and the up switch compare exact squares. right's own Z
+# fallback never fires: B ≥ (1 − 0.99²)·A.
+# - **Fast path.** Each entry in f64 with a bound on its error (a few roundings, or the dot product's cancellation):
+#   when that interval rounds to one f32, it is the answer.
+# - **Exact path.** _sr_dl_round bisects the f32 in the interval, deciding each midpoint m by an exact sign: z² − m²·W
+#   for |z|/√W, and for the z translation the sign split of X − (near + m·(far − near))·√A, X = −d·c. src/crsum.cyr's
+#   accumulator sums the expanded products exactly. A tie goes to even.
+# An infinite extent or depth bound makes the scale a zero: each entry it multiplies is then a zero signed by the exact
+# value's sign, or NaN against an infinity. A non-finite direction takes Rust's operations in f64 (exact there: its
+# entries are NaN, or exact zeros and copies); a non-finite centre leaves the rotation exact and makes each
+# translation ±∞ or NaN, which the f64 operations on the exact numerators give. Mirrors `directional_light_matrix_at`.
 fn sr_directional_light_matrix_at(direction, center, extent, near, far, out) {
     var eb = extent & 0xFFFFFFFF;
     if (_sr_f32_is_nan(eb) == 1 || _sr_f32_le(eb, 0) == 1) {
         _sr_warn("soorat::shadow: directional_light_matrix: extent <= 0 — returning identity matrix");
         return _sr_mat4_set_identity(out);
     }
-    var n: f64 = f32_to(near & 0xFFFFFFFF);
-    var f: f64 = f32_to(far & 0xFFFFFFFF);
-    var fmn: f64 = f - n;
-    var span: f64 = _sr_abs64(fmn);
-    if (span != span || span < _SR_1E_10) {
+    var nb = near & 0xFFFFFFFF;
+    var fb = far & 0xFFFFFFFF;
+    var zero: f64 = 0.0;
+    var one: f64 = 1.0;
+    var n: f64 = f32_to(nb);
+    var f: f64 = f32_to(fb);
+    var mn: f64 = zero - n;
+    var d1: f64 = f + mn;                          # far − near: d1 + d2 exactly (TwoSum) when both are finite
+    var d2: f64 = zero;
+    var tiny = 0;
+    if (d1 != d1) { tiny = 1; }
+    var sinf = 1;
+    if ((nb & 0x7F800000) != 0x7F800000 && (fb & 0x7F800000) != 0x7F800000) {
+        sinf = 0;
+        var bv: f64 = d1 - f;
+        d2 = (f - (d1 - bv)) + (mn - bv);
+        var ad: f64 = _sr_abs64(d1);
+        if (ad < _SR_1E_10 || (ad == _SR_1E_10 && ((d1 > zero && d2 < zero) || (d1 < zero && d2 > zero)))) {
+            tiny = 1;
+        }
+    }
+    if (tiny == 1) {
         _sr_warn("soorat::shadow: directional_light_matrix: far ≈ near — returning identity matrix");
         return _sr_mat4_set_identity(out);
     }
+    var k = 0;
+    while (k < 3) {
+        if ((load32(direction + k * 4) & 0x7F800000) == 0x7F800000) {
+            return _sr_dl_f64(direction, center, eb, n, d1, out);
+        }
+        k = k + 1;
+    }
+    var x: f64 = f32_to(load32(direction));
+    var y: f64 = f32_to(load32(direction + 4));
+    var z: f64 = f32_to(load32(direction + 8));
+    var a: f64 = ((x * x) + (y * y)) + (z * z);
+    # The zero-length guard and the up switch: decided in f64 beyond the slack, else exactly (_sr_dl_short, _switch).
+    var l2: f64 = _SR_1E_10 * _SR_1E_10;
+    var gt: f64 = a - l2;
+    var ga: f64 = _sr_abs64(gt);
+    var gb: f64 = a * _sr_dl_slack;
+    var short = 0;
+    if (ga > gb) {
+        if (gt < zero) { short = 1; }
+    } else {
+        short = _sr_dl_short(x, y, z);
+    }
+    if (short == 1) {
+        x = zero;
+        y = zero;
+        z = one;
+        a = one;
+    }
+    var u0: f64 = zero;
+    var u1: f64 = one;
+    var yy: f64 = y * y;
+    var ca: f64 = _SR_DL_C2 * a;
+    var st: f64 = yy - ca;
+    var sa2: f64 = _sr_abs64(st);
+    var ss: f64 = yy + ca;
+    var sbd: f64 = ss * _sr_dl_slack;
+    var sw = 0;
+    if (sa2 > sbd) {
+        if (st > zero) { sw = 1; }
+    } else {
+        sw = _sr_dl_switch(x, y, z);
+    }
+    if (sw == 1) {
+        u0 = one;
+        u1 = zero;
+    }
+    var u2: f64 = zero;
+    var dv: f64[13];                               # d, e, c, extent, far − near (two parts), near: the exact path's
+    dv[0] = x;
+    dv[1] = y;
+    dv[2] = z;
+    dv[3] = (y * u2) - (z * u1);                   # e = d × up_ref: exact (each term a copy or a zero)
+    dv[4] = (z * u0) - (x * u2);
+    dv[5] = (x * u1) - (y * u0);
+    var e0: f64 = dv[3];
+    var e1: f64 = dv[4];
+    var e2: f64 = dv[5];
+    var b: f64 = ((e0 * e0) + (e1 * e1)) + (e2 * e2);
+    var g0: f64 = (e1 * z) - (e2 * y);             # g = e × d: exact, but g's sum of squares (rounded once)
+    var g1: f64 = (e2 * x) - (e0 * z);
+    var g2: f64 = (e0 * y) - (e1 * x);
+    var c0: f64 = f32_to(load32(center));
+    var c1: f64 = f32_to(load32(center + 4));
+    var c2: f64 = f32_to(load32(center + 8));
+    dv[6] = c0;
+    dv[7] = c1;
+    dv[8] = c2;
+    var ev: f64 = f32_to(eb);
+    dv[9] = ev;
+    dv[10] = d1;
+    dv[11] = d2;
+    dv[12] = n;
+    var einf = 0;
+    if (eb == 0x7F800000) { einf = 1; }
+    var dneg = 0;
+    if (d1 < zero) { dneg = 1; }
+    var sa: f64 = f64_sqrt(a);
+    var sb: f64 = f64_sqrt(b);
+    var ab: f64 = a * b;
+    var sab: f64 = f64_sqrt(ab);
+    var dr: f64 = ev * sb;
+    var du: f64 = ev * sab;
+    var dz: f64 = d1 * sa;
+    # The rotation, straight-line (a loop over the entries costs a quarter more): column j holds right_j/extent =
+    # e_j/(extent·√B), up_j/extent = g_j/(extent·√(A·B)) and d̂_j/(far − near) = d_j/((far − near)·√A), then 0. An exact
+    # zero numerator, or a zero scale (an infinite extent or depth bound), gives Rust's signed zero.
+    var ro00 = ((load64(&e0) >> 63)) << 31;
+    if (e0 != zero && einf != 1) {
+        var vo00: f64 = e0 / dr;
+        ro00 = f32_from(vo00);
+        var so00: f64 = _sr_abs64(vo00);
+        so00 = so00 * _sr_dl_slack;
+        var lo00: f64 = vo00 - so00;
+        var ho00: f64 = vo00 + so00;
+        if (f32_from(lo00) != ro00 || f32_from(ho00) != ro00) { ro00 = _sr_dl_slow(0, 0, &dv, vo00, so00); }
+    }
+    store32(out + 0, ro00);
+    var ro10 = ((load64(&g0) >> 63)) << 31;
+    if (g0 != zero && einf != 1) {
+        var vo10: f64 = g0 / du;
+        ro10 = f32_from(vo10);
+        var so10: f64 = _sr_abs64(vo10);
+        so10 = so10 * _sr_dl_slack;
+        var lo10: f64 = vo10 - so10;
+        var ho10: f64 = vo10 + so10;
+        if (f32_from(lo10) != ro10 || f32_from(ho10) != ro10) { ro10 = _sr_dl_slow(1, 0, &dv, vo10, so10); }
+    }
+    store32(out + 4, ro10);
+    var ro20 = ((load64(&x) >> 63) ^ dneg) << 31;
+    if (x != zero && sinf != 1) {
+        var vo20: f64 = x / dz;
+        ro20 = f32_from(vo20);
+        var so20: f64 = _sr_abs64(vo20);
+        so20 = so20 * _sr_dl_slack;
+        var lo20: f64 = vo20 - so20;
+        var ho20: f64 = vo20 + so20;
+        if (f32_from(lo20) != ro20 || f32_from(ho20) != ro20) { ro20 = _sr_dl_slow(2, 0, &dv, vo20, so20); }
+    }
+    store32(out + 8, ro20);
+    store32(out + 12, 0);
+    var ro01 = ((load64(&e1) >> 63)) << 31;
+    if (e1 != zero && einf != 1) {
+        var vo01: f64 = e1 / dr;
+        ro01 = f32_from(vo01);
+        var so01: f64 = _sr_abs64(vo01);
+        so01 = so01 * _sr_dl_slack;
+        var lo01: f64 = vo01 - so01;
+        var ho01: f64 = vo01 + so01;
+        if (f32_from(lo01) != ro01 || f32_from(ho01) != ro01) { ro01 = _sr_dl_slow(0, 1, &dv, vo01, so01); }
+    }
+    store32(out + 16, ro01);
+    var ro11 = ((load64(&g1) >> 63)) << 31;
+    if (g1 != zero && einf != 1) {
+        var vo11: f64 = g1 / du;
+        ro11 = f32_from(vo11);
+        var so11: f64 = _sr_abs64(vo11);
+        so11 = so11 * _sr_dl_slack;
+        var lo11: f64 = vo11 - so11;
+        var ho11: f64 = vo11 + so11;
+        if (f32_from(lo11) != ro11 || f32_from(ho11) != ro11) { ro11 = _sr_dl_slow(1, 1, &dv, vo11, so11); }
+    }
+    store32(out + 20, ro11);
+    var ro21 = ((load64(&y) >> 63) ^ dneg) << 31;
+    if (y != zero && sinf != 1) {
+        var vo21: f64 = y / dz;
+        ro21 = f32_from(vo21);
+        var so21: f64 = _sr_abs64(vo21);
+        so21 = so21 * _sr_dl_slack;
+        var lo21: f64 = vo21 - so21;
+        var ho21: f64 = vo21 + so21;
+        if (f32_from(lo21) != ro21 || f32_from(ho21) != ro21) { ro21 = _sr_dl_slow(2, 1, &dv, vo21, so21); }
+    }
+    store32(out + 24, ro21);
+    store32(out + 28, 0);
+    var ro02 = ((load64(&e2) >> 63)) << 31;
+    if (e2 != zero && einf != 1) {
+        var vo02: f64 = e2 / dr;
+        ro02 = f32_from(vo02);
+        var so02: f64 = _sr_abs64(vo02);
+        so02 = so02 * _sr_dl_slack;
+        var lo02: f64 = vo02 - so02;
+        var ho02: f64 = vo02 + so02;
+        if (f32_from(lo02) != ro02 || f32_from(ho02) != ro02) { ro02 = _sr_dl_slow(0, 2, &dv, vo02, so02); }
+    }
+    store32(out + 32, ro02);
+    var ro12 = ((load64(&g2) >> 63)) << 31;
+    if (g2 != zero && einf != 1) {
+        var vo12: f64 = g2 / du;
+        ro12 = f32_from(vo12);
+        var so12: f64 = _sr_abs64(vo12);
+        so12 = so12 * _sr_dl_slack;
+        var lo12: f64 = vo12 - so12;
+        var ho12: f64 = vo12 + so12;
+        if (f32_from(lo12) != ro12 || f32_from(ho12) != ro12) { ro12 = _sr_dl_slow(1, 2, &dv, vo12, so12); }
+    }
+    store32(out + 36, ro12);
+    var ro22 = ((load64(&z) >> 63) ^ dneg) << 31;
+    if (z != zero && sinf != 1) {
+        var vo22: f64 = z / dz;
+        ro22 = f32_from(vo22);
+        var so22: f64 = _sr_abs64(vo22);
+        so22 = so22 * _sr_dl_slack;
+        var lo22: f64 = vo22 - so22;
+        var ho22: f64 = vo22 + so22;
+        if (f32_from(lo22) != ro22 || f32_from(ho22) != ro22) { ro22 = _sr_dl_slow(2, 2, &dv, vo22, so22); }
+    }
+    store32(out + 40, ro22);
+    store32(out + 44, 0);
+    store32(out + 60, 0x3F800000);
+    var p12: f64 = ((e0 * c0) + (e1 * c1)) + (e2 * c2);
+    var t0: f64 = g0 * c0;
+    var t1: f64 = g1 * c1;
+    var t2: f64 = g2 * c2;
+    var p13: f64 = (t0 + t1) + t2;
+    var t3: f64 = x * c0;
+    var t4: f64 = y * c1;
+    var t5: f64 = z * c2;
+    var p14: f64 = (t3 + t4) + t5;
+    var q: f64 = p14 / sa;
+    var m1: f64 = zero - one;
+    var mq: f64 = m1 * q;                          # −q, its zero's sign flipped too
+    var t: f64 = mq - n;
+    var cfin = 1;
+    if ((load32(center) & 0x7F800000) == 0x7F800000 || (load32(center + 4) & 0x7F800000) == 0x7F800000 ||
+        (load32(center + 8) & 0x7F800000) == 0x7F800000) {
+        cfin = 0;
+    }
+    if (cfin == 0) {
+        # A non-finite centre: each translation is ±∞ or NaN, as the f64 operations give it.
+        var x12: f64 = (zero - p12) / dr;
+        var x13: f64 = (zero - p13) / du;
+        var x14: f64 = t / d1;
+        store32(out + 48, f32_from(x12));
+        store32(out + 52, f32_from(x13));
+        store32(out + 56, f32_from(x14));
+        return out;
+    }
+    # The x translation −(e·c)/(extent·√B): e·c is one rounding of exact products.
+    var r12 = 0;
+    if (p12 == zero || einf == 1) {
+        r12 = (((load64(&p12) >> 63) & 1) ^ 1) << 31;
+    } else {
+        var v12: f64 = (zero - p12) / dr;
+        r12 = f32_from(v12);
+        var e12: f64 = _sr_abs64(v12);
+        e12 = e12 * _sr_dl_slack;
+        var lo12: f64 = v12 - e12;
+        var hi12: f64 = v12 + e12;
+        if (f32_from(lo12) != r12 || f32_from(hi12) != r12) { r12 = _sr_dl_slow(3, 0, &dv, v12, e12); }
+    }
+    store32(out + 48, r12);
+    # The y translation −(g·c)/(extent·√(A·B)): g·c within 2^-49·Σ|g_k·c_k| in f64, else exact (_sr_dl_ty).
+    var b0: f64 = _sr_abs64(t0);                  # (_sr_abs64 returns bits: each lands in an f64 first)
+    var b1: f64 = _sr_abs64(t1);
+    var b2: f64 = _sr_abs64(t2);
+    var s13: f64 = (b0 + b1) + b2;
+    var r13 = 0;
+    var e13: f64 = s13 * _sr_dl_slack;
+    var a13: f64 = _sr_abs64(p13);
+    if (s13 == zero) {
+        r13 = (((load64(&p13) >> 63) & 1) ^ 1) << 31;
+    } elif (a13 <= e13) {
+        r13 = _sr_dl_ty(&dv, du, einf);
+    } elif (einf == 1) {
+        r13 = (((load64(&p13) >> 63) & 1) ^ 1) << 31;
+    } else {
+        var v13: f64 = (zero - p13) / du;
+        r13 = f32_from(v13);
+        var w13: f64 = _sr_abs64(v13);
+        var f13: f64 = (e13 / du) + (w13 * _sr_dl_slack);
+        var lo13: f64 = v13 - f13;
+        var hi13: f64 = v13 + f13;
+        if (f32_from(lo13) != r13 || f32_from(hi13) != r13) { r13 = _sr_dl_ty(&dv, du, einf); }
+    }
+    store32(out + 52, r13);
+    # The z translation (−(d·c)/√A − near)/(far − near).
+    var b3: f64 = _sr_abs64(t3);
+    var b4: f64 = _sr_abs64(t4);
+    var b5: f64 = _sr_abs64(t5);
+    var s14: f64 = (b3 + b4) + b5;
+    var aq: f64 = _sr_abs64(q);
+    var at: f64 = _sr_abs64(t);
+    var e14: f64 = ((s14 / sa) + aq) + at;
+    var r14 = 0;
+    if (sinf == 1) {
+        if ((nb & 0x7F800000) == 0x7F800000) {
+            r14 = 0x7FC00000;                      # (±∞)·(±0)
+        } else {
+            var et: f64 = e14 * _sr_dl_slack;
+            var isg = 0;
+            if (at > et) {
+                if (t < zero) { isg = 1; }
+            } else {
+                isg = _sr_dl_tz_sign(&dv, p14, s14);
+            }
+            r14 = (isg ^ dneg) << 31;
+        }
+    } else {
+        var v14: f64 = t / d1;
+        r14 = f32_from(v14);
+        var ad1: f64 = _sr_abs64(d1);
+        var w14: f64 = _sr_abs64(v14);
+        var f14: f64 = ((e14 / ad1) + w14) * _sr_dl_slack;
+        var lo14: f64 = v14 - f14;
+        var hi14: f64 = v14 + f14;
+        if (f14 != zero && (f32_from(lo14) != r14 || f32_from(hi14) != r14)) {
+            r14 = _sr_dl_tz(&dv, v14, f14, p14, s14);
+        }
+    }
+    store32(out + 56, r14);
+    return out;
+}
+
+# 1 when |d| < 1e-10f32 (normalize3's zero-length test) for finite d = (x, y, z), exactly: the sign of the sum of the
+# four exact squares x² + y² + z² − 1e-10f32². The caller decides in f64 first: a = (x² + y²) + z² is within 2^-52 of
+# |d|², so a difference from 1e-10f32² beyond the slack (2^-49) of a decides.
+#must_use
+fn _sr_dl_short(x: f64, y: f64, z: f64): i64 {
+    var zero: f64 = 0.0;
+    var l2: f64 = _SR_1E_10 * _SR_1E_10;
+    var w: f64[4];
+    w[0] = x * x;
+    w[1] = y * y;
+    w[2] = z * z;
+    w[3] = zero - l2;
+    if (_sr_exact_sign(&w, 4) < 0) { return 1; }
+    return 0;
+}
+
+# 1 when |d̂.y| > 0.99f32, d̂ = d/|d| (d = (x, y, z) finite): y² > c²·|d|² for c = 0.99f32, exactly: the sign of y² −
+# Σ(c·d_k)², each (c·d_k)² split by TwoProduct. The caller decides in f64 first: y² is exact and c²·a within 2^-51 of
+# c²·|d|², so a difference beyond the slack (2^-49) of their sum decides.
+#must_use
+fn _sr_dl_switch(x: f64, y: f64, z: f64): i64 {
+    var zero: f64 = 0.0;
+    var yy: f64 = y * y;
+    var cx: f64 = _SR_0_99 * x;
+    var cy: f64 = _SR_0_99 * y;
+    var cz: f64 = _SR_0_99 * z;
+    var w: f64[7];
+    w[0] = yy;
+    var hx, lx = _sr_km_two_prod(cx, cx);
+    var hy, ly = _sr_km_two_prod(cy, cy);
+    var hz, lz = _sr_km_two_prod(cz, cz);
+    w[1] = zero - hx;
+    w[2] = zero - lx;
+    w[3] = zero - hy;
+    w[4] = zero - ly;
+    w[5] = zero - hz;
+    w[6] = zero - lz;
+    if (_sr_exact_sign(&w, 7) > 0) { return 1; }
+    return 0;
+}
+
+# Writes the monomial (−1)^neg · f0·…·f(nf−1) (nf ≤ 6) at p, as _sr_dl_cmp_zw reads it (80 bytes: neg, nf, 8 factor
+# slots); returns p + 80.
+fn _sr_dl_mono(p, neg, nf, f0: f64, f1: f64, f2: f64, f3: f64, f4: f64, f5: f64): i64 {
+    store64(p, neg);
+    store64(p + 8, nf);
+    store64(p + 16, f0);
+    store64(p + 24, f1);
+    store64(p + 32, f2);
+    store64(p + 40, f3);
+    store64(p + 48, f4);
+    store64(p + 56, f5);
+    return p + 80;
+}
+
+# The exact-path context of entry kind (0 right/extent, 1 up/extent, 2 d̂/(far − near) of column j; 3 the x and 4 the
+# y translation) from the data dv (d, e, c, extent, d1, d2, near as f64 at slots 0–12), at ctx (1224 bytes): the
+# monomials of the numerator Z at ctx + 24 (count at + 8) and of W at ctx + 504 (count at + 16), the entry being
+# |Z|/√W: Z = e_j, g_j = e_(j+1)·d_(j+2) − e_(j+2)·d_(j+1), d_j, e·c, g·c; W = extent²·B, extent²·A·B,
+# (d1 + d2)²·A, extent²·B, extent²·A·B.
+fn _sr_dl_build(kind, j, dv, ctx) {
+    var one: f64 = 1.0;
+    var two: f64 = 2.0;
+    var ex: f64 = load64(dv + 72);
+    var p = ctx + 24;
+    var zn = 0;
+    var j1 = (j + 1) % 3;
+    var j2 = (j + 2) % 3;
+    var dj: f64 = load64(dv + j * 8);
+    var ej: f64 = load64(dv + 24 + j * 8);
+    var ea: f64 = load64(dv + 24 + j1 * 8);
+    var eb: f64 = load64(dv + 24 + j2 * 8);
+    var da: f64 = load64(dv + j1 * 8);
+    var db: f64 = load64(dv + j2 * 8);
+    if (kind == 0) {
+        p = _sr_dl_mono(p, 0, 1, ej, one, one, one, one, one);
+        zn = 1;
+    } elif (kind == 1) {
+        p = _sr_dl_mono(p, 0, 2, ea, db, one, one, one, one);
+        p = _sr_dl_mono(p, 1, 2, eb, da, one, one, one, one);
+        zn = 2;
+    } elif (kind == 2) {
+        p = _sr_dl_mono(p, 0, 1, dj, one, one, one, one, one);
+        zn = 1;
+    } else {
+        var k = 0;
+        while (k < 3) {
+            var k1 = (k + 1) % 3;
+            var k2 = (k + 2) % 3;
+            var ck: f64 = load64(dv + 48 + k * 8);
+            var ek: f64 = load64(dv + 24 + k * 8);
+            var ek1: f64 = load64(dv + 24 + k1 * 8);
+            var ek2: f64 = load64(dv + 24 + k2 * 8);
+            var dk1: f64 = load64(dv + k1 * 8);
+            var dk2: f64 = load64(dv + k2 * 8);
+            if (kind == 3) {
+                p = _sr_dl_mono(p, 0, 2, ek, ck, one, one, one, one);
+                zn = zn + 1;
+            } else {
+                p = _sr_dl_mono(p, 0, 3, ek1, dk2, ck, one, one, one);
+                p = _sr_dl_mono(p, 1, 3, ek2, dk1, ck, one, one, one);
+                zn = zn + 2;
+            }
+            k = k + 1;
+        }
+    }
+    store64(ctx + 8, zn);
+    p = ctx + 504;
+    var wn = 0;
+    var i = 0;
+    while (i < 3) {
+        var di: f64 = load64(dv + i * 8);
+        var ei: f64 = load64(dv + 24 + i * 8);
+        if (kind == 0 || kind == 3) {
+            p = _sr_dl_mono(p, 0, 4, ex, ex, ei, ei, one, one);
+            wn = wn + 1;
+        } elif (kind == 2) {
+            var h1: f64 = load64(dv + 80);
+            var h2: f64 = load64(dv + 88);
+            p = _sr_dl_mono(p, 0, 4, h1, h1, di, di, one, one);
+            p = _sr_dl_mono(p, 0, 5, two, h1, h2, di, di, one);
+            p = _sr_dl_mono(p, 0, 4, h2, h2, di, di, one, one);
+            wn = wn + 3;
+        } else {
+            var k3 = 0;
+            while (k3 < 3) {
+                var e3: f64 = load64(dv + 24 + k3 * 8);
+                p = _sr_dl_mono(p, 0, 6, ex, ex, di, di, e3, e3);
+                wn = wn + 1;
+                k3 = k3 + 1;
+            }
+        }
+        i = i + 1;
+    }
+    store64(ctx + 16, wn);
+    return ctx;
+}
+
+# _sr_dl_round's comparator for |Z|/√W (the context of _sr_dl_build): the sign of Z² − m²·W, every product of the
+# expansion added exactly to src/crsum.cyr's accumulator; +1 for m ≤ 0 (no bracket reaches it while the slack is below
+# 1: the guard keeps the comparator right for any m).
+#must_use
+fn _sr_dl_cmp_zw(ctx): i64 {
+    var m: f64 = load64(ctx);
+    var zero: f64 = 0.0;
+    if (m <= zero) { return 1; }
+    var acc[1072];
+    _sr_xs_clear(&acc);
+    var fb[96];
+    var zn = load64(ctx + 8);
+    var wn = load64(ctx + 16);
+    var i = 0;
+    while (i < zn) {
+        var pi = ctx + 24 + i * 80;
+        var na = load64(pi + 8);
+        var jj = 0;
+        while (jj < zn) {
+            var pj = ctx + 24 + jj * 80;
+            var nj = load64(pj + 8);
+            _sr_copy_words(&fb, pi + 16, na * 8);
+            _sr_copy_words(&fb + na * 8, pj + 16, nj * 8);
+            _sr_xs_prodn(&acc, &fb, na + nj, load64(pi) ^ load64(pj));
+            jj = jj + 1;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < wn) {
+        var pw = ctx + 504 + i * 80;
+        var nw = load64(pw + 8);
+        store64(&fb, m);
+        store64(&fb + 8, m);
+        _sr_copy_words(&fb + 16, pw + 16, nw * 8);
+        _sr_xs_prodn(&acc, &fb, nw + 2, 1 ^ load64(pw));
+        i = i + 1;
+    }
+    return _sr_xs_sign(&acc);
+}
+
+# The f32 (bits) nearest t, ties to even, when RN(t) lies between the f32 lo and hi (bits; lo ≤ hi): bisects the f32
+# between them on cmp(ctx), the sign of t − m for the midpoint m it reads as an f64 at ctx, where this stores it (an
+# infinity stands for ±2^128, the midpoint past the largest f32 being 2^128 − 2^103). A zero result is +0.
+#must_use
+fn _sr_dl_round(lo, hi, cmp, ctx): i64 {
+    var olo = _sr_f32_ord(lo & 0xFFFFFFFF);
+    var ohi = _sr_f32_ord(hi & 0xFFFFFFFF);
+    var half: f64 = 0.5;
+    while (olo < ohi) {
+        var mid = olo + (ohi - olo) / 2;
+        var bm = _sr_f32_unord(mid);
+        var bn = _sr_f32_unord(mid + 1);
+        var va: f64 = _sr_crs_val(bm);
+        var vb: f64 = _sr_crs_val(bn);
+        var mp: f64 = (va + vb) * half;
+        store64(ctx, mp);
+        var s = fncall1(cmp, ctx);
+        if (s > 0) {
+            olo = mid + 1;
+        } elif (s < 0) {
+            ohi = mid;
+        } else {
+            if ((bm & 1) == 0) { return bm; }
+            return bn;
+        }
+    }
+    return _sr_f32_unord(olo);
+}
+
+# Entry kind (0–4, _sr_dl_build) of column j on the exact path: |v| within ev of the exact |Z|/√W, the sign v's.
+#must_use
+fn _sr_dl_slow(kind, j, dv, v: f64, ev: f64): i64 {
+    var ctx[1232];
+    _sr_dl_build(kind, j, dv, &ctx);
+    var zero: f64 = 0.0;
+    var av: f64 = _sr_abs64(v);
+    var lo: f64 = av - ev;
+    var hi: f64 = av + ev;
+    var r = _sr_dl_round(f32_from(lo), f32_from(hi), &_sr_dl_cmp_zw, &ctx);
+    if (v < zero) { r = r | 0x80000000; }
+    return r;
+}
+
+# The y translation −(g·c)/(extent·√(A·B)) (f32 bits) where its f64 evaluation can't decide: g·c as 12 exact terms
+# (each g_k·c_k = e_(k+1)·d_(k+2)·c_k − e_(k+2)·d_(k+1)·c_k, TwoProduct halves of exact products), distilled. Some
+# g_k·c_k is nonzero (the caller signs a sum of zeros), so an exact zero is a cancellation's +0 and the translation −0;
+# with an infinite extent the sign of −g·c; else the distilled sum within 2^-37 (plus the slack) decides, or
+# _sr_dl_slow.
+#must_use
+fn _sr_dl_ty(dv, du: f64, einf): i64 {
+    var zero: f64 = 0.0;
+    var w: f64[12];
+    var k = 0;
+    while (k < 3) {
+        var k1 = (k + 1) % 3;
+        var k2 = (k + 2) % 3;
+        var ck: f64 = load64(dv + 48 + k * 8);
+        var e1: f64 = load64(dv + 24 + k1 * 8);
+        var e2: f64 = load64(dv + 24 + k2 * 8);
+        var dd1: f64 = load64(dv + k1 * 8);
+        var dd2: f64 = load64(dv + k2 * 8);
+        var pa: f64 = e1 * dd2;
+        var pb: f64 = e2 * dd1;
+        var ha, la = _sr_km_two_prod(pa, ck);
+        var hb, lb = _sr_km_two_prod(pb, ck);
+        w[k * 4] = ha;
+        w[k * 4 + 1] = la;
+        w[k * 4 + 2] = zero - hb;
+        w[k * 4 + 3] = zero - lb;
+        k = k + 1;
+    }
+    _sr_distill_tight(&w, 12);
+    var top: f64 = w[11];
+    if (top == zero) { return 0x80000000; }
+    if (einf == 1) {
+        if (top < zero) { return 0; }
+        return 0x80000000;
+    }
+    var v: f64 = (zero - top) / du;
+    var r = f32_from(v);
+    var ev: f64 = _sr_abs64(v);
+    var sl: f64 = _SR_DL_U37 + _sr_dl_slack;
+    ev = ev * sl;
+    var lo: f64 = v - ev;
+    var hi: f64 = v + ev;
+    if (f32_from(lo) == r && f32_from(hi) == r) { return r; }
+    return _sr_dl_slow(4, 0, dv, v, ev);
+}
+
+# _sr_dl_round's comparator for the z translation (−(d·c)/√A − near)/D, D = d1 + d2 (ctx: m, d1, d2, near, d, c as f64
+# at 0–72): its sign at m is sign(D)·sign(X − Y·√A) for X = −d·c and Y = near + m·D; when X and Y have one sign, that of
+# ±(X² − Y²·A). Each sign is an exact sum of products (src/crsum.cyr's accumulator).
+#must_use
+fn _sr_dl_cmp_t(ctx): i64 {
+    var m: f64 = load64(ctx);
+    var acc[1072];
+    var fb[96];
+    var k = 0;
+    _sr_xs_clear(&acc);
+    while (k < 3) {
+        store64(&fb, load64(ctx + 32 + k * 8));
+        store64(&fb + 8, load64(ctx + 56 + k * 8));
+        _sr_xs_prodn(&acc, &fb, 2, 1);
+        k = k + 1;
+    }
+    var sx = _sr_xs_sign(&acc);
+    # Y's monomials: near, m·d1, m·d2 (factor counts 1, 2, 2) in ym.
+    var ym[48];
+    store64(&ym, load64(ctx + 24));
+    store64(&ym + 8, m);
+    store64(&ym + 16, load64(ctx + 8));
+    store64(&ym + 24, m);
+    store64(&ym + 32, load64(ctx + 16));
+    _sr_xs_clear(&acc);
+    _sr_xs_prodn(&acc, &ym, 1, 0);
+    _sr_xs_prodn(&acc, &ym + 8, 2, 0);
+    _sr_xs_prodn(&acc, &ym + 24, 2, 0);
+    var sy = _sr_xs_sign(&acc);
+    var s = 0;
+    if (sx >= 0 && sy <= 0) {
+        if (sx != 0 || sy != 0) { s = 1; }
+    } elif (sx <= 0 && sy >= 0) {
+        s = 0 - 1;
+    } else {
+        _sr_xs_clear(&acc);
+        var i = 0;
+        while (i < 3) {
+            k = 0;
+            while (k < 3) {
+                store64(&fb, load64(ctx + 32 + i * 8));
+                store64(&fb + 8, load64(ctx + 56 + i * 8));
+                store64(&fb + 16, load64(ctx + 32 + k * 8));
+                store64(&fb + 24, load64(ctx + 56 + k * 8));
+                _sr_xs_prodn(&acc, &fb, 4, 0);
+                k = k + 1;
+            }
+            i = i + 1;
+        }
+        var p = 0;
+        while (p < 3) {
+            var op = 0;
+            var np = 1;
+            if (p > 0) {
+                op = 8 + (p - 1) * 16;
+                np = 2;
+            }
+            var qq = 0;
+            while (qq < 3) {
+                var oq = 0;
+                var nq = 1;
+                if (qq > 0) {
+                    oq = 8 + (qq - 1) * 16;
+                    nq = 2;
+                }
+                i = 0;
+                while (i < 3) {
+                    _sr_copy_words(&fb, &ym + op, np * 8);
+                    _sr_copy_words(&fb + np * 8, &ym + oq, nq * 8);
+                    store64(&fb + (np + nq) * 8, load64(ctx + 32 + i * 8));
+                    store64(&fb + (np + nq) * 8 + 8, load64(ctx + 32 + i * 8));
+                    _sr_xs_prodn(&acc, &fb, np + nq + 2, 1);
+                    i = i + 1;
+                }
+                qq = qq + 1;
+            }
+            p = p + 1;
+        }
+        s = _sr_xs_sign(&acc);
+        if (sx < 0) { s = 0 - s; }
+    }
+    var zero: f64 = 0.0;
+    var dd: f64 = load64(ctx + 8);
+    if (dd < zero) { s = 0 - s; }
+    return s;
+}
+
+# The z translation's comparator context from dv (d1, d2 as given) at ctx (80 bytes).
+fn _sr_dl_tctx(dv, d1: f64, d2: f64, ctx) {
+    store64(ctx + 8, d1);
+    store64(ctx + 16, d2);
+    store64(ctx + 24, load64(dv + 96));
+    var k = 0;
+    while (k < 3) {
+        store64(ctx + 32 + k * 8, load64(dv + k * 8));
+        store64(ctx + 56 + k * 8, load64(dv + 48 + k * 8));
+        k = k + 1;
+    }
+    return ctx;
+}
+
+# The IEEE sign bit of an exactly zero inner value −(d·c)/√A − near: a cancellation of nonzero values is +0; with near
+# ±0, d·c is 0 too, and the value is −0 only when d·c is +0 (p14's sign when every product is a zero, a cancellation's
+# +0 otherwise) and near is +0.
+#must_use
+fn _sr_dl_zero_inner(dv, p14: f64, s14: f64): i64 {
+    var zero: f64 = 0.0;
+    var nv: f64 = load64(dv + 96);
+    if (nv != zero) { return 0; }
+    var psg = 0;
+    if (s14 == zero) { psg = (load64(&p14) >> 63) & 1; }
+    if (psg == 0 && ((load64(dv + 96) >> 63) & 1) == 0) { return 1; }
+    return 0;
+}
+
+# The IEEE sign bit of −(d·c)/√A − near (finite near) where the f64 evaluation can't decide it: exactly.
+#must_use
+fn _sr_dl_tz_sign(dv, p14: f64, s14: f64): i64 {
+    var ctx[80];
+    var one: f64 = 1.0;
+    var zero: f64 = 0.0;
+    _sr_dl_tctx(dv, one, zero, &ctx);
+    store64(&ctx, zero);
+    var s = _sr_dl_cmp_t(&ctx);
+    if (s < 0) { return 1; }
+    if (s > 0) { return 0; }
+    return _sr_dl_zero_inner(dv, p14, s14);
+}
+
+# The z translation (f32 bits) on the exact path: v within ev of it. An exact zero is signed by the inner value's sign
+# and far − near's; a nonzero value that rounds to zero keeps its sign.
+#must_use
+fn _sr_dl_tz(dv, v: f64, ev: f64, p14: f64, s14: f64): i64 {
+    var ctx[80];
+    var zero: f64 = 0.0;
+    var d1: f64 = load64(dv + 80);
+    var d2: f64 = load64(dv + 88);
+    _sr_dl_tctx(dv, d1, d2, &ctx);
+    store64(&ctx, zero);
+    var s0 = _sr_dl_cmp_t(&ctx);
+    var dsg = 0;
+    if (d1 < zero) { dsg = 1; }
+    if (s0 == 0) { return (_sr_dl_zero_inner(dv, p14, s14) ^ dsg) << 31; }
+    var lo: f64 = v - ev;
+    var hi: f64 = v + ev;
+    var r = _sr_dl_round(f32_from(lo), f32_from(hi), &_sr_dl_cmp_t, &ctx);
+    if ((r & 0x7FFFFFFF) == 0 && s0 < 0) { r = 0x80000000; }
+    return r;
+}
+
+# directional_light_matrix_at for a non-finite direction: Rust's operations in f64 (exact there), each entry narrowed
+# once. n and fmn are near and far − near.
+fn _sr_dl_f64(direction, center, eb, n: f64, fmn: f64, out) {
     var zero: f64 = 0.0;
     var one: f64 = 1.0;
     var m1: f64 = zero - one;

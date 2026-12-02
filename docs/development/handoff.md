@@ -22,11 +22,11 @@ We are porting **away from Rust to Cyrius**.
 ## Where things stand
 
 - **Rust 1.2.0** (tag `1.2.0`) is frozen in `rust-old/` as the functionality reference.
-- **The Cyrius port (2.0.0) has M0–M5 ported: the whole CPU track** (last commit `3fee87b`, "handoff").
-  - **What "passing" means today is not yet correctness.** The corpus (29 golden modules) holds 26,975 rows
-    recorded from Rust by a Rust generator, plus 303 that Part 0 emitted. After 0c's `color`, `lights`, `tables`,
-    `color_optics`, `sprite`, `text`, `debug`, `primitives`, `viz` and `terrain` bites, and `animation`'s first two,
-    8,386 of its 27,278 rows still expect **Rust's outputs**. The other 18,892 expect the correct value:
+- **The Cyrius port (2.0.0) has M0–M5 ported: the whole CPU track** (last commit `822a54f`, "shadow").
+  - **What "passing" means today is not yet correctness everywhere.** The corpus (29 golden modules) holds 26,975
+    rows recorded from Rust by a Rust generator, plus 391 that Part 0 emitted. After 0c's bites through M4's fourth
+    (`shadow`'s directional matrices), 4,938 of its 27,366 rows still expect **Rust's outputs**. The other 22,428
+    expect the correct value or a side table's:
     - the 1,436 `math` rows, re-derived (0b);
     - the 3,439 `color` rows, re-derived (0c), 42 of them emitted;
     - the 1,077 `lights` rows, re-derived (0c), 11 of them emitted;
@@ -38,9 +38,10 @@ We are porting **away from Rust to Cyrius**.
     - the 35 `primitives` rows, re-derived (0c), 7 of them emitted;
     - the 654 `viz` rows, re-derived (0c), 55 of them emitted;
     - the 17 `terrain` rows, re-derived (0c), 7 of them emitted;
-    - 924 of the 1,816 `animation` rows (brackets, lerps, local and world transforms, joint matrices, copies),
-      re-derived (0c), 39 emitted;
-    - 2,921 swapped in from side tables: 2,846 class E, 1 correctly rounded, 49 adopted (R) and 25 under ADR 0002
+    - the 1,844 `animation` rows, re-derived (0c), 67 emitted;
+    - the 69 `pbr_material` and 214 `env` rows, re-derived (0c), 17 emitted;
+    - 3,513 of the 7,015 `shadow` rows (all but `compute_practical_splits`), re-derived (0c), 43 emitted;
+    - 1,741 swapped in from side tables: 1,666 class E, 1 correctly rounded, 49 adopted (R) and 25 under ADR 0002
       #14. (Class E is Rust's formula in f64 with Rust's f32 constants: not yet the correct value.)
     - So "all pass" means that the port reproduces Rust where no side table overrides it.
     - Probe P2 found Rust's f32 matrix math correctly rounded on only 37–78 % of its outputs.
@@ -64,9 +65,20 @@ We are porting **away from Rust to Cyrius**.
   (`2aab2ef`), `tables` (`358e5b5`), `color_optics` (`0d64c7e`), `sprite` (`73ee854`), `text` (`2500ba5`), `debug`
   (`556a4f7`), `primitives` (`70f4573`), `viz` (`2528699`), `terrain` (`d1cd765`) and `animation`'s four
   bites (`2023aa4`: brackets, linear interpolation, local transforms; `f09dcbb`: world transforms, joint matrices;
-  `d177fcf`: slerp, rotation tracks; `9b92f5f`: clip sampling's time wrap), and M4's first two bites
-  (`87ecb2b`: `pbr_material`, `env`'s codecs and box filter; `4ae7c79`: `env`'s mip chain).
-- **Uncommitted in this tree:** M4's third bite (ADR 0002 #49): `shadow`'s point-light faces, atlas UVs and
+  `d177fcf`: slerp, rotation tracks; `9b92f5f`: clip sampling's time wrap), and M4's first three bites
+  (`87ecb2b`: `pbr_material`, `env`'s codecs and box filter; `4ae7c79`: `env`'s mip chain; `822a54f`: `shadow`'s
+  point lights, atlas UVs and defaults).
+- **Uncommitted in this tree:** M4's fourth bite (ADR 0002 #50): `shadow`'s directional matrices.
+  - `src/shadow_math.cyr`: `sr_directional_light_matrix_at` exact (the numerators e, g, d in f64; each entry in f64
+    with a bound, `_sr_dl_slack` = 2^-49), its exact path (`_sr_dl_short`, `_sr_dl_switch`, `_sr_dl_mono`,
+    `_sr_dl_build`, `_sr_dl_cmp_zw`, `_sr_dl_round`, `_sr_dl_slow`, `_sr_dl_ty`, `_sr_dl_cmp_t`, `_sr_dl_tctx`,
+    `_sr_dl_zero_inner`, `_sr_dl_tz_sign`, `_sr_dl_tz`) and `_sr_dl_f64` (a non-finite direction, Rust's operations).
+  - `validate.py`: `directional_exact` (`_zsgnf`, `_t2_cmp`, `_sqrt_q`, `_t2_inner_sign`), `P25_*` and
+    `P25_HAND` in `shadow_extra_rows`; `SHADOW_KEEP` is the splits alone, so `shadow.e.tsv` holds 796 rows.
+  - Probe P25 (`scripts/probes/math/p25_directional.py`); `tests/shadow_math.tcyr`'s `test_dl_exact` (the slack
+    widened to 2^-20 on 1,000 seeded matrices); the golden files; the docs; and a bench record (2026-12-02,
+    `822a54f+wip`), the first since `d1cd765`: it covers `animation`'s parts 2–4 and M4's four bites.
+- **Committed in `822a54f`:** M4's third bite (ADR 0002 #49): `shadow`'s point-light faces, atlas UVs and
   defaults. `src/shadow_math.cyr`'s `SrPointShadowMap_new` (exact entries through `_sr_rq32`; `_sr_pt_sv`,
   `_sr_unit_sign`, `_sr_pt_dot`, `_sr_pt_sgn`) and `sr_tile_uv_in`; `validate.py`'s `shadow_reference`,
   `point_shadow_exact` (`_xa`, `_xm`), `shadow_extra_rows`, `check_shadow` on `rederive_module` with
@@ -380,8 +392,9 @@ This is large, so take small bites (CLAUDE.md, *Task Sizing*), each gated.
       random slerps.
     - **25 emitted rows**, mutation checks for each tier, and `tests/animation.tcyr`'s identities, bound checks and
       tier agreement on 240 seeded slerps. The even tie choice is unreachable.
-    - **Speed:** `sample_rotation_64x32` 39.8 → 54.5 µs (about 16× Rust; no plan §11 band for it). No full run is
-      recorded for parts 2 and 3: the machine was loaded both times. Record one when it is quiet.
+    - **Speed:** `sample_rotation_64x32` 39.8 → 54.5 µs (about 16× Rust; no plan §11 band for it). The first full run
+      since `d1cd765` is recorded with M4's fourth bite (2026-12-02, `822a54f+wip`): 56.2 µs here, and
+      `compute_joints_64` 42.1 µs (part 2).
   - **`animation`, part 4: done 2026-12-01** (clip sampling's exact time wrap; `animation` is fully re-derived).
     - **The reference** (`sample_exact`): time − ⌊time/d⌋·d exactly (the wrap is sample's own step), then the exact
       interpolation there. Rust's f32 rem_euclid rounds r + d, even to d (ADR 0002 #46). The previous port was right
@@ -399,12 +412,17 @@ This is large, so take small bites (CLAUDE.md, *Task Sizing*), each gated.
     byte is ≤ 10; alpha ⌊X + ½⌋. `env/face_mip_chain_128_srgb` 1.44 → 1.46 ms. `env` and `pbr_material` are done.
   - **M4, bite 3: done 2026-12-01** (`shadow`'s point lights, atlas UVs, defaults; ADR 0002 #49). Rust wrong on 31
     point-light, 333 `tile_uv_in` and 1 `tile_uv` rows; the f64-once point faces were right but unproven.
-  - **Next: M4, bite 4: `directional_light_matrix(_at)`.** Its entries are z/√w (normalize3 cancels |d|: right =
-    e/√B with e = d × up_ref, up = (e × d)/√(A·B), sz·d = d/((far − near)√A), translations −(e·c)/(extent√B) etc.),
-    `_out`-style exact rounding by squares; the z translation is −(d·c)/(span·√A) − near/span, a rational plus a
-    root, decided by squaring with signs. The up switch |d_y| > 0.99f32 is d_y² > 0.99f32²·|d|², exact; the guards
-    on the exact span and extent. Then bite 5: `compute_practical_splits`, λ·near·(far/near)^(i/n) + (1 − λ)·(near +
-    (far − near)·i/n), decided exactly by raising to the n-th power (exact ties where far/near is an n-th power).
+  - **M4, bite 4: done 2026-12-01** (`shadow`'s directional matrices; ADR 0002 #50). Normalizing cancels |d|, so
+    every rotation entry and the x and y translations are z/√W for exact z, W; the z translation (−(d·c)/√A −
+    near)/(far − near) by a sign split and one squaring. Rust wrong on 712 of 1,448 recorded rows; the f64-once port
+    right on all of them but wrong on 27 of 34 emitted (probe P25: the up switch, the zero-length guard, near-
+    midpoints). The port: f64 numerators, each entry in f64 with a bound, else `_sr_dl_round` bisects on exact signs
+    (`src/crsum.cyr`'s accumulator). The guards and the switch are exact. No gap. `shadow/directional_matrix` 115 →
+    228 ns, `_centered` 108 → 241 ns.
+  - **Next: M4, bite 5: `compute_practical_splits`**, λ·near·(far/near)^(i/n) + (1 − λ)·(near + (far − near)·i/n)
+    (near, far and λ sanitized first), decided exactly by raising to the n-th power: for a candidate m, compare
+    (m − (1 − λ)·u_i)/(λ·near) with (far/near)^(i/n), i.e. its n-th power with (far/near)^i, both rational (exact
+    ties where far/near is an n-th power). `shadow.e.tsv` then retires and `SHADOW_KEEP` empties.
   - **Then** M4's `shadow` (6,972 rows: matrices through `look_at`/`normalize`, splits with `powf`, atlas tiles), and
     M5's renderers. `pbr_optics` (`from_ior` through prakash, the class-R LUT) needs its own look: the composition
     rule. `gltf`, `json`, `lod` and `render_graph` belong to 0e.

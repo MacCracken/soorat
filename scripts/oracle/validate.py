@@ -4590,6 +4590,135 @@ def point_shadow_exact(p, n, f):
     return out
 
 
+def _zsgnf(z):
+    """The IEEE sign bit of a z-value: its value's sign, or its zero's."""
+    return z[1] if z[0] == 0 else (1 if z[0] < 0 else 0)
+
+
+def _t2_cmp(xq, nq, dq, aq, m):
+    """sign((−P/√A − n)/D − m) for X = −P (xq), n, D and A > 0 exact: sign(D)·sign(X − Y√A), Y = n + m·D."""
+    y = nq + m * dq
+    if xq >= 0 and y <= 0:
+        s = 0 if (xq == 0 and y == 0) else 1
+    elif xq <= 0 and y >= 0:
+        s = -1
+    else:
+        s = _sgn(xq * xq, y * y * aq)
+        if xq < 0:
+            s = -s
+    return s if dq > 0 else -s
+
+
+def directional_exact(d, c, e, n, f):
+    """directional_light_matrix_at's 16 outputs, each its exact value rounded once (ADR 0003). With e = d × up_ref and
+    g = e × d (normalizing cancels |d|): sx·right = e/(extent·√B), sx·up = g/(extent·√(AB)), sz·d̂ = d/((far − near)·√A),
+    the x and y translations −(e·c)/(extent·√B) and −(g·c)/(extent·√(AB)), and the z one (−(d·c)/√A − near)/(far − near)
+    (A = |d|², B = |e|²); Rust's zero signs (z-values); the Z-up fallbacks of normalize3 below 1e-10f32 (exactly);
+    the up switch |d̂.y| > 0.99f32 exact. An infinite extent or depth bound makes sx or sz a zero (each entry then a
+    zero signed by its other factor's exact sign, or NaN against an infinity); a non-finite direction or centre:
+    Rust's operations in f64, exact there (a non-finite centre leaves the rotation exact and makes each translation
+    NaN or ±∞, signed by the exact zero pattern f64 shares)."""
+    if math.isnan(e) or e <= 0:
+        return list(IDENT16)
+    if not _finite(n, f):
+        span = abs(f - n)
+        if math.isnan(span):
+            return list(IDENT16)
+    elif abs(_Q(f) - _Q(n)) < _Q(F32_1E_10):
+        return list(IDENT16)
+    if not _finite(*d):
+        return [r32(v) for v in directional_ref(d, c, e, n, f, ident)]
+    c_fin = _finite(*c)
+    L2 = _Q(F32_1E_10) ** 2
+    dz = [_z(x) for x in d]
+    cz = [_z(x) for x in c] if c_fin else None
+    a = sum(x[0] * x[0] for x in dz)
+    if a < L2:
+        ddz, af = [_Z0, _Z0, _Z1], _Q(1)
+    else:
+        ddz, af = dz, a
+    yy = ddz[1][0] ** 2
+    upz = [_Z1, _Z0, _Z0] if yy > _Q(F32_0_99) ** 2 * af else [_Z0, _Z1, _Z0]
+    ez = _zcross(ddz, upz)
+    b = sum(x[0] * x[0] for x in ez)
+    if b < L2 * af:
+        rz, bf = [_Z0, _Z0, _Z1], _Q(1)
+    else:
+        rz, bf = ez, b
+    gz = _zcross(rz, ddz)
+    inf_e = math.isinf(e)
+    span_inf = not _finite(n, f)
+    eq = None if inf_e else _Q(e)
+    if span_inf:
+        sz_sign = 0 if (f - n) > 0 else 1                 # sz = 1/(far − near) = ±0
+    else:
+        dq = _Q(f) - _Q(n)
+
+    def sx_entry(z, w):
+        if inf_e:
+            return -0.0 if _zsgnf(z) else 0.0             # (+0)·value
+        return _out(z, eq * eq * w)
+
+    def sz_entry(z):
+        if span_inf:
+            return -0.0 if (_zsgnf(z) ^ sz_sign) else 0.0
+        zz = _zmul(z, (_Q(1 if dq > 0 else -1), 0 if dq > 0 else 1))
+        return _out(zz, dq * dq * af)
+    out = [0.0] * 16
+    for j in range(3):
+        out[4 * j] = sx_entry(rz[j], bf)
+        out[4 * j + 1] = sx_entry(gz[j], af * bf)
+        out[4 * j + 2] = sz_entry(ddz[j])
+    out[15] = 1.0
+    if not c_fin:
+        f64 = directional_ref(d, c, e, n, f, ident)
+        out[12], out[13], out[14] = r32(f64[12]), r32(f64[13]), r32(f64[14])
+        return out
+    out[12] = sx_entry(_zneg(_zdot(rz, cz)), bf)
+    out[13] = sx_entry(_zneg(_zdot(gz, cz)), af * bf)
+    pz = _zdot(ddz, cz)                                   # dot(d̂, c)·√A
+    nz = _z(n) if math.isfinite(n) else None
+    if span_inf:
+        if nz is None:                                    # (±∞)·(±0)
+            out[14] = math.nan
+        else:
+            iz = _t2_inner_sign(pz, nz, af)
+            out[14] = -0.0 if (iz ^ sz_sign) else 0.0
+    else:
+        rt = math.isqrt(af.numerator) if af.denominator == 1 else None
+        sq = _sqrt_q(af)
+        if pz[0] == 0 or sq is not None:
+            inner = _zsub(_zneg(pz) if pz[0] == 0 else (-(pz[0] / sq), 1 if pz[0] > 0 else 0), nz)
+            out[14] = _out(_zdiv(inner, (dq, 1 if dq < 0 else 0)))
+        else:
+            xq, nq = -pz[0], nz[0]
+            est = float((-float(pz[0]) / math.sqrt(float(af)) - n) / float(dq))
+            sg = _t2_cmp(xq, nq, dq, af, _Q(0))
+            if sg >= 0:
+                out[14] = _round_by_cmp(lambda m: _t2_cmp(xq, nq, dq, af, m), est)
+            else:
+                out[14] = -_round_by_cmp(lambda m: -_t2_cmp(xq, nq, dq, af, -m), -est)
+    return out
+
+
+def _sqrt_q(q):
+    """√q when q ≥ 0 is the square of a rational, else None."""
+    if q < 0:
+        return None
+    a, b = math.isqrt(q.numerator), math.isqrt(q.denominator)
+    return _Q(a, b) if a * a == q.numerator and b * b == q.denominator else None
+
+
+def _t2_inner_sign(pz, nz, af):
+    """The IEEE sign bit of (−P/√A) − n, P a z-value (dot(d̂, c)·√A) and n a z-value: exact (zero by IEEE's rules on
+    the operands' zeros, a cancellation +0)."""
+    xq, nq = -pz[0], nz[0]
+    if xq == 0 and nq == 0:
+        return (1 - pz[1]) & (1 - nz[1])                   # (−dot) − n of two zeros: −0 iff −dot = −0 and n = +0
+    s = _t2_cmp(xq, nq, _Q(1), af, _Q(0))
+    return 1 if s < 0 else 0
+
+
 def shadow_reference(fn, ins, outs):
     """The correct outputs of one `shadow` row (ADR 0003)."""
     rd = Rd(ins)
@@ -4600,6 +4729,11 @@ def shadow_reference(fn, ins, outs):
     if fn == "PointShadowMap::new":
         p, n, f = rd.gs(), rd.g(), rd.g()
         return g_tokens(outs, point_shadow_exact(p, n, f))
+    if fn in ("directional_light_matrix", "directional_light_matrix_at"):
+        d = rd.gs()
+        c = rd.gs() if fn == "directional_light_matrix_at" else [0.0, 0.0, 0.0]
+        e, n, f = rd.g(), rd.g(), rd.g()
+        return g_tokens(outs, directional_exact(d, c, e, n, f))
     if fn == "atlas_columns":
         sz, t = rd.i(), rd.i()
         return f"i:{max(sz // max(t, 1), 1)}"
@@ -4620,9 +4754,59 @@ def shadow_reference(fn, ins, outs):
     return g_tokens(outs, [_rn32_q(col * sc), _rn32_q(row * sc), _rn32_q(sc), _rn32_q(sc)])
 
 
+_TINY = from_bits(1)                                     # 2^-149
+# Probe P25's directions (f32 bits; centre 0, extent 1, near 0, far 1): the up switch within 2^-55 of 0.99f32, |d|
+# within 2^-70 of 1e-10f32 (both below it, where f64 says above), right.x within 2^-50 of a midpoint.
+P25_SWITCH = [(0x3d974cb0, 0x3f04b9e6, 0x37003418), (0x3dc2b548, 0x3f2ace52, 0x36fd83e3),
+              (0x3d9d6bd8, 0x3f0a18ac, 0x366651cd)]
+P25_GUARD = [(0x2edbe6fe, 0x2927c5ac, 0x22eac7b9), (0x2edbe6fd, 0x296d4402, 0x22f5aa91),
+             (0x2edbe6f5, 0x2a04a2b1, 0x23e5a843)]
+P25_MIDPOINT = [(0x3f31f1fb, 0x00000000, 0x3ef61a00), (0x3eff2f9c, 0x00000000, 0x3eb2df7a),
+                (0x3f18b6e6, 0x00000000, 0x3f50ea4b)]
+# Probe P25's near-midpoints that the port's own fast path narrows wrong without its slack: (d, c, near, far) bits,
+# extent 1 (the x, y and z translations), and (d, near, far) for d̂_x/(far − near) with far − near inexact in f64 (its
+# low part deciding the comparison).
+P25_X = [((0x4b000b73, 0, 0x4b44f1b7), (0x49c15838, 0, 0xc921ac30), 0, 0x3f800000),
+         ((0x4b10c5db, 0, 0x4b1ea821), (0xca5af654, 0, 0xcabd946c), 0, 0x3f800000)]
+P25_Y = [((0x4a8df172, 0x3f800000, 0x4ac2154a), (0x49a1f730, 0, 0x4a31029c), 0, 0x3f800000),
+         ((0x4ac2a8de, 0x3f800000, 0x4aed7bda), (0x493ea0d0, 0, 0x4a930ae8), 0, 0x3f800000)]
+P25_Z = [((0x4b140ff5, 0x3f800000, 0x4b36f71d), (0xc9944620, 0, 0x496ffa40), 0x2f858eec, 0x3f800000),
+         ((0x4b7c57a1, 0x3f800000, 0x4b1e9505), (0xc86c8cc0, 0, 0x48bc3420), 0xb1cae035, 0x3f800000)]
+P25_DEPTH = [((0x3f7fec0b, 0x3f165e6c, 0x3f011347), 0x2a906321, 0x3fb97417),
+             ((0x3f7e38a7, 0x3f518a31, 0x3eb13a37), 0xab36f4f4, 0x3fa5d239)]
+_P25_GX, _P25_GZ = from_bits(0x3fa83432), from_bits(0x35d8fa59)   # probe P25: g·c = −z·ulp(z), below f64's rounding
+P25_HAND = [
+    ([1.0, 2.0, 3.0], None, 1.0, _TINY, F32_1E_10, "far − near = 1e-10f32 − 2^-149 exactly: below it, the identity"),
+    ([1.0, 2.0, 3.0], [1.0, 77.0, 3.0], 2.0, 0.5, 10.0, "e·c = 0 exactly: the x translation −0"),
+    ([1.0, 2.0, 3.0], [3.0, 2.0 ** -40, -1.0], 2.0, 0.5, 10.0, "g·c = 10·2^-40: the y translation cancels"),
+    ([2.0, 3.0, 6.0], [2.0, 3.0, 6.0], 1.0, -7.0, 1.0, "−d̂·c − near = 0 exactly (|d| = 7): the z translation +0"),
+    ([2.0, 3.0, 6.0], [2.0 * 2.0 ** -24, 3.0 * 2.0 ** -24, 6.0 * 2.0 ** -24], 1.0, -3.0 - 2.0 ** -20, -(2.0 ** -20),
+     "the z translation exactly 1 + 3·2^-24, a tie near carries: to even, up"),
+    ([2.0, 3.0, 6.0], [-18.0 * 2.0 ** -24, -17.0 * 2.0 ** -24, -58720252.0 * 2.0 ** -24], 1.0, 0.0, 3.0,
+     "the z translation exactly 1 + 3·2^-24, a tie d·c carries: to even, up"),
+    ([4.0, 0.0, 3.0], [19.0 * 2.0 ** -24, 0.0, -6.25 + 2.0 ** -21], 5.0, 0.0, 1.0,
+     "the x translation exactly 1 + 2^-24, a tie: to even, down"),
+    ([4.0, 0.0, 3.0], [25.0 * 2.0 ** -24, 0.0, -6.25], 5.0, 0.0, 1.0,
+     "the x translation exactly 1 + 3·2^-24, a tie: to even, up"),
+    ([1.0, 2.0, 3.0], [3.0, 2.0 ** -40, -1.0], math.inf, 0.5, 10.0, "extent ∞: zeros signed by the exact values"),
+    ([1.0, 2.0, 3.0], [1.0, 77.0, 3.0], math.inf, 0.5, 10.0, "extent ∞ and e·c = 0 exactly"),
+    ([2.0, 3.0, 6.0], [2.0, 3.0, 6.0], 1.0, -7.0, math.inf, "far ∞ and −d̂·c − near = 0 exactly: +0"),
+    ([1.0, 2.0, 3.0], [math.inf, 0.0, 0.0], 2.0, 0.5, 10.0, "an infinite centre: the rotation exact, ±∞ translations"),
+    ([1.0, 2.0, 3.0], [math.nan, 1.0, 0.0], 2.0, 0.5, 10.0, "a NaN centre: the rotation exact, NaN translations"),
+    ([1.0, 2.0, 3.0], [1.0, 1.0, 1.0], _TINY, 0.5, 10.0, "extent 2^-149: the entries overflow to ±∞"),
+    ([1.0, 2.0, 3.0], [2.0 ** -100, 2.0 ** -99, -(2.0 ** -98)], 1.5 * 2.0 ** 127, 0.5, 10.0,
+     "extent 1.5·2^127: subnormal entries"),
+    ([_P25_GX, 1.0, _P25_GZ], [_P25_GX, 1.0, _next32(_P25_GZ)], 2.0, 0.5, 10.0,
+     "g·c = −z·ulp(z), below f64's rounding of g_y: the y translation exact"),
+    ([_P25_GX, 1.0, _P25_GZ], [_P25_GX, 1.0, _next32(_P25_GZ)], math.inf, 0.5, 10.0,
+     "extent ∞ and g·c = −z·ulp(z), below f64's rounding: +0"),
+]
+
+
 def shadow_extra_rows():
-    """Emitted `shadow` rows (ADR 0003): atlas UVs whose f32 casts and products round, and point lights at a −0, an
-    infinite and a huge position."""
+    """Emitted `shadow` rows (ADR 0003): atlas UVs whose f32 casts and products round; point lights at a −0, an
+    infinite and a huge position; directional lights at probe P25's near-ties and the hand-built exact zeros, ties,
+    cancellations, guards and infinities (P25_HAND)."""
     rows = []
     for cols, t, sz, i in ((3, 0x1000001, 0x3000001, 7), (5, 2049, 10247, 13), (1000, 3, 3001, 999 * 1000 + 777),
                            (65535, 65537, 0xFFFFFFFF, 0xFFFFFFFF)):
@@ -4635,6 +4819,30 @@ def shadow_extra_rows():
                           ([1.0, 2.0, 3.0], 0.0, _next32(F32_1E_10, -1), "|near − far| an ulp below 1e-10f32: identity")):
         rows.append(("PointShadowMap::new", "v:3 " + " ".join(_gt(r32(x)) for x in p) + f" {_gt(r32(n))} {_gt(r32(f))}",
                      "v:96 " + " ".join(["g:0"] * 96), f"{EMITTED}{what}"))
+    out16 = "v:16 " + " ".join(["g:0"] * 16)
+    for group, what in ((P25_SWITCH, "probe P25: |d̂.y| within 2^-55 of 0.99f32, above it"),
+                        (P25_GUARD, "probe P25: |d| within 2^-70 of 1e-10f32, below it: the Z-up fallback"),
+                        (P25_MIDPOINT, "probe P25: right.x within 2^-50 of a midpoint")):
+        for b in group:
+            ins = "v:3 " + " ".join(f"g:{x:08x}" for x in b) + " g:3f800000 g:00000000 g:3f800000"
+            rows.append(("directional_light_matrix", ins, out16, f"{EMITTED}{what}"))
+    for group, what in ((P25_X, "the x translation"), (P25_Y, "the y translation"), (P25_Z, "the z translation")):
+        for d, c, n, f in group:
+            ins = ("v:3 " + " ".join(f"g:{x:08x}" for x in d) + " v:3 " + " ".join(f"g:{x:08x}" for x in c)
+                   + f" g:3f800000 g:{n:08x} g:{f:08x}")
+            rows.append(("directional_light_matrix_at", ins, out16,
+                         f"{EMITTED}probe P25: {what} near a midpoint, past f64's reach"))
+    for d, n, f in P25_DEPTH:
+        ins = "v:3 " + " ".join(f"g:{x:08x}" for x in d) + f" g:3f800000 g:{n:08x} g:{f:08x}"
+        rows.append(("directional_light_matrix", ins, out16,
+                     f"{EMITTED}probe P25: d̂_x/(far − near) within 2^-58 of a midpoint, far − near inexact in f64"))
+    for d, c, e, n, f, what in P25_HAND:
+        ins = "v:3 " + " ".join(_gt(r32(x)) for x in d)
+        if c is not None:
+            ins += " v:3 " + " ".join(_gt(r32(x)) for x in c)
+        ins += f" {_gt(r32(e))} {_gt(r32(n))} {_gt(r32(f))}"
+        rows.append(("directional_light_matrix" if c is None else "directional_light_matrix_at", ins, out16,
+                     f"{EMITTED}{what}"))
     return rows
 
 
@@ -4650,7 +4858,7 @@ def check_shadow():
     return failures + bad, erows, gains
 
 
-SHADOW_KEEP = ("directional_light_matrix", "directional_light_matrix_at", "compute_practical_splits")
+SHADOW_KEEP = ("compute_practical_splits",)
 
 
 def check_shadow_kept():

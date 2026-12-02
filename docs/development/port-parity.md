@@ -477,6 +477,32 @@ a z column, and the second x pair a 1 × 1 terrain.
 
 `validate.py`'s `P23_*` constants keep the 10 draws as emitted rows.
 
+### 1.19 P25: directional light matrices past f64's reach (`math/p25_directional.py`, Part 0c)
+
+The f64 evaluation (Rust's formula in f64, rounded once: the previous port) is right on all 1,448 recorded rows. The
+probe builds inputs where it is not, and where the port's own f64 fast path (its operations on the exact numerators,
+modelled as `fast_model`) needs its exact path:
+- **The up switch.** |d̂.y| > 0.99f32 is d_y² > c²·|d|² (c = 4152361/2^22). For integers Y and X = ⌊Y·√(1/c² − 1)⌋ the
+  rest Y²(1/c² − 1) − X² is small when Y·√(1/c² − 1) lies just above an integer; z = √(rest) rounded (and its
+  neighbours) puts |d̂.y| within about 2^-55 of c: 3 directions where f64 picks the other up vector (every entry
+  changes). Equality is impossible: it needs 2^44 − 4152361² to be a sum of two squares, and 3, 11, 31, 131 and 12743
+  divide it to odd powers.
+- **The zero-length guard.** a an ulp or so below 1e-10f32, s = √(L² − a²) and b = √(L² − a² − s²) rounded: |d|
+  within 2^-70 of 1e-10f32, below it, where f64's sum says above: 3 directions (the Z-up fallback, every entry).
+- **A rotation entry near a midpoint.** right.x = −d_z/√(d_x² + d_z²): the continued fraction of √(1/μ² − 1) for an f32
+  midpoint μ gives integer ratios within 2^-50 of it; 3 narrow wrong in f64.
+- **The translations near a midpoint.** With integer d and c the numerators are integers N: the x translation
+  N/√(d_x² + d_z²), the y translation N/√(A·B), each N the integer nearest μ·√W and the centre solving a linear
+  equation (extended Euclid); the z translation (N/√A − near)/(1 − near), near cancelling N/√A's distance from μ. Two
+  each that the port's own fast path narrows wrong without its slack.
+- **d̂_x/(far − near), far − near inexact in f64.** far the f32 nearest d_x/(μ·√A) and near its 2^-36 rest: within
+  2^-58 of μ, kept where far − near's low part decides the comparison. Two.
+- **g·c below f64's rounding.** d = (x, 1, z), c = (x, 1, z⁺) with RN(x² + z²) above x² + z²: g·c = −z·ulp(z), whose
+  sign f64 gets wrong (it matters with an infinite extent).
+
+`validate.py`'s `P25_*` constants keep them as emitted rows; `P25_HAND` adds the hand-built ones (exact zeros, ties at
+|d| = 5 and 7, cancellations, far − near = 1e-10f32 − 2^-149, infinities, non-finite centres, overflow, subnormals).
+
 ### 1.5 P6, P7 and P8: the GPU path (`scripts/probes/gpu/`)
 
 **Setup.**
@@ -1571,6 +1597,31 @@ infinite and a huge position; near − far at −1e-10f32 exactly (projected) an
 checks fail 74 and 240 rows for Rust's UV product and scale, 1 for the guard as ≤, 4 for a kept −0, 36 for a dropped
 far·near and 2 for a wrong identity entry. One f64 division in place of the exact quotient survives: no point-light
 input is known within 2^-53 of a midpoint. `shadow/point_shadow_6_faces` 1.28 → 1.26 µs (load average 8).
+
+**The directional matrices against the correct value (ADR 0003, 2026-12-01).** `validate.py`'s `directional_exact`
+uses normalize's cancellation: with A = |d|², e = d × up_ref, B = |e|² and g = e × d (exact), every rotation entry and
+the x and y translations are z/√W for exact z and W (`_out`), and the z translation (−(d·c)/√A − near)/(far − near) is
+rounded by an exact comparator where √A is irrational. Zeros follow IEEE 754's rules on the exact values; an infinite
+extent or bound makes its scale ±0; a non-finite direction takes Rust's operations in f64. Rust 1.2.0 (ADR 0002 #50):
+
+| Function | Rows | Rust wrong | The previous port wrong |
+|---|---|---|---|
+| `directional_light_matrix` | 1,020 | 415 of 1,008 recorded (968 values); 11 of 12 emitted | 0 recorded; 12 of 12 emitted (60) |
+| `directional_light_matrix_at` | 462 | 297 of 440 recorded (1,414 values); 21 of 22 emitted | 0 recorded; 15 of 22 emitted (16) |
+
+Rust's 2,382 wrong outputs on recorded rows: 2,316 by 1–29 ulp (2,068 by one), 42 a zero against a nonzero value
+(|d|² past f32 at 10^30) and 24 a zero's sign. The port computes the numerators exactly in f64 (products of f32, one
+rounding in g's sum of squares), then each entry in f64 with a bound (slack 2^-49); where the interval holds a
+midpoint, `_sr_dl_round` bisects the f32 inside it on exact signs: z² − m²·W for |z|/√W, and for the z translation
+sign(D)·sign(X − (near + m·D)·√A) (X = −d·c, D = far − near as TwoSum's two parts), by a sign split and one squaring,
+each a sum of products in `src/crsum.cyr`'s accumulator. The zero-length guard, the up switch and the far − near guard
+are exact. The 34 emitted rows are probe P25's (§1.19) and the hand-built `P25_HAND`. `tests/shadow_math.tcyr` widens
+the slack to 2^-20, which sends every entry and the guards down the exact path, on 1,000 seeded matrices and requires
+the same bits. Mutation checks (25) fail rows or that test for every guard, zero sign, slack, the tie rule, both
+comparators and the cancellation path; the comparator's +1 for m ≤ 0 survives, unreachable while the slack is below 1.
+Speed: `shadow/directional_matrix` 115 → 228 ns, `shadow/directional_matrix_centered` 108 → 241 ns (recorded on core 10,
+2026-12-02, about 11× Rust: the interval tests, a third square root and the exact guards; straight-line, since a loop
+over the entries cost a quarter more).
 
 ### 5.2 Part a speed (`taskset -c 10 cyrius bench`; two runs agreed)
 

@@ -1,4 +1,5 @@
-# shadow_math.tcyr — the ported tests of Rust 1.2.0's src/shadow.rs (M4 part a), all 23. The golden rows
+# shadow_math.tcyr — the ported tests of Rust 1.2.0's src/shadow.rs (M4 part a), all 23. Then soorat's own (ADR 0003):
+# the directional matrices' exact path agrees with the fast path on seeded inputs. The golden rows
 # (tests/golden/shadow.tsv, its .e.tsv) are replayed by tests/parity.tcyr.
 
 include "tests/lib.cyr"
@@ -51,6 +52,108 @@ fn monotone(p, n): i64 {
         i = i + 1;
     }
     return 1;
+}
+
+var dl_seed = 2025;
+
+# The next 53 bits of a seeded LCG.
+fn dl_rnd(): i64 {
+    dl_seed = (dl_seed * 6364136223846793005 + 1442695040888963407) & 0x7FFFFFFFFFFFFFFF;
+    return dl_seed >> 11;
+}
+
+# A seeded f32 (bits): a random sign and significand, a biased exponent in [lo, hi]; ±0 one time in 8.
+fn dl_f32(lo, hi): i64 {
+    var r = dl_rnd();
+    if (r % 8 == 0) { return ((r >> 3) & 1) << 31; }
+    var e = lo + ((r >> 4) % (hi - lo + 1));
+    return (((r >> 40) & 1) << 31) | (e << 23) | ((r >> 12) & 0x7FFFFF);
+}
+
+# The directional matrix of (d, c, extent, near, far) at the fast path's slack and at 2^-20 (every entry down the
+# exact path): 1 when the two agree bit for bit.
+fn dl_agree(d, c, e, n, f, m1, m2): i64 {
+    var keep: f64 = _sr_dl_slack;
+    sr_directional_light_matrix_at(d, c, e, n, f, m1);
+    var wide: f64 = 0x3EB0000000000000;
+    _sr_dl_slack = wide;
+    sr_directional_light_matrix_at(d, c, e, n, f, m2);
+    _sr_dl_slack = keep;
+    return same16(m1, m2);
+}
+
+# soorat's own: the directional matrices' exact path (ADR 0003) against the fast path. Widening the slack to 2^-20
+# sends every entry, the zero-length guard and the up switch near their boundaries, through the exact comparisons;
+# where the fast path decides at 2^-49, both must give the same bits. Seeded inputs over wide magnitudes, ±0 and
+# infinite extents and depth bounds; directions within 2^-24 of the up switch and of 1e-10f32 in length.
+fn test_dl_exact() {
+    test_group("directional_exact_path_agrees");
+    var d = alloc(16);
+    var c = alloc(16);
+    var m1 = alloc(64);
+    var m2 = alloc(64);
+    var bad = 0;
+    var i = 0;
+    while (i < 600) {
+        var k = 0;
+        while (k < 3) {
+            store32(d + k * 4, dl_f32(100, 154));
+            store32(c + k * 4, dl_f32(90, 160));
+            k = k + 1;
+        }
+        var e = dl_f32(110, 150) & 0x7FFFFFFF;
+        var n = dl_f32(100, 150);
+        var f = dl_f32(100, 150);
+        if (i % 50 == 7) { e = 0x7F800000; }
+        if (i % 50 == 11) { f = 0x7F800000; }
+        if (i % 50 == 13) { n = 0xFF800000; }
+        if (e != 0 && dl_agree(d, c, e, n, f, m1, m2) == 0) { bad = bad + 1; }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "600 seeded matrices: the exact path's bits");
+    # Directions near the up switch: y = 0.99f32·|(x, z)|/√(1 − 0.99f32²), rounded to f32.
+    var c99: f64 = f32_to(0x3F7D70A4);
+    var one: f64 = 1.0;
+    var k2: f64 = (c99 * c99) / (one - (c99 * c99));
+    bad = 0;
+    i = 0;
+    while (i < 200) {
+        var xb = dl_f32(120, 130);
+        var zb = dl_f32(120, 130);
+        var x: f64 = f32_to(xb);
+        var z: f64 = f32_to(zb);
+        var yy: f64 = ((x * x) + (z * z)) * k2;
+        var y: f64 = f64_sqrt(yy);
+        store32(d, xb);
+        store32(d + 4, f32_from(y) | ((i & 1) << 31));
+        store32(d + 8, zb);
+        var j = 0;
+        while (j < 3) {
+            store32(c + j * 4, dl_f32(110, 140));
+            j = j + 1;
+        }
+        if (dl_agree(d, c, 0x3F800000, 0, 0x41200000, m1, m2) == 0) { bad = bad + 1; }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "200 directions within 2^-24 of the up switch");
+    # Directions within 2^-24 of 1e-10f32 in length: (L·u, L·v, L·w) for a seeded unit-ish (u, v, w).
+    var l: f64 = f32_to(0x2EDBE6FF);
+    bad = 0;
+    i = 0;
+    while (i < 200) {
+        var ub: f64 = f32_to(dl_f32(118, 126) & 0x7FFFFFFF);
+        var vb: f64 = f32_to(dl_f32(118, 126) & 0x7FFFFFFF);
+        var wb: f64 = f32_to(dl_f32(118, 126) & 0x7FFFFFFF);
+        var nr: f64 = f64_sqrt(((ub * ub) + (vb * vb)) + (wb * wb));
+        var s: f64 = l / nr;
+        store32(d, f32_from(ub * s));
+        store32(d + 4, f32_from(vb * s));
+        store32(d + 8, f32_from(wb * s));
+        if (dl_agree(d, v3(0x3F800000, 0, 0xC0000000), 0x3F800000, 0, 0x41200000, m1, m2) == 0) { bad = bad + 1; }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "200 directions within 2^-24 of 1e-10f32 long");
+    return 0;
 }
 
 # Runs the ported shadow tests.
@@ -242,6 +345,7 @@ fn main() {
     }
     assert(inc == 1, "strictly increasing");
 
+    test_dl_exact();
     return assert_summary();
 }
 

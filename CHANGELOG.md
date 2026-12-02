@@ -198,12 +198,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     1 + 2^-24), and `animation.e.tsv` is removed. Rust 1.2.0's f32 `rem_euclid` rounds the wrap, even to the duration
     itself; it is wrong on 23 recorded rows (ADR 0002 #46). `check_anim` and the Rust models only it used are removed;
     `animation_reference` derives the copies and constants itself.
+  - **`shadow`'s directional matrices re-derived from correctness** (Part 0c, M4): `validate.py`'s
+    `directional_exact` (normalize cancels |d|, so each entry is z/√W for exact z and W; the z translation by an exact
+    comparator; IEEE 754's zeros on the exact values). 34 emitted rows: probe P25's up switch within 2^-55 of
+    0.99f32, |d| within 2^-70 of 1e-10f32 and near-midpoints, and hand-built zeros, ties, cancellations, guards and
+    infinities. Rust 1.2.0 was wrong on 712 of 1,448 recorded rows (ADR 0002 #50); `shadow.e.tsv` keeps only the
+    splits.
+  - **The port's directional matrices are now correct** (`src/shadow_math.cyr`): the numerators exact in f64, each
+    entry in f64 with a bound, else `_sr_dl_round` bisects on exact signs (`src/crsum.cyr`'s accumulator); the guards
+    and the up switch exact. `tests/shadow_math.tcyr` drives every entry down the exact path on 1,000 seeded matrices.
+    `shadow/directional_matrix`: 115 → 228 ns; `shadow/directional_matrix_centered`: 108 → 241 ns.
   - **`shadow`'s point lights, atlas and defaults re-derived from correctness** (Part 0c, M4): `validate.py`'s
     `shadow_reference` (Rust's operation structure on exact values, IEEE 754's specials where they enter). 9 emitted
     rows. Rust 1.2.0 was wrong on 31 point-light rows and 334 atlas UV rows (ADR 0002 #49).
   - **The port's point-light faces and atlas UVs are now correct** (`src/shadow_math.cyr`): each face entry exact
-    (0, ±1, ±p_k, or a quotient through `_sr_rq32`), the UVs `_sr_rq32` of exact integer quotients. The directional
-    matrices and splits stay class E until their bites.
+    (0, ±1, ±p_k, or a quotient through `_sr_rq32`), the UVs `_sr_rq32` of exact integer quotients.
   - **`env`'s mip chain re-derived from correctness** (Part 0c, M4): each level the exact average of the exactly
     decoded texels, encoded once (`validate.py`'s `env_chain_exact`); 13 emitted rows (probe P24's levels near a
     threshold, ties, signed zeros, NaN), and `env.cr.tsv` is removed. Rust 1.2.0 was right on the 20 recorded chains
