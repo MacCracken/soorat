@@ -5782,6 +5782,152 @@ def m5_heat_extra(module, fn):
     return out
 
 
+# ── acoustic_render: the correctness reference (ADR 0003), bite by bite ───────────────────────────────────────
+# - goonj's values are inputs (f64 in Cyrius goonj; the rows hold f32 values); the `into()` casts, the f32 arithmetic on
+#   them and soorat's own sub-calls (Color::lerp, unit_t, the heat map, signed_t, xz_heatmap_mesh) are the functions'
+#   own steps, so each output is its exact value rounded once.
+# - ray_paths_to_lines: a segment's colour start.lerp(end, 1 − e) channel by channel, e = Σ energies / 8 clamped to
+#   [0, 1] (0 when not finite) exactly: a + (b − a)·(1 − e) = (8b + (a − b)·Σe)/8.
+# - pressure_map_slice: the slice's height origin.y + y·spacing and its edges origin + i·spacing exact; a colour the
+#   heat map of unit_t's exact quotient, or signed_rgba(signed_t) (one rounding already).
+# - portal_to_lines, mode_pattern_to_mesh, directivity_balloon_to_mesh and coupled_decay_to_lines wait for their bites
+#   (`keep`, acoustic_render.e.tsv).
+
+ACOUSTIC_KEEP = ("portal_to_lines", "mode_pattern_to_mesh", "directivity_balloon_to_mesh", "coupled_decay_to_lines")
+
+
+def _ac_lerp(a, b, t):
+    """Color::lerp's channel a + (b − a)·t at its exact value rounded once (t a Fraction in [0, 1]); IEEE 754's zero
+    on the exact terms; a non-finite channel by IEEE 754 on stand-ins (t counts by being zero or not)."""
+    if not _finite(a, b):
+        tf = 0.0 if t == 0 else 1.0
+        return r32(a + (b - a) * tf)
+    return _out(_zadd(_z(a), _zmul(_zsub(_z(b), _z(a)), (t, 0))))
+
+
+def ray_exact(src, paths, ca, cb):
+    """ray_paths_to_lines at its exact values: the energy after a bounce Σe/8 clamped to [0, 1] (0 when the sum is not
+    finite), each segment coloured ca.lerp(cb, 1 − e)."""
+    out = []
+    for path in paths:
+        prev, e = src, _Q(1)
+        for pt, en in path:
+            col = [_ac_lerp(x, y, 1 - e) for x, y in zip(ca, cb)]
+            out += prev + col + pt + col
+            prev = pt
+            if all(math.isfinite(x) for x in en):
+                e = min(max(sum((_Q(x) for x in en), _Q(0)) / 8, _Q(0)), _Q(1))
+            else:
+                sf = -0.0
+                for x in en:
+                    sf += x
+                e = _Q(0) if not math.isfinite(sf) else min(max(_Q(sf) / 8, _Q(0)), _Q(1))
+    return out
+
+
+def pressure_slice_exact(dims, vals, org, sp, y, mode, alpha):
+    """pressure_map_slice at its exact values: y = origin.y + y·spacing and the edges origin + i·spacing exactly
+    (_th_edges), UVs i/n, a colour the heat map of unit_t's exact quotient (grid_t_exact) or signed_rgba(signed_t)."""
+    nx, ny, nz = dims
+    n = nx * ny * nz
+    if y >= ny or n == 0 or n > len(vals) or nx * nz > MAX_QUADS_N:
+        return [], []
+    sl = [vals[iz * ny * nx + y * nx + ix] for iz in range(nz) for ix in range(nx)]
+    fin = [v for v in sl if math.isfinite(v)]
+    mn, mx = (0.0, 0.0)
+    if fin:
+        mn, mx = fin[0], fin[0]
+        for v in fin[1:]:
+            mn = v if v <= mn else mn
+            mx = v if v >= mx else mx
+
+    def color(ix, iz):
+        v = sl[iz * nx + ix]
+        if mode == 1:
+            return signed_color(signed_t_exact(v, mn, mx, False))[0:3] + [alpha]
+        return heat_exact(grid_t_exact(v, mn, mx))[0:3] + [alpha]
+    gy = _th_out(_th_op('+', _th_z(org[1]), _th_op('*', (_Q(y), 0), _th_z(sp))))
+    vs, idx = [], []
+    for iz in range(nz):
+        z0, z1 = _th_edges(org[2], iz, sp)
+        v0, v1 = _rn32_q(_Q(iz, nz)), _rn32_q(_Q(iz + 1, nz))
+        for ix in range(nx):
+            col = color(ix, iz)
+            x0, x1 = _th_edges(org[0], ix, sp)
+            u0, u1 = _rn32_q(_Q(ix, nx)), _rn32_q(_Q(ix + 1, nx))
+            b = len(vs)
+            for pos, uv in (((x0, gy, z0), (u0, v0)), ((x1, gy, z0), (u1, v0)), ((x1, gy, z1), (u1, v1)),
+                            ((x0, gy, z1), (u0, v1))):
+                vs.append(list(pos) + [0.0, 1.0, 0.0] + list(uv) + col)
+            idx += [b + i for i in (0, 3, 2, 0, 2, 1)]
+    return vs, idx
+
+
+def acoustic_render_reference(fn, ins, outs):
+    """The correct outputs of one `acoustic_render` row (ADR 0003), as a fresh token list."""
+    rd = Rd(ins)
+    if fn == "ray_paths_to_lines":
+        src = rd.gs()
+        paths = []
+        for _ in range(rd.i()):
+            paths.append([(rd.gs(), rd.gs()) for _ in range(rd.i())])
+        return seq_tokens(ray_exact(src, paths, rd.gs(), rd.gs()))
+    if fn == "pressure_map_slice":
+        dims = [rd.i(), rd.i(), rd.i()]
+        vs, idx = pressure_slice_exact(dims, rd.gs(), rd.gs(), rd.g(), rd.i(), rd.i(), rd.g())
+        return seq_tokens(flat(vs), idx)
+    raise KeyError(fn)
+
+
+def _ac_ray_row(src, paths, ca, cb, what):
+    toks = ["v:3"] + [_gt(x) for x in src] + [f"i:{len(paths)}"]
+    for path in paths:
+        toks.append(f"i:{len(path)}")
+        for pt, en in path:
+            toks += ["v:3"] + [_gt(x) for x in pt] + [f"v:{len(en)}"] + [_gt(x) for x in en]
+    toks += ["v:4"] + [_gt(x) for x in ca] + ["v:4"] + [_gt(x) for x in cb]
+    return ("ray_paths_to_lines", " ".join(toks), "v:0", f"{EMITTED}probe P30: {what}")
+
+
+def _ac_slice_row(dims, vals, org, sp, y, mode, alpha, what):
+    toks = [f"i:{d}" for d in dims] + [f"v:{len(vals)}"] + [_gt(v) for v in vals] + ["v:3"] + [_gt(x) for x in org]
+    toks += [_gt(sp), f"i:{y}", f"i:{mode}", _gt(alpha)]
+    return ("pressure_map_slice", " ".join(toks), "v:0 v:0", f"{EMITTED}probe P30: {what}")
+
+
+def acoustic_render_extra():
+    """Emitted acoustic_render rows (ADR 0003): ray colours at and just past a midpoint (an energy 2^-60 that f64's
+    sum drops), the clamp's ends exactly and just inside, zeros; pressure slices at the heat map's band edges, with
+    f64-only origins' cousins (large indices), signed zeros and non-finite values."""
+    m = 0.5 + 3 * 2.0 ** -25                          # an f32 midpoint whose even neighbour lies above it
+    e8 = 8 * (1 - m)                                  # 4 − 3·2^-22, an f32: S/8 = 1 − m, so t = m
+    z8 = [0.0] * 6
+    pt = (1.0, 2.0, 3.0)
+    up, down = (0.0, 0.0, 0.0, 0.0), (1.0, 1.0, 1.0, 1.0)
+    rows = [
+        _ac_ray_row((0.0, 0.0, 0.0), [[(pt, [e8, 0.0] + z8), (pt, [e8, 2.0 ** -60] + z8), (pt, [e8, -(2.0 ** -60)] + z8),
+                                       (pt, [0.0] * 8)]], up, down,
+                    "t = m, an f32 midpoint (a tie), then m − 2^-63 and m + 2^-63, which f64's sum drops"),
+        _ac_ray_row((0.0, 0.0, 0.0), [[(pt, [8.0] + [0.0] * 7), (pt, [8.0, 2.0 ** -60] + z8),
+                                       (pt, [8.0, -(2.0 ** -60)] + z8), (pt, [0.0] * 8), (pt, [2.0 ** -60] + [0.0] * 7),
+                                       (pt, [-(2.0 ** -60), 2.0 ** -70] + z8), (pt, [0.0] * 8)]], (0.25, -0.0, 1.0, 0.0),
+                    (0.75, 0.0, -2.0, 1.0), "S = 8 exactly (t = 0), just past and just inside it; S = 0, 2^-60 and "
+                    "−2^-60 + 2^-70 (t = 1 or just inside)"),
+        _ac_ray_row((-0.0, 0.0, -0.0), [[(pt, [-0.0] * 8), (pt, [1.0] * 8), (pt, [0.5] * 8)]], (-0.0, 0.0, -0.0, 0.0),
+                    (-0.0, -0.0, 0.0, 0.0), "zero colours: every channel a zero, IEEE 754's signs along a + (b − a)·t"),
+        _ac_ray_row((0.0, 0.0, 0.0), [[(pt, [3e38] * 8), (pt, [-3e38] * 4 + [3e38] * 4), (pt, [1e-45] * 8)]],
+                    (0.0, 0.5, 1.0, 1.0), (1.0, 0.5, 0.0, 1.0), "energies past f32's sum (exact: e = 1), cancelling, "
+                    "and subnormal"),
+        _ac_slice_row([5, 1, 1], [0.0, 1.0, 2.0, 3.0, 4.0], (0.0, 0.0, 0.0), 1.0, 0, 0, 1.0,
+                      "t at 0, ¼, ½, ¾ and 1 exactly: every band's edge"),
+        _ac_slice_row([3, 1, 1], [-0.0, 0.0, 1.0], (-0.0, -0.0, -0.0), -0.0, 0, 1, 0.5,
+                      "signed: −0, +0 and 1 over a scale of 1; origin and spacing −0"),
+        _ac_slice_row([2, 3, 1], [1.0, 2.0, 0.5, 3e38, math.nan, -math.inf], (1e30, -3.0, 1e-30), 1e30, 2, 0, 1.0,
+                      "a slice of NaN and −∞ (the zero colour), origin and spacing 10^30 apart in exponent"),
+    ]
+    return rows
+
+
 def check_acoustic():
     """Re-derives every `acoustic` and `acoustic_render` row; returns (rows that differ, the acoustic_render.e.tsv
     rows, {fn: (rows, differing)})."""
@@ -5792,18 +5938,17 @@ def check_acoustic():
     path = os.path.join(GOLDEN, "acoustic_render.tsv")
     if not os.path.exists(path):
         return bad, erows, gains
+    bad += rederive_module("acoustic_render", "each output at its exact value rounded once (scripts/oracle/validate.py's "
+                           "acoustic_render_reference); portal_to_lines, mode_pattern_to_mesh, "
+                           "directivity_balloon_to_mesh and coupled_decay_to_lines wait for their bites (Rust's outputs, "
+                           "acoustic_render.e.tsv)", acoustic_render_reference, acoustic_render_extra(),
+                           keep=ACOUSTIC_KEEP)
     _, body = rows(path)
     for fn, _cls, ins, outs, note in body:
+        if fn not in ACOUSTIC_KEEP:
+            continue
         rd, want = Rd(ins), g_values(outs)
-        if fn == "ray_paths_to_lines":
-            src = rd.gs()
-            paths = []
-            for _ in range(rd.i()):
-                paths.append([(rd.gs(), rd.gs()) for _ in range(rd.i())])
-            ca, cb = rd.gs(), rd.gs()
-            ok = same(ray_lines(src, paths, ca, cb, True), want)
-            once = ray_lines(src, paths, ca, cb, False)
-        elif fn == "portal_to_lines":
+        if fn == "portal_to_lines":
             pos, n, w, h, col, ln = rd.gs(), rd.gs(), rd.g(), rd.g(), rd.gs(), rd.g()
             ok = same(portal_lines(pos, n, w, h, col, ln, r32), want)
             once = portal_lines(pos, n, w, h, col, ln, ident)
@@ -5813,13 +5958,6 @@ def check_acoustic():
             ok = decay_rust_ok(dc_in, prm, want)
             once = decay_vertices(decay_steps(dc_in, prm, ident, lambda i, k, x: cr_exp(x), lambda i, x: cr_log10(x),
                                               CR_LN10))
-        elif fn == "pressure_map_slice":
-            dims = [rd.i(), rd.i(), rd.i()]
-            vals, org, sp, y, mode, alpha = rd.gs(), rd.gs(), rd.g(), rd.i(), rd.i(), rd.g()
-            vs, idx = pressure_slice_ref(dims, vals, org, sp, y, mode, alpha, True)
-            ok = same(flat(vs), want) and idx == i_values(outs)
-            vs_e, once_idx = pressure_slice_ref(dims, vals, org, sp, y, mode, alpha, False)
-            once = flat(vs_e)
         elif fn == "mode_pattern_to_mesh":
             dims = [rd.i(), rd.i()]
             pat, w, d, hs, mode, alpha = rd.gs(), rd.g(), rd.g(), rd.g(), rd.i(), rd.g()
@@ -5843,7 +5981,7 @@ def check_acoustic():
             continue
         n, d = gains.get(fn, (0, 0))
         if not same(once, want):
-            mesh_fn = fn in ("pressure_map_slice", "mode_pattern_to_mesh", "directivity_balloon_to_mesh")
+            mesh_fn = fn in ("mode_pattern_to_mesh", "directivity_balloon_to_mesh")
             toks = seq_tokens(once, once_idx if mesh_fn else None)
             erows.append(f"{fn}\t{ins}\t{toks}\t{note}: f64 once vs Rust f32")
             d += 1

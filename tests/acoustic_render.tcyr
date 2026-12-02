@@ -2,8 +2,8 @@
 # without the `acoustics` feature (heat map, signed colour, normal basis, params), the 9 for ray paths, portals and
 # coupled decays (part a) and the 15 for pressure slices, room modes and directivity balloons (part b). Cyrius-only
 # tests check the parameter layouts, a NaN band's energy, the decay curve's ends and the balloon's nearest-azimuth
-# ties. The golden rows (tests/golden/acoustic.tsv, acoustic_render.tsv) are replayed by tests/parity.tcyr and
-# tests/parity_acoustics.tcyr.
+# ties, and that a ray colour's exact path agrees with its fast path (ADR 0003). The golden rows
+# (tests/golden/acoustic.tsv, acoustic_render.tsv) are replayed by tests/parity.tcyr and tests/parity_acoustics.tcyr.
 
 include "tests/lib.cyr"
 include "src/crmath_ext.cyr"
@@ -108,6 +108,135 @@ fn vcolor_is(b, i, c): i64 { return memeq(load64(b) + i * 28 + 12, c, 16); }
 fn vy(b, i): f64 {
     var y: f64 = f32_to(load32(load64(b) + i * 28 + 4));
     return y;
+}
+
+# ── soorat's own: the ray colours' exact path (ADR 0003) ─────────────────────────────
+
+var ac_seed = 30;
+
+# A seeded 53-bit integer.
+fn ac_rnd(): i64 {
+    ac_seed = (ac_seed * 6364136223846793005 + 1442695040888963407) & 0x7FFFFFFFFFFFFFFF;
+    return ac_seed >> 10;
+}
+
+# A seeded f64 (bits): a random sign and significand, a biased exponent in [lo, hi]; ±0 one time in 8.
+fn ac_f64(lo, hi): i64 {
+    var r = ac_rnd();
+    if (r % 8 == 0) { return ((r >> 3) & 1) << 63; }
+    var e = lo + ((r >> 4) % (hi - lo + 1));
+    return (((r >> 40) & 1) << 63) | (e << 52) | (ac_rnd() & 0xFFFFFFFFFFFFF);
+}
+
+# A seeded f32 (bits) in [0, 2) or its negative, ±0 one time in 8.
+fn ac_f32(): i64 {
+    var r = ac_rnd();
+    if (r % 8 == 0) { return ((r >> 3) & 1) << 31; }
+    return (((r >> 40) & 1) << 31) | ((0x70 + ((r >> 4) % 16)) << 23) | ((r >> 12) & 0x7FFFFF);
+}
+
+# 1 when a bounce's state and colour (energies at eb, colours ca and cb) are the same at the slack and at 2^-20.
+fn ac_ray_agree(eb, ca, cb): i64 {
+    var keep: f64 = _sr_xq_slack;
+    var c1[16];
+    var c2[16];
+    var s1 = _sr_ray_state(eb);
+    _sr_ray_color(ca, cb, s1, eb, &c1);
+    var wide: f64 = 0x3EB0000000000000;
+    _sr_xq_slack = wide;
+    var s2 = _sr_ray_state(eb);
+    _sr_ray_color(ca, cb, s2, eb, &c2);
+    _sr_xq_slack = keep;
+    if (s1 == s2 && load64(&c1) == load64(&c2) && load64(&c1 + 8) == load64(&c2 + 8)) { return 1; }
+    return 0;
+}
+
+# soorat's own: a ray colour's exact path against its fast path. Widening the slack to 2^-20 sends every channel and
+# the clamp's tests through the exact comparisons; where the fast path decides, both must give the same bits. Seeded
+# energies: moderate, summing to within 2^-60 of 0 or 8, over wide magnitudes (past f64's largest summed), and at a
+# channel's midpoint (8·(1 − m) and ±2^-60).
+fn test_ac_exact() {
+    test_group("ray_colour_exact_path_agrees");
+    var eb[80];
+    var ca[16];
+    var cb[16];
+    var bad = 0;
+    var zero: f64 = 0.0;
+    var eight: f64 = 8.0;
+    var i = 0;
+    while (i < 800) {
+        var kind = i % 5;
+        var k = 0;
+        while (k < 8) {
+            var e: f64 = ac_f64(1015, 1024);
+            if (kind == 1) { e = ac_f64(1, 2046); }
+            if (kind == 2 || kind == 3) { e = zero; }
+            store64(&eb + k * 8, e);
+            k = k + 1;
+        }
+        var tiny: f64 = ac_f64(950, 990);
+        if (kind == 2) {
+            store64(&eb, tiny);
+            var mt: f64 = zero - tiny;
+            var hm: f64 = mt * 0.5;
+            if (i % 2 == 0) { store64(&eb + 8, hm); }
+        }
+        if (kind == 3) {
+            var e0: f64 = eight;
+            if (i % 3 == 0) { e0 = eight - tiny; }
+            if (i % 3 == 1) { e0 = eight + tiny; }
+            store64(&eb, e0);
+        }
+        if (kind == 4) {
+            var m: f64 = f64_from(0x1000000 + 2 * (ac_rnd() % 0x800000) + 1);
+            var s25: f64 = 0x3E60000000000000;
+            var mid: f64 = m * s25;
+            var one: f64 = 1.0;
+            var p: f64 = (one - mid) * eight;
+            var t60: f64 = 0x3C30000000000000;
+            store64(&eb, p);
+            var dj: f64 = t60 * f64_from(i % 3);
+            if (i % 2 == 0) { dj = zero - dj; }
+            store64(&eb + 8, dj);
+            k = 2;
+            while (k < 8) {
+                store64(&eb + k * 8, zero);
+                k = k + 1;
+            }
+        }
+        k = 0;
+        while (k < 4) {
+            store32(&ca + k * 4, ac_f32());
+            store32(&cb + k * 4, ac_f32());
+            k = k + 1;
+        }
+        if (kind == 4) {
+            store32(&ca, 0);
+            store32(&cb, 0x3F800000);
+        }
+        bad = bad + 1 - ac_ray_agree(&eb, &ca, &cb);
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "states and channels: the same bits on both paths");
+    # goonj's f64 energies can sum past f64's largest: the sign decides the clamp (e = 1 or 0).
+    var big: f64 = 0x7FE0000000000000;
+    var nbig: f64 = 0xFFE0000000000000;
+    var k2 = 0;
+    while (k2 < 8) {
+        store64(&eb + k2 * 8, big);
+        k2 = k2 + 1;
+    }
+    assert_eq(_sr_ray_state(&eb), 2, "a sum past f64's largest is past 8: t = 0");
+    k2 = 0;
+    while (k2 < 8) {
+        store64(&eb + k2 * 8, nbig);
+        k2 = k2 + 1;
+    }
+    assert_eq(_sr_ray_state(&eb), 1, "a sum past f64's most negative is below 0: t = 1");
+    # A slice's height beside an infinite origin is the origin's, even where y·spacing overflows f64.
+    var ninf: f64 = 0xFFF0000000000000;
+    var huge: f64 = 0x7FEFFFFFFFFFFFFF;
+    assert_eq(_sr_ac_height(ninf, 2, huge), 0xFF800000, "−∞ plus a finite y·spacing is −∞, not NaN");
 }
 
 # Runs the ported acoustic_render tests of part a and the Cyrius-only ones.
@@ -464,6 +593,7 @@ fn main() {
     assert(t_near(vy(lb, nv - 1), minus1, eps6) == 1, "y down to -1 (y_scale) at -60 dB");
     SrLineBatch_drop(lb);
 
+    test_ac_exact();
     return assert_summary();
 }
 

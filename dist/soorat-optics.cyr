@@ -7626,8 +7626,8 @@ fn sr_xz_heatmap_mesh(grid, color_fn, ctx, a, out) {
 }
 
 # sr_xz_heatmap_mesh for nx × nz cells at height gy (f32 bits), each edge edge_fn(ectx, axis, i, far) (f32 bits: axis 0
-# is x, 1 is z; far 1 is cell i's far edge), so a caller with other origin and spacing types (ushma's f64, in
-# src/thermo_render.cyr) rounds its own exact edges.
+# is x, 1 is z; far 1 is cell i's far edge), so a caller with f64 origins and spacings (ushma's, goonj's) rounds its
+# exact edges (_sr_xq_edge).
 fn _sr_xz_mesh(nx, nz, gy, edge_fn, ectx, color_fn, ctx, a, out) {
     if (nx <= 0 || nz <= 0 || nx > 9223372036854775807 / nz) { return _sr_mesh_empty(out); }
     var cells = nx * nz;
@@ -8201,6 +8201,416 @@ fn _sr_lattice_into(rows, cols, ib) {
         r = r + 1;
     }
     return ib;
+}
+
+# ── exact quotients (ADR 0003): the renderers' shared fallbacks ─────────────────────────
+# src/thermo_render.cyr and src/acoustic_render.cyr round values N/D (sums of products of ushma's or goonj's f64 values)
+# once: an f64 evaluation with a bound (the slack, which the tests widen), then these exact paths.
+
+var _sr_xq_slack: f64 = 0x3CD0000000000000;  # 2^-50: the fast paths' relative bound (the tests widen it)
+var _SR_XQ_TINY: f64 = 0x0170000000000000;   # 2^-1000: the fast paths' absolute bound (subnormal roundings)
+var _SR_XQ_BIG: f64 = 0x7830000000000000;    # 2^900: TwoProduct's safe range
+var _SR_XQ_SMALL: f64 = 0x07B0000000000000;  # 2^-900
+
+# A value N/D (D > 0), N and D sums of signed products of one to three f64 factors, rounded once to f32: _sr_dl_round
+# (src/shadow_math.cyr) bisects on the exact sign of N − m·D in src/crsum.cyr's accumulator, which spans f64's whole
+# range. A context (512 bytes) holds m at 0 (where _sr_dl_round stores it), the accumulator's address (1072 bytes) at
+# 8, the numerator's and the denominator's term counts at 16 and 24, and from 32 up to 10 terms, the numerator's
+# first, 48 bytes each: neg (1 subtracts), the factor count, the factors (f64) and a slot for m.
+
+# Clears ctx's terms and points it at the accumulator acc.
+fn _sr_xq_init(ctx, acc) {
+    store64(ctx + 8, acc);
+    store64(ctx + 16, 0);
+    store64(ctx + 24, 0);
+    return ctx;
+}
+
+# Appends the term ±a·b·c (its first nf factors) to ctx's numerator (den 0) or denominator (den 1).
+fn _sr_xq_term(ctx, den, neg, nf, a: f64, b: f64, c: f64) {
+    var t = ctx + 32 + (load64(ctx + 16) + load64(ctx + 24)) * 48;
+    store64(t, neg);
+    store64(t + 8, nf);
+    store64(t + 16, a);
+    store64(t + 24, b);
+    store64(t + 32, c);
+    store64(ctx + 16 + den * 8, load64(ctx + 16 + den * 8) + 1);
+    return ctx;
+}
+
+# The sign of N − m·D for the f64 m at ctx (_sr_dl_round's comparator). Every product's lowest bit is at least
+# 2^-2148 and its value below 2^2048 (src/crsum.cyr's _sr_xs_prodn): f64 factors with small integers, halves, f32
+# values or an f32 midpoint, or the callers' guards.
+#must_use
+fn _sr_xq_cmp(ctx): i64 {
+    var acc = load64(ctx + 8);
+    _sr_xs_clear(acc);
+    var nn = load64(ctx + 16);
+    var n = nn + load64(ctx + 24);
+    var mb = load64(ctx);
+    var k = 0;
+    while (k < n) {
+        var t = ctx + 32 + k * 48;
+        var nf = load64(t + 8);
+        var neg = load64(t);
+        if (k >= nn) {
+            store64(t + 16 + nf * 8, mb);
+            nf = nf + 1;
+            neg = neg ^ 1;
+        }
+        _sr_xs_prodn(acc, t + 16, nf, neg);
+        k = k + 1;
+    }
+    return _sr_xs_sign(acc);
+}
+
+# The sign of N − m·D.
+#must_use
+fn _sr_xq_sign(ctx, m: f64): i64 {
+    store64(ctx, m);
+    return _sr_xq_cmp(ctx);
+}
+
+# N/D rounded once to f32 (bits), ties to even, where that lies between the f32 lo and hi (bits, lo ≤ hi). A zero
+# result takes N's sign, or z0 (the caller's, by IEEE 754's rules on its formula) when N is exactly 0.
+#must_use
+fn _sr_xq_round(ctx, lo, hi, z0): i64 {
+    var r = _sr_dl_round(lo, hi, &_sr_xq_cmp, ctx);
+    if ((r & 0x7FFFFFFF) != 0) { return r; }
+    var zero: f64 = 0.0;
+    var s = _sr_xq_sign(ctx, zero);
+    if (s > 0) { return 0; }
+    if (s < 0) { return 0x80000000; }
+    return z0;
+}
+
+# Stores the f32 (bits) of x − e and x + e at out (two words): a bracket of RN(t) when e is at least twice |t − x|
+# (x ± e, rounded, still hold t); −∞ and +∞ when either is NaN.
+fn _sr_xq_bracket(x: f64, e: f64, out) {
+    var xl: f64 = x - e;
+    var xh: f64 = x + e;
+    if (xl != xl || xh != xh) {
+        store64(out, 0xFF800000);
+        store64(out + 8, 0x7F800000);
+        return out;
+    }
+    store64(out, f32_from(xl));
+    store64(out + 8, f32_from(xh));
+    return out;
+}
+
+# 1 when hi − lo exceeds f64::EPSILON exactly (lo and hi finite): the f64 difference decides (rounding keeps its order
+# with EPSILON, an f64), except at EPSILON itself, where TwoSum's error does. A difference past f64's largest passes.
+#must_use
+fn _sr_xq_wide(lo: f64, hi: f64): i64 {
+    var s: f64 = hi - lo;
+    if (s > _SR_VIZ_EPS64) { return 1; }
+    if (s < _SR_VIZ_EPS64) { return 0; }
+    var ts[16];
+    var zero: f64 = 0.0;
+    var nl: f64 = zero - lo;
+    _sr_two_sum(hi, nl, &ts);
+    var e: f64 = load64(&ts + 8);
+    if (e > zero) { return 1; }
+    return 0;
+}
+
+# o + e·(k·d) rounded once to f32 (bits), for finite f64 o, e and d and an integer 0 ≤ k < 2^53. A zero product (k, e
+# or d zero) gives o plus its signed zero (the sign of e·d), exact in f64: IEEE 754's sign on the formula. Else a finite
+# f64 evaluation x is within 2^-52·|e·k·d| + 2^-53·|x| (+ 2^-1074 for a subnormal product) of the exact value, a
+# quarter of the slack: when that interval narrows to one nonzero f32, it is x's. Else (k·d may overflow) the exact
+# terms through _sr_xq_round, a zero there a cancellation's +0; except that with |e·d| ≥ 2^1100 the value is ±∞
+# (|o| < 2^1024 can't cancel it), of the product's sign.
+#must_use
+fn _sr_xq_lin(o: f64, e: f64, k, d: f64): i64 {
+    var zero: f64 = 0.0;
+    var one: f64 = 1.0;
+    var ev: f64 = e;
+    var dv: f64 = d;
+    var be = load64(&ev);
+    var bd = load64(&dv);
+    if (k == 0 || e == zero || d == zero) {
+        var pz: f64 = zero;
+        if ((((be ^ bd) >> 63) & 1) == 1) { pz = zero * (zero - one); }
+        var oz: f64 = o + pz;
+        return f32_from(oz);
+    }
+    var fk: f64 = f64_from(k);
+    var q: f64 = fk * d;
+    var p: f64 = e * q;
+    var x: f64 = o + p;
+    var ap: f64 = p;
+    if (ap < zero) { ap = zero - ap; }
+    var ax: f64 = x;
+    if (ax < zero) { ax = zero - ax; }
+    var eb: f64 = ((ap + ax) * _sr_xq_slack) + _SR_XQ_TINY;
+    var r = f32_from(x);
+    var xl: f64 = x - eb;
+    var xh: f64 = x + eb;
+    var fx: f64 = x - x;
+    if (fx == zero && (r & 0x7FFFFFFF) != 0 && f32_from(xl) == r && f32_from(xh) == r) { return r; }
+    if (((be >> 52) & 0x7FF) + ((bd >> 52) & 0x7FF) >= 3146) {
+        if ((((be ^ bd) >> 63) & 1) == 1) { return 0xFF800000; }
+        return 0x7F800000;
+    }
+    var acc[1072];
+    var ctx[512];
+    _sr_xq_init(&ctx, &acc);
+    _sr_xq_term(&ctx, 0, 0, 1, o, zero, zero);
+    _sr_xq_term(&ctx, 0, 0, 3, e, fk, d);
+    _sr_xq_term(&ctx, 1, 0, 1, one, zero, zero);
+    var br[16];
+    _sr_xq_bracket(x, eb, &br);
+    return _sr_xq_round(&ctx, load64(&br), load64(&br + 8), 0);
+}
+
+# 1 when a − b is exact in f64 (finite, TwoSum's error zero).
+#must_use
+fn _sr_xq_sub_ok(a: f64, b: f64): i64 {
+    var zero: f64 = 0.0;
+    var s: f64 = a - b;
+    var fs: f64 = s - s;
+    if (fs != zero) { return 0; }
+    var nb: f64 = zero - b;
+    var bv: f64 = s - a;
+    var e: f64 = (a - (s - bv)) + (nb - bv);
+    if (e == zero) { return 1; }
+    return 0;
+}
+
+# 1 when q, the f64 quotient a/b, is exact: TwoProduct(q, b) = (a, 0), where |a|, |b| and |q| lie in (2^-900, 2^900)
+# (Dekker's split can't overflow nor the low part underflow); 0 otherwise.
+#must_use
+fn _sr_xq_quot_ok(a: f64, b: f64, q: f64): i64 {
+    var aa: f64 = _sr_abs64(a);
+    var ab: f64 = _sr_abs64(b);
+    var aq: f64 = _sr_abs64(q);
+    if (aa < _SR_XQ_SMALL || ab < _SR_XQ_SMALL || aq < _SR_XQ_SMALL) { return 0; }
+    if (aa > _SR_XQ_BIG || ab > _SR_XQ_BIG || aq > _SR_XQ_BIG) { return 0; }
+    var h, l = _sr_km_two_prod(q, b);
+    var zero: f64 = 0.0;
+    if (h == a && l == zero) { return 1; }
+    return 0;
+}
+
+# ── the heat map of an exact quotient ─────────────────────────────────────────────────
+
+# The heat map of t into out when every t in [tl, th] (0 ≤ tl ≤ th, the exact t > 0) gives one colour: inside one band
+# each channel's ends are exact (4t, and 2 − 4t, 4t − 2 and 4 − 4t by Sterbenz), so when both narrow alike that is the
+# colour (a channel that narrows to zero is +0: the exact one is ≥ 0). 1 when decided.
+#must_use
+fn _sr_xq_heat_iv(tl: f64, th: f64, out): i64 {
+    var one: f64 = 1.0;
+    var q1: f64 = 0.25;
+    var q2: f64 = 0.5;
+    var q3: f64 = 0.75;
+    var two: f64 = 2.0;
+    var four: f64 = 4.0;
+    var l4: f64 = tl * four;
+    var h4: f64 = th * four;
+    if (tl >= one) {
+        sr_visualization_heat_map(0x3F800000, out);
+        return 1;
+    }
+    var c = 0 - 1;
+    if (th < q1) {
+        c = f32_from(l4);
+        if (f32_from(h4) != c) { return 0; }
+        _sr_color_set(out, 0, c, 0x3F800000, 0x3F800000);
+        return 1;
+    }
+    if (tl >= q1 && th < q2) {
+        var b1: f64 = two - h4;
+        var b2: f64 = two - l4;
+        c = f32_from(b1);
+        if (f32_from(b2) != c) { return 0; }
+        _sr_color_set(out, 0, 0x3F800000, c, 0x3F800000);
+        return 1;
+    }
+    if (tl >= q2 && th < q3) {
+        var r1: f64 = l4 - two;
+        var r2: f64 = h4 - two;
+        c = f32_from(r1);
+        if (f32_from(r2) != c) { return 0; }
+        _sr_color_set(out, c, 0x3F800000, 0, 0x3F800000);
+        return 1;
+    }
+    if (tl >= q3 && th < one) {
+        var g1: f64 = four - h4;
+        var g2: f64 = four - l4;
+        c = f32_from(g1);
+        if (f32_from(g2) != c) { return 0; }
+        _sr_color_set(out, 0x3F800000, c, 0, 0x3F800000);
+        return 1;
+    }
+    return 0;
+}
+
+# Fills ctx (over the accumulator acc) with N = p·A + q·B and D = B. hs holds t = A/B: A's term count at 0, B's at 8,
+# then A's (c, a) pairs and B's (d, b) pairs (f64; A = Σ c·a, B = Σ d·b > 0). q = 0 leaves B out of N.
+fn _sr_xq_build(ctx, acc, hs, p: f64, q: f64) {
+    _sr_xq_init(ctx, acc);
+    var na = load64(hs);
+    var nb = load64(hs + 8);
+    var pb = hs + 16 + na * 16;
+    var zero: f64 = 0.0;
+    var k = 0;
+    while (k < na) {
+        var c: f64 = load64(hs + 16 + k * 16);
+        var a: f64 = load64(hs + 24 + k * 16);
+        _sr_xq_term(ctx, 0, 0, 3, p, c, a);
+        k = k + 1;
+    }
+    k = 0;
+    while (q != zero && k < nb) {
+        var d: f64 = load64(pb + k * 16);
+        var b: f64 = load64(pb + 8 + k * 16);
+        _sr_xq_term(ctx, 0, 0, 3, q, d, b);
+        k = k + 1;
+    }
+    k = 0;
+    while (k < nb) {
+        var d2: f64 = load64(pb + k * 16);
+        var b2: f64 = load64(pb + 8 + k * 16);
+        _sr_xq_term(ctx, 1, 0, 2, d2, b2, zero);
+        k = k + 1;
+    }
+    return ctx;
+}
+
+# Stores the pair (c, a) as hs's slot k.
+fn _sr_xq_pair(hs, k, c: f64, a: f64) {
+    store64(hs + 16 + k * 16, c);
+    store64(hs + 24 + k * 16, a);
+    return hs;
+}
+
+# A heat-map channel (p·A + q·B)/B in [0, 1] rounded once (f32 bits): c = p·t + q over [tl, th] (have 1) brackets it,
+# clamped to 0 … 1 (where c lies in [0, 1] its band's t gives exact ends: p·t is exact, the sum by Sterbenz; the
+# channel lies in both, so the ends never cross); else 0 … 1.
+#must_use
+fn _sr_xq_chan(ctx, acc, hs, p: f64, q: f64, tl: f64, th: f64, have): i64 {
+    _sr_xq_build(ctx, acc, hs, p, q);
+    var lo = 0;
+    var hi = 0x3F800000;
+    if (have == 1) {
+        var c1: f64 = (p * tl) + q;
+        var c2: f64 = (p * th) + q;
+        var o1 = _sr_f32_ord(f32_from(c1));
+        var o2 = _sr_f32_ord(f32_from(c2));
+        if (o2 < o1) {
+            var sw = o1;
+            o1 = o2;
+            o2 = sw;
+        }
+        if (o1 > 0) { lo = o1; }
+        if (o2 < 0x3F800000) { hi = o2; }
+    }
+    return _sr_xq_round(ctx, lo, hi, 0);
+}
+
+# The heat map of t = A/B (hs, _sr_xq_build) at its exact value into out: t's sign and the clamp at 1, then the band
+# (4A against B, 2A against B, 4A against 3B) and its channel 4t, 2 − 4t, 4t − 2 or 4 − 4t by exact signs. [tl, th]
+# (have 1) holds t. z0 is t's zero (f32 bits) when A is exactly 0; every other zero channel is +0.
+fn _sr_xq_heat_x(hs, tl: f64, th: f64, have, z0, out) {
+    var acc[1072];
+    var ctx[512];
+    var zero: f64 = 0.0;
+    var one: f64 = 1.0;
+    var two: f64 = 2.0;
+    var three: f64 = 3.0;
+    var four: f64 = 4.0;
+    var m2: f64 = zero - two;
+    var m4: f64 = zero - four;
+    _sr_xq_build(&ctx, &acc, hs, one, zero);
+    var s = _sr_xq_sign(&ctx, zero);
+    if (s < 0) { return sr_visualization_heat_map(0, out); }
+    if (s == 0) { return sr_visualization_heat_map(z0, out); }
+    if (_sr_xq_sign(&ctx, one) >= 0) { return sr_visualization_heat_map(0x3F800000, out); }
+    _sr_xq_build(&ctx, &acc, hs, four, zero);
+    if (_sr_xq_sign(&ctx, one) < 0) {
+        var g = _sr_xq_chan(&ctx, &acc, hs, four, zero, tl, th, have);
+        return _sr_color_set(out, 0, g, 0x3F800000, 0x3F800000);
+    }
+    if (_sr_xq_sign(&ctx, two) < 0) {
+        var b = _sr_xq_chan(&ctx, &acc, hs, m4, two, tl, th, have);
+        return _sr_color_set(out, 0, 0x3F800000, b, 0x3F800000);
+    }
+    if (_sr_xq_sign(&ctx, three) < 0) {
+        var r = _sr_xq_chan(&ctx, &acc, hs, four, m2, tl, th, have);
+        return _sr_color_set(out, r, 0x3F800000, 0, 0x3F800000);
+    }
+    var g4 = _sr_xq_chan(&ctx, &acc, hs, m4, four, tl, th, have);
+    return _sr_color_set(out, 0x3F800000, g4, 0, 0x3F800000);
+}
+
+# _sr_xz_mesh's edge for f64 origins and spacings (ectx: origin x and z, then dx and dz; ushma's grids, goonj's
+# pressure slices): o + (i + far)·d at its exact value rounded once (_sr_xq_lin; its zero's sign is Rust's
+# x0 + d's too). A non-finite term: IEEE 754 on the exact terms (o's own beside a finite spacing, else Rust's two
+# operations in f64, exact there).
+#must_use
+fn _sr_xq_edge(ectx, axis, i, far): i64 {
+    var o: f64 = load64(ectx + axis * 8);
+    var d: f64 = load64(ectx + 16 + axis * 8);
+    var zero: f64 = 0.0;
+    var fo: f64 = o - o;
+    var fd: f64 = d - d;
+    if (fd == zero) {
+        if (fo == zero) {
+            var one: f64 = 1.0;
+            return _sr_xq_lin(o, one, i + far, d);
+        }
+        return f32_from(o);
+    }
+    var fi: f64 = f64_from(i);
+    var x: f64 = o + (fi * d);
+    if (far == 1) { x = x + d; }
+    return f32_from(x);
+}
+
+# The heat map of unit_t's exact clamped quotient t = (v − mn)/(mx − mn) into out, its alpha alpha (f32 bits): a value
+# strictly inside a range wider than f64::EPSILON (all finite) through _sr_xq_heat_iv on its f64 interval, or on t
+# itself when every step is exact (as at a band's edge t = ¼), else _sr_xq_heat_x; otherwise t is exactly 0, ±0, 1 or
+# NaN, and unit_t's f32 is it (sr_unit_t, exact). Mirrors `heat_rgba(unit_t(v, min, max), alpha)`.
+fn _sr_xq_unit_heat(v: f64, mn: f64, mx: f64, alpha, out) {
+    var zero: f64 = 0.0;
+    var fv: f64 = v - v;
+    var fn0: f64 = mn - mn;
+    var fx: f64 = mx - mx;
+    var inside = 0;
+    if (fv == zero && fn0 == zero && fx == zero && v > mn && v < mx) { inside = _sr_xq_wide(mn, mx); }
+    if (inside == 0) { return sr_heat_rgba(sr_unit_t(v, mn, mx), alpha, out); }
+    var d: f64 = v - mn;
+    var s: f64 = mx - mn;
+    var tq: f64 = d / s;
+    var et: f64 = (tq * _sr_xq_slack) + _SR_XQ_TINY;
+    var tl: f64 = tq - et;
+    if (tl < zero) { tl = zero; }
+    var th: f64 = tq + et;
+    var have = 0;
+    var fs: f64 = s - s;
+    if (fs == zero) { have = 1; }
+    var done = 0;
+    if (have == 1) {
+        done = _sr_xq_heat_iv(tl, th, out);
+        if (done == 0 && _sr_xq_sub_ok(v, mn) == 1 && _sr_xq_sub_ok(mx, mn) == 1) {
+            if (_sr_xq_quot_ok(d, s, tq) == 1) { done = _sr_xq_heat_iv(tq, tq, out); }
+        }
+    }
+    if (done == 0) {
+        var hs[96];
+        var one: f64 = 1.0;
+        var m1: f64 = zero - one;
+        store64(&hs, 2);
+        store64(&hs + 8, 2);
+        _sr_xq_pair(&hs, 0, one, v);
+        _sr_xq_pair(&hs, 1, m1, mn);
+        _sr_xq_pair(&hs, 2, one, mx);
+        _sr_xq_pair(&hs, 3, m1, mn);
+        _sr_xq_heat_x(&hs, tl, th, have, 0, out);
+    }
+    store32(out + 12, alpha);
+    return out;
 }
 
 # --- primitives.cyr ---

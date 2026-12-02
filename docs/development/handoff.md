@@ -22,11 +22,11 @@ We are porting **away from Rust to Cyrius**.
 ## Where things stand
 
 - **Rust 1.2.0** (tag `1.2.0`) is frozen in `rust-old/` as the functionality reference.
-- **The Cyrius port (2.0.0) has M0–M5 ported: the whole CPU track** (last commit `9ab4d8b`, "thermo").
+- **The Cyrius port (2.0.0) has M0–M5 ported: the whole CPU track** (last commit `e0e567c`, "more thermo").
   - **What "passing" means today is not yet correctness everywhere.** The corpus (29 golden modules) holds 26,975
-    rows recorded from Rust by a Rust generator, plus 523 that Part 0 emitted. After 0c's bites through M4, M5's
-    producer-free modules, `fluid_render` and `thermo_render`, 2,058 of its 27,498 rows still expect **Rust's
-    outputs**. The other 25,440 expect the correct value or a side table's:
+    rows recorded from Rust by a Rust generator, plus 530 that Part 0 emitted. After 0c's bites through M4, M5's
+    producer-free modules, `fluid_render`, `thermo_render` and `acoustic_render`'s rays and pressure slices, 1,899
+    of its 27,505 rows still expect **Rust's outputs**. The other 25,606 expect the correct value or a side table's:
     - the 1,436 `math` rows, re-derived (0b);
     - the 3,439 `color` rows, re-derived (0c), 42 of them emitted;
     - the 1,077 `lights` rows, re-derived (0c), 11 of them emitted;
@@ -44,7 +44,8 @@ We are porting **away from Rust to Cyrius**.
     - the 82 `acoustic`, 24 `thermo` and 22 `fluid` rows, re-derived (0c), 27 emitted;
     - the 163 `fluid_render` rows, re-derived (0c), 20 emitted;
     - the 309 `thermo_render` rows, re-derived (0c), 73 emitted;
-    - 639 swapped in from side tables: 564 class E, 1 correctly rounded, 49 adopted (R) and 25 under ADR 0002 #14. (Class E is Rust's formula in f64 with Rust's f32 constants: not yet the correct value.)
+    - the 296 `acoustic_render` ray-path and pressure-slice rows, re-derived (0c), 7 emitted;
+    - 509 swapped in from side tables: 434 class E, 1 correctly rounded, 49 adopted (R) and 25 under ADR 0002 #14. (Class E is Rust's formula in f64 with Rust's f32 constants: not yet the correct value.)
     - So "all pass" means that the port reproduces Rust where no side table overrides it.
     - Probe P2 found Rust's f32 matrix math correctly rounded on only 37–78 % of its outputs.
     - Re-deriving the corpus from correctness is **Part 0** below, and it comes before M6.
@@ -474,14 +475,20 @@ This is large, so take small bites (CLAUDE.md, *Task Sizing*), each gated.
     rounding boundary). A flux arrow's coordinates are B + W/√R (|q| cancels when unclamped) and its colour the heat
     map of √(|q|²/max²), decided in f64 with a bound or by exact signs of squares of big numbers (`_sr_fx_*`). Rust
     wrong on 86 of 96 recorded rows, the f64-once port on 71 (its angle took f32 π). `thermo/flux_32x32` 207 → 321 µs, `thermo/network_32` 14.9 → 16.2 µs.
-  - **Next: `acoustic_render`**, one bite (or two). Its class-E side table (`acoustic_render.e.tsv`, 564 rows) retires
-    as it is re-derived. Its inputs are goonj's f64 values: the casts and soorat's sub-calls are its own steps (as in
-    `fluid_render` and `thermo_render`), and a dependency's computed result enters at its correct value (ADR 0003's
-    dependency rule). Its exp and log10 make some outputs transcendental: decide those by the exact-sign pattern of the
-    slerp bite (f64 with a bound, then arbitrary precision). The heat map of an exact quotient (now in `fluid_render`
-    and `thermo_render`) and the exact quotient machinery (`_sr_th_round`) are the third instance's to extract; its
-    `pressure_map_slice` also builds an XZ heat-map mesh (`_sr_xz_mesh` takes an edge function for f64 edges). It has
-    its own replay harness (`tests/parity_acoustics.tcyr`).
+  - **M5, bite 5: done 2026-12-01** (`acoustic_render`'s ray paths and pressure slices; ADR 0002 #55). The third
+    user of thermo's exact-quotient machinery, so it moved to `src/viz.cyr` as `_sr_xq_*` (the N/D bisection on xs
+    signs, o + e·(k·d), the f64 edge `_sr_xq_edge`, the heat map of unit_t's exact quotient `_sr_xq_unit_heat`). A
+    ray's colour is start.lerp(end, 1 − Σe/8) per channel, (8b + (a − b)·Σe)/8 exactly, its clamp's ends compared
+    exactly; a slice's edges and height are exact from goonj's f64 values and its colour the heat map of the exact
+    unit_t. Rust wrong on 203 of 289 recorded rows, the f64-once port on 186. No gap. `acoustic/ray_paths_64x8` 78.5 → 129 µs, `acoustic/pressure_slice_32x32` 188 → 168 µs.
+  - **Next: `acoustic_render`'s portals, room modes, balloons and decay curves**, one bite each (`acoustic_render.e.tsv`,
+    434 rows, retires with the last). Portals: `normal_to_basis` normalizes twice, so a corner carries √|r|² and
+    √(|r|²·|n|²): directional's sign split with two squarings. Room modes: `heightfield_mesh` with the height scale as
+    g (`_sr_hf_build`, as the water) and colours of v/2 + ½. Balloons: sin and cos of πi/n and 2πj/n (π exact;
+    primitives' `_sr_trig_prod`), acos of a dot product for the nearest azimuth (compare cos of midpoints). Decay:
+    exp(−t/τ) = 10^(−6t/RT60) exactly (τ = RT60/(6 ln 10), ln 10 exact), then log10 of a sum: transcendental, the slerp
+    pattern (f64 with a bound, then arbitrary precision). It has its own replay harness
+    (`tests/parity_acoustics.tcyr`).
     `pbr_optics` (`from_ior` through prakash, the class-R LUT) needs its own look: the composition rule. `gltf`,
     `json`, `lod` and `render_graph` belong to 0e.
   - Class C rows (`.cr.tsv`) become ordinary rows whose value is correctly rounded.

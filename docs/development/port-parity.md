@@ -574,6 +574,17 @@ alone moves nearly every position, so its 44 wrong recorded rows are Rust's too.
 `thermo_render_extra` adds these rows and the hand-built ones (Niven ties and zeros, a radius ∞, nearly equal maxima,
 the EPSILON guard, vectors past f64's √ range and range, zero signs, non-finite spacing and scale).
 
+### 1.24 P30: acoustic ray colours and pressure slices (`math/p30_acoustic.py`, Part 0c)
+
+The rows carry f32 inputs (goonj 1.4's), so a near-tie needs an f32 far below its neighbours:
+- **A ray colour** a + (b − a)·(1 − e), e = Σ energies / 8. Energies (4 − 3·2^-22, 2^-60, 0, …) give
+  t = m − 2^-63 for m = ½ + 3·2^-25, an f32 midpoint whose even neighbour lies above: f64's sum drops the 2^-60, lands
+  on the tie and rounds it up, where the exact value rounds down. Rust and the previous port are both wrong there.
+- **A slice's colour** can't be brought within f64's reach of a midpoint with f32 values (v/(max − min) would need a
+  25-bit significand), so its rows test the band edges exactly, signed zeros and non-finite values.
+
+`validate.py`'s `acoustic_render_extra` holds the 7 rows.
+
 ### 1.5 P6, P7 and P8: the GPU path (`scripts/probes/gpu/`)
 
 **Setup.**
@@ -2216,3 +2227,29 @@ flux at 965 µs: its colours bisected an exact band edge (t = ½ in round data) 
 all took big numbers. Exact edges now return at once, squares compare in f64 when TwoProduct and TwoSum say they are
 exact, and each coordinate checks its f64 bits against the midpoint pattern inline (fluid's window test, its margin tied
 to the slack).
+
+### 6.14 Part 0c: acoustic ray paths and pressure slices against the correct value (2026-12-01)
+
+`validate.py`'s `ray_exact` colours a segment start.lerp(end, 1 − e) channel by channel at its exact value, e the
+exact Σ energies / 8 clamped to [0, 1] (0 when the sum isn't finite); `pressure_slice_exact` takes the slice's height
+and edges origin + i·spacing exactly and its colour the heat map of unit_t's exact quotient (or `signed_t`'s, already
+one rounding). Rust 1.2.0 (ADR 0002 #55):
+
+| Function | Rows | Rust wrong | The previous port wrong |
+|---|---|---|---|
+| `ray_paths_to_lines` | 217 | 147 of 213 recorded (920 values) | 140 (730) |
+| `pressure_map_slice` | 79 | 56 of 76 recorded (1,404 values) | 46 (912) |
+
+The previous port narrowed the band average and t to f32 before Rust's f32 lerp and heat map. Its exact replacements are
+thermo's exact-quotient helpers, which acoustic makes three users of: they moved from `src/thermo_render.cyr` to
+`src/viz.cyr` as `_sr_xq_*` (the N/D bisection on the xs accumulator's signs, o + e·(k·d), the f64 grid edge, the heat
+map of unit_t's exact quotient), with thermo's rows unchanged. A ray channel takes its f64 value within a bound, else
+(8b + (a − b)·S)/8 exactly; the clamp's ends compare S with 0 and 8 exactly (`_sr_exact_sign`) where f64 can't tell, and
+at t = 0 or 1 the f64 sequence is exact. `tests/acoustic_render.tcyr` widens the slack to 2^-20 on 800 seeded bounces
+and requires the same bits. Mutation checks (14): every exact path, coefficient, clamp state, bound, the first segment's
+t and the slice's heat map and height fail rows or tests (two through unit checks of what f32 rows can't reach: an
+energy sum past f64's largest, an infinite origin beside an overflowing y·spacing); equivalent: S exactly 0 or 8 taken
+by the interior formula, exact there too; and an exact zero's sign rule was removed (an interior channel can't end at
+−0). Speed (recorded on core 10, 2026-12-02): `acoustic/ray_paths_64x8` 78.5 → 129 µs, `acoustic/pressure_slice_32x32`
+188 → 168 µs. The first version took 580 µs on the rays: green to red keeps blue at 0, so every segment's blue was an
+exact 0 and went to the exact path; a channel equal at both ends now returns its exact f64 sequence.

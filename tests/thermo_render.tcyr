@@ -165,25 +165,25 @@ fn th_f32(): i64 {
 
 var th_wide: f64 = 0x3EB0000000000000;             # 2^-20: every value down its exact path
 
-# 1 when _sr_th_lin gives the same bits at the fast path's slack and at 2^-20.
+# 1 when _sr_xq_lin gives the same bits at the fast path's slack and at 2^-20.
 fn th_lin_agree(o: f64, e: f64, k, d: f64): i64 {
-    var keep: f64 = _sr_th_slack;
-    var a = _sr_th_lin(o, e, k, d);
-    _sr_th_slack = th_wide;
-    var b = _sr_th_lin(o, e, k, d);
-    _sr_th_slack = keep;
+    var keep: f64 = _sr_xq_slack;
+    var a = _sr_xq_lin(o, e, k, d);
+    _sr_xq_slack = th_wide;
+    var b = _sr_xq_lin(o, e, k, d);
+    _sr_xq_slack = keep;
     if (a == b) { return 1; }
     return 0;
 }
 
 # 1 when _sr_cd_coord gives the same bits at both slacks.
 fn th_cd_agree(o1: f64, o2: f64, v: f64, mn: f64, mx: f64, s: f64): i64 {
-    var ex = _sr_th_wide(mn, mx);
-    var keep: f64 = _sr_th_slack;
+    var ex = _sr_xq_wide(mn, mx);
+    var keep: f64 = _sr_xq_slack;
     var a = _sr_cd_coord(o1, o2, v, mn, mx, ex, s);
-    _sr_th_slack = th_wide;
+    _sr_xq_slack = th_wide;
     var b = _sr_cd_coord(o1, o2, v, mn, mx, ex, s);
-    _sr_th_slack = keep;
+    _sr_xq_slack = keep;
     if (a == b) { return 1; }
     return 0;
 }
@@ -211,11 +211,11 @@ fn th_tg_agree(v: f64, mn: f64, mx: f64, mode, al): i64 {
     store64(&ctx + 48, &base);
     var c1[16];
     var c2[16];
-    var keep: f64 = _sr_th_slack;
+    var keep: f64 = _sr_xq_slack;
     _sr_tg_color(&ctx, 0, 0, &c1);
-    _sr_th_slack = th_wide;
+    _sr_xq_slack = th_wide;
     _sr_tg_color(&ctx, 0, 0, &c2);
-    _sr_th_slack = keep;
+    _sr_xq_slack = keep;
     return th_same16(&c1, &c2);
 }
 
@@ -223,14 +223,14 @@ fn th_tg_agree(v: f64, mn: f64, mx: f64, mode, al): i64 {
 fn th_tp_agree(t0: f64, t1: f64, lo: f64, hi: f64): i64 {
     var c1[16];
     var c2[16];
-    var keep: f64 = _sr_th_slack;
+    var keep: f64 = _sr_xq_slack;
     var rgb[8];
     var ex = _sr_tp_range(lo, hi, &rgb);
     var rg: f64 = load64(&rgb);
     _sr_tp_color(t0, t1, lo, hi, ex, rg, &c1);
-    _sr_th_slack = th_wide;
+    _sr_xq_slack = th_wide;
     _sr_tp_color(t0, t1, lo, hi, ex, rg, &c2);
-    _sr_th_slack = keep;
+    _sr_xq_slack = keep;
     return th_same16(&c1, &c2);
 }
 
@@ -265,11 +265,11 @@ fn th_sorted3(lo, hi, out) {
 fn th_cycle_agree(cm, cp, off): i64 {
     var l1 = SrLineBatch_new();
     var l2 = SrLineBatch_new();
-    var keep: f64 = _sr_th_slack;
+    var keep: f64 = _sr_xq_slack;
     sr_cycle_diagram_to_lines(cm, cp, off, l1);
-    _sr_th_slack = th_wide;
+    _sr_xq_slack = th_wide;
     sr_cycle_diagram_to_lines(cm, cp, off, l2);
-    _sr_th_slack = keep;
+    _sr_xq_slack = keep;
     var n = SrLineBatch_line_count(l1);
     var same = 1;
     if (SrLineBatch_line_count(l2) != n) { same = 0; }
@@ -287,11 +287,11 @@ fn th_cycle_agree(cm, cp, off): i64 {
 fn th_flux_agree(fm, scale): i64 {
     var l1 = SrLineBatch_new();
     var l2 = SrLineBatch_new();
-    var keep: f64 = _sr_th_slack;
+    var keep: f64 = _sr_xq_slack;
     sr_heat_flux_to_arrows(fm, 0x3F000000, scale, l1);
-    _sr_th_slack = th_wide;
+    _sr_xq_slack = th_wide;
     sr_heat_flux_to_arrows(fm, 0x3F000000, scale, l2);
-    _sr_th_slack = keep;
+    _sr_xq_slack = keep;
     var n = SrLineBatch_line_count(l1);
     var same = 1;
     if (SrLineBatch_line_count(l2) != n) { same = 0; }

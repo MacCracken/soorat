@@ -207,6 +207,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `src/viz.cyr`'s height-field builder, which gains a common height scale. **Changed:** a shallow-water dx past f32's
     range now builds its mesh (vertices at ±∞) where it returned none. `fluid/particles_quads_1000` 280 → 319 µs,
     `fluid/particles_billboards_1000` 258 → 453 µs, `fluid/shallow_water_64x64` 451 → 488 µs.
+  - **`acoustic_render`'s ray paths and pressure slices re-derived from correctness** (Part 0c, M5):
+    `validate.py`'s `ray_exact` and `pressure_slice_exact` (each colour channel, edge and height exact, rounded once).
+    7 emitted rows (probe P30). Rust 1.2.0 was wrong on 203 of 289 recorded rows and the previous f64-once port on 186
+    (ADR 0002 #55); `acoustic_render.e.tsv` keeps the other four functions' 434 rows.
+  - **The port's ray colours and pressure slices are now correct** (`src/acoustic_render.cyr`), on thermo's
+    exact-quotient helpers, which moved to `src/viz.cyr` as `_sr_xq_*` (shared by `thermo_render` and
+    `acoustic_render`; thermo's rows unchanged). `acoustic/ray_paths_64x8` 78.5 → 129 µs, `acoustic/pressure_slice_32x32` 188 → 168 µs.
   - **`thermo_render`'s networks and flux arrows re-derived from correctness** (Part 0c, M5), so all of
     `thermo_render`: `validate.py`'s `network_exact` (node i at angle 2πi/n exactly, TAU being 2π under the constants
     rule) and `flux_exact` (|q| = √(qx² + qy²) exactly). 30 emitted rows (probe P29). Rust 1.2.0 was wrong on 86 of 96

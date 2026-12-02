@@ -511,6 +511,7 @@ Rules:
   - Nor do the thermal grids, profiles and cycle diagrams (exact signs of sums of products, over f64's whole range;
     port-parity §6.12), nor the flux arrows (exact signs of squares of big numbers; §6.13). A thermal network's node
     positions share the circles' 2^-130 gap above (§6.13).
+  - Nor do acoustic ray colours and pressure slices (exact sums over 8 and `_sr_xq_*`; port-parity §6.14).
 - **Class G belongs to one machine.** The render corpus is recorded on the dev box and replayed there. CI runs classes A–E and R, and the GPU smoke tests skip without an adapter. Class G is gated per milestone locally, as mabda's HW gates are.
 - **D4(a) wins ties.** If a value is both bound for the GPU and quantized (for example a u8 vertex colour), it is quantized from Rust's f32 sequence.
 
