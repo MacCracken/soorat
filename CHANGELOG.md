@@ -198,6 +198,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     1 + 2^-24), and `animation.e.tsv` is removed. Rust 1.2.0's f32 `rem_euclid` rounds the wrap, even to the duration
     itself; it is wrong on 23 recorded rows (ADR 0002 #46). `check_anim` and the Rust models only it used are removed;
     `animation_reference` derives the copies and constants itself.
+  - **`env`'s mip chain re-derived from correctness** (Part 0c, M4): each level the exact average of the exactly
+    decoded texels, encoded once (`validate.py`'s `env_chain_exact`); 13 emitted rows (probe P24's levels near a
+    threshold, ties, signed zeros, NaN), and `env.cr.tsv` is removed. Rust 1.2.0 was right on the 20 recorded chains
+    and wrong on 6 emitted ones (ADR 0002 #48).
+  - **The port's mip chain is now correct** (`src/env_cpu.cyr`): f16 levels as exact integers, sRGB colour levels in
+    f64 with a bound and a fallback through the new `_sr_mp_root5` (`src/crsum.cyr`) that always ends, alpha exact.
+    Rust's f32-sequence sRGB helpers are removed. `env/face_mip_chain_128_srgb`: 1.44 → 1.46 ms.
   - **`pbr_material` and `env` (but its mip chain) re-derived from correctness** (Part 0c, M4). `validate.py`'s
     `env_reference` decodes the exact b / 255, encodes the byte of the exact srgb(l) (IEC 61966-2-1's exact
     constants; half away from zero), and box-filters (a + b + c + d)/4 exactly; `pbr_material`'s fields are copies.

@@ -1081,3 +1081,56 @@ fn _sr_mp_acos(c, q): i64 {
     }
     return _sr_bn_free(th);
 }
+
+# A^(1/5) within 2^q for a big A in [2^-5, 2] (q ≥ −3000): Newton, s ← s − (s⁵ − A)/(5s⁴), from the f64 root, each step
+# at about twice the last one's precision. It stops when the residual bounds the error: while |s − A^(1/5)| < 0.1,
+# both lie above 0.5 (A^(1/5) ≥ 0.5), so |s − A^(1/5)| ≤ |s⁵ − A|/(5·0.4⁴) < 1.3·|s⁵ − A|. Or 0.
+fn _sr_mp_root5(a, q): i64 {
+    var af: f64 = _sr_bn_to64(a);
+    var fifth: f64 = 0.2;
+    var s0: f64 = f64_pow(af, fifth);
+    var s = _sr_bn_f64(s0);
+    if (s == 0) { return 0; }
+    var e = 0 - 40;
+    var it = 0;
+    while (it < 30) {
+        var w = 2 * e - 8;
+        if (w < q - 8) { w = q - 8; }
+        var s2 = _sr_bn_mul(s, s);
+        var s4 = 0;
+        if (s2 != 0) { s4 = _sr_bn_mul(s2, s2); }
+        var s5 = 0;
+        if (s4 != 0) { s5 = _sr_bn_mul(s4, s); }
+        var r = 0;
+        if (s5 != 0) { r = _sr_bn_add(s5, a, 1); }
+        _sr_bn_free3(s2, s5, 0);
+        if (r == 0) { return _sr_bn_free3(s4, s, 0); }
+        var tr = _sr_bn_top(r);
+        if (tr < 0 - 10 && tr + 1 <= q) {
+            _sr_bn_free3(r, s4, 0);
+            return s;
+        }
+        var five: f64 = 5.0;
+        var fb = _sr_bn_f64(five);
+        var d5 = 0;
+        if (fb != 0) { d5 = _sr_bn_mul(fb, s4); }
+        _sr_bn_free3(fb, s4, 0);
+        var ri = 0;
+        if (d5 != 0) { ri = _sr_mp_recip(d5, w - tr - 4); }
+        _sr_bn_free(d5);
+        if (ri == 0) { return _sr_bn_free3(r, s, 0); }
+        var dl = _sr_bn_mulq(r, ri, w);
+        _sr_bn_free3(r, ri, 0);
+        if (dl == 0) { return _sr_bn_free(s); }
+        var ns = _sr_bn_add(s, dl, 1);
+        _sr_bn_free(s);
+        s = 0;
+        if (ns != 0) { s = _sr_bn_trunc(ns, w); }
+        e = 2 * _sr_bn_top(dl) + 4;
+        if (e < w + 2) { e = w + 2; }
+        _sr_bn_free3(dl, ns, 0);
+        if (s == 0) { return 0; }
+        it = it + 1;
+    }
+    return _sr_bn_free(s);
+}

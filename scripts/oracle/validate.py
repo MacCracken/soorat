@@ -1131,10 +1131,16 @@ def f32_to_f16_ref_exact(x):
     sign = 0x8000 if math.copysign(1.0, x) < 0 else 0
     if math.isnan(x):
         return sign | 0x7E00
-    a = abs(x)
-    if a == math.inf or _Q(a) >= _Q(65520):              # 65520 = 65504 + half its ulp: ties to even give inf
+    if abs(x) == math.inf:
         return sign | 0x7C00
-    q = _Q(a)
+    return f16_round_q(_Q(abs(x)), sign)
+
+
+def f16_round_q(q, sign):
+    """The binary16 of the exact q ≥ 0 with the sign bit `sign` (0 or 0x8000), ties to even; at or past 65520 (65504
+    plus half its ulp) ∞."""
+    if q >= _Q(65520):
+        return sign | 0x7C00
     e = -14
     while e < 15 and q >= _Q(2) ** (e + 1):
         e += 1
@@ -4597,9 +4603,9 @@ def check_shadow():
 # ── env, pbr_material, pbr_optics (M4 part b) ─────────────────────────────────────────────────────────────────
 
 def _srgb8_table():
-    """PART0(env): Rust 1.2.0's decode table, srgb_to_linear(b as f32 / 255) in its f32 sequence (powf correctly
-    rounded). `env`'s rows were recorded with it, and src/env_cpu.cyr keeps it (`_sr_srgb8_decode_f32seq`) until Part
-    0c re-derives `env`. tests/golden/tables.tsv's row now holds the correct table (ADR 0003)."""
+    """Rust 1.2.0's decode table, srgb_to_linear(b as f32 / 255) in its f32 sequence (powf correctly rounded): probe
+    P24's model of Rust's chain (env_chain), with env_decode, env_encode and env_downsample. tests/golden/tables.tsv's
+    row holds the correct table (ADR 0003)."""
     return [srgb_decode(r32(i / 255.0)) for i in range(256)]
 
 
@@ -4628,15 +4634,6 @@ def env_encode(fmt, t, pw=powf_cr):
                 h = f32_to_f16_ref(c)
                 out += [h & 0xFF, h >> 8]
     return out
-
-
-def env_encode_glibc_ok(fmt, t, got):
-    """True when every byte of Rust's encoding equals the correctly rounded one or one made with powf 1 ulp off."""
-    cr = env_encode(fmt, t)
-    if len(cr) != len(got):
-        return False
-    lo, hi = (env_encode(fmt, t, lambda b, e, d=d: ulp_step(powf_cr(b, e), d)) for d in (-1, 1))
-    return all(g == c or g == x or g == y for g, c, x, y in zip(got, cr, lo, hi))
 
 
 def env_downsample(t, size):
@@ -4670,13 +4667,6 @@ def env_chain(fmt, face, size, pw=powf_cr):
     return levels
 
 
-def chain_toks(levels):
-    t = [len(levels)]
-    for sz, b in levels:
-        t += [sz, len(b)] + b
-    return t
-
-
 # ── env: the correctness reference (ADR 0003) ─────────────────────────────────────────────────────────────────
 # - decode_face: an sRGB colour byte decodes to srgb_to_linear(b / 255) with b / 255 exact (tables' correct table,
 #   srgb8_table_ref); alpha is b / 255 rounded once; a half widens exactly.
@@ -4686,7 +4676,8 @@ def chain_toks(levels):
 #   away, exact; a half is the f32's correctly rounded binary16.
 # - downsample: each channel (a + b + c + d)/4 at its exact value rounded once; zeros signed as Rust's sum signs them,
 #   a non-finite tap by IEEE 754 (f64, exact there).
-# - face_mip_chain waits for its bite (`keep`): its rows stay Rust's, with env.cr.tsv.
+# - face_mip_chain: each level the exact average of the one before (the box filter, the decode and the levels' values
+#   are the chain's own steps), encoded once (env_chain_exact).
 
 _SRGB8_ENC = []
 
@@ -4756,6 +4747,14 @@ def env_reference(fn, ins, outs):
                     h = f32_to_f16_ref_exact(c)
                     out += [h & 0xFF, h >> 8]
         return " ".join([f"v:{len(out)}"] + [f"i:{x}" for x in out])
+    if fn == "face_mip_chain":
+        fmt, size = rd.i(), rd.i()
+        face = [rd.i() for _ in range(int(rd.tok("v")))]
+        levels = env_chain_exact(fmt, face, size)
+        toks = [f"i:{len(levels)}"]
+        for sz, b in levels:
+            toks += [f"i:{sz}", f"v:{len(b)}"] + [f"i:{x}" for x in b]
+        return " ".join(toks)
     if fn == "downsample":
         size, t = rd.i(), rd.gs()
         if size == 0 or len(t) < 4 * size * size:
@@ -4779,6 +4778,25 @@ def env_reference(fn, ins, outs):
                         out.append(_out((sm[0] / 4, sm[1])))
         return _gs_tokens(out)
     raise KeyError(fn)
+
+
+# Probe P24 (scripts/probes/math/p24_chain_ties.py): sRGB faces (size, bytes) whose chain Rust's per-level f32
+# rounding encodes to a wrong colour byte near a threshold, and one whose bytes ≤ 10 average to k + ½.
+P24_CHAIN_COLOUR = [
+    (2, [25, 234, 105, 5, 132, 191, 34, 183, 248, 33, 195, 109, 50, 110, 245, 46]),
+    (2, [204, 231, 142, 201, 71, 166, 76, 7, 177, 170, 210, 51, 222, 237, 37, 205]),
+    (4, [54, 59, 242, 32, 70, 117, 254, 216, 189, 92, 168, 39, 214, 83, 93, 221, 190, 206, 96, 72, 92, 232, 221, 247,
+         46, 7, 239, 253, 66, 251, 78, 172, 182, 68, 114, 217, 164, 247, 232, 90, 198, 240, 245, 226, 141, 55, 162, 192,
+         225, 113, 223, 101, 94, 63, 120, 181, 100, 138, 9, 201, 50, 80, 173, 200]),
+    (4, [255, 222, 3, 181, 211, 90, 148, 220, 79, 203, 161, 85, 165, 43, 87, 3, 198, 107, 56, 220, 33, 181, 235, 120,
+         93, 100, 145, 145, 249, 100, 32, 164, 91, 205, 22, 129, 61, 129, 228, 225, 208, 106, 185, 69, 133, 80, 178,
+         122, 27, 158, 75, 34, 188, 79, 94, 152, 9, 179, 182, 137, 18, 196, 240, 212]),
+]
+P24_CHAIN_TIE = [5, 5, 5, 255, 3, 3, 3, 255, 4, 4, 4, 255, 6, 6, 6, 255]
+
+
+def _face_tokens(fmt, size, face):
+    return " ".join([f"i:{fmt}", f"i:{size}", f"v:{len(face)}"] + [f"i:{b}" for b in face])
 
 
 def env_extra_rows():
@@ -4805,71 +4823,178 @@ def env_extra_rows():
             t2 += [taps[4 * c + 2 * y + x] for c in range(4)]
     rows.append(("downsample", "i:2 " + _gs_tokens(t2), "-",
                  f"{EMITTED}(1 + 3·2^-24)/4: a tie; (10^8 + 1 − 10^8 + 1)/4 = 1/2; four −0; +0 and three −0"))
+    for size, face in P24_CHAIN_COLOUR:
+        rows.append(("face_mip_chain", _face_tokens(0, size, face), "-",
+                     f"{EMITTED}probe P24: a colour level near a threshold, which Rust's f32 chain misses"))
+    rows.append(("face_mip_chain", _face_tokens(0, 2, P24_CHAIN_TIE), "-",
+                 f"{EMITTED}probe P24: bytes 5, 3, 4, 6 average 4.5 exactly (rational): 5, half away; Rust 4"))
+    rows.append(("face_mip_chain", _face_tokens(0, 2, [0, 0, 0, 0, 0, 0, 0, 1] * 2), "-",
+                 f"{EMITTED}alpha bytes 0, 1, 0, 1 average ½ exactly: 1, half away (not ties to even)"))
+    rng = random.Random(2401)
+    rows.append(("face_mip_chain", _face_tokens(0, 4, [rng.randrange(11) for _ in range(64)]), "-",
+                 f"{EMITTED}every byte ≤ 10 (seeded): two levels of the rational branch"))
+    edge = sum(([b, b, b, 255] for b in [11] * 61 + [0] * 3), [])
+    rows.append(("face_mip_chain", _face_tokens(0, 8, edge), "-",
+                 f"{EMITTED}61 bytes 11 and 3 bytes 0: the byte average 10.48 rounds to 10, the exact value to 11"))
+
+    def f16_face(vals):
+        out = []
+        for v in vals:
+            out += [v & 0xFF, v >> 8] * 4
+        return out
+    rows.append(("face_mip_chain", _face_tokens(1, 2, f16_face([0x6800, 0x3C00, 0x0001, 0x0000])), "-",
+                 f"{EMITTED}probe P24: (2048 + 1 + 2^-24 + 0)/4 = 512.25 + 2^-26 rounds up; Rust's f32 sum loses 2^-24"))
+    rows.append(("face_mip_chain", _face_tokens(1, 4, f16_face([0x8000] * 16)), "-",
+                 f"{EMITTED}every half −0: −0 at each level"))
+    rows.append(("face_mip_chain", _face_tokens(1, 2, f16_face([0x8000, 0x0000, 0x8000, 0x8000])), "-",
+                 f"{EMITTED}−0, +0, −0, −0: +0"))
+    rows.append(("face_mip_chain", _face_tokens(1, 2, f16_face([0x7C00, 0xFC00, 0xFE00, 0x3C00])), "-",
+                 f"{EMITTED}∞, −∞, a −NaN and 1: IEEE 754's NaN"))
+    rows.append(("face_mip_chain", _face_tokens(1, 4, f16_face([0x7BFF] * 15 + [0x0001])), "-",
+                 f"{EMITTED}65504 fifteen times and 2^-24: no overflow, the sums exact"))
     return rows
 
 
+_D_DEC = {}
+
+
+def _srgb_dec_d(b, prec):
+    """D(b), the exact sRGB decode of b / 255, as a Decimal to prec digits: 5b/16473 up to the knee (b ≤ 10), else
+    ((40b + 561)/10761)^(12/5) (decimal's power, within an ulp at prec)."""
+    key = (b, prec)
+    if key not in _D_DEC:
+        with decimal.localcontext() as ctx:
+            ctx.prec = prec
+            if b <= 10:
+                _D_DEC[key] = decimal.Decimal(5 * b) / 16473
+            else:
+                _D_DEC[key] = (decimal.Decimal(40 * b + 561) / 10761) ** decimal.Decimal("2.4")
+    return _D_DEC[key]
+
+
+def _srgb_thr_d(k, prec):
+    """The exact encode threshold T_k = srgb⁻¹((k − ½)/255) to prec digits: (2k − 1)·5/32946 up to the knee (k ≤ 10),
+    else ((40k + 541)/10761)^(12/5)."""
+    key = (-k, prec)
+    if key not in _D_DEC:
+        with decimal.localcontext() as ctx:
+            ctx.prec = prec
+            if k <= 10:
+                _D_DEC[key] = decimal.Decimal(5 * (2 * k - 1)) / 32946
+            else:
+                _D_DEC[key] = (decimal.Decimal(40 * k + 541) / 10761) ** decimal.Decimal("2.4")
+    return _D_DEC[key]
+
+
+def _chain_srgb_byte(w):
+    """The sRGB byte of Σ w_b·D(b) (w: byte → exact weight, summing to 1): with every byte ≤ 10 the value is
+    (5/16473)·x for x = Σ w_b·b, so the byte is ⌊x + ½⌋ (T_k is (5/16473)(k − ½) there); otherwise it is irrational
+    and never on a threshold (no fifth-root class of 40b + 561 or 40k + 541 meets another), so decimal at growing
+    precision decides it."""
+    if max(w) <= 10:
+        x = sum(wt * b for b, wt in w.items())
+        return math.floor(x + _Q(1, 2))
+    for prec in (40, 80, 160, 320, 640, 1280):
+        with decimal.localcontext() as ctx:
+            ctx.prec = prec + 10
+            v = sum(_dq(wt) * _srgb_dec_d(b, prec + 10) for b, wt in w.items())
+        tol = decimal.Decimal(10) ** -(prec - 5)
+        cnt, ok = 0, True
+        for k in range(1, 256):
+            d = v - _srgb_thr_d(k, prec + 10)
+            if abs(d) <= tol:
+                ok = False
+                break
+            cnt += d > 0
+        if ok:
+            return cnt
+    raise ValueError("env reference: an sRGB chain byte undecided at 1280 digits")
+
+
+def _chain_box(vals, size, comb):
+    """One downsample of a size × size list (Rust's: empty for size 0 or a short list), each output comb(4 taps)."""
+    if size == 0 or len(vals) < size * size:
+        return []
+    last, dst, out = size - 1, max(size // 2, 1), []
+    for y in range(dst):
+        y0, y1 = min(2 * y, last), min(2 * y + 1, last)
+        for x in range(dst):
+            x0, x1 = min(2 * x, last), min(2 * x + 1, last)
+            out.append(comb([vals[y0 * size + x0], vals[y0 * size + x1], vals[y1 * size + x0], vals[y1 * size + x1]]))
+    return out
+
+
+def _f16_avg(taps):
+    """(a + b + c + d)/4 of exact f16 values (z-values, or float specials): exact, zeros signed by Rust's sum; a special
+    by IEEE 754 (the finite taps' exact values cannot change it)."""
+    if any(isinstance(t, float) for t in taps):
+        f = [t if isinstance(t, float) else float(t[0]) for t in taps]
+        return 0.25 * (((f[0] + f[1]) + f[2]) + f[3])
+    sm = _zadd(_zadd(_zadd(taps[0], taps[1]), taps[2]), taps[3])
+    return (sm[0] / 4, sm[1])
+
+
+def env_chain_exact(fmt, face, size):
+    """face_mip_chain's correct levels: each the exact average of the level before (the box filter is the chain's own
+    step, so are decode and the levels' values: ADR 0003), encoded once. sRGB: a colour channel is Σ w_b·D(b) with
+    exact weights, alpha a weighted byte average x (its byte ⌊x + ½⌋, half away); f16: exact dyadics, ties to even."""
+    n = mip_count(size, size)
+    if n <= 1:
+        return []
+    if fmt == 0:
+        level = [tuple([{face[4 * k + c]: _Q(1)} for c in range(3)] + [_Q(face[4 * k + 3])])
+                 for k in range(len(face) // 4)]
+
+        def comb(taps):
+            out = []
+            for c in range(3):
+                w = {}
+                for t in taps:
+                    for b, wt in t[c].items():
+                        w[b] = w.get(b, 0) + wt / 4
+                out.append(w)
+            return tuple(out + [sum(t[3] for t in taps) / 4])
+
+        def enc(texels):
+            out = []
+            for t in texels:
+                out += [_chain_srgb_byte(t[0]), _chain_srgb_byte(t[1]), _chain_srgb_byte(t[2]),
+                        math.floor(t[3] + _Q(1, 2))]
+            return out
+    else:
+        def half(h):
+            v = f16_to_f32_ref_exact(h)
+            if math.isnan(v):
+                return math.copysign(math.nan, -1.0 if h & 0x8000 else 1.0)   # a NaN keeps its sign, as decode does
+            return v if not math.isfinite(v) else _z(v)
+
+        level = [tuple(half(face[8 * k + i] | (face[8 * k + i + 1] << 8)) for i in (0, 2, 4, 6))
+                 for k in range(len(face) // 8)]
+
+        def comb(taps):
+            return tuple(_f16_avg([t[c] for t in taps]) for c in range(4))
+
+        def enc(texels):
+            out = []
+            for t in texels:
+                for v in t:
+                    h = f32_to_f16_ref_exact(v) if isinstance(v, float) else f16_round_q(abs(v[0]), 0x8000 * v[1])
+                    out += [h & 0xFF, h >> 8]
+            return out
+    levels, ls = [], size
+    for _ in range(1, n):
+        level = _chain_box(level, ls, comb)
+        ls = max(ls // 2, 1)
+        levels.append((ls, enc(level)))
+    return levels
+
+
 def check_env():
-    """tests/golden/env.tsv against env_reference (rederive_module); face_mip_chain kept as recorded."""
-    failures = rederive_module(
-        "env", "each decoded texel, encoded byte and downsampled value at its exact value rounded once "
-        "(scripts/oracle/validate.py's env_reference); face_mip_chain is still Rust 1.2.0's until its bite",
-        env_reference, env_extra_rows(), keep=("face_mip_chain",))
-    bad, cr = check_env_kept()
-    return failures + bad, cr
-
-
-def check_env_kept():
-    """Re-derives the kept `env` rows (face_mip_chain) from Rust's sequence; returns (rows that differ, the
-    env.cr.tsv rows)."""
-    path = os.path.join(GOLDEN, "env.tsv")
-    if not os.path.exists(path):
-        return 0, []
-    _, body = rows(path)
-    bad, cr = 0, []
-    for fn, _cls, ins, outs, note in body:
-        if fn != "face_mip_chain":
-            continue
-        rd = Rd(ins)
-        fix = None
-        if fn == "mip_level_count":
-            ok = i_values(outs) == [mip_count(rd.i(), rd.i())]
-        elif fn == "decode_face":
-            fmt = rd.i()
-            b = [rd.i() for _ in range(int(rd.tok("v")))]
-            ok = same(env_decode(fmt, b), g_values(outs))
-        elif fn == "encode_face":
-            fmt, t = rd.i(), rd.gs()
-            got = i_values(outs)
-            want = env_encode(fmt, t)
-            ok = got == want or (fmt == 0 and env_encode_glibc_ok(fmt, t, got))
-            if ok and got != want:
-                fix = " ".join(["v:%d" % len(want)] + ["i:%d" % x for x in want])
-        elif fn == "downsample":
-            size, t = rd.i(), rd.gs()
-            ok = same(env_downsample(t, size), g_values(outs))
-        elif fn == "face_mip_chain":
-            fmt, size = rd.i(), rd.i()
-            face = [rd.i() for _ in range(int(rd.tok("v")))]
-            got = [int(x[2:]) for x in outs.split(" ")]
-            want = chain_toks(env_chain(fmt, face, size))
-            ok = got == want
-            if not ok and fmt == 0 and len(got) == len(want):
-                # Rust's chain with powf 1 ulp off somewhere: each level's bytes explained one by one.
-                lo = chain_toks(env_chain(fmt, face, size, lambda b, e: ulp_step(powf_cr(b, e), -1)))
-                hi = chain_toks(env_chain(fmt, face, size, lambda b, e: ulp_step(powf_cr(b, e), 1)))
-                ok = all(g == w or g == x or g == y for g, w, x, y in zip(got, want, lo, hi))
-                if ok:
-                    fix = " ".join(("i:%d" % v) if not t.startswith("v:") else ("v:%d" % v)
-                                   for t, v in zip(outs.split(" "), want))
-        else:
-            ok = False
-            print(f"env: {fn}: no re-derivation in validate.py")
-        if not ok:
-            bad += 1
-            print(f"env: {fn} {note}: re-derived outputs differ from the corpus")
-        elif fix is not None:
-            cr.append(f"{fn}\t{ins}\t{fix}\t{note}: sRGB encoded with powf correctly rounded, where glibc's is 1 ulp off")
-    return bad, cr
+    """tests/golden/env.tsv against env_reference (rederive_module): every row at its exact value."""
+    return rederive_module(
+        "env", "each decoded texel, encoded byte, downsampled value and mip level at its exact value rounded once "
+        "(scripts/oracle/validate.py's env_reference; a mip level is the exact average of the exactly decoded texels)",
+        env_reference, env_extra_rows())
 
 
 def material_ref(c, rough, metallic, pad0=0.0):
@@ -5991,9 +6116,9 @@ def main():
     failures += check_primitives()
     failures += check_viz()
     failures += check_terrain()
-    envbad, envcr = check_env()
+    failures += check_env()
     pbad, prrows = check_pbr()
-    failures += envbad + pbad
+    failures += pbad
     shbad, sherows, shgain = check_shadow()
     failures += shbad
     sides_e.append(("shadow.e.tsv", "class-E rows (ADR 0002 #4, D4 rule b): Rust's formula in f64 (pow correctly "
@@ -6016,8 +6141,6 @@ def main():
                     "goonj's f64 inputs (exp and log10 correctly rounded), rounded once to f32, where that differs from "
                     "Rust's f32 outputs", acerows))
     sides = sides_e + [
-        ("env.cr.tsv", "correctly rounded rows (ADR 0002 #16): Rust 1.2.0's sRGB face encoding with powf correctly "
-         "rounded (glibc's f64 pow, rounded once), where glibc's is 1 ulp off and a byte changes", envcr),
         ("gltf.cr.tsv", "correctly rounded rows (ADR 0002 #14): Rust 1.2.0's glTF animations with each JSON decimal read "
          "correctly rounded (the decimal's f64, narrowed), where serde_json misrounds", glcr),
         ("pbr_optics.r.tsv", "adopted rows (ADR 0002 #27, class R): the BRDF LUT under Cyrius prakash 2.15.2's "

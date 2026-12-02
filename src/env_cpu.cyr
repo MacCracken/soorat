@@ -5,8 +5,8 @@
 # A face is RGBA8 sRGB (SR_FACE_SRGB8, 4 bytes a texel) or RGBA16 float (SR_FACE_F16, 8). Each output is its exact
 # value rounded once (ADR 0003, ADR 0002 #47): decoding reads src/tables.cyr's correct decode table (b / 255 exact) and
 # its f16 conversion; sRGB encoding counts src/tables_data.cyr's exact thresholds (the byte of the exact srgb(l)), alpha
-# through color's exact byte; the box filter is each channel's exact (a + b + c + d)/4 (src/crsum.cyr).
-# PART0(env chain): the mip chain keeps Rust's f32 sequence (the `rs` paths) until its bite.
+# through color's exact byte; the box filter is each channel's exact (a + b + c + d)/4 (src/crsum.cyr). The mip chain
+# averages the exactly decoded texels and encodes each level once (ADR 0002 #48; see its section).
 
 # A cube face's encoding. Mirrors the crate-private `FaceEncoding`.
 enum SrFaceEncoding {
@@ -40,14 +40,8 @@ fn sr_face_bytes_per_texel(enc): i64 {
 
 # Decodes the len bytes at bytes (a trailing partial texel ignored) into linear RGBA texels (4 f32 each) at out;
 # returns how many. sRGB: the colour bytes through the correct decode table (srgb_to_linear(b / 255), b / 255 exact),
-# alpha b / 255 rounded once. f16: each half widened.
-# Mirrors `FaceEncoding::decode`.
+# alpha b / 255 rounded once. f16: each half widened. Mirrors `FaceEncoding::decode`.
 fn sr_face_decode(enc, bytes, len, out): i64 {
-    return _sr_face_decode_k(enc, bytes, len, out, 0);
-}
-
-# sr_face_decode, or (rs 1) Rust's: its f32-sequence decode table (PART0, the mip chain's).
-fn _sr_face_decode_k(enc, bytes, len, out, rs): i64 {
     var bpt = sr_face_bytes_per_texel(enc);
     var n = len / bpt;
     var k = 0;
@@ -60,11 +54,6 @@ fn _sr_face_decode_k(enc, bytes, len, out, rs): i64 {
             store32(q + 4, _sr_f16_to_f32(load16(p + 2)));
             store32(q + 8, _sr_f16_to_f32(load16(p + 4)));
             store32(q + 12, _sr_f16_to_f32(load16(p + 6)));
-        } elif (rs == 1) {
-            store32(q, _sr_srgb8_decode_f32seq(load8(p)));
-            store32(q + 4, _sr_srgb8_decode_f32seq(load8(p + 1)));
-            store32(q + 8, _sr_srgb8_decode_f32seq(load8(p + 2)));
-            store32(q + 12, _sr_f32_div(_sr_gl_u8f(load8(p + 3)), f255));
         } else {
             store32(q, _sr_srgb8_decode(load8(p)));
             store32(q + 4, _sr_srgb8_decode(load8(p + 1)));
@@ -79,36 +68,6 @@ fn _sr_face_decode_k(enc, bytes, len, out, rs): i64 {
 # The f32 bits of the byte b.
 #must_use
 fn _sr_gl_u8f(b): i64 { return f32_from(f64_from(b & 0xFF)); }
-
-# PART0(env chain): Rust's sRGB byte of the linear l (f32 bits) the direct way, `(linear_to_srgb(l).clamp(0, 1) ·
-# 255).round() as u8` in its f32 sequence, with linear_to_srgb's pow correctly rounded (about 270 ns).
-#must_use
-fn _sr_srgb_byte_direct(l): i64 {
-    return _sr_color_q8_f32seq(_sr_linear_to_srgb_f32seq(l));
-}
-
-# PART0(env chain): Rust's 255 encode thresholds: entry k (1 … 255) is the smallest non-negative f32 (bits) whose
-# Rust sRGB byte is at least k. Found once, by binary search over the f32 bit patterns with the direct encoding (about
-# 2 ms).
-var _sr_srgb_thr = 0;
-fn _sr_srgb_thresholds(): i64 {
-    if (_sr_srgb_thr != 0) { return _sr_srgb_thr; }
-    var t = alloc(256 * 8);
-    if (t == 0) { return 0; }
-    var k = 1;
-    while (k < 256) {
-        var lo = 0;
-        var hi = 0x7F800000;
-        while (lo < hi) {
-            var mid = lo + (hi - lo) / 2;
-            if (_sr_srgb_byte_direct(mid) >= k) { hi = mid; } else { lo = mid + 1; }
-        }
-        store64(t + k * 8, lo);
-        k = k + 1;
-    }
-    _sr_srgb_thr = t;
-    return t;
-}
 
 # The sRGB byte of the linear l (f32 bits): round(255·clamp(srgb(l), 0, 1)) half away from zero on the exact srgb(l),
 # IEC 61966-2-1's exact constants (ADR 0003): the count of src/tables_data.cyr's exact thresholds at or below l. The
@@ -127,33 +86,11 @@ fn _sr_srgb_byte(l): i64 {
     return lo;
 }
 
-# PART0(env chain): Rust's sRGB byte of l, bit-identical to _sr_srgb_byte_direct without its pow: the count of Rust's
-# thresholds at or below l (its byte is non-decreasing in l too).
-#must_use
-fn _sr_srgb_byte_rs(l): i64 {
-    var b = l & 0xFFFFFFFF;
-    if (b >= 0x7F800001) { return 0; }
-    var t = _sr_srgb_thresholds();
-    if (t == 0) { return _sr_srgb_byte_direct(b); }
-    var lo = 0;
-    var hi = 255;
-    while (lo < hi) {
-        var mid = (lo + hi + 1) / 2;
-        if (load64(t + mid * 8) <= b) { lo = mid; } else { hi = mid - 1; }
-    }
-    return lo;
-}
-
 # Encodes the n linear RGBA texels at texels into out; returns the bytes written. sRGB: each colour channel
 # round(255·clamp(srgb(c), 0, 1)) half away from zero on the exact srgb(c) (_sr_srgb_byte), alpha the same without the
 # transfer (color's exact byte). f16: each channel to its correctly rounded half, little-endian. Mirrors
 # `FaceEncoding::encode`.
 fn sr_face_encode(enc, texels, n, out): i64 {
-    return _sr_face_encode_k(enc, texels, n, out, 0);
-}
-
-# sr_face_encode, or (rs 1) Rust's bytes (PART0, the mip chain's).
-fn _sr_face_encode_k(enc, texels, n, out, rs): i64 {
     var bpt = sr_face_bytes_per_texel(enc);
     var k = 0;
     while (k < n) {
@@ -167,11 +104,6 @@ fn _sr_face_encode_k(enc, texels, n, out, rs): i64 {
                 store8(q + c * 2 + 1, (h >> 8) & 0xFF);
                 c = c + 1;
             }
-        } elif (rs == 1) {
-            store8(q, _sr_srgb_byte_rs(load32(t)));
-            store8(q + 1, _sr_srgb_byte_rs(load32(t + 4)));
-            store8(q + 2, _sr_srgb_byte_rs(load32(t + 8)));
-            store8(q + 3, _sr_color_q8_f32seq(load32(t + 12)));
         } else {
             store8(q, _sr_srgb_byte(load32(t)));
             store8(q + 1, _sr_srgb_byte(load32(t + 4)));
@@ -183,23 +115,11 @@ fn _sr_face_encode_k(enc, texels, n, out, rs): i64 {
     return n * bpt;
 }
 
-# The 2×2 box downsample of the size × size linear image src (n texels) into out: max(size / 2, 1)² texels, each
-# channel (a + b + c + d)/4 over the block at (2x, 2y) at its exact value rounded once (src/crsum.cyr; an exact zero
-# −0 only when all four taps are), an odd edge clamped to the last texel; a non-finite tap gives Rust's operations in
-# f64, exact there. Returns the texels written: 0 for size 0 or n < size². Mirrors `downsample`.
-fn sr_downsample(src, n, size, out): i64 {
-    return _sr_downsample_k(src, n, size, out, 0);
-}
-
-# One channel of the box filter: (a + b + c + d)/4 for the f32 bits a … d, rounded once (or, rs 1, Rust's
-# 0.25 · (((a + b) + c) + d) in f32: PART0, the mip chain's).
+# One channel of the box filter: (a + b + c + d)/4 for the f32 bits a … d at its exact value rounded once
+# (src/crsum.cyr; an exact zero −0 only when all four taps are), or with a non-finite tap Rust's operations in f64,
+# exact there.
 #must_use
-fn _sr_box4(a, b, c, d, rs): i64 {
-    if (rs == 1) {
-        var quarter = 0x3E800000;
-        var s = _sr_f32_add(_sr_f32_add(_sr_f32_add(a, b), c), d);
-        return _sr_f32_mul(quarter, s);
-    }
+fn _sr_box4(a, b, c, d): i64 {
     var av: f64 = f32_to(a & 0xFFFFFFFF);
     var bv: f64 = f32_to(b & 0xFFFFFFFF);
     var cv: f64 = f32_to(c & 0xFFFFFFFF);
@@ -232,8 +152,10 @@ fn _sr_box_nonfinite(a, b, c, d): i64 {
     return 0;
 }
 
-# sr_downsample, or (rs 1) Rust's f32 sequence (PART0, the mip chain's).
-fn _sr_downsample_k(src, n, size, out, rs): i64 {
+# The 2×2 box downsample of the size × size linear image src (n texels) into out: max(size / 2, 1)² texels, each
+# channel (a + b + c + d)/4 over the block at (2x, 2y) at its exact value rounded once (_sr_box4), an odd edge clamped
+# to the last texel. Returns the texels written: 0 for size 0 or n < size². Mirrors `downsample`.
+fn sr_downsample(src, n, size, out): i64 {
     if (size <= 0 || n < size * size) { return 0; }
     var last = size - 1;
     var dst = size / 2;
@@ -257,7 +179,7 @@ fn _sr_downsample_k(src, n, size, out, rs): i64 {
             var o = out + (y * dst + x) * 16;
             var ch = 0;
             while (ch < 16) {
-                store32(o + ch, _sr_box4(load32(a + ch), load32(b + ch), load32(c + ch), load32(d + ch), rs));
+                store32(o + ch, _sr_box4(load32(a + ch), load32(b + ch), load32(c + ch), load32(d + ch)));
                 ch = ch + 4;
             }
             x = x + 1;
@@ -267,28 +189,580 @@ fn _sr_downsample_k(src, n, size, out, rs): i64 {
     return dst * dst;
 }
 
-# The CPU mip chain of one size × size face (len bytes at face, encoding enc): levels 1 … mip_count − 1, each the box
-# filter of the one before in linear space, encoded. Into out, 24 bytes a level (edge size, bytes pointer, byte
-# length), every buffer from the allocator a. Returns the level count (0 when mip_count ≤ 1), or −1 when an allocation
-# fails. A face shorter than size² texels gives empty levels, as in Rust. PART0(env chain): Rust's f32 sequence
-# throughout (the `rs` paths) until its bite. Mirrors `face_mip_chain`.
+# ── the exact mip chain ──────────────────────────────────────────────────────────────
+# face_mip_chain's level i is the exact average of the level before (the decode, the box filter and the levels'
+# values are the chain's own steps, ADR 0003), encoded once (ADR 0002 #48). A level texel of the chain holds:
+# - sRGB (64 bytes): colour c at 16c as V (f64), within (3i + 3)·2^-53 of Σ w_b·D(b) relatively (D(b) from
+#   src/tables_data.cyr's f64 table, within an ulp; three positive sums a level), and X at 16c + 8, the exact weighted
+#   byte average Σ w_b·b (a dyadic with 8 + 2i bits: exact in f64); alpha's X at 48; at 56 bit c while every byte of
+#   colour c is ≤ 10. A colour's byte: with every byte ≤ 10 the value is (5/16473)·X and each threshold up to byte 10
+#   is (5/16473)(k − ½), so ⌊X + ½⌋; otherwise V's interval against the f64 thresholds (within an ulp), and where a
+#   threshold lies inside it the exact test of _sr_ch_ge. Alpha's byte is ⌊X + ½⌋.
+# - f16 (96 bytes): channel c at 24c as the exact value N·2^-(24 + 2i), N's high limb (i64) at 0 and low one
+#   (0 ≤ lo < 2^48) at 8, and at 16 its state: 0 finite, 1 +∞, 2 −∞, 3 NaN (bit 2 its sign), bit 3 an exact −0. A
+#   level adds four N (the /4 is the next level's scale); a non-finite tap gives IEEE 754's sum (in f64, the finite
+#   taps as 0: they change neither an infinity nor a NaN). Each level's half is N's correctly rounded binary16.
+
+var _SR_CH_LO = (1 << 48) - 1;
+var _SR_CH_U53: f64 = 0x3CA0000000000000;        # 2^-53
+var _SR_CH_U51: f64 = 0x3CC0000000000000;        # 2^-51
+
+# Level 0 of the chain from the n texels of face (enc), into lvl (64 or 96 bytes a texel).
+fn _sr_ch_init(enc, face, n, lvl) {
+    var k = 0;
+    while (k < n) {
+        if (enc == SR_FACE_F16) {
+            var c = 0;
+            while (c < 4) {
+                var h = load16(face + k * 8 + c * 2) & 0xFFFF;
+                var o = lvl + k * 96 + c * 24;
+                var ex = (h >> 10) & 31;
+                var mn = h & 1023;
+                var sg = h >> 15;
+                var nv = mn;
+                if (ex > 0) { nv = (1024 + mn) << (ex - 1); }
+                store64(o, 0);
+                store64(o + 8, 0);
+                store64(o + 16, 0);
+                if (ex == 31) {
+                    if (mn == 0) { store64(o + 16, 1 + sg); } else { store64(o + 16, 3 | (sg << 2)); }
+                } elif (sg == 1 && nv == 0) {
+                    store64(o + 16, 8);
+                } elif (sg == 1) {
+                    store64(o, 0 - 1);
+                    store64(o + 8, (1 << 48) - nv);
+                } else {
+                    store64(o + 8, nv);
+                }
+                c = c + 1;
+            }
+        } else {
+            var t = lvl + k * 64;
+            var r = 0;
+            var c2 = 0;
+            while (c2 < 3) {
+                var b = load8(face + k * 4 + c2) & 0xFF;
+                store64(t + c2 * 16, load64(_SR_SRGB8_DEC64 + b * 8));
+                var xb: f64 = f64_from(b);
+                store64(t + c2 * 16 + 8, xb);
+                if (b <= 10) { r = r | (1 << c2); }
+                c2 = c2 + 1;
+            }
+            var al: f64 = f64_from(load8(face + k * 4 + 3) & 0xFF);
+            store64(t + 48, al);
+            store64(t + 56, r);
+        }
+        k = k + 1;
+    }
+    return lvl;
+}
+
+# The chain's average of four level texels a … d (sRGB: 64 bytes each) into o: each f64 slot 0.25·(((a + b) + c) + d),
+# the low-bytes flags ANDed.
+fn _sr_ch_avg_srgb(a, b, c, d, o) {
+    var q: f64 = 0.25;
+    var k = 0;
+    while (k < 56) {
+        var av: f64 = load64(a + k);
+        var bv: f64 = load64(b + k);
+        var cv: f64 = load64(c + k);
+        var dv: f64 = load64(d + k);
+        var sm: f64 = ((av + bv) + cv) + dv;
+        var r: f64 = q * sm;
+        store64(o + k, r);
+        k = k + 8;
+    }
+    store64(o + 56, load64(a + 56) & load64(b + 56) & load64(c + 56) & load64(d + 56));
+    return o;
+}
+
+# A chain f16 state as an f64 for IEEE 754's special sums: a finite value as 0, ±∞, a NaN with its sign.
+#must_use
+fn _sr_ch_sf(st): f64 {
+    var r: f64 = 0.0;
+    var k = st & 3;
+    if (k == 1) { store64(&r, 0x7FF0000000000000); }
+    if (k == 2) { store64(&r, 0xFFF0000000000000); }
+    if (k == 3) { store64(&r, 0x7FF8000000000000 | (((st >> 2) & 1) << 63)); }
+    return r;
+}
+
+# The chain's average of four f16 level texels a … d (96 bytes each) into o: per channel the exact sum of the four N
+# (two limbs), −0 only when all four are; a non-finite tap gives IEEE 754's sum.
+fn _sr_ch_avg_f16(a, b, c, d, o) {
+    var ch = 0;
+    while (ch < 96) {
+        var sa = load64(a + ch + 16);
+        var sb = load64(b + ch + 16);
+        var sc = load64(c + ch + 16);
+        var sd = load64(d + ch + 16);
+        store64(o + ch, 0);
+        store64(o + ch + 8, 0);
+        if (((sa | sb | sc | sd) & 3) != 0) {
+            var fa: f64 = _sr_ch_sf(sa);
+            var fb: f64 = _sr_ch_sf(sb);
+            var fc: f64 = _sr_ch_sf(sc);
+            var fd: f64 = _sr_ch_sf(sd);
+            var sm: f64 = ((fa + fb) + fc) + fd;
+            var bits = load64(&sm);
+            var st = 1;
+            if ((bits & 0x000FFFFFFFFFFFFF) != 0) {
+                st = 3 | (((bits >> 63) & 1) << 2);
+            } elif ((bits >> 63) == 1) {
+                st = 2;
+            }
+            store64(o + ch + 16, st);
+        } else {
+            var lo = load64(a + ch + 8) + load64(b + ch + 8) + load64(c + ch + 8) + load64(d + ch + 8);
+            var hi = load64(a + ch) + load64(b + ch) + load64(c + ch) + load64(d + ch) + (lo >> 48);
+            lo = lo & _SR_CH_LO;
+            store64(o + ch, hi);
+            store64(o + ch + 8, lo);
+            var nz = 0;
+            if (hi == 0 && lo == 0) { nz = sa & sb & sc & sd & 8; }
+            store64(o + ch + 16, nz);
+        }
+        ch = ch + 24;
+    }
+    return o;
+}
+
+# One chain downsample of the size × size level src (n texels, tsz bytes each) into out: the box filter's taps,
+# clamped at an odd edge, averaged by enc's rule. Returns the texels written (0 for a short level, as in Rust).
+fn _sr_ch_box(enc, src, n, size, out, tsz): i64 {
+    if (size <= 0 || n < size * size) { return 0; }
+    var last = size - 1;
+    var dst = size / 2;
+    if (dst < 1) { dst = 1; }
+    var y = 0;
+    while (y < dst) {
+        var y0 = 2 * y;
+        if (y0 > last) { y0 = last; }
+        var y1 = 2 * y + 1;
+        if (y1 > last) { y1 = last; }
+        var x = 0;
+        while (x < dst) {
+            var x0 = 2 * x;
+            if (x0 > last) { x0 = last; }
+            var x1 = 2 * x + 1;
+            if (x1 > last) { x1 = last; }
+            var a = src + (y0 * size + x0) * tsz;
+            var b = src + (y0 * size + x1) * tsz;
+            var c = src + (y1 * size + x0) * tsz;
+            var d = src + (y1 * size + x1) * tsz;
+            var o = out + (y * dst + x) * tsz;
+            if (enc == SR_FACE_F16) { _sr_ch_avg_f16(a, b, c, d, o); } else { _sr_ch_avg_srgb(a, b, c, d, o); }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return dst * dst;
+}
+
+# round(M / 2^sh), ties to even, for M = mh·2^48 + ml ≥ 0 (0 ≤ ml < 2^48) and a result below 2^12.
+#must_use
+fn _sr_ch_shr(mh, ml, sh): i64 {
+    if (sh <= 0) { return ml; }
+    var q = 0;
+    var above = 0;
+    var tie = 0;
+    if (sh < 48) {
+        q = (mh << (48 - sh)) | (ml >> sh);
+        var rem = ml & ((1 << sh) - 1);
+        var half = 1 << (sh - 1);
+        if (rem > half) { above = 1; }
+        if (rem == half) { tie = 1; }
+    } elif (sh == 48) {
+        q = mh;
+        if (ml > (1 << 47)) { above = 1; }
+        if (ml == (1 << 47)) { tie = 1; }
+    } else {
+        var s2 = sh - 48;
+        q = mh >> s2;
+        var rh = mh & ((1 << s2) - 1);
+        var hh = 1 << (s2 - 1);
+        if (rh > hh || (rh == hh && ml > 0)) { above = 1; }
+        if (rh == hh && ml == 0) { tie = 1; }
+    }
+    if (above == 1 || (tie == 1 && (q & 1) == 1)) { q = q + 1; }
+    return q;
+}
+
+# The binary16 (bits) of the exact N·2^e for N = hi·2^48 + lo (two's complement across the limbs, 0 ≤ lo < 2^48), ties
+# to even: −0 for an exact zero with negz, ∞ from 65520 up.
+#must_use
+fn _sr_f16_from_n(hi, lo, e, negz): i64 {
+    var sg = 0;
+    var mh = hi;
+    var ml = lo;
+    if (hi < 0) {
+        sg = 0x8000;
+        if (ml == 0) {
+            mh = 0 - mh;
+        } else {
+            ml = (1 << 48) - ml;
+            mh = (0 - mh) - 1;
+        }
+    }
+    if (mh == 0 && ml == 0) {
+        if (negz != 0) { return 0x8000; }
+        return 0;
+    }
+    var bl = 0;
+    var t = ml;
+    if (mh > 0) {
+        bl = 48;
+        t = mh;
+    }
+    while (t > 0) {
+        bl = bl + 1;
+        t = t >> 1;
+    }
+    var ee = bl - 1 + e;
+    if (ee >= 16) { return sg | 0x7C00; }
+    if (ee < 0 - 14) { return sg | _sr_ch_shr(mh, ml, 0 - (e + 24)); }
+    var q = _sr_ch_shr(mh, ml, bl - 11);
+    if (q == 2048) {
+        q = 1024;
+        ee = ee + 1;
+    }
+    if (ee > 15) { return sg | 0x7C00; }
+    return sg | ((ee + 15) << 10) | (q - 1024);
+}
+
+# The number of exact thresholds T_k (k = 1 … 255, src/tables_data.cyr's f64 table, each within an ulp, scaled by f)
+# at or below v: a binary search, the table being increasing.
+#must_use
+fn _sr_ch_count(v: f64, f: f64): i64 {
+    var lo = 0;
+    var hi = 255;
+    while (lo < hi) {
+        var mid = (lo + hi + 1) / 2;
+        var t: f64 = load64(_SR_SRGB8_THR64 + (mid - 1) * 8);
+        var tf: f64 = t * f;
+        if (tf <= v) { lo = mid; } else { hi = mid - 1; }
+    }
+    return lo;
+}
+
+# Colour c's sRGB byte of the chain texel t at level i (64 bytes; texel (x, y) of the level, face size × size at
+# face): ⌊X + ½⌋ while every byte is ≤ 10, else the count of thresholds below V, settled across V's bound (and the
+# thresholds' ulp); a threshold inside it is decided exactly (_sr_ch_ge). If that can't allocate, V's count stands.
+#must_use
+fn _sr_ch_byte(t, c, i, face, size, x, y): i64 {
+    var half: f64 = 0.5;
+    if (((load64(t + 56) >> c) & 1) == 1) {
+        var xv: f64 = load64(t + c * 16 + 8);
+        var fx: f64 = f64_floor(xv + half);
+        return f64_to(fx);
+    }
+    var one: f64 = 1.0;
+    var v: f64 = load64(t + c * 16);
+    var rl: f64 = f64_from(3 * i + 6);
+    var rel: f64 = rl * _SR_CH_U53;
+    var vlo: f64 = v * (one - rel);
+    var vhi: f64 = v * (one + rel);
+    var up: f64 = one + _SR_CH_U51;
+    var dn: f64 = one - _SR_CH_U51;
+    var blo = _sr_ch_count(vlo, up);
+    if (blo == 255) { return blo; }
+    var tn: f64 = load64(_SR_SRGB8_THR64 + blo * 8);
+    var tnd: f64 = tn * dn;
+    if (tnd > vhi) { return blo; }                 # the next threshold lies above the interval: no second search
+    var bhi = _sr_ch_count(vhi, dn);
+    var b = blo;
+    var k = blo + 1;
+    while (k <= bhi) {
+        var r = _sr_ch_ge(face, size, i, x, y, c, k);
+        if (r < 0) { return _sr_ch_count(v, one); }
+        if (r == 0) { return b; }
+        b = k;
+        k = k + 1;
+    }
+    return b;
+}
+
+# Encodes the m chain texels at lvl (level i of a face size × size at face; the level is ls wide) into out; returns
+# the bytes written.
+fn _sr_ch_encode(enc, lvl, m, i, face, size, ls, out): i64 {
+    var k = 0;
+    var half: f64 = 0.5;
+    while (k < m) {
+        if (enc == SR_FACE_F16) {
+            var c = 0;
+            while (c < 4) {
+                var o = lvl + k * 96 + c * 24;
+                var st = load64(o + 16);
+                var h = 0;
+                var kind = st & 3;
+                if (kind == 0) {
+                    h = _sr_f16_from_n(load64(o), load64(o + 8), 0 - (24 + 2 * i), st & 8);
+                } elif (kind == 3) {
+                    h = 0x7E00 | (((st >> 2) & 1) << 15);
+                } else {
+                    h = 0x7C00 | ((kind - 1) << 15);
+                }
+                store8(out + k * 8 + c * 2, h & 0xFF);
+                store8(out + k * 8 + c * 2 + 1, (h >> 8) & 0xFF);
+                c = c + 1;
+            }
+        } else {
+            var t = lvl + k * 64;
+            var x = k % ls;
+            var y = k / ls;
+            store8(out + k * 4, _sr_ch_byte(t, 0, i, face, size, x, y));
+            store8(out + k * 4 + 1, _sr_ch_byte(t, 1, i, face, size, x, y));
+            store8(out + k * 4 + 2, _sr_ch_byte(t, 2, i, face, size, x, y));
+            var av: f64 = load64(t + 48);
+            var fa: f64 = f64_floor(av + half);
+            store8(out + k * 4 + 3, f64_to(fa));
+        }
+        k = k + 1;
+    }
+    if (enc == SR_FACE_F16) { return m * 8; }
+    return m * 4;
+}
+
+# The multiplicity of each index of the size-wide level 0 in index x of level lv along one axis (the box filter's
+# taps, clamped at odd edges, level by level), into m (size i64, zeroed here); returns lo | hi << 32, the range it
+# covers.
+fn _sr_ch_mult(size, lv, x, m, tmp): i64 {
+    var sz[256];
+    store64(&sz, size);
+    var j = 1;
+    while (j <= lv) {
+        var s1 = load64(&sz + (j - 1) * 8) / 2;
+        if (s1 < 1) { s1 = 1; }
+        store64(&sz + j * 8, s1);
+        j = j + 1;
+    }
+    var k = 0;
+    while (k < size) {
+        store64(m + k * 8, 0);
+        store64(tmp + k * 8, 0);
+        k = k + 1;
+    }
+    var cur = m;
+    var nxt = tmp;
+    store64(cur + x * 8, 1);
+    var lo = x;
+    var hi = x;
+    j = lv;
+    while (j >= 1) {
+        var last = load64(&sz + (j - 1) * 8) - 1;
+        var nlo = 2 * lo;
+        if (nlo > last) { nlo = last; }
+        var nhi = 2 * hi + 1;
+        if (nhi > last) { nhi = last; }
+        k = lo;
+        while (k <= hi) {
+            var w = load64(cur + k * 8);
+            if (w != 0) {
+                var i0 = 2 * k;
+                if (i0 > last) { i0 = last; }
+                var i1 = 2 * k + 1;
+                if (i1 > last) { i1 = last; }
+                store64(nxt + i0 * 8, load64(nxt + i0 * 8) + w);
+                store64(nxt + i1 * 8, load64(nxt + i1 * 8) + w);
+                store64(cur + k * 8, 0);
+            }
+            k = k + 1;
+        }
+        var t = cur;
+        cur = nxt;
+        nxt = t;
+        lo = nlo;
+        hi = nhi;
+        j = j - 1;
+    }
+    if (cur != m) {
+        k = lo;
+        while (k <= hi) {
+            store64(m + k * 8, load64(cur + k * 8));
+            store64(cur + k * 8, 0);
+            k = k + 1;
+        }
+    }
+    return lo | (hi << 32);
+}
+
+# (40·idx + base)/10761)^(12/5) within 2^q for 981 ≤ 40·idx + base ≤ 10761 (D(b): base 561, b ≥ 11; T_k: base 541,
+# k ≥ 11): A = x/10761 (within 2^(q−18)), s = A^(1/5) (within 2^(q−16) of the exact root), then A²·s². Or 0.
+fn _sr_ch_pow125(xv, q): i64 {
+    var den: f64 = 10761.0;
+    var xn: f64 = f64_from(xv);
+    var db = _sr_bn_f64(den);
+    var r = 0;
+    if (db != 0) { r = _sr_mp_recip(db, q - 32); }
+    _sr_bn_free(db);
+    if (r == 0) { return 0; }
+    var xb = _sr_bn_f64(xn);
+    var a = 0;
+    if (xb != 0) { a = _sr_bn_mulq(xb, r, q - 20); }
+    _sr_bn_free3(xb, r, 0);
+    if (a == 0) { return 0; }
+    var s = _sr_mp_root5(a, q - 18);
+    if (s == 0) { return _sr_bn_free(a); }
+    var a2 = _sr_bn_mulq(a, a, q - 18);
+    var s2 = _sr_bn_mulq(s, s, q - 18);
+    _sr_bn_free3(a, s, 0);
+    var d = 0;
+    if (a2 != 0 && s2 != 0) { d = _sr_bn_mulq(a2, s2, q - 18); }
+    _sr_bn_free3(a2, s2, 0);
+    return d;
+}
+
+# n·5/den within 2^q (D(b) = 5b/16473, T_k = 5(2k − 1)/32946 up to the knee). Or 0.
+fn _sr_ch_lin(n, den, q): i64 {
+    var dv: f64 = f64_from(den);
+    var db = _sr_bn_f64(dv);
+    var r = 0;
+    if (db != 0) { r = _sr_mp_recip(db, q - 12); }
+    _sr_bn_free(db);
+    if (r == 0) { return 0; }
+    var nv: f64 = f64_from(5 * n);
+    var nb = _sr_bn_f64(nv);
+    var d = 0;
+    if (nb != 0) { d = _sr_bn_mulq(nb, r, q - 4); }
+    _sr_bn_free3(nb, r, 0);
+    return d;
+}
+
+# The order of Σ h_b·D(b) against 4^lv·T_k at q = −P (h the 256 counts at hist, summing to 4^lv): 1 above, −1 below, 0
+# undecided (each D(b) and T_k within 2^(q−4), so the difference within 2^(q−3+2·lv)), 2 when an allocation fails.
+fn _sr_ch_cmp(hist, lv, k, p): i64 {
+    var q = 0 - p;
+    var sum = _sr_bn_new(0);
+    if (sum == 0) { return 2; }
+    var b = 0;
+    while (b < 256) {
+        var h = load64(hist + b * 8);
+        if (h > 0) {
+            var d = 0;
+            if (b <= 10) { d = _sr_ch_lin(b, 16473, q - 4); } else { d = _sr_ch_pow125(40 * b + 561, q - 4); }
+            if (d == 0) { return _sr_bn_free(sum) + 2; }
+            var hv: f64 = f64_from(h);
+            var hb = _sr_bn_f64(hv);
+            var hd = 0;
+            if (hb != 0) { hd = _sr_bn_mul(hb, d); }
+            _sr_bn_free3(hb, d, 0);
+            if (hd == 0) { return _sr_bn_free(sum) + 2; }
+            var ns = _sr_bn_add(sum, hd, 0);
+            _sr_bn_free3(sum, hd, 0);
+            if (ns == 0) { return 2; }
+            sum = ns;
+        }
+        b = b + 1;
+    }
+    var t = 0;
+    if (k <= 10) { t = _sr_ch_lin(2 * k - 1, 32946, q - 4); } else { t = _sr_ch_pow125(40 * k + 541, q - 4); }
+    if (t == 0) { return _sr_bn_free(sum) + 2; }
+    var t4 = _sr_bn_ldexp(t, 2 * lv);
+    _sr_bn_free(t);
+    if (t4 == 0) { return _sr_bn_free(sum) + 2; }
+    var df = _sr_bn_add(sum, t4, 1);
+    _sr_bn_free3(sum, t4, 0);
+    if (df == 0) { return 2; }
+    var r = 0;
+    if (_sr_bn_is0(df) == 0 && _sr_bn_top(df) - 1 > q - 3 + 2 * lv) {
+        r = 1;
+        if (load64(df + 8) == 1) { r = 0 - 1; }
+    }
+    _sr_bn_free(df);
+    return r;
+}
+
+# The counts h_b (256 i64 at hist, summing to 4^lv) of the bytes of colour c in the block of texel (x, y) at level lv
+# of the chain of the sRGB face size × size at face: each level-0 texel weighted by its multiplicities along x and y
+# (_sr_ch_mult). 1, or 0 when an allocation fails.
+fn _sr_ch_hist(face, size, lv, x, y, c, hist): i64 {
+    var mx = fl_alloc(size * 8 + 8);
+    var my = fl_alloc(size * 8 + 8);
+    var tmp = fl_alloc(size * 8 + 8);
+    var r = 0;
+    if (mx != 0 && my != 0 && tmp != 0) {
+        r = 1;
+        var rx = _sr_ch_mult(size, lv, x, mx, tmp);
+        var ry = _sr_ch_mult(size, lv, y, my, tmp);
+        var b = 0;
+        while (b < 256) {
+            store64(hist + b * 8, 0);
+            b = b + 1;
+        }
+        var yy = ry & 0xFFFFFFFF;
+        while (yy <= (ry >> 32)) {
+            var wy = load64(my + yy * 8);
+            var xx = rx & 0xFFFFFFFF;
+            while (wy != 0 && xx <= (rx >> 32)) {
+                var wx = load64(mx + xx * 8);
+                if (wx != 0) {
+                    var bb = load8(face + (yy * size + xx) * 4 + c) & 0xFF;
+                    store64(hist + bb * 8, load64(hist + bb * 8) + wx * wy);
+                }
+                xx = xx + 1;
+            }
+            yy = yy + 1;
+        }
+    }
+    if (mx != 0) { fl_free(mx); }
+    if (my != 0) { fl_free(my); }
+    if (tmp != 0) { fl_free(tmp); }
+    return r;
+}
+
+# 1 when colour c of texel (x, y) at level lv of the chain of the sRGB face size × size at face is at least the exact
+# threshold T_k, 0 when below, −1 when an allocation fails. Its exact value is Σ h_b·D(b)/4^lv (_sr_ch_hist): never on
+# a threshold (it has a byte above 10, so a fifth-root class of 40b + 561 that no 40k + 541 shares, by Besicovitch),
+# so precision doubles from 120 bits until the comparison is decided.
+fn _sr_ch_ge(face, size, lv, x, y, c, k): i64 {
+    var hist = fl_alloc(256 * 8);
+    var r = 0 - 1;
+    if (hist != 0 && _sr_ch_hist(face, size, lv, x, y, c, hist) == 1) {
+        var p = 120;
+        var go = 1;
+        while (go == 1) {
+            var o = _sr_ch_cmp(hist, lv, k, p);
+            if (o == 1) {
+                r = 1;
+                go = 0;
+            } elif (o == 0 - 1) {
+                r = 0;
+                go = 0;
+            } elif (o == 2) {
+                go = 0;
+            } else {
+                p = 2 * p;
+            }
+        }
+    }
+    if (hist != 0) { fl_free(hist); }
+    return r;
+}
+
+# The CPU mip chain of one size × size face (len bytes at face, encoding enc): levels 1 … mip_count − 1, each the exact
+# average of the level before (the exactly decoded texels at level 0), encoded once. Into out, 24 bytes a level (edge
+# size, bytes pointer, byte length), every buffer from the allocator a. Returns the level count (0 when mip_count ≤ 1),
+# or −1 when an allocation fails. A face shorter than size² texels gives empty levels, as in Rust. Mirrors
+# `face_mip_chain`.
 fn sr_face_mip_chain(enc, face, len, size, mip_count, a, out): i64 {
     if (mip_count <= 1) { return 0; }
     var bpt = sr_face_bytes_per_texel(enc);
+    var tsz = 64;
+    if (enc == SR_FACE_F16) { tsz = 96; }
     var n = len / bpt;
-    var level = alloc_via(a, n * 16 + 16);
-    var next = alloc_via(a, n * 16 + 16);
+    var level = alloc_via(a, n * tsz + 16);
+    var next = alloc_via(a, n * tsz + 16);
     if (level == 0 || next == 0) { return 0 - 1; }
-    n = _sr_face_decode_k(enc, face, len, level, 1);
+    _sr_ch_init(enc, face, n, level);
     var ls = size;
     var i = 1;
     while (i < mip_count) {
-        var m = _sr_downsample_k(level, n, ls, next, 1);
+        var m = _sr_ch_box(enc, level, n, ls, next, tsz);
         ls = ls / 2;
         if (ls < 1) { ls = 1; }
         var bytes = alloc_via(a, m * bpt + 8);
         if (bytes == 0) { return 0 - 1; }
-        var bl = _sr_face_encode_k(enc, next, m, bytes, 1);
+        var bl = _sr_ch_encode(enc, next, m, i, face, size, ls, bytes);
         var o = out + (i - 1) * 24;
         store64(o, ls);
         store64(o + 8, bytes);

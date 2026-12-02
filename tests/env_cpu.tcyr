@@ -1,6 +1,8 @@
 # env_cpu.tcyr — the ported CPU tests of Rust 1.2.0's src/environment.rs (M4 part b): the box downsample and the mip
-# chain (its f16 and sRGB tests are tests/tables.tcyr, M1; its two GPU tests are M7). The golden rows
-# (tests/golden/env.tsv) are replayed by tests/parity.tcyr.
+# chain (its f16 and sRGB tests are tests/tables.tcyr, M1; its two GPU tests are M7). Then soorat's own (ADR 0003): the
+# exact encode thresholds, and the exact chain's fallback (fifth roots, D(b) and T_k against the f64 tables, and its
+# agreement with the f64 tier on seeded faces). The golden rows (tests/golden/env.tsv) are replayed by
+# tests/parity.tcyr.
 
 include "tests/lib.cyr"
 include "tests/support.cyr"
@@ -45,9 +47,169 @@ fn enc_at_least(k, l): i64 {
     return 0;
 }
 
+# 1 when the bigs a and b lie within the big e of each other.
+fn bn_within(a, b, e): i64 {
+    var d = _sr_bn_add(a, b, 1);
+    if (_sr_bn_is0(d) == 1) { return 1; }
+    store64(d + 8, 0);
+    var r = _sr_bn_add(e, d, 1);
+    if (_sr_bn_is0(r) == 1 || load64(r + 8) == 0) { return 1; }
+    return 0;
+}
+
+# The big 2^k.
+fn p2(k): i64 { return _sr_bn_pow2(k, 0); }
+
+# One ulp of the positive f64 x (bits) as a big: 2^(top − 53).
+fn ulp_of(xb): i64 {
+    var x: f64 = xb;
+    return p2(_sr_bn_top(_sr_bn_f64(x)) - 53);
+}
+
+# The chain test's seed.
+var _ch_seed = 48;
+
+# A seeded LCG: the next byte.
+fn ch_byte(): i64 {
+    _ch_seed = (_ch_seed * 6364136223846793005 + 1442695040888963407) & 0x7FFFFFFFFFFFFFFF;
+    return (_ch_seed >> 33) & 0xFF;
+}
+
+# soorat's own (ADR 0003): the exact chain's arbitrary precision. A^(1/5) at 2^-200; D(b) and T_k (fifth roots of
+# (40x + c)/10761, and the rational ones up to the knee) within an ulp of src/tables_data.cyr's f64 tables plus
+# 2^-150; and on 16 seeded sRGB faces of sizes 2 to 5 (odd edges clamped), each level's V lies within its bound of the
+# exact value Σ h_b·D(b)/4^i, X is the exact byte average, and every chain colour byte B above the rational branch has
+# _sr_ch_ge(B) = 1 and _sr_ch_ge(B + 1) = 0: the exact tier agrees with the f64 one.
+fn test_chain_exact() {
+    test_group("chain_exact_tier");
+    var a32: f64 = 0.03125;
+    var s = _sr_mp_root5(_sr_bn_f64(a32), 0 - 200);
+    var half: f64 = 0.5;
+    assert(bn_within(s, _sr_bn_f64(half), p2(0 - 200)) == 1, "(1/32)^(1/5) = 1/2 within 2^-200");
+    var bad = 0;
+    var b = 0;
+    while (b < 256) {
+        var d = 0;
+        if (b <= 10) { d = _sr_ch_lin(b, 16473, 0 - 150); } else { d = _sr_ch_pow125(40 * b + 561, 0 - 150); }
+        var tv = load64(_SR_SRGB8_DEC64 + b * 8);
+        var e = p2(0 - 150);
+        if (b > 0) { e = _sr_bn_add(ulp_of(tv), p2(0 - 150), 0); }
+        var tf: f64 = tv;
+        if (bn_within(d, _sr_bn_f64(tf), e) == 0) { bad = bad + 1; }
+        b = b + 1;
+    }
+    var k = 1;
+    while (k < 256) {
+        var t = 0;
+        if (k <= 10) { t = _sr_ch_lin(2 * k - 1, 32946, 0 - 150); } else { t = _sr_ch_pow125(40 * k + 541, 0 - 150); }
+        var th = load64(_SR_SRGB8_THR64 + (k - 1) * 8);
+        var thf: f64 = th;
+        if (bn_within(t, _sr_bn_f64(thf), _sr_bn_add(ulp_of(th), p2(0 - 150), 0)) == 0) { bad = bad + 1; }
+        k = k + 1;
+    }
+    assert(bad == 0, "D(b) and T_k within an ulp of the f64 tables");
+    var faces = 0;
+    var checked = 0;
+    var dis = 0;
+    var face = alloc(128);
+    var lv = alloc(24 * 4);
+    var ar = arena_allocator_growable(1 << 16);
+    var hist = alloc(256 * 8);
+    var lvb = alloc(4 * 25 * 64);
+    var nxb = alloc(4 * 25 * 64);
+    var vbad = 0;
+    while (faces < 16) {
+        var size = 2 + faces / 4;
+        var i = 0;
+        while (i < size * size * 4) {
+            store8(face + i, ch_byte());
+            i = i + 1;
+        }
+        var nl = sr_face_mip_chain(SR_FACE_SRGB8, face, size * size * 4, size, sr_mip_level_count(size, size), ar, lv);
+        _sr_ch_init(SR_FACE_SRGB8, face, size * size, lvb);
+        var lsz = size;
+        var nn = size * size;
+        var lvl = 1;
+        while (lvl <= nl) {
+            nn = _sr_ch_box(SR_FACE_SRGB8, lvb, nn, lsz, nxb, 64);
+            lsz = lsz / 2;
+            if (lsz < 1) { lsz = 1; }
+            var q = 0;
+            while (q < nn) {
+                var cc = 0;
+                while (cc < 3) {
+                    _sr_ch_hist(face, size, lvl, q % lsz, q / lsz, cc, hist);
+                    var ex = _sr_bn_new(0);
+                    var xs = 0;
+                    var hb = 0;
+                    while (hb < 256) {
+                        var hc = load64(hist + hb * 8);
+                        if (hc > 0) {
+                            var dd = 0;
+                            if (hb <= 10) {
+                                dd = _sr_ch_lin(hb, 16473, 0 - 150);
+                            } else {
+                                dd = _sr_ch_pow125(40 * hb + 561, 0 - 150);
+                            }
+                            var hv: f64 = f64_from(hc);
+                            ex = _sr_bn_add(ex, _sr_bn_mul(_sr_bn_f64(hv), dd), 0);
+                            xs = xs + hc * hb;
+                        }
+                        hb = hb + 1;
+                    }
+                    ex = _sr_bn_ldexp(ex, 0 - 2 * lvl);
+                    var vv = load64(nxb + q * 64 + cc * 16);
+                    var vf: f64 = vv;
+                    var rl: f64 = f64_from(3 * lvl + 3);
+                    var u53: f64 = 0x3CA0000000000000;
+                    var bnd: f64 = (rl * u53) * vf;
+                    var tol = _sr_bn_add(_sr_bn_f64(bnd), p2(0 - 140), 0);
+                    if (bn_within(_sr_bn_f64(vf), ex, tol) == 0) { vbad = vbad + 1; }
+                    var xv: f64 = load64(nxb + q * 64 + cc * 16 + 8);
+                    var xe: f64 = f64_from(xs);
+                    var sc: f64 = f64_from(1 << (2 * lvl));
+                    var xq: f64 = xe / sc;
+                    if (load64(&xv) != load64(&xq)) { vbad = vbad + 1; }
+                    cc = cc + 1;
+                }
+                q = q + 1;
+            }
+            var sw = lvb;
+            lvb = nxb;
+            nxb = sw;
+            lvl = lvl + 1;
+        }
+        var l = 1;
+        while (l <= nl) {
+            var ls = load64(lv + (l - 1) * 24);
+            var bytes = load64(lv + (l - 1) * 24 + 8);
+            var tx = 0;
+            while (tx < ls * ls) {
+                var c = 0;
+                while (c < 3) {
+                    var bb = load8(bytes + tx * 4 + c) & 0xFF;
+                    if (bb > 10) {
+                        checked = checked + 1;
+                        if (_sr_ch_ge(face, size, l, tx % ls, tx / ls, c, bb) != 1) { dis = dis + 1; }
+                        if (bb < 255 && _sr_ch_ge(face, size, l, tx % ls, tx / ls, c, bb + 1) != 0) { dis = dis + 1; }
+                    }
+                    c = c + 1;
+                }
+                tx = tx + 1;
+            }
+            l = l + 1;
+        }
+        faces = faces + 1;
+    }
+    assert(vbad == 0, "each level's V within (3i + 3)·2^-53 of the exact Σ h_b·D(b)/4^i, and X the exact byte average");
+    assert(checked > 60 && dis == 0, "every chain colour byte lies between its exact thresholds");
+    return 0;
+}
+
 # Runs the ported env tests.
 fn main() {
     alloc_init();
+    test_chain_exact();
     var one = 0x3F800000;
     var out = alloc(256);
 
@@ -111,39 +273,13 @@ fn main() {
 
     # ── Cyrius-only ──
 
-    test_group("srgb_rust_threshold_encoding_matches_the_direct_one");
-    # PART0(env chain): every Rust threshold ± 4 ulps, every 2^16th non-negative f32, the knee and the specials: the
-    # same byte as Rust's linear_to_srgb, pow and all.
-    var same = 1;
-    var k = 1;
-    while (k < 256) {
-        var t = load64(_sr_srgb_thresholds() + k * 8);
-        var d = 0 - 4;
-        while (d <= 4) {
-            if (_sr_srgb_byte_rs(t + d) != _sr_srgb_byte_direct(t + d)) { same = 0; }
-            d = d + 1;
-        }
-        k = k + 1;
-    }
-    var b = 0;
-    while (b <= 0x7F800000) {
-        if (_sr_srgb_byte_rs(b) != _sr_srgb_byte_direct(b)) { same = 0; }
-        b = b + 65536;
-    }
-    var kn = 0x3B4D2E1C - 64;
-    while (kn < 0x3B4D2E1C + 64) {
-        if (_sr_srgb_byte_rs(kn) != _sr_srgb_byte_direct(kn)) { same = 0; }
-        kn = kn + 1;
-    }
-    assert(same == 1, "identical bytes");
-
     test_group("srgb_encode_thresholds_are_exact");
     # soorat's own (ADR 0003): each generated threshold t is the smallest f32 whose exact sRGB byte is at least k, by
     # a check independent of the generator: up to the knee 32946·t ≥ 5·(2k − 1) (exact in f64), past it
     # t^5·10761^12 ≥ (40k + 541)^12 (exact dyadics); t passes, its predecessor fails, and _sr_srgb_byte counts k at t
     # and k − 1 below it.
     var exact = 1;
-    k = 1;
+    var k = 1;
     while (k < 256) {
         var th = load32(_SR_SRGB8_ENC + (k - 1) * 4) & 0xFFFFFFFF;
         if (enc_at_least(k, th) != 1 || enc_at_least(k, th - 1) != 0) { exact = 0; }

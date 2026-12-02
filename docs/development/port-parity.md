@@ -1625,9 +1625,41 @@ The port:
 The 4 emitted rows hold every exact threshold and its predecessor, alpha around (k + ½)/255 (never an f32: its
 neighbours), and a downsample with a tie ((1 + 3·2^-24)/4), a cancellation ((10^8 + 1 − 10^8 + 1)/4 = ½) and signed
 zeros. Mutation checks fail 1, 30, 15, 11, 1 and 30 rows for Rust's table, Rust's thresholds, Rust's alpha byte, Rust's
-box filter, a +0 for four −0 taps and a threshold compared with < instead of ≤. `face_mip_chain` keeps Rust's
-sequence (the `rs` paths, `PART0(env chain)`) until its bite: by ADR 0003 each level is the exact average of the
-exactly decoded texels, encoded once, which for sRGB compares sums of 12/5 powers with the thresholds.
+box filter, a +0 for four −0 taps and a threshold compared with < instead of ≤.
+
+**The mip chain against the correct value (ADR 0003, 2026-12-01).** Each level is the exact average of the level
+before, from the exactly decoded texels (the decode, the box filter and the levels' values are the chain's own
+steps), encoded once (`validate.py`'s `env_chain_exact`). An sRGB colour level is Σ w_b·D(b) with exact weights,
+D(b) = 5b/16473 up to the knee and ((40b + 561)/10761)^(12/5) past it; a threshold is T_k = (k − ½)·5/16473 up to byte
+10 and ((40k + 541)/10761)^(12/5) past it. Rust 1.2.0 (ADR 0002 #48) was right on all 20 recorded rows: a level's f32
+roundings rarely reach a byte boundary. It was wrong on 6 of 13 emitted rows (11 of 264 bytes).
+
+The port (`src/env_cpu.cyr`'s chain section):
+- **f16:** each channel an exact integer N in units of 2^-(24 + 2i), as two limbs (|N| ≤ 4^i·2^40), four added per
+  level; IEEE 754's specials by an f64 sum with the finite taps as 0; −0 only when all four taps are; N rounded once
+  to binary16 (`_sr_f16_from_n`).
+- **sRGB colour:** while every byte of the block is ≤ 10 the value is (5/16473)·X for the exact byte average X, and
+  each threshold up to byte 10 is (5/16473)(k − ½), so the byte is ⌊X + ½⌋ (a tie rounds half away). Otherwise the
+  value is irrational and on no threshold: by Besicovitch's theorem the fifth roots of integers no two of whose
+  ratios are rational fifth powers are linearly independent, and no 40b + 561 and 40k + 541 up to 10,761 have such a
+  ratio (nor is any of them a fifth power). So V (f64, from `src/tables_data.cyr`'s D(b) within an ulp, three
+  positive sums a level: within (3i + 3)·2^-53) against the f64 thresholds decides it, and a threshold inside V's
+  bound goes to `_sr_ch_ge`: the block's byte histogram (multiplicities along x and y), D(b) and T_k by the new
+  `_sr_mp_root5` (Newton on s⁵ = x/10761) at 120 bits, doubling until decided. It always ends: there is no tie.
+- **Alpha:** ⌊X + ½⌋ of the exact byte average (a dyadic with 8 + 2i bits, exact in f64).
+
+The emitted rows: probe P24's four sRGB levels near a threshold, its rational tie (bytes 5, 3, 4, 6: 4.5, so 5) and
+its f16 (2048 + 1 + 2^-24 + 0)/4; an alpha tie at ½ (1, half away, not ties to even); two seeded levels of bytes
+≤ 10; 61 bytes 11 and 3 bytes 0 (the average 10.48 rounds to 10, the exact value to 11); −0 alone and with a +0;
+∞, −∞ and a −NaN; 65504 fifteen times with 2^-24. Mutation checks fail rows for the f16 carry (8), the −0 rule (1),
+a NaN's sign (1), ties rounded up (5), the rational branch's ⌊X⌋ (2) and its cut at 11 (1), and alpha's ⌊X⌋ (12);
+`tests/env_cpu.tcyr` catches a wrong D(b) power and an early fifth-root stop, and a fallback that never answers
+"above" hangs it. Two survive by construction: the f64 bound (no face is known within 2^-50 of a threshold;
+`tests/env_cpu.tcyr` checks every level's V within its bound instead) and the odd-edge clamp (floor(size/2) outputs
+never reach past the edge from size 2 up, and the chain never filters a size-1 level).
+
+Speed: `env/face_mip_chain_128_srgb` 1.44 → 1.46 ms. A first cut searched the thresholds twice per byte (1.97 ms);
+one comparison with the next threshold settles the second search.
 
 ### 5.4 Part b speed
 

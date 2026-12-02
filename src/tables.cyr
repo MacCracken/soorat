@@ -21,16 +21,8 @@
 #   correctly rounded. scripts/oracle/gen_tables.py generates it from tests/golden/tables.tsv's row into
 #   src/tables_data.cyr (port plan §6.2). Rust rounds b / 255 to f32 first, so 214 of its 256 entries were wrong.
 
-# f32 bits of the sRGB constants and 2⁻²⁴ (from rustc; `1.0 / 2.4` as Rust folds it in f32).
-var _SR_SRGB_KNEE = 0x3D25AEE6;     # 0.040_45f32
-var _SR_SRGB_LKNEE = 0x3B4D2E1C;    # 0.003_130_8f32
-var _SR_SRGB_12_92 = 0x414EB852;
-var _SR_SRGB_0_055 = 0x3D6147AE;
-var _SR_SRGB_1_055 = 0x3F870A3D;
-var _SR_SRGB_2_4 = 0x4019999A;
-var _SR_SRGB_INV_2_4 = 0x3ED55555;  # 1.0f32 / 2.4f32
-var _SR_F16_SUB_UNIT = 0x33800000;  # 2⁻²⁴, the smallest subnormal half
-var _SR_C255_T = 0x437F0000;        # 255.0f32
+# 2⁻²⁴ as f32 bits: the smallest subnormal half.
+var _SR_F16_SUB_UNIT = 0x33800000;
 
 # IEEE 754 binary16 h (its 16 bits) → binary32 bits: a subnormal is mant × 2⁻²⁴ (exact), an infinity or NaN keeps
 # its sign and payload, a normal half rebiases its exponent. Mirrors `environment::f16_to_f32`.
@@ -150,20 +142,6 @@ fn _sr_srgb_exc(p, n, x): i64 {
     return 0 - 1;
 }
 
-# ((c + 0.055) / 1.055) in native f32.
-#must_use
-fn _sr_f32_srgb_base(c: f32, a: f32, d: f32): i64 {
-    var r: f32 = (c + a) / d;
-    return r;
-}
-
-# (k · p) − s in native f32.
-#must_use
-fn _sr_f32_mul_sub(k: f32, p: f32, s: f32): i64 {
-    var r: f32 = (k * p) - s;
-    return r;
-}
-
 # The decode power ((c + 0.055) / 1.055)^(12/5) in f64, unrounded: (1000·c + 55) / 1055, then ganita's pow. Probe
 # P14 narrows it for every f32.
 #must_use
@@ -208,42 +186,6 @@ fn _sr_linear_to_srgb(l): i64 {
     var e = _sr_srgb_exc(&_sr_srgb_exc_enc, _SR_SRGB_EXC_ENC_N, l & 0xFFFFFFFF);
     if (e >= 0) { return e; }
     return f32_from(_sr_srgb_enc_pow64(x));
-}
-
-# PART0(env): Rust's sRGB encode, its f32 sequence and f32 constants around a correctly rounded pow, which is up to
-# 7 ulp off the correct value (ADR 0002 #35). src/env_cpu.cyr's face encoding keeps it until Part 0c re-derives the
-# `env` rows, recorded from Rust (ADR 0003).
-#must_use
-fn _sr_linear_to_srgb_f32seq(l): i64 {
-    if (_sr_f32_le(l, _SR_SRGB_LKNEE) == 1) { return _sr_f32_mul(l, _SR_SRGB_12_92); }
-    return _sr_f32_mul_sub(_SR_SRGB_1_055, ganita_f32_pow(l, _SR_SRGB_INV_2_4), _SR_SRGB_0_055);
-}
-
-# PART0(env): Rust's sRGB decode, in its f32 sequence (see _sr_linear_to_srgb_f32seq).
-#must_use
-fn _sr_srgb_to_linear_f32seq(c): i64 {
-    if (_sr_f32_le(c, _SR_SRGB_KNEE) == 1) { return _sr_f32_div(c, _SR_SRGB_12_92); }
-    return ganita_f32_pow(_sr_f32_srgb_base(c, _SR_SRGB_0_055, _SR_SRGB_1_055), _SR_SRGB_2_4);
-}
-
-# PART0(env): Rust's decode table, srgb_to_linear(b as f32 / 255) in its f32 sequence (214 of 256 entries wrong,
-# ADR 0002 #35), filled once at load, for src/env_cpu.cyr's face decoding until `env` is re-derived.
-var _sr_srgb8_f32seq_data: u8[1024];
-fn _sr_srgb8_f32seq_init(): i64 {
-    var b = 0;
-    while (b < 256) {
-        store32(&_sr_srgb8_f32seq_data + b * 4,
-            _sr_srgb_to_linear_f32seq(_sr_f32_div(f32_from(f64_from(b)), _SR_C255_T)));
-        b = b + 1;
-    }
-    return 1;
-}
-var _sr_srgb8_f32seq_ready = _sr_srgb8_f32seq_init();
-
-# PART0(env): an entry of Rust's decode table.
-#must_use
-fn _sr_srgb8_decode_f32seq(b): i64 {
-    return load32(&_sr_srgb8_f32seq_data + (b & 0xFF) * 4);
 }
 
 # The linear value (f32 bits) of the sRGB-encoded byte b: an entry of the generated table. Mirrors
