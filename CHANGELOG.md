@@ -207,6 +207,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `src/viz.cyr`'s height-field builder, which gains a common height scale. **Changed:** a shallow-water dx past f32's
     range now builds its mesh (vertices at ±∞) where it returned none. `fluid/particles_quads_1000` 280 → 319 µs,
     `fluid/particles_billboards_1000` 258 → 453 µs, `fluid/shallow_water_64x64` 451 → 488 µs.
+  - **`acoustic_render`'s decay curves re-derived from correctness** (Part 0c, M5): `validate.py`'s `decay_exact`
+    (τ = RT60/(6 ln 10) with ln 10 exact, so each factor is 10^(−6t/RT60); t, E, its floor, log10 E, the clamp, the
+    early share and the lerp the function's own steps). 50 emitted rows (probe P30). Rust 1.2.0 was wrong on 116 of
+    124 recorded rows and the previous f64-once port on 91 (ADR 0002 #59). `acoustic_render` is now class A
+    throughout, and `acoustic_render.e.tsv` is retired.
+  - **The port's decay curves are exact** (`src/acoustic_render.cyr`): x and a rational y (one 10^x term or equal
+    exponents) as exact quotients, a rational colour (f = 0, 1, ½, aₑ, or aₑ/(aₑ + aₗ·10^k) for an integer k) exactly
+    (an exact crsum sum, f64 within a bound, else big numbers), a transcendental y or colour from correctly rounded exp and log10 in f64 within a bound, else
+    triple-doubles within 2^-120. **Changed:** the colour is a·f + b·(1 − f) exactly where Rust's f32
+    a + (b − a)·(1 − f) cancelled. `acoustic/coupled_decay_100` 30.7 → 61.1 µs
+    (2.0×: the bounds and exact tiers around the same correctly rounded exp and log10).
+  - **`validate.py`'s decay rounding** (`_dc_rn32`): a negative value on an f32 midpoint to f64 precision now takes
+    the exact rounding; it went to even (`ulp_step` steps bits, so the neighbour it checked lay the wrong way).
   - **`acoustic_render`'s directivity balloons re-derived from correctness** (Part 0c, M5): `validate.py`'s
     `balloon_exact` (π exact; the normalization, the lookup's acos and distances and the band mean exact). 36 emitted
     rows. Rust 1.2.0 was wrong on 49 of 51 recorded rows and the previous f64-once port on 49 (ADR 0002 #58);

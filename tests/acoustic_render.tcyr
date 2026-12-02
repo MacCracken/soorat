@@ -416,6 +416,135 @@ fn test_ac_balloon() {
     assert(named > 0, "some are rational (¾, ¼)");
 }
 
+# 1 when a decay curve (decay, params) draws the same lines with the fast paths' bounds off: _sr_xq_slack at 2^-20 sends
+# x, a rational y and every transcendental y and colour past its f64 check (src/acoustic_render.cyr's _sr_dc_x,
+# _sr_dc_ylex, _sr_dc_tr and its triple-double path).
+fn ac_dc_agree(dc, prm): i64 {
+    var l1 = SrLineBatch_new();
+    var l2 = SrLineBatch_new();
+    sr_coupled_decay_to_lines(dc, prm, l1);
+    var keep: f64 = _sr_xq_slack;
+    var wide: f64 = 0x3EB0000000000000;
+    _sr_xq_slack = wide;
+    sr_coupled_decay_to_lines(dc, prm, l2);
+    _sr_xq_slack = keep;
+    var same = 1;
+    var n = SrLineBatch_vertex_count(l1);
+    if (n != SrLineBatch_vertex_count(l2)) { same = 0; }
+    if (same == 1 && memeq(load64(l1), load64(l2), n * 28) == 0) { same = 0; }
+    SrLineBatch_drop(l1);
+    SrLineBatch_drop(l2);
+    return same;
+}
+
+# soorat's own: a decay curve's exact paths (ADR 0003: x and a rational y as exact quotients, a transcendental y and
+# colour from triple-double exp and ln) against its fast paths, on 150 seeded curves: RT60s moderate, equal, near 0,
+# zero (e^(−t·2^23)) and +∞, amplitudes 0, 1 and between, time ranges and step counts that make t inexact, dB ranges
+# at and past −1, scales and origins of every sign.
+fn test_ac_decay() {
+    test_group("decay_exact_path_agrees");
+    var bad = 0;
+    var i = 0;
+    while (i < 150) {
+        var d = alloc(sizeof(CoupledDecay));
+        var re: f64 = ac_f64(1018, 1026);
+        var rl: f64 = ac_f64(1018, 1026);
+        var m = i % 6;
+        if (m == 1) { rl = re; }                  # equal exponents: a rational log10 E
+        if (m == 2) { re = 0x0; }                 # e^(−t·2^23)
+        if (m == 3) { rl = 0x7FF0000000000000; }  # +∞: a factor of 1
+        if (m == 4) { re = ac_f64(1000, 1010); }  # a fast early decay
+        CoupledDecay_set_rt60_early(d, re);
+        CoupledDecay_set_rt60_late(d, rl);
+        var amp: f64 = ac_f64(1018, 1022);
+        if (i % 7 == 0) { amp = 0x0; }
+        if (i % 7 == 1) { amp = 0x3FF0000000000000; }
+        CoupledDecay_set_early_amplitude(d, amp);
+        CoupledDecay_set_coupling_strength(d, 0);
+        var prm[80];
+        SrDecayCurveParams_default(&prm);
+        store32(&prm, ac_f32());
+        store32(&prm + 4, ac_f32());
+        store32(&prm + 8, ac_f32());
+        store32(&prm + 12, 0x40400000 + (ac_rnd() % 0x800000));
+        store32(&prm + 16, 0xC2700000 + (ac_rnd() % 0x400000));
+        if (i % 9 == 0) { store32(&prm + 16, 0xBF000000); }
+        store32(&prm + 20, ac_f32());
+        store32(&prm + 24, ac_f32());
+        store64(&prm + 32, 2 + ac_rnd() % 12);
+        bad = bad + 1 - ac_dc_agree(d, &prm);
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "points and colours: the same bits on both paths");
+
+    # The integer-k test (_sr_dc_kint): RT60s 1 and 2 over T = 3 in 3 steps put the factors 10^(3i) apart; RT60s 1 and
+    # 7, 36i/7 apart, are no integer.
+    test_group("decay_integer_powers_of_ten");
+    var dk[512];
+    memset(&dk, 0, 512);
+    var one: f64 = 1.0;
+    var two: f64 = 2.0;
+    var three: f64 = 3.0;
+    var seven: f64 = 7.0;
+    store64(&dk + 8, three);
+    store64(&dk + 16, three);
+    store64(&dk + 80, one);
+    store64(&dk + 88, two);
+    var ko[8];
+    var good = 1;
+    var s = 1;
+    while (s <= 3) {
+        if (_sr_dc_kint(&dk, s, &ko) != 1 || load64(&ko) != 3 * s) { good = 0; }
+        s = s + 1;
+    }
+    store64(&dk + 88, seven);
+    if (_sr_dc_kint(&dk, 1, &ko) != 0 || _sr_dc_kint(&dk, 2, &ko) != 0) { good = 0; }
+    assert(good == 1, "k = 3i for RT60s 1 and 2; none for 1 and 7");
+
+    # The rational channel (_sr_dc_chanx) on a tie: a = m + 3·2^-24 and b = m − 2^-24 around the midpoint
+    # m = 1 + 2^-23 + 2^-24 with weights 1 and 3 give exactly m: to even, 1 + 2^-22. And its zero: a = −0, t = 0,
+    # b < 0 is −0; b > 0 is +0.
+    test_group("decay_rational_channel_ties_to_even");
+    var w1 = _sr_bn_pow2(0, 0);
+    var w3 = _sr_bn_f64(three);
+    var est: f64 = 0.0;
+    assert_eq(_sr_dc_chanx(0x3F800003, 0x3F800001, w1, w3, est), 0x3F800002, "m = 1 + 3·2^-24 to even, 1 + 2^-22");
+    var w0 = _sr_bn_new(0);
+    assert_eq(_sr_dc_chanx(0x80000000, 0xC0400000, w1, w0, est), 0x80000000, "−0 + (−3 − −0)·(+0) = −0");
+    assert_eq(_sr_dc_chanx(0x80000000, 0x40400000, w1, w0, est), 0, "−0 + (3 − −0)·(+0) = +0");
+    # Weights 2^70 − 1 and 2^70 + 1 put c = m + 2^-94 just above the midpoint m of 1 + 2^-22 and 1 + 3·2^-23: up, where
+    # f64's quotient is m itself (to even, down).
+    var p70 = _sr_bn_pow2(70, 0);
+    var wa = _sr_bn_add(p70, w1, 1);
+    var wb = _sr_bn_add(p70, w1, 0);
+    assert_eq(_sr_dc_chanx(0x3F800002, 0x3F800003, wa, wb, est), 0x3F800003, "m + 2^-94 rounds up");
+    _sr_bn_free3(w1, w3, w0);
+    _sr_bn_free3(p70, wa, wb);
+
+    # A rational y whose fs·|dm| is past f64 (_sr_dc_ylex's TwoProduct): fs = 2^31 − 39, dm = −(2^24 − 1) (the f64
+    # product rounds up by 1), T = (2^24 − 1)/64, RT60 1, at i = fs: dn = 60/64, y = −(15/16)(1 + 2^-21), the midpoint
+    # −(15/16 + 7.5·2^-24): to even, −(15/16 + 2^-21).
+    test_group("decay_rational_y_past_f64");
+    var dy[512];
+    memset(&dy, 0, 512);
+    var fsb: f64 = 2147483609.0;
+    var dmb: f64 = -16777215.0;
+    var tb: f64 = f32_to(0x487FFFFF);
+    var ysb: f64 = f32_to(0x3F800004);
+    store64(&dy + 8, fsb);
+    store64(&dy + 16, tb);
+    store64(&dy + 64, ysb);
+    store64(&dy + 72, dmb);
+    assert_eq(_sr_dc_ylex(&dy, 2147483609, one, 0), 0xBF700008, "y = −(15/16 + 7.5·2^-24) to even");
+    # o.y = 2 and y_scale 1 + 2^-20: y = 17/16 − 15·2^-24, a midpoint, to even 17/16 − 2^-21 (o.y's own low term, the
+    # numerator's o.y·l·RT60, decides it the other way when dropped).
+    var oy2: f64 = 2.0;
+    var ys2: f64 = f32_to(0x3F800008);
+    store64(&dy + 40, oy2);
+    store64(&dy + 64, ys2);
+    assert_eq(_sr_dc_ylex(&dy, 2147483609, one, 0), 0x3F87FFF8, "y = 17/16 − 15·2^-24 to even");
+}
+
 # soorat's own: a portal's exact path (ADR 0003: two radicals, two squarings) against its fast path, on 300 seeded
 # portals: normals of every size (below ε, near the 0.99 switch, wide), positions, sizes and arrows over wide
 # magnitudes and ±0.
@@ -938,6 +1067,7 @@ fn main() {
     test_ac_portal();
     test_ac_mode();
     test_ac_balloon();
+    test_ac_decay();
     return assert_summary();
 }
 

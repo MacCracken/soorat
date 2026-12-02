@@ -518,6 +518,11 @@ Rules:
     decision within 2^-130 of its tie without being on it. There a position is the f32 nearest its triple-double
     value and a lookup takes the tie (the first azimuth). Exact ties are right: a rational direction product (a k/4)
     is named exactly, and the lookup's one exact tie (m = 0 at d·front = 1) is the tie it takes (port-parity §6.17).
+  - `acoustic_render`'s decay curves (Part 0c): a transcendental y or colour, or the floor test, within 2^-120 of its
+    tie without being on it. There an output is the f32 nearest its triple-double value and the floor follows the
+    triple-doubles' sign. Exact ties are right: a rational log10 E (one 10^x term, equal exponents) or f (0, 1, ½, aₑ,
+    factors 10^k apart) is exact, and log10 1e-10f32 is irrational, so a one-term floor test is never a tie
+    (port-parity §6.18).
 - **Class G belongs to one machine.** The render corpus is recorded on the dev box and replayed there. CI runs classes A–E and R, and the GPU smoke tests skip without an adapter. Class G is gated per milestone locally, as mabda's HW gates are.
 - **D4(a) wins ties.** If a value is both bound for the GPU and quantized (for example a u8 vertex colour), it is quantized from Rust's f32 sequence.
 

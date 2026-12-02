@@ -17862,70 +17862,1095 @@ fn sr_portal_to_lines(portal, color, arrow_length, batch): i64 {
     return ok;
 }
 
-# Draws decay (a goonj CoupledDecay) into batch as a double-slope decay curve with params (an SrDecayCurveParams):
-# `steps` points over `time_range` seconds, x = origin.x + t · x_scale and y = origin.y − (dB / min(db_range, −1),
-# clamped to [0, 1]) · y_scale, where dB = 10 log10(max(E, 1e-10)) and E = a·e^(−t/τ_early) + (1 − a)·e^(−t/τ_late),
-# a = early_amplitude clamped to [0, 1], τ = RT60 / (6 ln 10) (f32::EPSILON for an RT60 ≤ 0). Each line is coloured
-# color_early.lerp(color_late, 1 − early fraction). Nothing for fewer than 2 steps or a time range ≤ 0. 1, or 0 when
-# an allocation fails. Mirrors `coupled_decay_to_lines`.
+# ── coupled decays (ADR 0003) ─────────────────────────────────────────────────────────────────────
+# coupled_decay_to_lines at its exact values (validate.py's decay_exact). t = i·T/(n − 1) exactly. A term's factor is
+# 10^x with x = −6t/RT60 (τ = RT60/(6 ln 10), ln 10 exact: the constants rule), 1 for RT60 = +∞, or e^(−t·2^23) for
+# RT60 ≤ 0 or NaN (τ = f32::EPSILON). E = aₑFₑ + aₗFₗ (aₑ the clamped early amplitude, aₗ = 1 − aₑ exactly), raised to
+# 1e-10f32 by Rust's NaN-ignoring max; db = 10·log10 E, dn = clamp(db / min(D, −1), 0, 1); the point
+# (o.x + t·x_scale, o.y − dn·y_scale, o.z) and the colour early.lerp(late, 1 − f), f = aₑFₑ/E (½ at the floor), each
+# output rounded once.
+# - **x** in f64 within a bound, else exactly: (o.x·(n − 1) + x_scale·T·i)/(n − 1) (src/viz.cyr's _sr_xq_round).
+# - **y.** log10 E is rational exactly when E is one 10^x term (aₑ or aₗ zero) or both exponents are equal (t = 0, e^0
+#   being 10^0, among them), since a·10^x + (1 − a)·10^y = 10^r has no dyadic a in (0, 1): then y = o.y −
+#   60·i·T·y_scale/((n − 1)·RT60·|min(D, −1)|), its clamp at 1 by an exact sign, exactly (_sr_dc_ylex). Elsewhere
+#   y is transcendental: in f64 within a bound, else from crmath_ext's triple-double exp and ln (2^-150) within
+#   2^-120, else the f32 nearest that value (plan §5's gap; never on a midpoint).
+# - **The colour** a·f + b·(1 − f) (Rust's a + (b − a)(1 − f), no cancellation of f against 1). f is rational exactly
+#   when it is 0, 1, ½ (the floor), aₑ (equal factors) or aₑ/(aₑ + aₗ·10^k) (powers of 10 an integer k apart):
+#   then exactly (a = b is a itself; ½ in f64, _sr_dc_half; aₑ by crsum, 10^k in f64 within a bound, else big numbers:
+#   _sr_dc_chanf, _sr_dc_chanx). Elsewhere as y.
+# Non-finite inputs follow IEEE 754 on the exact terms (Rust's max and min ignore a NaN).
+
+# 2^-120 (the accurate path's bound) and −745.125, an exponent u below which e^u < 2^-1074 (f64's exp is 0 there; the
+# triple-double path drops such a factor, keeping _sr_km_exp_acc_core within its range).
+var _SR_DC_ACC: f64 = 0x2870000000000000;
+var _SR_DC_UNF: f64 = 0xC087490000000000;
+
+# The curve's context (_sr_dc_* dc, 512 bytes): 0 n, 8 fs = n − 1 (f64), 16 T, 24 dt = T/fs, 32 o.x, 40 o.y, 48 o.z,
+# 56 x_scale, 64 y_scale, 72 dm = min(D, −1), 80 RT60 early, 88 late, 96 the kinds (early | late << 8: 0 a power of
+# 10, 1 one (RT60 = +∞), 2 e^(−t·2^23)), 104 aₑ (NaN when the amplitude is), 112 aₗ's f64 (RN(1 − aₑ)), 120 its error
+# ((1 − aₑ) − RN(1 − aₑ), exact), 128 6·ln 10's f64 quotient factors for the fast path (early, late: c = RN(RN(6·ln
+# 10)/RT60), or 2^23), 144 the colours' address (8 f32), 152 ln 10 as a triple-double, 176 ln 2 as a triple-double,
+# 200 log10 1e-10f32 as a triple-double, 224 its f64, then the step's scratch.
+
+# Rounds the exact c = (a·W1 + b·W2)/(W1 + W2) to f32 for f32 a, b (bits) and big weights W1, W2 ≥ 0, not both 0: Rust's
+# a + (b − a)·t with t = W2/(W1 + W2). By _sr_step32 on the sign of a·W1 + b·W2 − m·(W1 + W2); an exact zero takes
+# IEEE 754's sign along Rust's operations (−0 only when a is −0 and (b − a)·t is a −0). Non-finite channels: IEEE 754
+# on t's stand-in (0 or 1). The f64 estimate est starts the steps; 0 when an allocation fails.
+#must_use
+fn _sr_dc_chanx(a, b, w1, w2, est: f64): i64 {
+    var av: f64 = f32_to(a & 0xFFFFFFFF);
+    var bv: f64 = f32_to(b & 0xFFFFFFFF);
+    var zero: f64 = 0.0;
+    var fa: f64 = av - av;
+    var fb: f64 = bv - bv;
+    var tz = _sr_bn_is0(w2);
+    if (fa != zero || fb != zero) {
+        var ts: f64 = 1.0;
+        if (tz == 1) { ts = zero; }
+        var cv: f64 = av + ((bv - av) * ts);
+        return f32_from(cv);
+    }
+    var ab = _sr_bn_f64(av);
+    var bb = _sr_bn_f64(bv);
+    var n = 0;
+    var d = 0;
+    var r = f32_from(est);
+    if (ab != 0 && bb != 0) {
+        var p1 = _sr_bn_mul(ab, w1);
+        var p2 = _sr_bn_mul(bb, w2);
+        if (p1 != 0 && p2 != 0) { n = _sr_bn_add(p1, p2, 0); }
+        d = _sr_bn_add(w1, w2, 0);
+        _sr_bn_free3(p1, p2, 0);
+    }
+    if (n != 0 && d != 0) {
+        if (_sr_bn_is0(n) == 1) {
+            r = 0;                                 # c = 0: −0 only for a −0 and b < 0, which needs W2 = 0, so t = 0:
+            if (_sr_bl_nz(av) == 1 && bv < zero) { r = 0x80000000; }   # (b − a)·(+0) = −0
+        } else {
+            var sh = 0 - _sr_bn_top(d);            # scale both so their estimates stay in f64's range
+            var ns = _sr_bn_ldexp(n, sh);
+            var ds = _sr_bn_ldexp(d, sh);
+            if (ns != 0 && ds != 0) {
+                var nv: f64 = _sr_bn_to64(ns);
+                var dv: f64 = _sr_bn_to64(ds);
+                var q: f64 = nv / dv;
+                var ctx[24];
+                store64(&ctx + 8, n);
+                store64(&ctx + 16, d);
+                r = _sr_step32(f32_from(q), &_sr_dc_ndcmp, &ctx);
+            }
+            _sr_bn_free3(ns, ds, 0);
+        }
+    }
+    _sr_bn_free3(ab, bb, n);
+    _sr_bn_free(d);
+    return r;
+}
+
+# _sr_step32's comparator for _sr_dc_chanx: the sign of N − m·D for the midpoint m at ctx and the bigs N, D > 0 at
+# 8 and 16.
+#must_use
+fn _sr_dc_ndcmp(ctx): i64 {
+    var m: f64 = load64(ctx);
+    var mb = _sr_bn_f64(m);
+    var s = 0;
+    if (mb != 0) {
+        var md = _sr_bn_mul(mb, load64(ctx + 16));
+        if (md != 0) {
+            var df = _sr_bn_add(load64(ctx + 8), md, 1);
+            if (df != 0) { s = _sr_hf_bsign(df); }
+            _sr_bn_free(df);
+        }
+        _sr_bn_free(md);
+    }
+    _sr_bn_free(mb);
+    return s;
+}
+
+# x = o.x + t·x_scale for step i exactly (f32 bits): the f64 ox + (i·dt)·xs within (4|p| + |x|)·_sr_xq_slack, else
+# (o.x·fs + xs·T·i)/fs by _sr_xq_round; an exact zero IEEE 754's along Rust's (−0 only for o.x −0 and t·x_scale −0).
+# A non-finite term: Rust's operations in f64, exact there.
+#must_use
+fn _sr_dc_x(dc, i): i64 {
+    var fi: f64 = f64_from(i);
+    var dt: f64 = load64(dc + 24);
+    var ox: f64 = load64(dc + 32);
+    var xs: f64 = load64(dc + 56);
+    var t: f64 = fi * dt;
+    var p: f64 = t * xs;
+    var x: f64 = ox + p;
+    var zero: f64 = 0.0;
+    var tv: f64 = load64(dc + 16);
+    var fin: f64 = ((tv - tv) + (ox - ox)) + (xs - xs);
+    if (fin != zero) { return f32_from(x); }
+    var ap: f64 = load64(&p) & 0x7FFFFFFFFFFFFFFF;
+    var ax: f64 = load64(&x) & 0x7FFFFFFFFFFFFFFF;
+    var four: f64 = 4.0;
+    var eb: f64 = (((four * ap) + ax) * _sr_xq_slack) + _SR_XQ_TINY;
+    var xl: f64 = x - eb;
+    var xh: f64 = x + eb;
+    var r = f32_from(xl);
+    if (r == f32_from(xh)) { return r; }
+    var fs: f64 = load64(dc + 8);
+    var acc[1072];
+    var ctx[512];
+    _sr_xq_init(&ctx, &acc);
+    _sr_xq_term(&ctx, 0, 0, 2, ox, fs, zero);
+    _sr_xq_term(&ctx, 0, 0, 3, xs, tv, fi);
+    _sr_xq_term(&ctx, 1, 0, 1, fs, zero, zero);
+    var z0 = 0;                                   # an exact zero: o.x and t·x_scale both zeros
+    if (_sr_bl_nz(ox) == 1 && (i == 0 || xs == zero)) {
+        var pn = (load64(&xs) >> 63) & 1;         # t ≥ +0, so t·x_scale has x_scale's sign
+        if (pn == 1) { z0 = 0x80000000; }
+    }
+    return _sr_xq_round(&ctx, f32_from(xl), f32_from(xh), z0);
+}
+
+# The sign of 60·i·T − fs·RT60·|dm| exactly (src/crsum.cyr's accumulator): dn = 60·i·T/(fs·RT60·|dm|) against 1.
+#must_use
+fn _sr_dc_clamp1(dc, i, rt: f64): i64 {
+    var acc[1072];
+    _sr_xs_clear(&acc);
+    var fi: f64 = f64_from(60 * i);
+    var tv: f64 = load64(dc + 16);
+    _sr_xs_prod(&acc, fi, tv, 0);
+    var f[24];
+    store64(&f, load64(dc + 8));
+    var rv: f64 = rt;
+    store64(&f + 8, load64(&rv));
+    var dm: f64 = load64(dc + 72);
+    var zero: f64 = 0.0;
+    var adm: f64 = zero - dm;
+    store64(&f + 16, load64(&adm));
+    _sr_xs_prodn(&acc, &f, 3, 1);
+    return _sr_xs_sign(&acc);
+}
+
+# y for a rational log10 E (f32 bits): x = −6t/RT60 (lz 0) or 0 (lz 1), dn = clamp(10x/dm, 0, 1) =
+# 60·i·T/(fs·RT60·|dm|) exactly, y = o.y − dn·y_scale: in f64 within a bound, else (o.y·fs·|dm|·RT60 −
+# 60·i·T·y_scale)/(fs·|dm|·RT60) by _sr_xq_round (fs·|dm| split exactly by TwoProduct, three factors a term); dn = 1
+# where the exact sign says so. Zeros and non-finite terms by IEEE 754 along Rust's operations.
+#must_use
+fn _sr_dc_ylex(dc, i, rt: f64, lz): i64 {
+    var oy: f64 = load64(dc + 40);
+    var ys: f64 = load64(dc + 64);
+    var dm: f64 = load64(dc + 72);
+    var zero: f64 = 0.0;
+    var one: f64 = 1.0;
+    var fin: f64 = (oy - oy) + (ys - ys);
+    if (lz == 1) {                                # dn = 10·(+0)/dm = −0: y = o.y − (−0)·y_scale
+        var nz: f64 = zero * (zero - one);
+        var p0: f64 = nz * ys;
+        var y0: f64 = oy - p0;
+        return f32_from(y0);
+    }
+    var s1 = _sr_dc_clamp1(dc, i, rt);
+    if (s1 >= 0) {                                # dn = 1
+        if (fin != zero) {
+            var y1: f64 = oy - ys;
+            return f32_from(y1);
+        }
+        var m1: f64 = zero - one;
+        return _sr_xq_lin(oy, m1, 1, ys);
+    }
+    var fs: f64 = load64(dc + 8);
+    var tv: f64 = load64(dc + 16);
+    var fi: f64 = f64_from(i);
+    var adm: f64 = zero - dm;
+    var sixty: f64 = 60.0;
+    var dn: f64 = ((sixty * fi) * tv) / ((fs * rt) * adm);
+    var p: f64 = dn * ys;
+    var y: f64 = oy - p;
+    if (fin != zero) { return f32_from(y); }      # dn in (0, 1): a non-finite o.y or y_scale's own result
+    var ap: f64 = load64(&p) & 0x7FFFFFFFFFFFFFFF;
+    var ay: f64 = load64(&y) & 0x7FFFFFFFFFFFFFFF;
+    var eight: f64 = 8.0;
+    var eb: f64 = (((eight * ap) + ay) * _sr_xq_slack) + _SR_XQ_TINY;
+    var yl: f64 = y - eb;
+    var yh: f64 = y + eb;
+    var r = f32_from(yl);
+    if (r == f32_from(yh)) { return r; }
+    var h, l = _sr_km_two_prod(fs, adm);
+    var acc[1072];
+    var ctx[512];
+    _sr_xq_init(&ctx, &acc);
+    _sr_xq_term(&ctx, 0, 0, 3, oy, h, rt);
+    _sr_xq_term(&ctx, 0, 0, 3, oy, l, rt);
+    var s60: f64 = sixty * fi;
+    _sr_xq_term(&ctx, 0, 1, 3, s60, tv, ys);
+    _sr_xq_term(&ctx, 1, 0, 2, h, rt, zero);
+    _sr_xq_term(&ctx, 1, 0, 2, l, rt, zero);
+    var z0 = 0;                                   # y = 0 with dn > 0: o.y − dn·y_scale, −0 only for o.y −0, y_scale +0
+    if (_sr_bl_nz(oy) == 1 && ys == zero && _sr_bl_nz(ys) == 0) { z0 = 0x80000000; }
+    return _sr_xq_round(&ctx, f32_from(yl), f32_from(yh), z0);
+}
+
+# 1 when the exponents of 10 of the two factors at step i (fast factors ce, cl: x = −t·c/ln 10; kinds ke, kl) differ by
+# an integer k with |k| ≤ 2000, k at *ko: k = 6·i·T·(1/RT60 early − 1/RT60 late)/fs (a "one" factor's 1/RT60 is 0),
+# tested in f64 and then exactly on big numbers where f64 can't rule it out.
+#must_use
+fn _sr_dc_kint(dc, i, ko): i64 {
+    var ke = load64(dc + 96) & 255;
+    var kl = (load64(dc + 96) >> 8) & 255;
+    if (ke == 2 || kl == 2 || (ke == 1 && kl == 1)) { return 0; }
+    var zero: f64 = 0.0;
+    var fi: f64 = f64_from(6 * i);
+    var tv: f64 = load64(dc + 16);
+    var fs: f64 = load64(dc + 8);
+    var re: f64 = load64(dc + 80);
+    var rl: f64 = load64(dc + 88);
+    var ie: f64 = zero;
+    var il: f64 = zero;
+    var one: f64 = 1.0;
+    if (ke == 0) { ie = one / re; }
+    if (kl == 0) { il = one / rl; }
+    var kf: f64 = ((fi * tv) / fs) * (ie - il);
+    var ak: f64 = load64(&kf) & 0x7FFFFFFFFFFFFFFF;
+    var lim: f64 = 2000.5;
+    if (ak != ak || ak > lim) { return 0; }
+    var half: f64 = 0.5;
+    var kr: f64 = f64_floor(kf + half);
+    var dk: f64 = kf - kr;
+    var adk: f64 = load64(&dk) & 0x7FFFFFFFFFFFFFFF;
+    var u48: f64 = 0x3CF0000000000000;            # 2^-48
+    var u52: f64 = 0x3CB0000000000000;            # 2^-52
+    var marg: f64 = (ak * u48) + u52;
+    if (adk > marg) { return 0; }
+    # Exactly: 6·i·T·(RT_l − RT_e) = k·fs·RT_e·RT_l (both powers of 10), 6·i·T = −k·fs·RT (one of them "one"): in f64
+    # where every step is exact, else on big numbers.
+    var fx = _sr_dc_kexact(fi, tv, re, rl, ke, kl, kr, fs);
+    if (fx >= 0) {
+        if (fx == 1) { store64(ko, f64_to(kr)); }
+        return fx;
+    }
+    var a = _sr_bn_f64(fi);
+    var b = _sr_bn_f64(tv);
+    var ok = 0;
+    var lhs = 0;
+    var rhs = 0;
+    if (a != 0 && b != 0) { lhs = _sr_bn_mul(a, b); }
+    var kb = _sr_bn_f64(kr);
+    var fb = _sr_bn_f64(fs);
+    if (lhs != 0 && kb != 0 && fb != 0) { rhs = _sr_bn_mul(kb, fb); }
+    if (rhs != 0) {
+        var rb = 0;
+        var l2 = 0;
+        var r2 = 0;
+        if (ke == 0 && kl == 0) {
+            var be = _sr_bn_f64(re);
+            var bl = _sr_bn_f64(rl);
+            var df = 0;
+            if (be != 0 && bl != 0) { df = _sr_bn_add(bl, be, 1); }
+            if (df != 0) { l2 = _sr_bn_mul(lhs, df); }
+            var el = 0;
+            if (be != 0 && bl != 0) { el = _sr_bn_mul(be, bl); }
+            if (el != 0) { r2 = _sr_bn_mul(rhs, el); }
+            _sr_bn_free3(be, bl, df);
+            _sr_bn_free(el);
+        } else {
+            var rp = re;
+            var sg = 1;                           # late "one": 6iT·(1/RT_e) = k·fs → 6iT = k·fs·RT_e
+            if (ke == 1) {
+                rp = rl;
+                sg = 0;                           # early "one": −6iT/RT_l = k·fs → 6iT = −k·fs·RT_l
+            }
+            rb = _sr_bn_f64(rp);
+            l2 = _sr_bn_copy(lhs);
+            if (rb != 0) { r2 = _sr_bn_mul(rhs, rb); }
+            if (r2 != 0 && sg == 0 && _sr_bn_is0(r2) == 0) { store64(r2 + 8, load64(r2 + 8) ^ 1); }
+        }
+        if (l2 != 0 && r2 != 0) {
+            var dd = _sr_bn_add(l2, r2, 1);
+            if (dd != 0 && _sr_bn_is0(dd) == 1) { ok = 1; }
+            _sr_bn_free(dd);
+        }
+        _sr_bn_free3(rb, l2, r2);
+    }
+    _sr_bn_free3(a, b, lhs);
+    _sr_bn_free3(rhs, kb, fb);
+    if (ok == 1) { store64(ko, f64_to(kr)); }
+    return ok;
+}
+
+# 1 when the f64 bits b are a zero or within [2^-900, 2^900]: TwoProduct (Dekker's split) neither overflows nor
+# underflows there.
+#must_use
+fn _sr_dc_magb(b): i64 {
+    var ab = b & 0x7FFFFFFFFFFFFFFF;
+    if (ab == 0 || (ab >= 0x07B0000000000000 && ab <= 0x7830000000000000)) { return 1; }
+    return 0;
+}
+
+# _sr_dc_kint's identity in f64 (6i as fi, T, the RT60s, the kinds, k, fs): 1 when it holds, 0 when not, both only
+# when every step is exact (TwoSum and TwoProduct errors 0, every value 0 or within 2^±900); else −1.
+#must_use
+fn _sr_dc_kexact(fi: f64, tv: f64, re: f64, rl: f64, ke, kl, kr: f64, fs: f64): i64 {
+    var zero: f64 = 0.0;
+    var l0, l1 = _sr_km_two_prod(fi, tv);
+    var k0, k1 = _sr_km_two_prod(kr, fs);
+    if (l1 != zero || k1 != zero) { return 0 - 1; }
+    var m = _sr_dc_magb(load64(&tv)) & _sr_dc_magb(load64(&fs)) & _sr_dc_magb(load64(&l0)) & _sr_dc_magb(load64(&k0));
+    if (m == 0) { return 0 - 1; }                 # 6i and k are small integers
+    if (ke == 0 && kl == 0) {
+        var d0, d1 = _sr_km_two_sum(rl, zero - re);
+        var h0, h1 = _sr_km_two_prod(l0, d0);
+        var p0, p1 = _sr_km_two_prod(k0, re);
+        var n0, n1 = _sr_km_two_prod(p0, rl);
+        if (d1 != zero || h1 != zero || p1 != zero || n1 != zero) { return 0 - 1; }
+        var m2 = _sr_dc_magb(load64(&re)) & _sr_dc_magb(load64(&rl)) & _sr_dc_magb(load64(&d0));
+        m2 = m2 & _sr_dc_magb(load64(&h0)) & _sr_dc_magb(load64(&p0)) & _sr_dc_magb(load64(&n0));
+        if (m2 == 0) { return 0 - 1; }
+        if (h0 == n0) { return 1; }
+        return 0;
+    }
+    var rp: f64 = re;                             # late "one": 6iT = k·fs·RT_e; early "one": 6iT = −k·fs·RT_l
+    if (ke == 1) { rp = rl; }
+    var q0, q1 = _sr_km_two_prod(k0, rp);
+    if (q1 != zero || (_sr_dc_magb(load64(&rp)) & _sr_dc_magb(load64(&q0))) == 0) { return 0 - 1; }
+    if (ke == 1) { q0 = zero - q0; }
+    if (l0 == q0) { return 1; }
+    return 0;
+}
+
+# 10^|k| as a big (|k| ≤ 2000), or 0.
+fn _sr_dc_p10(k): i64 {
+    var ten: f64 = 10.0;
+    var t = _sr_bn_f64(ten);
+    var r = _sr_bn_pow2(0, 0);
+    var n = k;
+    if (n < 0) { n = 0 - n; }
+    while (n > 0 && r != 0 && t != 0) {
+        var nr = _sr_bn_mul(r, t);
+        _sr_bn_free(r);
+        r = nr;
+        n = n - 1;
+    }
+    _sr_bn_free(t);
+    return r;
+}
+
+# 1 when E = 10^x (x = −6·i·T/(fs·RT60)) is at or below 1e-10f32, i.e. x below log10 1e-10f32 (irrational, so never
+# equal): in f64 within 2^-48, else on triple-doubles (x within 2^-150), else (the gap) by the triple-doubles' sign.
+#must_use
+fn _sr_dc_lexfloor(dc, i, rt: f64): i64 {
+    var fi: f64 = f64_from(6 * i);
+    var tv: f64 = load64(dc + 16);
+    var fs: f64 = load64(dc + 8);
+    var lc: f64 = load64(dc + 224);
+    var zero: f64 = 0.0;
+    var x: f64 = zero - ((fi * tv) / (fs * rt));
+    var ax: f64 = load64(&x) & 0x7FFFFFFFFFFFFFFF;
+    var e: f64 = ax * _SR_HF_SLACK;
+    if (x - e > lc) { return 0; }
+    if (x + e < lc) { return 1; }
+    var n0, n1 = _sr_km_two_prod(fi, tv);
+    var d0, d1 = _sr_km_two_prod(fs, rt);
+    var q: f64[3];
+    _sr_km_td_div(n0, n1, zero, d0, d1, zero, &q);
+    var c0: f64 = load64(dc + 200);
+    var c1: f64 = load64(dc + 208);
+    var c2: f64 = load64(dc + 216);
+    var s0, s1, s2 = _sr_km_td_add(q[0], q[1], q[2], c0, c1, c2);   # −x + log10 c: positive when x is below
+    var s: f64 = (s0 + s1) + s2;
+    if (s > zero) { return 1; }
+    return 0;
+}
+
+# Step i's triple-double data at w (f64 words): 0 the exponent Em (an integer, as i64), 8..32 E/2^Em, 32..56 aₑFₑ/E,
+# 56..80 aₗFₗ/E. A factor is e^u for u = −6·t·ln 10/RT60 or −t·2^23 as a triple-double (t = i·T/fs from a TwoProduct
+# and _sr_km_td_div), by src/crmath_ext.cyr's _sr_km_exp_acc_core (2^-155), or 0 past f64's exp range (below 2^-1074:
+# negligible beside E > 2^-34, as the floor test only reads it there); a "one" factor or t = 0 is 1.
+fn _sr_dc_td(dc, i, w) {
+    var zero: f64 = 0.0;
+    var one: f64 = 1.0;
+    var fi: f64 = f64_from(i);
+    var tv: f64 = load64(dc + 16);
+    var fs: f64 = load64(dc + 8);
+    var unf: f64 = _SR_DC_UNF;
+    var fe: f64[4];
+    var fl: f64[4];
+    var ex[16];
+    var six: f64 = 6.0;
+    var k = 0;
+    while (k < 2) {
+        var kind = (load64(dc + 96) >> (8 * k)) & 255;
+        var fo = &fe;
+        if (k == 1) { fo = &fl; }
+        store64(fo, load64(&one));
+        store64(fo + 8, 0);
+        store64(fo + 16, 0);
+        store64(fo + 24, 0);                      # 1 for a zero factor
+        store64(&ex + k * 8, 0);
+        if (kind != 1 && i > 0) {
+            var u: f64[3];
+            if (kind == 0) {
+                var s6: f64 = six * fi;
+                var n0, n1 = _sr_km_two_prod(s6, tv);
+                var rt: f64 = load64(dc + 80 + k * 8);
+                var d0, d1 = _sr_km_two_prod(fs, rt);
+                var q: f64[3];
+                _sr_km_td_div(n0, n1, zero, d0, d1, zero, &q);
+                var l0: f64 = load64(dc + 152);
+                var l1: f64 = load64(dc + 160);
+                var l2: f64 = load64(dc + 168);
+                var p0, p1, p2 = _sr_km_td_mul(q[0], q[1], q[2], l0, l1, l2);
+                u[0] = zero - p0;
+                u[1] = zero - p1;
+                u[2] = zero - p2;
+            } else {
+                var m0, m1 = _sr_km_two_prod(fi, tv);
+                var sc: f64 = 0x4160000000000000;  # 2^23
+                var a0: f64 = m0 * sc;
+                var a1: f64 = m1 * sc;
+                _sr_km_td_div(a0, a1, zero, fs, zero, zero, &u);
+                u[0] = zero - u[0];
+                u[1] = zero - u[1];
+                u[2] = zero - u[2];
+            }
+            if (u[0] < unf) {
+                store64(fo, 0);
+                store64(fo + 24, 1);
+            } else {
+                store64(&ex + k * 8, _sr_km_exp_acc_core(u[0], u[1], u[2], fo));
+            }
+        }
+        k = k + 1;
+    }
+    var ae: f64 = load64(dc + 104);
+    var a0: f64 = load64(dc + 112);
+    var a1: f64 = load64(dc + 120);
+    var e0, e1, e2 = _sr_km_td_mul_d(fe[0], fe[1], fe[2], ae);
+    var g0, g1, g2 = _sr_km_td_mul(fl[0], fl[1], fl[2], a0, a1, zero);
+    var x0 = load64(&ex);
+    var x1 = load64(&ex + 8);
+    var em = x0;
+    if (x1 > em) { em = x1; }
+    var se: f64 = _sr_dc_pow2(x0 - em);
+    var sl: f64 = _sr_dc_pow2(x1 - em);
+    e0 = e0 * se;
+    e1 = e1 * se;
+    e2 = e2 * se;
+    g0 = g0 * sl;
+    g1 = g1 * sl;
+    g2 = g2 * sl;
+    var t0, t1, t2 = _sr_km_td_add(e0, e1, e2, g0, g1, g2);
+    var n0, n1, n2 = _sr_km_td_norm(t0, t1, t2);
+    store64(w, em);
+    store64(w + 8, load64(&n0));
+    store64(w + 16, load64(&n1));
+    store64(w + 24, load64(&n2));
+    _sr_km_td_div(e0, e1, e2, n0, n1, n2, w + 32);
+    _sr_km_td_div(g0, g1, g2, n0, n1, n2, w + 56);
+    return w;
+}
+
+# 2^k for an integer k ≤ 0 (0 below −1022: a term that far below is dropped, under 2^-1022 of the other).
+#must_use
+fn _sr_dc_pow2(k): f64 {
+    var r: f64 = 0.0;
+    if (k < 0 - 1022) { return r; }
+    store64(&r, (k + 1023) << 52);
+    return r;
+}
+
+# The triple-double (h, m, l) rounded once to f32 (bits) where its bound e (an f64) decides, h + m + l − e and
+# h + m + l + e summed exactly (src/crsum.cyr) narrowing to one f32, else the f32 nearest h + m + l: a transcendental
+# output, never on a midpoint (plan §5's gap). Not h ± e in f64: e is far below h's ulp, so both round back to h, and
+# an h on an f32 midpoint would be decided by ties to even whatever m + l says.
+#must_use
+fn _sr_dc_round3(h: f64, m: f64, l: f64, e: f64): i64 {
+    var one: f64 = 1.0;
+    var zero: f64 = 0.0;
+    var ts: f64[4];
+    var r = 0;
+    var k = 0;
+    while (k < 3) {
+        ts[0] = h;                                # crsum overwrites its terms: refilled each pass
+        ts[1] = m;
+        ts[2] = l;
+        ts[3] = zero - e;
+        if (k == 1) { ts[3] = e; }
+        if (k == 2) { ts[3] = zero; }
+        var v = _sr_cr_sum_f32(&ts, 4, one, 0);
+        if (k == 1 && v == r) { return r; }
+        r = v;
+        k = k + 1;
+    }
+    return r;
+}
+
+# The transcendental outputs of step i: y (needy) and the 4 channels (needc) into st (8: y, 16..48: the channels, each
+# f32 bits), and the floor state at st (1, 0, or −1 unknown: decided here). The f64 formula with correctly rounded exp
+# and log10 (src/crmath_ext.cyr) within bounds (each scaled with _sr_xq_slack): a factor e^u within |u|·2^-49 + 2^-52,
+# E within the larger plus 2^-50, log10 E within half that plus 2^-52·|L|, and on through dn, y, f and the channels.
+# A factor past exp's range is 0 within 2^-1074: inside E·2^-50 wherever E is near the floor or above it, and an output
+# that error could move lies at or above 2^-150, where the bounds' 2^-52 share is far larger.
+# What those don't decide comes from the triple-double data (_sr_dc_td) within 2^-120, else the nearest (the gap).
+# At the floor the caller takes the colour's ½.
+fn _sr_dc_tr(dc, i, st, needy, needc) {
+    var zero: f64 = 0.0;
+    var one: f64 = 1.0;
+    var two: f64 = 2.0;
+    var ten: f64 = 10.0;
+    var half: f64 = 0.5;
+    var p50: f64 = 0x4310000000000000;            # 2^50
+    var ks: f64 = _sr_xq_slack * p50;             # 1, or the tests' widening
+    var u49: f64 = 0x3CE0000000000000;
+    var u50: f64 = 0x3CD0000000000000;
+    var u51: f64 = 0x3CC0000000000000;
+    var u52: f64 = 0x3CB0000000000000;
+    var c10: f64 = _SR_AC_1E_10;
+    var fi: f64 = f64_from(i);
+    var dt: f64 = load64(dc + 24);
+    var t: f64 = fi * dt;
+    var fv: f64[2];
+    var rv: f64[2];
+    var k = 0;
+    while (k < 2) {
+        var kind = (load64(dc + 96) >> (8 * k)) & 255;
+        fv[k] = one;
+        rv[k] = zero;
+        if (kind != 1 && i > 0) {
+            var c: f64 = load64(dc + 128 + k * 8);
+            var u: f64 = zero - (t * c);
+            fv[k] = _sr_km_cr_exp(u);
+            var au: f64 = load64(&u) & 0x7FFFFFFFFFFFFFFF;
+            rv[k] = (au * u49) + u52;
+        }
+        k = k + 1;
+    }
+    var ae: f64 = load64(dc + 104);
+    var alf: f64 = load64(dc + 112);
+    var ee: f64 = ae * fv[0];
+    var el: f64 = alf * fv[1];
+    var e: f64 = ee + el;
+    var re: f64 = rv[0];
+    if (rv[1] > re) { re = rv[1]; }
+    re = (re + u50) * ks;
+    var eb: f64 = e * re;
+    var floor = load64(st);
+    if (floor == 0 - 1) {
+        if (e - eb > c10) { floor = 0; }
+        if (e + eb < c10) { floor = 1; }
+    }
+    var ydone = 1 - needy;
+    var cdone = 1 - needc;
+    if (floor == 1) { cdone = 1; }
+    var oy: f64 = load64(dc + 40);
+    var ys: f64 = load64(dc + 64);
+    var dm: f64 = load64(dc + 72);
+    var adm: f64 = zero - dm;
+    if (needy == 1 && floor != 0 - 1) {
+        var l: f64 = load64(dc + 224);
+        var al: f64 = load64(&l) & 0x7FFFFFFFFFFFFFFF;
+        var elg: f64 = al * u52 * ks;
+        if (floor == 0) {
+            l = _sr_km_cr_log10(e);
+            al = load64(&l) & 0x7FFFFFFFFFFFFFFF;
+            elg = ((re * half) + (al * u52)) * ks;
+        }
+        var dn: f64 = (ten * l) / dm;
+        var edn: f64 = ((ten * elg) / adm) + ((dn * u51) * ks);
+        var clampd = 0;
+        if (dn - edn > one) {
+            dn = one;
+            edn = zero;
+            clampd = 1;
+        }
+        if (clampd == 1 || (dn + edn < one && dn - edn > zero)) {
+            var p: f64 = dn * ys;
+            var y: f64 = oy - p;
+            var ap: f64 = load64(&p) & 0x7FFFFFFFFFFFFFFF;
+            var ay: f64 = load64(&oy) & 0x7FFFFFFFFFFFFFFF;
+            var aysc: f64 = load64(&ys) & 0x7FFFFFFFFFFFFFFF;
+            var ey: f64 = ((aysc * edn) + (((ay + ap) * u52) * ks)) + _SR_XQ_TINY;
+            var yl: f64 = y - ey;
+            var yh: f64 = y + ey;
+            var r = f32_from(yl);
+            if (r == f32_from(yh)) {
+                store64(st + 8, r);
+                ydone = 1;
+            }
+        }
+    }
+    var cols = load64(dc + 144);
+    if (cdone == 0 && floor == 0) {
+        var f: f64 = ee / e;
+        var uu: f64 = el / e;
+        var rf: f64 = ((two * re) + u52) * ks;
+        cdone = 1;
+        var q = 0;
+        while (q < 4) {
+            var a: f64 = f32_to(load32(cols + q * 4) & 0xFFFFFFFF);
+            var b: f64 = f32_to(load32(cols + 16 + q * 4) & 0xFFFFFFFF);
+            var fab: f64 = (a - a) + (b - b);
+            store64(st + 16 + q * 8, 0 - 1);
+            if (fab == zero && a != b) {          # the caller settles a non-finite channel and a = b
+                var pa: f64 = a * f;
+                var pb: f64 = b * uu;
+                var cv: f64 = pa + pb;
+                var apa: f64 = load64(&pa) & 0x7FFFFFFFFFFFFFFF;
+                var apb: f64 = load64(&pb) & 0x7FFFFFFFFFFFFFFF;
+                var acv: f64 = load64(&cv) & 0x7FFFFFFFFFFFFFFF;
+                var ec: f64 = ((((apa + apb) * (rf + (u52 * ks))) + ((acv * u52) * ks))) + _SR_XQ_TINY;
+                var cl: f64 = cv - ec;
+                var ch: f64 = cv + ec;
+                var r = f32_from(cl);
+                if (r == f32_from(ch)) {
+                    store64(st + 16 + q * 8, r);
+                } else {
+                    cdone = 0;
+                }
+            }
+            q = q + 1;
+        }
+    }
+    if (floor != 0 - 1 && ydone == 1 && (cdone == 1 || floor == 1)) {
+        store64(st, floor);
+        return st;
+    }
+    # The triple-double path (its step data only where the floor isn't already known to hold).
+    var w[96];
+    memset(&w, 0, 96);
+    if (floor != 1) { _sr_dc_td(dc, i, &w); }
+    var em = load64(&w);
+    var n0: f64 = load64(&w + 8);
+    var n1: f64 = load64(&w + 16);
+    var n2: f64 = load64(&w + 24);
+    if (floor == 0 - 1) {
+        floor = 1;
+        if (em > 0 - 1000 && n0 > zero) {
+            var ev: f64 = n0 * _sr_dc_pow2(em);   # E ≤ 1, so em ≤ 0
+            if (ev > c10) { floor = 0; }
+        }
+        if (floor == 1) { cdone = 1; }
+    }
+    store64(st, floor);
+    if (ydone == 0) {
+        var l0: f64 = load64(dc + 200);
+        var l1: f64 = load64(dc + 208);
+        var l2: f64 = load64(dc + 216);
+        if (floor == 0) {
+            var lg: f64[3];
+            lg[0] = zero;
+            lg[1] = zero;
+            lg[2] = zero;
+            if (n0 != one) { _sr_km_ln_acc_td(n0, &lg); }
+            var dl: f64[3];
+            _sr_km_td_div(n1, n2, zero, n0, zero, zero, &dl);
+            var d20, d21, d22 = _sr_km_td_mul(dl[0], dl[1], dl[2], dl[0], dl[1], dl[2]);
+            var h0: f64 = zero - (d20 * half);
+            var h1: f64 = zero - (d21 * half);
+            var h2: f64 = zero - (d22 * half);
+            var g0, g1, g2 = _sr_km_td_add(dl[0], dl[1], dl[2], h0, h1, h2);        # log1p(δ) to 2^-156
+            var emf: f64 = f64_from(em);
+            var b0: f64 = load64(dc + 176);
+            var b1: f64 = load64(dc + 184);
+            var b2: f64 = load64(dc + 192);
+            var m0, m1, m2 = _sr_km_td_mul_d(b0, b1, b2, emf);
+            var s0, s1, s2 = _sr_km_td_add(lg[0], lg[1], lg[2], g0, g1, g2);
+            var t0, t1, t2 = _sr_km_td_add(s0, s1, s2, m0, m1, m2);
+            var q3: f64[3];
+            var c0: f64 = load64(dc + 152);
+            var c1: f64 = load64(dc + 160);
+            var c2: f64 = load64(dc + 168);
+            _sr_km_td_div(t0, t1, t2, c0, c1, c2, &q3);
+            l0 = q3[0];
+            l1 = q3[1];
+            l2 = q3[2];
+        }
+        var db0, db1, db2 = _sr_km_td_mul_d(l0, l1, l2, ten);
+        var dq: f64[3];
+        _sr_km_td_div(db0, db1, db2, dm, zero, zero, &dq);
+        var dn0: f64 = dq[0];
+        var dn1: f64 = dq[1];
+        var dn2: f64 = dq[2];
+        var d4: f64[4];                           # dn − 1's exact sign: a rounded sum reads dn within 2^-54 of 1 as 1
+        d4[0] = dn0;
+        d4[1] = dn1;
+        d4[2] = dn2;
+        d4[3] = zero - one;
+        if (_sr_exact_sign(&d4, 4) >= 0) {        # clamped (at 1 itself the value is 1 too)
+            dn0 = one;
+            dn1 = zero;
+            dn2 = zero;
+        }
+        var p0, p1, p2 = _sr_km_td_mul_d(dn0, dn1, dn2, ys);
+        var np0: f64 = zero - p0;
+        var np1: f64 = zero - p1;
+        var np2: f64 = zero - p2;
+        var y0, y1, y2 = _sr_km_td_add_d(np0, np1, np2, oy);
+        var ay: f64 = load64(&oy) & 0x7FFFFFFFFFFFFFFF;
+        var ap: f64 = load64(&p0) & 0x7FFFFFFFFFFFFFFF;
+        var ey: f64 = ((ay + ap) * _SR_DC_ACC) + _SR_XQ_TINY;
+        store64(st + 8, _sr_dc_round3(y0, y1, y2, ey));
+    }
+    if (cdone == 0 && floor == 0) {
+        var q2 = 0;
+        while (q2 < 4) {
+            var a: f64 = f32_to(load32(cols + q2 * 4) & 0xFFFFFFFF);
+            var b: f64 = f32_to(load32(cols + 16 + q2 * 4) & 0xFFFFFFFF);
+            var fab2: f64 = (a - a) + (b - b);
+            if (load64(st + 16 + q2 * 8) == 0 - 1 && fab2 == zero && a != b) {
+                var f0: f64 = load64(&w + 32);
+                var f1: f64 = load64(&w + 40);
+                var f2: f64 = load64(&w + 48);
+                var g0: f64 = load64(&w + 56);
+                var g1: f64 = load64(&w + 64);
+                var g2: f64 = load64(&w + 72);
+                var x0, x1, x2 = _sr_km_td_mul_d(f0, f1, f2, a);
+                var z0, z1, z2 = _sr_km_td_mul_d(g0, g1, g2, b);
+                var c0, c1, c2 = _sr_km_td_add(x0, x1, x2, z0, z1, z2);
+                var ax: f64 = load64(&x0) & 0x7FFFFFFFFFFFFFFF;
+                var az: f64 = load64(&z0) & 0x7FFFFFFFFFFFFFFF;
+                var ec: f64 = ((ax + az) * _SR_DC_ACC) + _SR_XQ_TINY;
+                store64(st + 16 + q2 * 8, _sr_dc_round3(c0, c1, c2, ec));
+            }
+            q2 = q2 + 1;
+        }
+    }
+    return st;
+}
+
+# Step i's point (3 f32 at pt) and colour (4 f32 at col). The case: a NaN amplitude or a non-finite T is the floor (E
+# NaN or a factor e^(−∞)); t = 0 has log10 E = 0 and f = aₑ; else log10 E is rational for one 10^x term or equal
+# exponents, f for aₑ 0 or 1, equal factors, or 10^x factors an integer k apart (_sr_dc_kint).
+fn _sr_dc_step(dc, i, pt, col) {
+    var zero: f64 = 0.0;
+    var one: f64 = 1.0;
+    store32(pt, _sr_dc_x(dc, i));
+    var oz: f64 = load64(dc + 48);
+    store32(pt + 8, f32_from(oz));
+    var st[48];                                   # the floor state, y and the 4 channels: all undecided
+    var q0 = 0;
+    while (q0 < 6) {
+        store64(&st + q0 * 8, 0 - 1);
+        q0 = q0 + 1;
+    }
+    var ae: f64 = load64(dc + 104);
+    var tv: f64 = load64(dc + 16);
+    var ke = load64(dc + 96) & 255;
+    var kl = (load64(dc + 96) >> 8) & 255;
+    var re: f64 = load64(dc + 80);
+    var rl: f64 = load64(dc + 88);
+    var lex = 0 - 1;                              # 0: log10 E = 0, 1: −6t/RT60 early, 2: late
+    var fex = 0 - 1;                              # 0: weights aₑ and aₗ, 1: aₑ and aₗ·10^k
+    var kk[8];
+    var fin: f64 = tv - tv;
+    if (ae != ae || fin != zero) {
+        store64(&st, 1);
+    } elif (i == 0) {
+        lex = 0;
+        fex = 0;
+    } else {
+        var xe = 0;
+        if (ke != 2) { xe = 1; }
+        var xl = 0;
+        if (kl != 2) { xl = 1; }
+        if (ae == zero && xl == 1) {
+            lex = 2;
+            if (kl == 1) { lex = 0; }
+        } elif (ae == one && xe == 1) {
+            lex = 1;
+            if (ke == 1) { lex = 0; }
+        } elif (ke == 1 && kl == 1) {
+            lex = 0;
+        } elif (ke == 0 && kl == 0 && re == rl) {
+            lex = 1;
+        }
+        if (ae == zero || ae == one || (ke == 2 && kl == 2) || (lex >= 0 && ae != zero && ae != one)) {
+            fex = 0;
+        } elif (_sr_dc_kint(dc, i, &kk) == 1) {
+            fex = 1;
+        }
+    }
+    if (lex == 0) { store64(&st, 0); }
+    if (lex >= 1) {
+        var rr: f64 = re;
+        if (lex == 2) { rr = rl; }
+        store64(&st, _sr_dc_lexfloor(dc, i, rr));
+    }
+    var needy = 1;
+    var oy: f64 = load64(dc + 40);
+    var ys: f64 = load64(dc + 64);
+    var fy: f64 = (oy - oy) + (ys - ys);
+    if (lex < 0 || load64(&st) != 0) {
+        if (fy != zero || ys == zero) {           # dn > 0 (a stand-in 1): IEEE 754 on o.y − y_scale, exact for a zero
+            var yv: f64 = oy - ys;
+            store32(pt + 4, f32_from(yv));
+            needy = 0;
+        }
+    }
+    if (lex >= 0 && load64(&st) == 0) {
+        var ry: f64 = re;
+        if (lex == 2) { ry = rl; }
+        var lz = 0;
+        if (lex == 0) { lz = 1; }
+        store32(pt + 4, _sr_dc_ylex(dc, i, ry, lz));
+        needy = 0;
+    }
+    var needc = 1;
+    if (fex >= 0) { needc = 0; }
+    if (needy == 1 || (needc == 1 && load64(&st) != 1)) { _sr_dc_tr(dc, i, &st, needy, needc); }
+    if (needy == 1) { store32(pt + 4, load64(&st + 8)); }
+    var cols = load64(dc + 144);
+    var floor = load64(&st);
+    var q = 0;
+    while (q < 4) {
+        var a = load32(cols + q * 4) & 0xFFFFFFFF;
+        var b = load32(cols + 16 + q * 4) & 0xFFFFFFFF;
+        var r = 0;
+        var av: f64 = f32_to(a);
+        var bv: f64 = f32_to(b);
+        var fab: f64 = (av - av) + (bv - bv);
+        if (fab == zero && av == bv) {            # a = b: a itself for any t, +0 for a zero (b − a is +0)
+            r = a;
+            if ((a & 0x7FFFFFFF) == 0) { r = 0; }
+        } elif (floor != 1 && fex < 0 && fab != zero) {
+            var cv: f64 = av + (bv - av);         # a non-finite channel: Rust's a + (b − a)·t, t's stand-in 1
+            r = f32_from(cv);
+        } elif (floor == 1) {
+            r = _sr_dc_half(av, bv, fab);
+        } elif (fex >= 0) {
+            r = _sr_dc_chanf(dc, a, b, fex, load64(&kk));
+        } else {
+            r = load64(&st + 16 + q * 8);
+        }
+        store32(col + q * 4, r);
+        q = q + 1;
+    }
+    return pt;
+}
+
+# The floor's channel (a + b)/2 for f32 a ≠ b (as f64), rounded once: a + b is exact in f64 unless their exponents are
+# 30 or more apart, and then the smaller is below 2^-30 of the larger, a normal f32 whose half is an f32 at least
+# 2^-24 of itself from any midpoint, so f64's rounding of the sum can't move the f32. An exact zero is +0 (Rust's
+# a + (b − a)·½); a non-finite channel IEEE 754's a + (b − a)·1 (t's stand-in).
+#must_use
+fn _sr_dc_half(av: f64, bv: f64, fab: f64): i64 {
+    var zero: f64 = 0.0;
+    if (fab != zero) {
+        var cv: f64 = av + (bv - av);
+        return f32_from(cv);
+    }
+    var half: f64 = 0.5;
+    var hv: f64 = (av + bv) * half;
+    return f32_from(hv);
+}
+
+# A channel for a rational f (f32 bits, a ≠ b): weights aₑ and aₗ = 1 − aₑ (fex 0: f = aₑ, its 0 and 1 included) or
+# aₑ·10^-k and aₗ (k < 0) / aₑ and aₗ·10^k (fex 1).
+# - fex 0: c = a·aₑ + b·aₗ exactly, the TwoProduct halves of a·aₑ, b·RN(aₗ) and b·(aₗ − RN(aₗ)) summed and rounded
+#   by src/crsum.cyr (aₑ 0 or at least 2^-500, so no half underflows).
+# - fex 1, |k| ≤ 100 and both weights' factors at least 2^-500 (every step normal): the f64 a·f + b·(1 − f) within
+#   its bound. 10^|k| is exact to 10^22, each further factor of 10 within 2^-53 (eP below (|k| − 22)·2^-52); then
+#   W, their sum, f and 1 − f carry at most 2eP + 8·2^-53, and the products and their sum 2^-53 each.
+# - Else, or where the bound doesn't decide: _sr_dc_chanx on big numbers.
+#must_use
+fn _sr_dc_chanf(dc, a, b, fex, k): i64 {
+    var ae: f64 = load64(dc + 104);
+    var one: f64 = 1.0;
+    var zero: f64 = 0.0;
+    var av: f64 = f32_to(a);
+    var bv: f64 = f32_to(b);
+    var fab: f64 = (av - av) + (bv - bv);
+    var alf: f64 = load64(dc + 112);
+    var lo: f64 = 0x20B0000000000000;            # 2^-500
+    var est: f64 = 0.0;
+    if (fab == zero && fex == 0 && (ae == zero || ae >= lo)) {
+        var ale: f64 = load64(dc + 120);
+        var t: f64[6];
+        var p0, p1 = _sr_km_two_prod(av, ae);
+        var p2, p3 = _sr_km_two_prod(bv, alf);
+        var p4, p5 = _sr_km_two_prod(bv, ale);
+        t[0] = p0;
+        t[1] = p1;
+        t[2] = p2;
+        t[3] = p3;
+        t[4] = p4;
+        t[5] = p5;
+        var z0 = 0;                               # c = 0: −0 only for a −0 and b < 0 (then aₗ = 0, so t = 0)
+        if (_sr_bl_nz(av) == 1 && bv < zero) { z0 = 0x80000000; }
+        return _sr_cr_sum_f32(&t, 6, one, z0);
+    }
+    var ak = k;
+    if (ak < 0) { ak = 0 - ak; }
+    if (fab == zero && fex == 1 && ak <= 100 && ae >= lo && alf >= lo) {
+        var ten: f64 = 10.0;
+        var pw: f64 = 1.0;
+        var j = 0;
+        while (j < ak) {
+            pw = pw * ten;
+            j = j + 1;
+        }
+        var ex = ak - 22;
+        if (ex < 0) { ex = 0; }
+        var u52: f64 = 0x3CB0000000000000;
+        var u49: f64 = 0x3CE0000000000000;
+        var two: f64 = 2.0;
+        var p50: f64 = 0x4310000000000000;         # 2^50
+        var ks: f64 = _sr_xq_slack * p50;         # 1, or the tests' widening
+        var ep: f64 = f64_from(ex) * u52;
+        var w1: f64 = ae;
+        var w2: f64 = alf * pw;
+        if (k < 0) {
+            w1 = ae * pw;
+            w2 = alf;
+        }
+        var sw: f64 = w1 + w2;
+        var f: f64 = w1 / sw;
+        var u: f64 = w2 / sw;
+        var pa: f64 = av * f;
+        var pb: f64 = bv * u;
+        var cv: f64 = pa + pb;
+        var apa: f64 = load64(&pa) & 0x7FFFFFFFFFFFFFFF;
+        var apb: f64 = load64(&pb) & 0x7FFFFFFFFFFFFFFF;
+        var acv: f64 = load64(&cv) & 0x7FFFFFFFFFFFFFFF;
+        var rel: f64 = ((two * ep) + u49) * ks;
+        var ec: f64 = (((apa + apb) * rel) + ((acv * u52) * ks)) + _SR_XQ_TINY;
+        var cl: f64 = cv - ec;
+        var ch: f64 = cv + ec;
+        var r0 = f32_from(cl);
+        if (r0 == f32_from(ch)) { return r0; }
+        est = cv;
+    }
+    var w1 = _sr_bn_f64(ae);
+    var ob = _sr_bn_f64(one);
+    var w2 = 0;
+    if (w1 != 0 && ob != 0) { w2 = _sr_bn_add(ob, w1, 1); }
+    _sr_bn_free(ob);
+    if (fex == 1 && w1 != 0 && w2 != 0) {
+        var p = _sr_dc_p10(k);
+        if (p != 0) {
+            var nw = 0;
+            if (k < 0) {
+                nw = _sr_bn_mul(w1, p);
+                _sr_bn_free(w1);
+                w1 = nw;
+            } else {
+                nw = _sr_bn_mul(w2, p);
+                _sr_bn_free(w2);
+                w2 = nw;
+            }
+        }
+        _sr_bn_free(p);
+    }
+    var r = 0;
+    if (w1 != 0 && w2 != 0) { r = _sr_dc_chanx(a, b, w1, w2, est); }
+    _sr_bn_free3(w1, w2, 0);
+    return r;
+}
+
+# ln 10 and ln 2 as triple-doubles, log10 1e-10f32 as a triple-double and correctly rounded as an f64 (the curve's
+# context words 152..232): the same for every curve, so computed once into _sr_dc_kc and copied.
+var _sr_dc_kc: u8[80];
+var _sr_dc_kc_ok = 0;
+
+fn _sr_dc_consts(out) {
+    var k = &_sr_dc_kc;
+    if (_sr_dc_kc_ok == 0) {
+        var ten: f64 = 10.0;
+        var two: f64 = 2.0;
+        _sr_km_ln_acc_td(ten, k);
+        _sr_km_ln_acc_td(two, k + 24);
+        var c10: f64 = _SR_AC_1E_10;
+        var lc: f64[3];
+        _sr_km_ln_acc_td(c10, &lc);
+        var t0: f64 = load64(k);
+        var t1: f64 = load64(k + 8);
+        var t2: f64 = load64(k + 16);
+        _sr_km_td_div(lc[0], lc[1], lc[2], t0, t1, t2, k + 48);
+        var lv: f64 = _sr_km_cr_log10(c10);
+        store64(k + 72, lv);
+        _sr_dc_kc_ok = 1;
+    }
+    var j = 0;
+    while (j < 10) {
+        store64(out + j * 8, load64(k + j * 8));
+        j = j + 1;
+    }
+    return out;
+}
+
+# The decay curve of decay (a goonj CoupledDecay) into batch per params (an SrDecayCurveParams): steps points along
+# time_range, x = time·x_scale and y the dB level from 0 at origin.y to db_range at origin.y − y_scale, each segment
+# coloured from early toward late by the late component's share. Nothing below 2 steps or for a time_range ≤ 0. 1, or
+# 0 when a line can't be stored. Mirrors `coupled_decay_to_lines`; exact (this section's header).
 #
 # UPSTREAM(L1): ganita:docs/development/issues/2026-11-09-correctly-rounded-exp-sin-cos-hypot.md
 #   call ganita's f64 exp and log10 once they are correctly rounded, and drop src/crmath_ext.cyr;
-#   parity: the coupled_decay_to_lines rows of tests/golden/acoustic_render.tsv (class E).
+#   parity: the coupled_decay_to_lines rows of tests/golden/acoustic_render.tsv (class A).
 fn sr_coupled_decay_to_lines(decay, params, batch): i64 {
     var steps = load64(params + 32) & 0xFFFFFFFF;
-    var tr: f64 = f32_to(load32(params + 12));
+    var tr: f64 = f32_to(load32(params + 12) & 0xFFFFFFFF);
     var zero: f64 = 0.0;
     var one: f64 = 1.0;
     if (steps < 2 || tr <= zero) { return 1; }
-    var ox: f64 = f32_to(load32(params));
-    var oy: f64 = f32_to(load32(params + 4));
-    var oz: f64 = f32_to(load32(params + 8));
-    var dbr: f64 = f32_to(load32(params + 16));
-    var xs: f64 = f32_to(load32(params + 20));
-    var ys: f64 = f32_to(load32(params + 24));
+    var dc[512];
+    store64(&dc, steps);
     var fs: f64 = f64_from(steps - 1);
+    store64(&dc + 8, fs);
+    store64(&dc + 16, tr);
     var dt: f64 = tr / fs;
-    var six: f64 = 6.0;
-    var ln10: f64 = _SR_AC_LN10;
-    var dc: f64 = six * ln10;
+    store64(&dc + 24, dt);
+    var k = 0;
+    while (k < 3) {
+        var o: f64 = f32_to(load32(params + k * 4) & 0xFFFFFFFF);
+        store64(&dc + 32 + k * 8, o);
+        k = k + 1;
+    }
+    var xs: f64 = f32_to(load32(params + 20) & 0xFFFFFFFF);
+    var ys: f64 = f32_to(load32(params + 24) & 0xFFFFFFFF);
+    store64(&dc + 56, xs);
+    store64(&dc + 64, ys);
+    var dbr: f64 = f32_to(load32(params + 16) & 0xFFFFFFFF);
+    var neg1: f64 = zero - one;
+    var dm: f64 = dbr;
+    if (dbr != dbr || dbr > neg1) { dm = neg1; }
+    store64(&dc + 72, dm);
     var rte: f64 = CoupledDecay_rt60_early(decay);
     var rtl: f64 = CoupledDecay_rt60_late(decay);
-    var tau_e: f64 = _SR_F32_EPS;
-    var tau_l: f64 = _SR_F32_EPS;
-    if (rte > zero) { tau_e = rte / dc; }
-    if (rtl > zero) { tau_l = rtl / dc; }
+    store64(&dc + 80, rte);
+    store64(&dc + 88, rtl);
+    var ln10: f64 = _SR_AC_LN10;
+    var six: f64 = 6.0;
+    var d6: f64 = six * ln10;
+    var p23: f64 = 0x4160000000000000;
+    var kinds = 0;
+    k = 0;
+    while (k < 2) {
+        var rt: f64 = rte;
+        if (k == 1) { rt = rtl; }
+        var kind = 2;
+        var c: f64 = p23;
+        if (rt > zero) {
+            kind = 0;
+            c = d6 / rt;
+            var fr: f64 = rt - rt;
+            if (fr != zero) { kind = 1; }
+        }
+        kinds = kinds | (kind << (8 * k));
+        store64(&dc + 128 + k * 8, c);
+        k = k + 1;
+    }
+    store64(&dc + 96, kinds);
     var ae: f64 = CoupledDecay_early_amplitude(decay);
     if (ae < zero) { ae = zero; }
     if (ae > one) { ae = one; }
-    var al: f64 = one - ae;
-    var neg1: f64 = 0.0 - one;
-    var dmin: f64 = dbr;
-    if (dbr != dbr || dbr > neg1) { dmin = neg1; }
-    var ten: f64 = 10.0;
-    var halfv: f64 = 0.5;
+    store64(&dc + 104, ae);
+    var al, ale = _sr_km_two_sum(one, zero - ae);
+    store64(&dc + 112, al);
+    store64(&dc + 120, ale);
+    store64(&dc + 144, params + 40);
+    _sr_dc_consts(&dc + 152);
     var prev[16];
     var pt[16];
     var col[16];
     var ok = 1;
     var i = 0;
     while (i < steps) {
-        var fi: f64 = f64_from(i);
-        var t: f64 = fi * dt;
-        var xe: f64 = _sr_km_cr_exp((zero - t) / tau_e);
-        var xl: f64 = _sr_km_cr_exp((zero - t) / tau_l);
-        var ee: f64 = ae * xe;
-        var el: f64 = al * xl;
-        var et: f64 = _sr_max64(ee + el, _SR_AC_1E_10);
-        var lg: f64 = _sr_km_cr_log10(et);
-        var db: f64 = ten * lg;
-        var dn: f64 = db / dmin;
-        if (dn < zero) { dn = zero; }
-        if (dn > one) { dn = one; }
-        _sr_ac_pt(ox + (t * xs), oy - (dn * ys), oz, &pt);
-        var frac: f64 = halfv;
-        if (et > _SR_AC_1E_10) { frac = ee / et; }
-        _sr_color_lerp_f32seq(params + 40, params + 56, _sr_f32_sub(_SR_C1, f32_from(frac)), &col);
+        _sr_dc_step(&dc, i, &pt, &col);
         if (i > 0 && SrLineBatch_line(batch, &prev, &pt, &col) == 0) { ok = 0; }
         memcpy(&prev, &pt, 12);
         i = i + 1;

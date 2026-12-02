@@ -2385,3 +2385,60 @@ partial sums pass f64's largest. Speed: `acoustic/balloon_32x64` 1.73 → 1.39 m
 core, 1.72 → 1.38 ms). The first exact cut ran 5.5 ms: every coordinate whose d is an exact zero (the poles, where sin φ
 or cos φ is 0) landed on 0 in f64 and went to big numbers, and the lookup made two passes calling helpers per azimuth;
 an exact zero d now gives c at once, and the lookup is one pass of bit operations.
+
+### 6.18 Part 0c: acoustic decay curves against the correct value (2026-12-02)
+
+`validate.py`'s `decay_exact` takes t = i·T/(n − 1) exactly and each factor as 10^(−6t/RT60) (τ = RT60/(6 ln 10), ln 10
+exact under the constants rule), 1 for RT60 = +∞, or e^(−t·2^23) for RT60 ≤ 0 or NaN (τ = f32::EPSILON); E = aₑFₑ + aₗFₗ
+with aₑ the clamped amplitude and aₗ = 1 − aₑ exactly, raised to 1e-10f32 by Rust's NaN-ignoring `max`; dn =
+clamp(10·log10 E/min(D, −1), 0, 1); the point (o.x + t·x_scale, o.y − dn·y_scale, o.z) and the colour
+early.lerp(late, 1 − f), f = aₑFₑ/E (½ at the floor), each rounded once. Where log10 E or f is rational it is exact;
+elsewhere E, log10 E and f are intervals at rising decimal precision until both ends round to one f32 (a term more
+than P + 60 digits below the other is bounded, not evaluated: e^(−2.5·10^7) would never finish). Rust 1.2.0 (ADR 0002
+#59):
+
+| Function | Rows | Rust wrong | The previous port wrong |
+|---|---|---|---|
+| `coupled_decay_to_lines` | 174 | 116 of 124 recorded (10,942 values: 7,578 by one ulp, 1,298 by 2–16, 2,066 by more) | 91 (4,824 colour values) |
+
+Rust's f32 t, τ, exp and log10 move every x and y; the previous port evaluated the f64 formula once (exp and log10
+correctly rounded) but kept Rust's f32 lerp for the colour, whose a + (b − a)·(1 − f) cancels when f nears 1 (2,008 of
+its colour values more than 16 ulp off). The port now names the rational cases exactly: log10 E for one 10^x term (aₑ 0
+or 1) or equal exponents, which is all of them, since a·10^x + (1 − a)·10^y = 10^r has no dyadic a in (0, 1) for x ≠ y;
+f for 0, 1, ½, aₑ and aₑ/(aₑ + aₗ·10^k) with k an integer (`_sr_dc_kint` tests 6·i·T·(1/RT60ₑ − 1/RT60ₗ)/(n − 1) in f64,
+then exactly on big numbers). A rational y is (o.y·(n − 1)·|D|·RT60 − 60·i·T·y_scale)/((n − 1)·|D|·RT60) by
+`_sr_xq_round`, (n − 1)·|D| split exactly by TwoProduct; a rational colour is (a·W1 + b·W2)/(W1 + W2) on big numbers
+(`_sr_dc_chanx`), whose exact zero takes IEEE 754's sign along Rust's steps. A transcendental output is the f64
+formula within a bound (each step's error scaled by `_sr_xq_slack`), else triple-doubles from crmath_ext's
+`_sr_km_exp_acc_core` (2^-155) and `_sr_km_ln_acc_td` (2^-150), within 2^-120, else the f32 nearest (plan §5's gap).
+
+50 emitted rows (probe P30) pin each step: see ADR 0002 #59. The tuned ones are f64 neighbours either side of where
+the exact value crosses its target (bisection at 60 digits), chosen where the port's f64 path lands on the wrong side.
+`tests/acoustic_render.tcyr` builds 150 seeded curves with `_sr_xq_slack` at 2^-20 and requires the same bits, and
+checks `_sr_dc_kint`, `_sr_dc_chanx` (a tie on 2^70 ± 1 weights, its zeros) and `_sr_dc_ylex` with (n − 1)·|D| past f64.
+Mutation: 53 mutants: 43 fail rows or tests (four through unit tests only), two marked code
+that could not change an output (removed), and eight survive: five equivalent, one below any input's reach (log1p's
+δ²/2, 2^-107 of ln E), a fast bound still sound to |k| = 26 without its allowance for 10^|k| past 10^22, and an early
+clamp that y's own bound always catches (ADR 0002 #59 has the list). The first cut's survivors were not all missing
+rows:
+- `_sr_dc_round3` decided h ± e in f64. With e at 2^-120 of h, both round back to h, so an h on an f32 midpoint went
+  to even whatever m + l said: the "h only" mutant was the code. It now sums h + m + l ∓ e exactly through crsum, as
+  primitives' `_sr_trig_prod` does.
+- The triple-double clamp tested RN(dn₀ + dn₁ + dn₂) ≥ 1, which reads a dn within 2^-54 under 1 as 1. It now takes
+  the exact sign of dn − 1.
+- `validate.py`'s `_dc_rn32` stepped to a negative value's neighbour with `ulp_step(y, 1)`, which steps bits (away
+  from zero), so a negative value on a midpoint to f64 precision skipped the exact rounding and went to even. One row
+  (a tuned y near −1.74) changed.
+- Two rows' notes claimed f64 misrounds (the x midpoint 1 + 2^-24 and the ⅓ y); f64 lands on both exactly. The rows
+  stay as ties; the f64 cases are new rows (3 + 3·2^-23 at step 3 of 79, whose T/79 rounds down). The tuned pairs
+  compared in f64 and so didn't straddle their midpoints; they compare at 60 digits now. The zeros row's early RT60 of
+  ½ put its emitted steps at the floor, away from the −0 it named; its RT60 is 4 now.
+
+Speed: `acoustic/coupled_decay_100` 30.7 → 61.1 µs (2.0×; interleaved with HEAD on one core, 31.1 → 61.2 µs). The first
+exact cut ran 202 µs: every rational colour (t = 0, and the 9 steps whose factors are an integer k apart: k = 3i/11 at
+RT60s ½ and 2) and every floor channel went to big-number bisection, alpha's a = b among them; `_sr_dc_kint` checked
+each near-integer k on big numbers (1.15 µs); and the per-curve triple-double constants (5.5 µs) were recomputed every
+call. Now a = b returns a at once, the floor's (a + b)/2 is f64's and fex 0 an exact crsum sum, fex 1 has an f64 path
+with a proven bound, `_sr_dc_kint` checks its identity in f64 where TwoSum and TwoProduct show every step exact (0.23
+µs), and the constants are computed once. The rest is the transcendental step's bounds: 377 ns a step around 178 ns of
+exp, exp and log10.

@@ -81,16 +81,22 @@ fn _par_rays(k, outw): i64 {
 var _par_ac_arena = 0;
 var _par_ac_mesh = alloc(48);
 
-# A goonj vec of the sequence at input token k, and the next token's index in *kw: a `g:` value (f32) widened exactly,
-# an `f:` value (f64) as it is (emitted rows reach goonj's own f64 values).
+# Input token k as goonj's f64 (bits): a `g:` value (f32) widened exactly, an `f:` value (f64) as it is (emitted rows
+# reach goonj's own f64 values).
+#must_use
+fn _par_num(k): i64 {
+    var t = _par_in(k);
+    if (load64(_par_in_k + k * 8) == 103) { t = _par_w(t); }
+    return t;
+}
+
+# A goonj vec of the sequence at input token k (each value by _par_num), and the next token's index in *kw.
 fn _par_vec_in(k, kw): i64 {
     var n = _par_in(k) & 0xFFFFFFFF;
     var v = vec_new();
     var i = 0;
     while (i < n) {
-        var t = _par_in(k + 1 + i);
-        if (load64(_par_in_k + (k + 1 + i) * 8) == 103) { t = _par_w(t); }
-        vec_push(v, t);
+        vec_push(v, _par_num(k + 1 + i));
         i = i + 1;
     }
     store64(kw, k + 1 + n);
@@ -184,10 +190,10 @@ fn _par_acoustic(fp, fl): i64 {
         sr_portal_to_lines(pt, _par_gc, _par_in(kc), lb);
     } elif (_par_eq(fp, fl, "coupled_decay_to_lines") == 1) {
         var dc = alloc(sizeof(CoupledDecay));
-        CoupledDecay_set_rt60_early(dc, _par_w(_par_in(0)));
-        CoupledDecay_set_rt60_late(dc, _par_w(_par_in(1)));
-        CoupledDecay_set_early_amplitude(dc, _par_w(_par_in(2)));
-        CoupledDecay_set_coupling_strength(dc, _par_w(_par_in(3)));
+        CoupledDecay_set_rt60_early(dc, _par_num(0));
+        CoupledDecay_set_rt60_late(dc, _par_num(1));
+        CoupledDecay_set_early_amplitude(dc, _par_num(2));
+        CoupledDecay_set_coupling_strength(dc, _par_num(3));
         var prm[80];
         var ko = _par_in_g32s(4, &prm);
         store32(&prm + 12, _par_in(ko));

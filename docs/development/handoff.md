@@ -22,12 +22,12 @@ We are porting **away from Rust to Cyrius**.
 ## Where things stand
 
 - **Rust 1.2.0** (tag `1.2.0`) is frozen in `rust-old/` as the functionality reference.
-- **The Cyrius port (2.0.0) has M0–M5 ported: the whole CPU track** (last commit `e0e567c`, "more thermo").
+- **The Cyrius port (2.0.0) has M0–M5 ported: the whole CPU track** (last commit `f183f77`, "balloons").
   - **What "passing" means today is not yet correctness everywhere.** The corpus (29 golden modules) holds 26,975
-    rows recorded from Rust by a Rust generator, plus 535 that Part 0 emitted. After 0c's bites through M4, M5's
-    producer-free modules, `fluid_render`, `thermo_render` and `acoustic_render`'s rays, pressure slices and portals,
-    1,886 of its 27,510 rows still expect **Rust's outputs**. The other 25,624 expect the correct value or a side
-    table's:
+    rows recorded from Rust by a Rust generator, plus 652 that Part 0 emitted. After 0c's bites through M4 and M5
+    (`acoustic_render` complete), the 1,945 rows of `constants`, `layout`, `gltf`, `json`, `lod`, `pbr_optics` and
+    `render_graph` still expect **Rust's outputs**, less those a side table overrides. The other 25,682 expect the
+    correct value:
     - the 1,436 `math` rows, re-derived (0b);
     - the 3,439 `color` rows, re-derived (0c), 42 of them emitted;
     - the 1,077 `lights` rows, re-derived (0c), 11 of them emitted;
@@ -43,11 +43,12 @@ We are porting **away from Rust to Cyrius**.
     - the 69 `pbr_material` and 214 `env` rows, re-derived (0c), 17 emitted;
     - the 7,027 `shadow` rows, re-derived (0c), 55 emitted;
     - the 82 `acoustic`, 24 `thermo` and 22 `fluid` rows, re-derived (0c), 27 emitted;
-    - the 163 `fluid_render` rows, re-derived (0c), 20 emitted;
+    - the 169 `fluid_render` rows, re-derived (0c), 26 emitted;
     - the 309 `thermo_render` rows, re-derived (0c), 73 emitted;
-    - the 520 `acoustic_render` ray-path, pressure-slice and portal rows, re-derived (0c), 12 emitted;
-    - 303 swapped in from side tables: 228 class E, 1 correctly rounded, 49 adopted (R) and 25 under ADR 0002 #14. (Class E is Rust's formula in f64 with Rust's f32 constants: not yet the correct value.)
-    - So "all pass" means that the port reproduces Rust where no side table overrides it.
+    - the 875 `acoustic_render` rows, re-derived (0c), 123 emitted;
+    - and side tables override 75 of the Rust-recorded rows: 1 correctly rounded, 49 adopted (R) and 25 under ADR 0002
+      #14. No class E (Rust's formula in f64 with its f32 constants) is left.
+    - So for those 1,945 rows "all pass" means that the port reproduces Rust where no side table overrides it.
     - Probe P2 found Rust's f32 matrix math correctly rounded on only 37–78 % of its outputs.
     - Re-deriving the corpus from correctness is **Part 0** below, and it comes before M6.
   - The Rust-test ledger counts 502 tests: 316 ported, 28 n/a, 40 deferred and 118 pending (M6 64, M7 4, M8 35, M9
@@ -503,12 +504,20 @@ This is large, so take small bites (CLAUDE.md, *Task Sizing*), each gated.
     position on a midpoint rounds to even; the nearest azimuth in f64 with a margin, else by the exact sign of P² −
     cos²m·F, the tie taken when undecided (exact for m = 0 at d·front = 1). Rust wrong on 49 of 51 recorded rows, the
     f64-once port on 49 and all 36 emitted. `acoustic/balloon_32x64` 1.73 → 1.39 ms.
-  - **Next: `acoustic_render`'s decay curves**, the last of `acoustic_render.e.tsv` (114 rows, retired with it):
-    exp(−t/τ) = 10^(−6t/RT60) exactly (τ = RT60/(6 ln 10), ln 10 exact), then log10 of a sum: transcendental, the
-    slerp pattern (f64 with a bound, then arbitrary precision). It has its own replay harness
-    (`tests/parity_acoustics.tcyr`).
-    `pbr_optics` (`from_ior` through prakash, the class-R LUT) needs its own look: the composition rule. `gltf`,
-    `json`, `lod` and `render_graph` belong to 0e.
+  - **M5, bite 9: done 2026-12-02** (`acoustic_render`'s decay curves; ADR 0002 #59; `acoustic_render` is class A
+    throughout and `acoustic_render.e.tsv` is retired). τ = RT60/(6 ln 10) with ln 10 exact makes each factor
+    10^(−6t/RT60); t = i·T/(n − 1) exactly. x and a rational y (one 10^x term, or equal exponents: a·10^x + (1 − a)·10^y
+    is no power of 10 for dyadic a in (0, 1)) are exact quotients (`_sr_xq_round`); a rational colour (f = 0, 1, ½, aₑ,
+    or aₑ/(aₑ + aₗ·10^k) with k an integer, `_sr_dc_kint`) is exact on big numbers (`_sr_dc_chanx`); a transcendental
+    y or colour is f64 with correctly rounded exp and log10 within a bound, else triple-doubles within 2^-120
+    (`_sr_dc_td`), else the nearest (plan §5's gap). Rust wrong on 116 of 124 recorded rows, the f64-once port on 91.
+    The mutation sweep caught two faults in the first cut, both on midpoints: `_sr_dc_round3` decided h ± e in f64
+    (e far below h's ulp, so an h on a midpoint went to even whatever m + l said), and the triple-double clamp read
+    RN(dn) ≥ 1 for a dn within 2^-54 under 1. It also caught one in `validate.py`'s `_dc_rn32` (a negative value on a
+    midpoint to f64 precision took ties to even: `ulp_step` steps bits). `acoustic/coupled_decay_100` 30.7 → 61.1 µs (the first exact cut ran 202 µs:
+    rational colours, floors and near-integer k all on big numbers, and the constants recomputed every curve).
+  - **Next: Part 0c's last module, `pbr_optics`** (`from_ior` through prakash, the class-R LUT): the composition rule.
+    Then 0d (the generated sources) and 0e (`gltf`, `json`, `lod`, `render_graph`).
   - Class C rows (`.cr.tsv`) become ordinary rows whose value is correctly rounded.
   - Class R (`pbr_optics.r.tsv`, prakash 2.15.2's LUT) is checked against the LUT integral, not against either
     implementation.

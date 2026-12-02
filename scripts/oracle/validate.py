@@ -3240,6 +3240,10 @@ class Rd:
     def fs(self):
         return [self.f() for _ in range(int(self.tok("v")))]
 
+    def nums_one(self):
+        """One value, an f32 (`g:`) or an f64 (`f:`)."""
+        return self.f() if self.t[self.k].startswith("f:") else self.g()
+
     def nums(self):
         """`v:n` then n values, each an f32 (`g:`) or an f64 (`f:`)."""
         return [self.f() if self.t[self.k].startswith("f:") else self.g() for _ in range(int(self.tok("v")))]
@@ -5499,35 +5503,6 @@ def portal_lines(pos, n, w, h, col, length, q):
     return [r32(v) for a, b in segs for v in [*a, *col, *b, *col]]
 
 
-def decay_steps(dc_in, prm, q, ex, lg, ln10, only=None):
-    """`coupled_decay_to_lines`' per-step (point, colour) in Rust's f32 (q = r32) or f64 (q = ident), with the exp and
-    log10 callables `ex(i, k, x)` and `lg(i, x)` (step i) and ln 10 given; [] when nothing is drawn. With `only`, just
-    that step, as a one-element list."""
-    rte, rtl, ae0 = dc_in[0], dc_in[1], dc_in[2]
-    org, tr, dbr, xs, ys, steps, ce, cl = prm
-    if steps < 2 or tr <= 0.0:
-        return []
-    dt = q(tr / float(steps - 1))
-    dcn = q(6.0 * ln10)
-    tau_e = q(rte / dcn) if rte > 0.0 else F32_EPS
-    tau_l = q(rtl / dcn) if rtl > 0.0 else F32_EPS
-    ae = clamp32(ae0, 0.0, 1.0)
-    al = q(1.0 - ae)
-    dmin = fmin(dbr, -1.0)
-    out = []
-    for i in range(steps) if only is None else [only]:
-        t = q(i * dt)
-        ee = q(ae * ex(i, 0, q(-t / tau_e)))
-        el = q(al * ex(i, 1, q(-t / tau_l)))
-        et = fmax(q(ee + el), F32_1E_10)
-        db = q(10.0 * lg(i, et))
-        dn = clamp32(q(db / dmin), 0.0, 1.0)
-        pt = [r32(q(org[0] + q(t * xs))), r32(q(org[1] - q(dn * ys))), org[2]]
-        frac = q(ee / et) if et > F32_1E_10 else 0.5
-        out.append((pt, lerp_color(ce, cl, r32(1.0 - r32(frac)))))
-    return out
-
-
 def decay_vertices(steps):
     out = []
     for k in range(1, len(steps)):
@@ -5535,45 +5510,283 @@ def decay_vertices(steps):
     return out
 
 
-def expf_cr(x):
-    return r32(cr_exp(x))
+# ── coupled_decay_to_lines: the correctness reference (ADR 0003) ───────────────────────────────────────────────────
+# t = i·T/(n − 1) exactly. A term's factor is 10^x with x = −6t/RT60 (τ = RT60/(6 ln 10), ln 10 exact: the constants
+# rule), 1 for RT60 = +∞ (x = 0), or e^(−t·2^23) for RT60 ≤ 0 or NaN (τ = f32::EPSILON). E = aₑ·Fₑ + aₗ·Fₗ (aₑ the
+# clamped early amplitude, aₗ = 1 − aₑ), raised to 1e-10f32 by Rust's NaN-ignoring max; db = 10·log10 E,
+# dn = clamp(db / min(D, −1), 0, 1), the point (o.x + t·x_scale, o.y − dn·y_scale, o.z), and the colour
+# early.lerp(late, 1 − f) with f = aₑFₑ/E (½ at the floor). Each output rounded once.
+# - log10 E is rational exactly when E is one 10^x term (aₑ or aₗ zero) or both exponents are equal (t = 0 among
+#   them: e^0 = 10^0): a·10^x + (1 − a)·10^y = 10^r has no dyadic a in (0, 1). Then y is exact.
+# - f is rational exactly when it is 0, 1 or ½, both factors are equal (f = aₑ), or both are powers of 10 an integer
+#   k apart (f = aₑ/(aₑ + aₗ·10^k)); then the colour is exact. Elsewhere y and f are transcendental (e^q for a
+#   nonzero rational q is: Lindemann), never on a midpoint, and decimal interval arithmetic at rising precision decides
+#   each rounding. A term more than P + 60 digits below the other is the interval [0, its bound]: its exp, as large as
+#   e^(−10^7), is never computed.
+
+_DC_C10 = _Q(F32_1E_10)
 
 
-def log10f_cr(x):
-    return r32(cr_log10(x))
+def _dc_rn32(q):
+    """The Fraction q rounded once to f32 (ties to even), fast: float(q) is q correctly rounded to f64 (CPython), and
+    an f32 midpoint between q and it would be an f64 within half an ulp of it, so it alone; only there (or past f64's
+    range) the exact _rn32_q. A zero is +0."""
+    try:
+        x = q.numerator / q.denominator
+    except OverflowError:
+        return _rn32_q(q)
+    if x == 0.0 or math.isinf(x):
+        return _rn32_q(q)
+    y = r32(x)
+    if y != x:
+        o = ulp_step(y, 1)                             # y's f32 neighbour on x's side (ulp_step steps the bits, so
+        if (o - x) * (y - x) > 0:                      # for a negative y +1 moves away from zero)
+            o = ulp_step(y, -1)
+        if (y + o) / 2 == x:
+            return _rn32_q(q)
+    return y
 
 
-def decay_rust_ok(dc_in, prm, want):
-    """Whether Rust's f32 curve explains `want` with glibc's expf, log10f and logf each within 1 ulp of correctly
-    rounded: the logf of 10 once for the curve, and per step its two expf and one log10f."""
-    for dl in (0, -1, 1):
-        ln10 = ulp_step(r32(math.log(10.0)), dl)
-        base = decay_steps(dc_in, prm, r32, lambda i, k, x: expf_cr(x), lambda i, x: log10f_cr(x), ln10)
-        if not base:
-            if not want:
-                return True
-            continue
-        n = len(base)
-        if len(want) != (n - 1) * 14:
-            continue
-        good = True
-        for i in range(n):
-            pt = want[(i - 1) * 14 + 7:(i - 1) * 14 + 10] if i > 0 else want[0:3]
-            col = want[(i - 1) * 14 + 10:(i - 1) * 14 + 14] if i > 0 else None
-            found = False
-            for d in [(a, b, c) for a in (0, -1, 1) for b in (0, -1, 1) for c in (0, -1, 1)]:
-                ex = lambda j, k, x, d=d, i=i: ulp_step(expf_cr(x), d[k] if j == i else 0)
-                lg = lambda j, x, d=d, i=i: ulp_step(log10f_cr(x), d[2] if j == i else 0)
-                st = decay_steps(dc_in, prm, r32, ex, lg, ln10, only=i)[0]
-                if same(st[0], pt) and (col is None or same(st[1], col)):
-                    found = True
-                    break
-            if not found:
-                good = False
+def _dc_out(z):
+    """The z-value z rounded once: its signed zero, else _dc_rn32."""
+    if z[0] == 0:
+        return -0.0 if z[1] else 0.0
+    return _dc_rn32(z[0])
+
+
+def _dc_lerp(a, b, t):
+    """_ac_lerp, rounded by _dc_rn32."""
+    if not _finite(a, b):
+        return _ac_lerp(a, b, t)
+    return _dc_out(_zadd(_z(a), _zmul(_zsub(_z(b), _z(a)), (t, 0))))
+_DC_LOG10E_LO = _Q(4342, 10000)                     # log10 e > 0.4342
+
+
+def _dc_kind(rt):
+    """A term's factor: 'p' (10^(−6t/RT60)), 'one' (RT60 = +∞) or 'e' (e^(−t·2^23): RT60 ≤ 0 or NaN)."""
+    if math.isnan(rt) or rt <= 0.0:
+        return "e"
+    return "one" if math.isinf(rt) else "p"
+
+
+def _dc_x(kind, rt, t):
+    """The factor's exponent of 10 as a Fraction, or None for an e^(−t·2^23) factor at t > 0."""
+    if kind == "one" or t == 0:
+        return _Q(0)
+    if kind == "p":
+        return -6 * t / _Q(rt)
+    return None
+
+
+def _dc_dec(q):
+    return decimal.Decimal(q.numerator) / decimal.Decimal(q.denominator)
+
+
+_DC_LN10 = {}
+
+
+def _dc_ln10(P):
+    if P not in _DC_LN10:
+        with decimal.localcontext() as ctx:
+            ctx.prec = P + 40
+            _DC_LN10[P] = decimal.Decimal(10).ln()
+    return _DC_LN10[P]
+
+
+_DC_LC10 = {}
+
+
+def _dc_lc10(P):
+    """log10 1e-10f32 at P + 30 digits, cached."""
+    if P not in _DC_LC10:
+        _DC_LC10[P] = _dc_log10(_DC_C10, P)
+    return _DC_LC10[P]
+
+
+def _dc_log10(q, P):
+    """log10 of the Fraction q > 0 at P + 30 digits, as a Fraction (within a relative 10^-(P+20))."""
+    with decimal.localcontext() as ctx:
+        ctx.prec = P + 30
+        ctx.Emin, ctx.Emax = -10 ** 15, 10 ** 15
+        return _Q(_dc_dec(q).log10())
+
+
+def _dc_ub(kind, rt, t):
+    """An upper bound on log10 of the factor."""
+    x = _dc_x(kind, rt, t)
+    return x if x is not None else -t * 2 ** 23 * _DC_LOG10E_LO
+
+
+def _dc_term(kind, rt, a, t, P):
+    """a·F as an interval (lo, hi) of Fractions, F at P + 30 digits (relatively within 10^-(P+20))."""
+    if a == 0:
+        return _Q(0), _Q(0)
+    x = _dc_x(kind, rt, t)
+    with decimal.localcontext() as ctx:
+        ctx.prec = P + 30
+        ctx.Emin, ctx.Emax = -10 ** 15, 10 ** 15
+        f = (-(_dc_dec(t) * (2 ** 23))).exp() if x is None else (_dc_dec(x) * _dc_ln10(P)).exp()
+        v = _Q(_dc_dec(a) * f)
+    r = abs(v) * _Q(1, 10 ** (P + 20))
+    return v - r, v + r
+
+
+_DC_NUM = {}
+
+
+def _dc_num(kinds, rts, ae, al, t, P):
+    """Intervals of aₑFₑ and aₗFₗ: each within a relative 10^-(P+20) of its value, or [0, bound] for a term more than
+    P + 60 digits below the other. Memoized for the current step (the floor test, y and the colours share it)."""
+    key = (kinds, rts, ae, t, P)
+    if key not in _DC_NUM:
+        if len(_DC_NUM) > 64:
+            _DC_NUM.clear()
+        _DC_NUM[key] = _dc_num1(kinds, rts, ae, al, t, P)
+    return _DC_NUM[key]
+
+
+def _dc_num1(kinds, rts, ae, al, t, P):
+    ub = [_dc_ub(kinds[0], rts[0], t), _dc_ub(kinds[1], rts[1], t)]
+    amp = (ae, al)
+    big = 0 if ub[0] >= ub[1] else 1
+    sm = 1 - big
+    out = [None, None]
+    out[big] = _dc_term(kinds[big], rts[big], amp[big], t, P)
+    lb = None
+    if out[big][1] > 0 and ub[sm] < ub[big] - (P + 40):
+        lb = _dc_log10(out[big][1], P)
+    if lb is not None and ub[sm] < lb - (P + 60):     # bounded by 10^(lb − P − 59), a short number
+        out[sm] = (_Q(0), amp[sm] * _Q(10) ** (math.floor(lb) - P - 59))
+    else:
+        out[sm] = _dc_term(kinds[sm], rts[sm], amp[sm], t, P)
+    return out[0], out[1]
+
+
+def _dc_decide(f):
+    """The f32 nearest the value f(P) brackets ((lo, hi) as Fractions) at rising precision."""
+    P = 40
+    while P <= 4000:
+        lo, hi = f(P)
+        a, b = _dc_rn32(lo), _dc_rn32(hi)
+        if bits(a) == bits(b):
+            return a
+        P *= 2
+    raise ValueError("decay reference: undecided at 4000 digits")
+
+
+def _dc_step(kinds, rts, ae, al, t):
+    """(floor, log10 E exactly or None, f exactly or None) for a finite t and a non-NaN aₑ."""
+    xe, xl = _dc_x(kinds[0], rts[0], t), _dc_x(kinds[1], rts[1], t)
+    lex = None
+    if ae == 0 and xl is not None:
+        lex = xl
+    elif al == 0 and xe is not None:
+        lex = xe
+    elif xe is not None and xe == xl:
+        lex = xe
+    if lex is not None:                                # E = 10^lex against the floor (log10 1e-10f32 irrational)
+        P = 40
+        while True:
+            lc = _dc_lc10(P)
+            if lex > lc + _Q(1, 10 ** P):
                 break
-        if good:
-            return True
-    return False
+            if lex < lc - _Q(1, 10 ** P):
+                return True, None, None
+            P *= 2
+    else:
+        ub = [_dc_ub(k, r, t) for k, r in zip(kinds, rts)]
+        if all(u < -12 for u in ub):                   # each factor below 10^-12: E below the floor
+            return True, None, None
+        P = 40
+        while True:
+            te, tl = _dc_num(kinds, rts, ae, al, t, P)
+            if te[0] + tl[0] > _DC_C10:
+                break
+            if te[1] + tl[1] < _DC_C10:
+                return True, None, None
+            P *= 2
+            if P > 4000:
+                raise ValueError("decay reference: E against the floor undecided")
+    fex = None
+    if ae == 0:
+        fex = _Q(0)
+    elif al == 0:
+        fex = _Q(1)
+    elif (xe is not None and xe == xl) or (kinds[0] == "e" and kinds[1] == "e"):
+        fex = ae
+    elif xe is not None and xl is not None and (xl - xe).denominator == 1 and abs(xl - xe) <= 2000:
+        fex = ae / (ae + al * _Q(10) ** int(xl - xe))
+    return False, lex, fex
+
+
+def decay_exact(dc_in, prm):
+    """coupled_decay_to_lines' vertices at their exact values (the section's notes)."""
+    rte, rtl, ae0 = dc_in[0], dc_in[1], dc_in[2]
+    org, tr, dbr, xs, ys, steps, ce, cl = prm
+    if steps < 2 or tr <= 0.0:
+        return []
+    dmin = fmin(dbr, -1.0)
+    kinds, rts = (_dc_kind(rte), _dc_kind(rtl)), (rte, rtl)
+    ae = None if math.isnan(ae0) else _Q(clamp32(ae0, 0.0, 1.0))
+    al = None if ae is None else 1 - ae
+    tfin = math.isfinite(tr)
+    pts = []
+    for i in range(steps):
+        t = _Q(i) * _Q(tr) / (steps - 1) if tfin else None
+        if tfin and _finite(org[0], xs):
+            x = _dc_out(_zadd(_z(org[0]), _zmul((t, 0), _z(xs))))
+        elif tfin:
+            x = r32(org[0] + float(t) * xs)
+        else:
+            x = r32(org[0] + (float(i) * (tr / float(steps - 1))) * xs)
+        if ae is None or not tfin:                     # E NaN, or a factor e^(−∞) = 0: the floor
+            floor, lex, fex = True, None, None
+        else:
+            floor, lex, fex = _dc_step(kinds, rts, ae, al, t)
+        if lex is not None:
+            dz = _zdiv(_zmul((_Q(10), 0), _zq(lex) if lex != 0 else _Z0), _z(dmin))
+            if dz[0] > 1:
+                dz = _Z1
+            y = _dc_out(_zsub(_z(org[1]), _zmul(dz, _z(ys)))) if _finite(org[1], ys) else \
+                r32(org[1] - _bl_stand(dz) * ys)
+        elif not _finite(org[1], ys) or ys == 0:       # dn > 0: a stand-in of 1
+            y = _dc_out(_zsub(_z(org[1]), _z(ys))) if _finite(org[1], ys) else r32(org[1] - ys)
+        else:
+            def ybr(P, t=t, floor=floor):
+                if floor:
+                    lv = _dc_lc10(P)
+                    l0, l1 = lv - (abs(lv) + 1) * _Q(1, 10 ** (P + 10)), lv + (abs(lv) + 1) * _Q(1, 10 ** (P + 10))
+                else:
+                    te, tl = _dc_num(kinds, rts, ae, al, t, P)
+                    e0, e1 = _dc_log10(te[0] + tl[0], P), _dc_log10(te[1] + tl[1], P)
+                    l0 = e0 - (abs(e0) + 1) * _Q(1, 10 ** (P + 10))
+                    l1 = e1 + (abs(e1) + 1) * _Q(1, 10 ** (P + 10))
+                dm = _Q(dmin)                          # negative: dn = 10·L/dm decreases as L grows
+                lo, hi = min(max(10 * l1 / dm, _Q(0)), _Q(1)), min(max(10 * l0 / dm, _Q(0)), _Q(1))
+                ya, yb = _Q(org[1]) - hi * _Q(ys), _Q(org[1]) - lo * _Q(ys)
+                return min(ya, yb), max(ya, yb)
+            y = _dc_decide(ybr)
+        col = []
+        for a, b in zip(ce, cl):
+            if floor:
+                col.append(_dc_lerp(a, b, _Q(1, 2)))
+            elif fex is not None:
+                col.append(_dc_lerp(a, b, 1 - fex))
+            elif not _finite(a, b) or a == b:          # 1 − f in (0, 1): a nonzero stand-in, or nothing to scale
+                col.append(_dc_lerp(a, b, _Q(1, 2)))
+            else:
+                def cbr(P, a=a, b=b, t=t):
+                    te, tl = _dc_num(kinds, rts, ae, al, t, P)
+                    e0, e1 = te[0] + tl[0], te[1] + tl[1]
+                    f = (te[0] / e1, te[1] / e0)       # f = aₑFₑ/E and 1 − f = aₗFₗ/E as intervals
+                    u = (tl[0] / e1, tl[1] / e0)
+                    qa, qb = _Q(a), _Q(b)              # a + (b − a)(1 − f) = a·f + b·(1 − f): no cancellation
+                    pa = sorted((qa * f[0], qa * f[1]))
+                    pb = sorted((qb * u[0], qb * u[1]))
+                    return pa[0] + pb[0], pa[1] + pb[1]
+                col.append(_dc_decide(cbr))
+        pts.append(([x, y, org[2]], col))
+    return decay_vertices(pts)
 
 
 def pressure_slice_ref(dims, vals, org, sp, y, mode, alpha, f32):
@@ -5903,9 +6116,7 @@ def m5_heat_extra(module, fn):
 #   its own intermediates, as generate_terrain's, so every vertex is exact through _hf_core; a colour the heat map of
 #   the exact v·0.5 + 0.5 or signed_rgba of v.
 # - directivity_balloon_to_mesh: balloon_exact (its section above).
-# - coupled_decay_to_lines waits for its bite (`keep`, acoustic_render.e.tsv).
-
-ACOUSTIC_KEEP = ("coupled_decay_to_lines",)
+# - coupled_decay_to_lines: decay_exact (its section above).
 
 
 def _ac_lerp(a, b, t):
@@ -6169,6 +6380,10 @@ def acoustic_render_reference(fn, ins, outs):
         dims = [rd.i(), rd.i()]
         vs, idx = mode_pattern_exact(dims, rd.nums(), rd.g(), rd.g(), rd.g(), rd.i(), rd.g())
         return seq_tokens(flat(vs), idx)
+    if fn == "coupled_decay_to_lines":
+        dc_in = [rd.nums_one() for _ in range(4)]
+        prm = (rd.gs(), rd.g(), rd.g(), rd.g(), rd.g(), rd.i(), rd.gs(), rd.gs())
+        return seq_tokens(decay_exact(dc_in, prm))
     if fn == "directivity_balloon_to_mesh":
         az, el = rd.nums(), rd.nums()
         bands = [rd.nums() for _ in range(8)]
@@ -6388,6 +6603,198 @@ def acoustic_balloon_extra():
     return rows
 
 
+def _ac_decay_row(dc, org, tr, dbr, xs, ys, steps, ce, cl, what):
+    """A coupled_decay_to_lines row: a goonj value that is an f32 is written `g:`, any other (f64) `f:`."""
+    def num(v):
+        return _gt(v) if math.isnan(v) or r32(v) == v else _f64t(v)
+    toks = [num(v) for v in dc] + ["v:3"] + [_gt(x) for x in org] + [_gt(tr), _gt(dbr), _gt(xs), _gt(ys), f"i:{steps}"]
+    toks += ["v:4"] + [_gt(x) for x in ce] + ["v:4"] + [_gt(x) for x in cl]
+    return ("coupled_decay_to_lines", " ".join(toks), "v:0", f"{EMITTED}probe P30: {what}")
+
+
+def _dc_tune(f, lo, hi, target):
+    """The f64 in [lo, hi] at which the increasing (or decreasing) f(x) crosses target, by bisection on f64 bits: the
+    pair of neighbours either side of it."""
+    def key(x):
+        return struct.unpack("<q", struct.pack("<d", x))[0]
+    def unkey(k):
+        return struct.unpack("<d", struct.pack("<q", k))[0]
+    a, b = key(lo), key(hi)
+    up = f(lo) < f(hi)
+    while b - a > 1:
+        m = (a + b) // 2
+        if (f(unkey(m)) < target) == up:
+            a = m
+        else:
+            b = m
+    return unkey(a), unkey(b)
+
+
+def acoustic_decay_extra():
+    """Emitted coupled_decay_to_lines rows (ADR 0003): x and a rational y on f32 midpoints where f64's inexact steps
+    round the wrong way, dn exactly 1; a transcendental y and colour tuned (through goonj's f64 RT60 and amplitude) to
+    within f64's reach of a midpoint; rational colours (f = aₑ on a midpoint, factors 10^k apart); the floor (a NaN
+    amplitude, T infinite or NaN, a fast decay); RT60 +∞, NaN, negative and both 0; dB ranges NaN and above −1;
+    non-finite scales and colours; −0 channels."""
+    g, r = (0.0, 1.0, 0.0, 1.0), (1.0, 0.0, 0.0, 1.0)
+    o = (0.0, 0.0, 0.0)
+    rows = [
+        _ac_decay_row([1.0, 2.0, 0.5, 0.5], (1.0, 0.0, 0.0), 2.0 ** -24, -60.0, 3.0, 1.0, 4, g, r,
+                      "x = 1 + 3·(2^-24/3) = 1 + 2^-24, a midpoint (to even, down)"),
+        _ac_decay_row([2.0, 2.0, 1.0, 0.5], (0.0, 1.0, 0.0), 3.0, -60.0, 1.0, -(2.0 ** -23), 4, g, r,
+                      "one term: dn = ½ at t = 1, y = 1 + 2^-24 a midpoint (to even, down)"),
+        _ac_decay_row([3.0, 3.0, 0.25, 0.5], (0.0, 1.0, 0.0), 3.0, -60.0, 1.0, -9 * 2.0 ** -24, 4, g, r,
+                      "equal RT60s: dn = ⅓ at t = 1, y = 1 + 3·2^-24 (to even, up)"),
+        _ac_decay_row([1.0, 1.0, 1.0, 0.5], (0.0, 0.0, 0.0), 3.0, -60.0, 1.0, 1.0, 4, g, r,
+                      "dn exactly 1 at t = 3 (x = −6): the clamp's edge"),
+        _ac_decay_row([1e-30, 2.0, 1.0, 0.5], (0.0, 0.0, 0.0), 3.0, -60.0, 1.0, 1.0, 4, g, r,
+                      "one term past the floor: E = 10^(−6·10^30·t), y at log10 1e-10f32"),
+        _ac_decay_row([2.0, 2.0, 2.0 ** -25, 0.5], o, 3.0, -60.0, 1.0, 1.0, 3, (0.0, 0.0, 0.0, 1.0), (1.0, 1.0, 1.0, 1.0),
+                      "equal factors, f = aₑ = 2^-25: the late channel 1 − 2^-25, a midpoint (to even)"),
+        _ac_decay_row([1.0, 2.0, 0.5, 0.5], o, 3.0, -60.0, 1.0, 1.0, 4, (0.0, 0.25, 1.0, 1.0), (1.0, 0.75, -2.0, 1.0),
+                      "RT60s 1 and 2: the factors 10^(3t) apart, t an integer: f = aₑ/(aₑ + aₗ·10^(3t))"),
+        _ac_decay_row([math.inf, 2.0, 0.5, 0.5], o, 3.0, -60.0, 1.0, 1.0, 4, g, r, "RT60 early +∞: a factor of 1"),
+        _ac_decay_row([math.nan, -1.0, 0.5, 0.5], o, 3.0, -60.0, 1.0, 1.0, 4, g, r,
+                      "RT60s NaN and −1: both e^(−t·2^23), equal, so f = aₑ"),
+        _ac_decay_row([0.5, 2.0, math.nan, 0.5], o, 3.0, -60.0, 1.0, 1.0, 4, g, r, "a NaN amplitude: the floor"),
+        _ac_decay_row([0.5, 2.0, 0.5, 0.5], (1.0, 2.0, 3.0), math.inf, -60.0, 1.0, 1.0, 3, g, r,
+                      "T = +∞: t NaN then ∞, the floor"),
+        _ac_decay_row([0.5, 2.0, 0.5, 0.5], (1.0, 2.0, 3.0), math.nan, -60.0, 1.0, 1.0, 3, g, r, "T NaN"),
+        _ac_decay_row([0.5, 2.0, 0.5, 0.5], o, 3.0, math.nan, 1.0, 1.0, 4, g, r, "dB range NaN: min(NaN, −1) = −1"),
+        _ac_decay_row([0.5, 2.0, 0.5, 0.5], o, 3.0, -0.25, 1.0, 1.0, 4, g, r, "dB range above −1"),
+        _ac_decay_row([0.5, 2.0, 0.5, 0.5], (math.inf, 1.0, math.nan), 3.0, -60.0, math.nan, math.inf, 3, g, r,
+                      "non-finite origin and scales"),
+        _ac_decay_row([0.5, 2.0, 0.5, 0.5], o, 3.0, -60.0, 1.0, 0.0, 3, (math.inf, -0.0, 0.5, math.nan),
+                      (1.0, -0.0, 0.5, 1.0), "y_scale 0; channels ∞, −0 = −0 (+0) and equal"),
+        _ac_decay_row([4.0, 2.0, 1.0, 0.5], (-0.0, -0.0, -0.0), 3.0, -60.0, -0.0, 1.0, 3, (-0.0, -0.0, 0.0, 1.0),
+                      (-3.0, 0.0, -0.0, 1.0), "zeros (RT60 early 4, above the floor): f = 1 (t = 0 for the lerp): "
+                      "−0 + (−3 − −0)·(+0) = −0"),
+    ]
+    # A transcendental y tuned through goonj's f64 RT60 to within f64's reach of a midpoint (step 1 of 4, T = 3).
+    base = ([0.5, None, 0.7, 0.5], (0.0, 1.0, 0.0), 3.0, -60.0, 1.0, -0.125, 4, g, r)
+    def yval(rt):
+        t, ae = _Q(1), _Q(r32(0.7))
+        with decimal.localcontext() as ctx:
+            ctx.prec = 60
+            ln10 = decimal.Decimal(10).ln()
+            fe = (_dc_dec(-6 * t / _Q(0.5)) * ln10).exp()
+            fl = (_dc_dec(-6 * t / _Q(rt)) * ln10).exp()
+            e = _dc_dec(ae) * fe + _dc_dec(1 - ae) * fl
+            return 1 - (10 * e.log10() / -60) * decimal.Decimal(-0.125)
+    lo32 = r32(float(yval(2.0)))
+    mid = lo32 + (ulp_step(lo32, 1) - lo32) / 2
+    a, b = _dc_tune(yval, 1.5, 2.5, mid)
+    for rt in (a, b):
+        rows.append(_ac_decay_row([0.5, rt, r32(0.7), 0.5], *base[1:], what=f"RT60 late tuned so step 1's y lies "
+                                  f"within f64's reach of the midpoint {mid!r}"))
+    # A transcendental colour tuned through the amplitude: the red channel aₗFₗ/E of green → red near a midpoint.
+    def cval(ae):
+        t = _Q(1)
+        with decimal.localcontext() as ctx:
+            ctx.prec = 60
+            ln10 = decimal.Decimal(10).ln()
+            fe = (_dc_dec(-6 * t / _Q(0.5)) * ln10).exp()
+            fl = (_dc_dec(-6 * t / _Q(2.0)) * ln10).exp()
+            ee, el = _dc_dec(_Q(ae)) * fe, _dc_dec(1 - _Q(ae)) * fl
+            return el / (ee + el)
+    c0 = r32(float(cval(0.7)))
+    cm = c0 + (ulp_step(c0, 1) - c0) / 2
+    a, b = _dc_tune(cval, 0.6, 0.8, cm)
+    for ae in (a, b):
+        rows.append(_ac_decay_row([0.5, 2.0, ae, 0.5], o, 3.0, -60.0, 1.0, 1.0, 4, g, r,
+                                  f"amplitude tuned so step 1's red channel lies within f64's reach of {cm!r}"))
+    rows += acoustic_decay_pins()
+    return rows
+
+
+def acoustic_decay_pins():
+    """Emitted coupled_decay_to_lines rows that pin the port's paths (ADR 0003; port-parity §6.18's mutation sweep).
+    The tuned inputs are f64 neighbours either side of where the exact value crosses its target (bisection at 60
+    digits), chosen where f64 lands on the wrong side; their outputs are decay_exact's like any row's."""
+    g, r = (0.0, 1.0, 0.0, 1.0), (1.0, 0.0, 0.0, 1.0)
+    o = (0.0, 0.0, 0.0)
+    h = float.fromhex
+    t1 = r32(1 + 2.0 ** -23)
+    a1, a3 = 6 + 2.0 ** -20, 6 + 3 * 2.0 ** -20       # (a + 10b)/11 = 1 + 2^-24 and 1 + 3·2^-24 for these b
+    b1, b3 = 0.5 - 2.0 ** -25, 0.5 - 3 * 2.0 ** -25
+    rows = [
+        _ac_decay_row([1.0, 2.0, 1.0, 0.5], o, t1, -60.0, 79.0, -79.0, 80, g, r,
+                      "one term (aₑ = 1): x = y = 3T = 3 + 3·2^-23 at step 3 of 79, a midpoint (to even, up) that "
+                      "f64's T/79 rounds down"),
+        _ac_decay_row([2.0, 1.0, 0.0, 0.5], o, t1, -60.0, 79.0, -79.0, 80, g, r,
+                      "one term (aₑ = 0): y = 3T = 3 + 3·2^-23 at step 3 of 79, as above"),
+        _ac_decay_row([1.0, 2.0, 1.0, 0.5], (0.0, -0.0, 0.0), 3.0, -60.0, 1.0, 0.0, 8, g, r,
+                      "one term, o.y −0 and y_scale +0: y = −0 − dn·(+0) = −0 exactly (steps 1–3) and at the floor "
+                      "(4–7)"),
+        _ac_decay_row([0.5, 2.0, 0.5, 0.5], (0.0, -0.0, 0.0), 3.0, -60.0, 1.0, 0.0, 8, g, r,
+                      "two terms, o.y −0 and y_scale +0: dn > 0, y = −0 − (+0) = −0 (+0 at t = 0, where dn = −0)"),
+        _ac_decay_row([1.0, 2.0, 1.0, 0.5], o, 3.0, -60.0, 1.0, 1.0, 3, (1.0, 0.0, 0.0, 1.0), (math.inf, 0.0, 0.0, 1.0),
+                      "aₑ = 1 (t = 1 − f = 0) beside a late channel +∞: 1 + (∞ − 1)·0 = NaN"),
+        _ac_decay_row([0.5, 2.0, 1.0, 0.5], (math.inf, -math.inf, 0.0), 3.0, -60.0, 1.0, 1.0, 4, g, r,
+                      "o.x +∞ beside a finite x_scale; o.y −∞ exactly (t = 0) and at the floor (aₑ = 1, RT60 ½)"),
+        _ac_decay_row([0.5, 2.0, 0.5, 0.5], (-math.inf, 0.0, 0.0), 3.0, -60.0, 1.0, 1.0, 3, g, r,
+                      "o.x −∞ beside a finite x_scale: x = −∞"),
+        _ac_decay_row([0.5, 2.0, 0.5, 0.5], (1.0, 0.0, 0.0), 3.0, -60.0, math.inf, 1.0, 3, g, r,
+                      "x_scale +∞ beside a finite origin: x = 1 + 0·∞ = NaN at t = 0, then +∞"),
+        _ac_decay_row([0.75, 1.0, 0.5, 0.5], o, 3.0, -60.0, 1.0, 1.0, 7, (a1, a3, 0.0, 1.0), (b1, b3, 1.0, 1.0),
+                      "RT60s ¾ and 1 over 6 steps: the factors 10^i apart (f64's k at step 1 is 1 − 2^-52); at step 1 "
+                      "(a + 10b)/11 is the midpoint 1 + 2^-24 (to even, down) and 1 + 3·2^-24 (up)"),
+        _ac_decay_row([math.inf, 6.0, 0.5, 0.5], o, 3.0, -60.0, 1.0, 1.0, 4, (b1, b3, 0.0, 1.0), (a1, a3, 1.0, 1.0),
+                      "RT60 early +∞ (a factor 1), late 6: k = −i; at step 1 (10a + b)/11 on the same two midpoints"),
+        _ac_decay_row([50.0, 100.0, 0.5, 0.5], o, 3.0, math.nan, 1.0, 1.0, 4, g, r,
+                      "dB range NaN beside a slow decay: min(NaN, −1) = −1, so dn = −10·log10 E stays below 1"),
+        _ac_decay_row([2.0, 2.0, 2.0 ** -25 + 2.0 ** -77, 0.5], o, 3.0, -60.0, 1.0, 1.0, 3, (0.0, 1.0, 0.0, 1.0),
+                      (1.0, 0.0, 0.0, 1.0), "equal factors, f = aₑ = 2^-25 + 2^-77: the red channel 1 − aₑ just under the "
+                      "midpoint 1 − 2^-25 (aₗ's f64 is 1 − 2^-25 itself; its low part −2^-77 decides it)"),
+        _ac_decay_row([0.5, 2.0, math.nan, 0.5], o, 3.0, -60.0, 1.0, 1.0, 3, (math.inf, math.nan, 1.0, -0.0),
+                      (1.0, 0.0, -math.inf, 0.0), "the floor beside non-finite channels: ∞ + (1 − ∞)·½ = NaN, NaN, "
+                      "1 + (−∞)·½ = −∞, and −0 → +0 is +0"),
+        _ac_decay_row([2.0, 2.0, 2.0 ** -1000, 0.5], o, 3.0, -60.0, 1.0, 1.0, 3, (-(2.0 ** -149), 0.0, 0.0, 1.0),
+                      (0.0, 1.0, 0.0, 1.0), "equal factors, f = aₑ = 2^-1000: the red channel −2^-149·aₑ, below f64's "
+                      "range (TwoProduct can't split it), rounds to −0"),
+        _ac_decay_row([0.5, 2.0, math.nan, 0.5], o, 3.0, -60.0, 1.0, 1.0, 3, (1.0, -0.5, 0.0, 1.0),
+                      (-1.0, 0.25, 0.0, 1.0), "the floor (a NaN amplitude): (1 + −1)/2 = +0, (−½ + ¼)/2 = −⅛"),
+        _ac_decay_row([math.nan, -1.0, 2.0 ** -25, 0.5], o, 2.0 ** -24, -60.0, 1.0, 1.0, 2,
+                      (0.0, -1 + 2.0 ** -23, 0.0, 1.0), (1.0, 1 + 2.0 ** -23, 1.0, 1.0),
+                      "RT60s NaN and −1 (both e^(−t·2^23)) at t = 2^-24, f = aₑ = 2^-25: the channels 1 − 2^-25 (to "
+                      "even, up) and 1 + 2^-24 (to even, down)"),
+        _ac_decay_row([1.0, 2 + 8 * 2.0 ** -51, h("0x1.ffb064ab4e579p-11"), 0.5], o, 3.0, -60.0, 1.0, 1.0, 4,
+                      (1.0, 0.0, 0.0, 1.0), (2.0 ** -10, 1.0, 0.0, 1.0),
+                      "RT60 late 2 + 2^-48: k = 3 + 3·2^-49 at step 1, within f64's reach of 3 and no integer; the "
+                      "amplitude tuned so the red channel lies just under a midpoint, which 10^3 exactly would cross"),
+        _ac_decay_row([1.0, 2 - 2.0 ** -52, h("0x1.ffb064ab4e505p-11"), 0.5], o, 3.0, -60.0, 1.0, 1.0, 4,
+                      (1.0, 0.0, 0.0, 1.0), (2.0 ** -10, 1.0, 0.0, 1.0),
+                      "RT60 late 2 − 2^-52: k = 3 − 3·2^-53 at step 1, no integer, though 6iT·(RT60ₗ − RT60ₑ) and "
+                      "k·fs·RT60ₑ·RT60ₗ both round to 18 − 2^-48; the amplitude tuned so 10^3 exactly would cross "
+                      "the red channel's midpoint"),
+        _ac_decay_row([0.75, 1.0, 0.5, 0.5], o, 3.0, -60.0, 1.0, 1.0, 7, (83341640.0, 0.0, 0.0, 1.0),
+                      (-8334164.0, 1.0, 0.0, 1.0), "factors 10^i apart; at step 1 (a + 10b)/11 = 0 exactly (+0) from a "
+                      "and b near 2^26, where f64's f = 1/11 leaves 2^-30"),
+    ]
+    for rl in (h("0x1.f40090ca0fbe1p+9"), h("0x1.f40090ca0fbe2p+9")):
+        rows.append(_ac_decay_row([500.0, rl, r32(0.7), 0.5], o, 3.0, -60.0, 1.0, 1024.0, 4, g, r,
+                                  "E near 1 (dn ≈ 0.0017, y_scale 1024): RT60 late tuned so step 1's y straddles a "
+                                  "midpoint; f64's log10 error (y_scale·2^-56) puts one on the wrong side"))
+    for ae in (h("0x1.b33332565e824p-1"), h("0x1.b33332565e825p-1")):
+        rows.append(_ac_decay_row([2.0, 2.5, ae, 0.5], o, 3.0, -60.0, 1.0, 1.0, 4, (1.0, 0.0, 0.0, 1.0),
+                                  (-1.0, 1.0, 0.0, 1.0), "a cancelling channel (1 → −1): c = 2f − 1 ≈ 0.175, the "
+                                  "amplitude tuned so step 1 straddles a midpoint; f64's f errs far past |c|·2^-52"))
+    for rl in (h("0x1.db1a1c5f7f37ep+0"), h("0x1.db1a1c5f7f37fp+0")):
+        rows.append(_ac_decay_row([0.5, rl, 0.5, 0.5], o, 3.0, -60.0, 1.0, 1.0, 4, g, r,
+                                  "two terms: RT60 late tuned so E straddles 1e-10f32 at step 3 (the floor's edge); "
+                                  "f64's E is below it for both"))
+    for rl in (h("0x1.944898bfac633p+1"), h("0x1.944898bfac634p+1")):
+        rows.append(_ac_decay_row([0.5, rl, 0.5, 0.5], (0.0, 1 + 2.0 ** -23, 0.0), 3.0, -60.0, 1.0, -(2.0 ** -24), 4,
+                                  g, r, "dn straddling 1 at step 3 (E about 10^-6): y = 1 + 2^-23 + dn·2^-24 just "
+                                  "under the midpoint (down) or clamped onto it (to even, up); f64's dn is 1 + 2^-52 "
+                                  "for both"))
+    for re_ in (h("0x1.ccccccd148624p+0"), h("0x1.ccccccd148625p+0")):
+        rows.append(_ac_decay_row([re_, 2.0, 1.0, 0.5], o, 3.0, -60.0, 1.0, 1.0, 4, g, r,
+                                  "one term: RT60 early tuned so x = −18/RT60 straddles log10 1e-10f32 at step 3 (the "
+                                  "floor's edge, green or the ½ blend); f64's x is not below f64's log10 for either"))
+    return rows
+
+
 def acoustic_render_extra():
     """Emitted acoustic_render rows (ADR 0003): ray colours at and just past a midpoint (an energy 2^-60 that f64's
     sum drops), the clamp's ends exactly and just inside, zeros; pressure slices at the heat map's band edges, with
@@ -6431,48 +6838,19 @@ def acoustic_render_extra():
         _ac_slice_row([4, 1, 1], [-(2.0 ** -149), 2.0, -(2.0 ** -126), 0.5], (0.0, 0.0, 0.0), 1.0, 0, 1, 1.0,
                       "signed: −2^-149 over a scale of 2 is −2^-150, which rounds to −0: blue (0, 0, +0)"),
     ]
-    return rows + acoustic_mode_extra() + acoustic_balloon_extra()
+    return rows + acoustic_mode_extra() + acoustic_balloon_extra() + acoustic_decay_extra()
 
 
 def check_acoustic():
-    """Re-derives every `acoustic` and `acoustic_render` row; returns (rows that differ, the acoustic_render.e.tsv
-    rows, {fn: (rows, differing)})."""
-    bad, erows, gains = 0, [], {}
-    bad += rederive_module("acoustic", "each heat-map colour and default at its exact value "
-                           "(scripts/oracle/validate.py's m5_core_reference)", m5_core_reference,
-                           m5_heat_extra("acoustic", "acoustic_heat_map"))
-    path = os.path.join(GOLDEN, "acoustic_render.tsv")
-    if not os.path.exists(path):
-        return bad, erows, gains
-    bad += rederive_module("acoustic_render", "each output at its exact value rounded once (scripts/oracle/validate.py's "
-                           "acoustic_render_reference); coupled_decay_to_lines waits for its bite (Rust's outputs, "
-                           "acoustic_render.e.tsv)", acoustic_render_reference, acoustic_render_extra(),
-                           keep=ACOUSTIC_KEEP)
-    _, body = rows(path)
-    for fn, _cls, ins, outs, note in body:
-        if fn not in ACOUSTIC_KEEP:
-            continue
-        rd, want = Rd(ins), g_values(outs)
-        if fn == "coupled_decay_to_lines":
-            dc_in = [rd.g(), rd.g(), rd.g(), rd.g()]
-            prm = (rd.gs(), rd.g(), rd.g(), rd.g(), rd.g(), rd.i(), rd.gs(), rd.gs())
-            ok = decay_rust_ok(dc_in, prm, want)
-            once = decay_vertices(decay_steps(dc_in, prm, ident, lambda i, k, x: cr_exp(x), lambda i, x: cr_log10(x),
-                                              CR_LN10))
-        else:
-            ok, once = False, None
-            print(f"acoustic_render: {fn}: no re-derivation in validate.py")
-        if not ok:
-            bad += 1
-            print(f"acoustic_render: {fn} {note}: re-derived f32 outputs differ from the corpus")
-            continue
-        n, d = gains.get(fn, (0, 0))
-        if not same(once, want):
-            toks = seq_tokens(once)
-            erows.append(f"{fn}\t{ins}\t{toks}\t{note}: f64 once vs Rust f32")
-            d += 1
-        gains[fn] = (n + 1, d)
-    return bad, erows, gains
+    """Re-derives every `acoustic` and `acoustic_render` row; returns the failure count."""
+    bad = rederive_module("acoustic", "each heat-map colour and default at its exact value "
+                          "(scripts/oracle/validate.py's m5_core_reference)", m5_core_reference,
+                          m5_heat_extra("acoustic", "acoustic_heat_map"))
+    if os.path.exists(os.path.join(GOLDEN, "acoustic_render.tsv")):
+        bad += rederive_module("acoustic_render", "each output at its exact value rounded once "
+                               "(scripts/oracle/validate.py's acoustic_render_reference)", acoustic_render_reference,
+                               acoustic_render_extra())
+    return bad
 
 
 # ── thermo (M5 part c): the core rows exact (A); the renderers in f64 once (E) ────────────────────────────────
@@ -7828,14 +8206,10 @@ def main():
     glbad, glcr, gltally = check_gltf()
     failures += glbad
     failures += check_animation()
-    acbad, acerows, acgain = check_acoustic()
-    failures += acbad
+    failures += check_acoustic()
     failures += check_thermo()
     flbad, flerows, flgain = check_fluid()
     failures += flbad
-    sides_e.append(("acoustic_render.e.tsv", "class-E rows (ADR 0002 #4, #29, D4 rule b): Rust's formula in f64 from "
-                    "goonj's f64 inputs (exp and log10 correctly rounded), rounded once to f32, where that differs from "
-                    "Rust's f32 outputs", acerows))
     sides = sides_e + [
         ("gltf.cr.tsv", "correctly rounded rows (ADR 0002 #14): Rust 1.2.0's glTF animations with each JSON decimal read "
          "correctly rounded (the decimal's f64, narrowed), where serde_json misrounds", glcr),
@@ -7877,8 +8251,6 @@ def main():
                 print(f"constants: {name} = {outs[2:]} in the corpus, {val} in rust-old/src")
 
     print("gltf: " + ", ".join(f"{v} {k}" for k, v in sorted(gltally.items())) + " (refusals and panics are the oracle's)")
-    for fn, (n, d) in sorted(acgain.items()):
-        print(f"acoustic_render {fn:<27} class E rows {n:4d}: f64-once differs from Rust's f32 on {d:4d} ({100 * d / n:5.1f} %)")
 
     print("validate:", "ok" if failures == 0 else f"{failures} failure(s)")
     return 1 if failures else 0
