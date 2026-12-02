@@ -40,7 +40,7 @@ Decisions: [ADR 0001](../adr/0001-cyrius-port-with-rust-oracle.md),
 | M5 part d: fluid renderers (`fluids`, pravash) | ✅ 2026-11-15 (below) |
 | M5 close: the gate on three targets; `em_render` to 2.1.0 (D7) | ✅ 2026-11-15: **M5 complete**, the CPU track done |
 | MB1–MB5 (mabda) | ✅ 2026-11-16 in mabda 4.3.0 and 4.3.1 |
-| Part 0 (ADR 0003): the corpus re-derived from correctness | 0a ✅ (Rust out of the test path), 0b ✅ (`math`), 0c: `color`, `lights`, `tables`, `color_optics` ✅ 2026-11-18/19, `sprite` ✅ 2026-11-20, `text` and `debug` ✅ 2026-12-01 (M2 done), `primitives`, `viz` and `terrain` ✅ 2026-12-01 (M3 part a done), `animation` ✅ 2026-12-01 (M3 part b done), `pbr_material` and `env` ✅ 2026-12-01, `shadow` ✅ 2026-12-01 (point lights, atlas and defaults; directional matrices; splits: M4 part a done), M5's `acoustic`, `thermo` and `fluid` ✅ 2026-12-01, `fluid_render` ✅ 2026-12-01, `thermo_render` ✅ 2026-12-01, `acoustic_render`'s rays, pressure slices and portals ✅ 2026-12-01; the rest of 0c (`acoustic_render`'s room modes, balloons and decay curves next), 0d–0f ☐ |
+| Part 0 (ADR 0003): the corpus re-derived from correctness | 0a ✅ (Rust out of the test path), 0b ✅ (`math`), 0c: `color`, `lights`, `tables`, `color_optics` ✅ 2026-11-18/19, `sprite` ✅ 2026-11-20, `text` and `debug` ✅ 2026-12-01 (M2 done), `primitives`, `viz` and `terrain` ✅ 2026-12-01 (M3 part a done), `animation` ✅ 2026-12-01 (M3 part b done), `pbr_material` and `env` ✅ 2026-12-01, `shadow` ✅ 2026-12-01 (point lights, atlas and defaults; directional matrices; splits: M4 part a done), M5's `acoustic`, `thermo` and `fluid` ✅ 2026-12-01, `fluid_render` ✅ 2026-12-01, `thermo_render` ✅ 2026-12-01, `acoustic_render`'s rays, pressure slices and portals ✅ 2026-12-01, its room modes ✅ 2026-12-02; the rest of 0c (`acoustic_render`'s balloons and decay curves next), 0d–0f ☐ |
 | M6–M10 | ☐ (after Part 0: see [handoff.md](handoff.md)) |
 
 **M1.** 13,793 golden rows over nine modules pass:
@@ -196,8 +196,8 @@ so the cross-target builds use `--locked`.
     emitted), `color_optics` (1,762, 58 emitted), `sprite` (653, 15 emitted), `text` (492, 13 emitted), `debug` (163,
     12 emitted), `debug_collider` (60), `primitives` (35, 7 emitted), `viz` (654, 55 emitted), `terrain` (17, 7
     emitted), `animation` (1,844, 67 emitted), `pbr_material` (69), `env` (214, 17 emitted), `shadow` (7,027, 55
-    emitted), `acoustic` (82, 1 emitted), `thermo` (24, 12 emitted), `fluid` (22, 14 emitted), `fluid_render` (163, 20 emitted) and `thermo_render` (309, 73
-    emitted), `acoustic_render`'s rays, slices and portals (520 of its 764, 12 emitted); the
+    emitted), `acoustic` (82, 1 emitted), `thermo` (24, 12 emitted), `fluid` (22, 14 emitted), `fluid_render` (169, 26 emitted) and `thermo_render` (309, 73
+    emitted), `acoustic_render`'s rays, slices, portals and room modes (614 of its 789, 37 emitted); the
     rest
     still expect the Rust-recorded outputs (Part 0, handoff.md);
   - `tests/parity.tcyr` with `parity_core.cyr`, `ulp.cyr` and the generated `layout_probe.cyr`: the replay;

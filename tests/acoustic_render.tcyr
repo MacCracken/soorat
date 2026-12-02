@@ -187,6 +187,88 @@ fn ac_portal_at(px: f64, py: f64, nx: f64, ny: f64, nz: f64, k): i64 {
     return r;
 }
 
+# A seeded room mode: cols × rows samples (2 to 5 each; one column one time in 6), each an f64 with a biased exponent in
+# [lo, hi] (±0 one time in 8), or a NaN or −∞ one time in 16 each.
+fn ac_mode_rand(lo, hi): i64 {
+    var cols = 2 + ac_rnd() % 4;
+    var rows = 2 + ac_rnd() % 4;
+    if (ac_rnd() % 6 == 0) { cols = 1; }
+    var v = vec_new();
+    var i = 0;
+    while (i < cols * rows) {
+        var x = ac_f64(lo, hi);
+        var r = ac_rnd() % 16;
+        if (r == 0) { x = 0x7FF8000000000000; }
+        if (r == 1) { x = 0xFFF0000000000000; }
+        vec_push(v, x);
+        i = i + 1;
+    }
+    var mv = alloc(SMV_SIZE);
+    memset(mv, 0, SMV_SIZE);
+    store64(mv + SMV_PATTERN, v);
+    store64(mv + SMV_PDIM, cols);
+    store64(mv + SMV_PDIM + 8, rows);
+    return mv;
+}
+
+# 1 when the room mode mv's mesh (width w, depth d and height scale hs as f32 bits; colour mode md) is the same with the
+# fast paths' bounds off: _sr_xq_slack and _SR_HF_SLACK at 2^-20, _SR_HF_WIDE at 0 (every normal with a nonzero slope
+# on the exact path, src/viz.cyr's _sr_hf_exact).
+fn ac_mode_agree(mv, w, d, hs, md, a): i64 {
+    var prm[32];
+    SrAcousticVisParams_default(&prm);
+    store64(&prm, md);
+    var m1[48];
+    var m2[48];
+    reset_via(a);
+    if (sr_mode_pattern_to_mesh(mv, w, d, hs, &prm, a, &m1) == 0) { return 0; }
+    var k1: f64 = _sr_xq_slack;
+    var k2: f64 = _SR_HF_SLACK;
+    var k3: f64 = _SR_HF_WIDE;
+    var wide: f64 = 0x3EB0000000000000;
+    var zero: f64 = 0.0;
+    _sr_xq_slack = wide;
+    _SR_HF_SLACK = wide;
+    _SR_HF_WIDE = zero;
+    var ok = sr_mode_pattern_to_mesh(mv, w, d, hs, &prm, a, &m2);
+    _sr_xq_slack = k1;
+    _SR_HF_SLACK = k2;
+    _SR_HF_WIDE = k3;
+    if (ok == 0 || load64(&m1 + 8) != load64(&m2 + 8) || load64(&m1 + 8) == 0) { return 0; }
+    return memeq(load64(&m1), load64(&m2), load64(&m1 + 8) * 48);
+}
+
+# soorat's own: a room mode's exact paths (ADR 0003: the heights v·g, the heat map of v/2 + ½, the normals over big
+# numbers) against its fast paths, on 240 seeded patterns: samples moderate, near f64's smallest (subnormals among
+# them), past 2^1800 (slopes past f64's square) and over the whole range, with non-finite ones, sizes and height scales
+# of every sign, one-column grids, and every colour mode.
+fn test_ac_mode() {
+    test_group("mode_pattern_exact_path_agrees");
+    var a = arena_allocator_growable(1 << 20);
+    var bad = 0;
+    var i = 0;
+    while (i < 240) {
+        var lo = 1013;
+        var hi = 1024;
+        if (i % 4 == 1) {
+            lo = 0;
+            hi = 200;
+        }
+        if (i % 4 == 2) {
+            lo = 1800;
+            hi = 2046;
+        }
+        if (i % 4 == 3) {
+            lo = 0;
+            hi = 2046;
+        }
+        var mv = ac_mode_rand(lo, hi);
+        bad = bad + 1 - ac_mode_agree(mv, ac_f32(), ac_f32(), ac_f32(), i % 3, a);
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "positions, heights, normals and colours: the same bits on both paths");
+}
+
 # soorat's own: a portal's exact path (ADR 0003: two radicals, two squarings) against its fast path, on 300 seeded
 # portals: normals of every size (below ε, near the 0.99 switch, wide), positions, sizes and arrows over wide
 # magnitudes and ±0.
@@ -707,6 +789,7 @@ fn main() {
 
     test_ac_exact();
     test_ac_portal();
+    test_ac_mode();
     return assert_summary();
 }
 

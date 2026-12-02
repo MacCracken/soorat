@@ -2288,3 +2288,53 @@ condition, removed: max is continuous; the zero check before a bound: an interva
 adds bits; `_sr_xq_quot_ok`'s narrow branch answering 1: an exact q·b with q = RN(a/b) is a, none in 1.8 million near
 misses). Speed: `acoustic/portal` 315 → 702 ns (2.2×; the first exact cut ran 2.3 µs before a per-axis bound, the exact
 tiers and `_sr_xq_narrow`).
+
+### 6.16 Part 0c: acoustic room modes against the correct value (2026-12-02)
+
+`validate.py`'s `mode_pattern_exact` takes `mode_pattern_to_mesh`'s HeightField and heights as its own intermediates,
+as `generate_terrain`'s (§5, ADR 0002 #42): vertex i of an axis sits at −size·0.5 + i·size/(n − 1) exactly (one sample:
+−size·0.5 + 0·0), a height is the sample v (0 when not finite) times height_scale exactly (every height +0 when the
+scale isn't finite, since v·scale then never is), and `_hf_core` takes the slopes over those heights and the exact
+spacing. A colour is the heat map of the exact v·0.5 + 0.5, or `signed_rgba` of v. Rust 1.2.0 (ADR 0002 #57):
+
+| Function | Rows | Rust wrong | The previous port wrong |
+|---|---|---|---|
+| `mode_pattern_to_mesh` | 93 | 65 of 69 recorded (1,625 values: 1,226 by one ulp, 374 by 2–16, 25 by more) | 58 (988) |
+
+The previous port narrowed the origin, the spacing and the heights before the height field, and t before the heat map.
+The port now places x and z with `terrain`'s `_sr_tr_pos` (n − 1 cells), rounds y once from the exact v·height_scale
+(`_sr_xq_lin` with origin −0, so a zero product keeps its sign), and hands `src/viz.cyr`'s `_sr_hf_build` the samples
+with the height scale as its g. The heat map of v/2 + ½ is unit_t(v, −1, 1)'s, so `_sr_xq_unit_heat` takes it (the heat
+map clamps as unit_t does). `signed_value_color` branches on t ≥ 0: a negative v that rounds to −0 is blue (0, 0, +0),
+not red (−0, 0, 0), which also corrects the slice (`_sr_ac_signed`, a quotient below 2^-150; no recorded row reaches
+it).
+
+goonj's samples are f64 over its whole range, as pravash's water heights and dx are (§6.11), and the height-field
+builder assumed f32-sized ones. An f64 slope past 2^511 squared to ∞, so the normal read 0 where it is 0.7071. A slope
+factor c·g/(k·d) that underflowed (dx 2^1023 under a y scale of 0.7·2^-60) made the slope 0. And the exact comparator
+expanded the slopes into products on the fixed-range accumulator (2^-2148 to 2^2140): subnormal heights beside a
+near-tie put a term below its range, and the write landed before the buffer. The water crashed there (SIGSEGV), and
+HEAD's water rows passed only because none reached it. The exact path is now big numbers (`_sr_hf_exact`): the normal
+is (X, Y, Z)/√S with X = Ax·Bz, Y = Bx·Bz, Z = Az·Bx and S = X² + Y² + Z², an axis's slope A/B with
+A = (h[lo] − h[hi])·c·g·sgn(d) and B = k·|d|. A candidate comes from them scaled into f64 (each within 2^-52); where
+± 2^-48 of it doesn't decide, `_sr_step32` bisects on the exact sign of C² − m²·S. A vertex whose f64 slopes pass 2^500
+takes it at once, and so does every vertex when a slope factor is below 2^-1000 (for a nonzero g). A zero slope there
+is decided exactly (its rule, equal heights or g 0), never from an f64 that may have underflowed. An infinite spacing's
+zero slope takes the sign of h·g's difference (`_sr_hf_gdiff`; terrain's g is 1). The accumulator comparator
+(`_sr_hf_cmp` and its terms) is gone; `terrain`, `heightfield_mesh` and the water are unchanged on their rows.
+
+24 emitted room-mode rows (probe P30) and 6 water rows (probe P27) pin each step: see ADR 0002 #57. HEAD's port is wrong
+on three of the water rows (normals of 0 for 0.7071 and 3.0·10^-19, and an 11-bit subnormal factor's slopes off by more
+than 16 ulps) and crashes on the subnormal two. `tests/acoustic_render.tcyr` builds 240 seeded patterns (samples
+moderate, near f64's smallest, past 2^1800 and over the whole range, NaN and −∞ among them, sizes and scales of every
+sign, one-column grids, every colour mode) with the fast paths' bounds off (`_sr_xq_slack` and `_SR_HF_SLACK` at 2^-20,
+`_SR_HF_WIDE` at 0, so every normal takes the big-number path) and requires the same bits. Mutation: 23 mutants of the
+new paths: all fail rows or tests (the big-number comparator's wrong signs by hanging the replay) but two equivalents, g
+taken as 1 beside a non-finite height scale (every height is then +0 and every slope an exact zero, so g never reaches
+an output; kept as `_sr_hf_build`'s finite-g contract) and the candidate's own check in `_sr_hf_exact3` (without it
+`_sr_step32` starts from the same candidate); a branch for a zero component in the comparator, unreachable, was removed,
+and rule 2's zero difference under g = 0 gained a row. Speed: `acoustic/mode_pattern_32x32` 155 → 181 µs (+17%;
+interleaved with HEAD on one core, 178 → 208 µs). The height-field builder's other users hold:
+`fluid/shallow_water_64x64` 488 → 492 µs and `terrain/generate_256x256` 6.05 → 6.16 ms, within the run's noise (the
+untouched `acoustic/portal` and `color/lerp` moved 1–3% too); the first cut, with the inline component checks moved into
+a function and the range test on |s| through calls, cost them 5%, and one comparison on 1 + sx² + sz² replaced it.

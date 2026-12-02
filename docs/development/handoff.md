@@ -488,13 +488,20 @@ This is large, so take small bites (CLAUDE.md, *Task Sizing*), each gated.
     (`_sr_po_*`). Rust wrong on 206 of 219 recorded rows; the f64-once port right on all of them (its f64 ties land
     exactly). No gap. `acoustic/portal` 315 → 702 ns (2.2×; the first exact cut ran 2.3 µs before a per-axis bound, the
     exact tiers and `_sr_xq_narrow`).
-  - **Next: `acoustic_render`'s room modes, balloons and decay curves**, one bite each (`acoustic_render.e.tsv`, 228
-    rows, retires with the last). Room modes: `heightfield_mesh` with the height scale as
-    g (`_sr_hf_build`, as the water) and colours of v/2 + ½. Balloons: sin and cos of πi/n and 2πj/n (π exact;
-    primitives' `_sr_trig_prod`), acos of a dot product for the nearest azimuth (compare cos of midpoints). Decay:
-    exp(−t/τ) = 10^(−6t/RT60) exactly (τ = RT60/(6 ln 10), ln 10 exact), then log10 of a sum: transcendental, the slerp
-    pattern (f64 with a bound, then arbitrary precision). It has its own replay harness
-    (`tests/parity_acoustics.tcyr`).
+  - **M5, bite 7: done 2026-12-02** (`acoustic_render`'s room modes; ADR 0002 #57). The HeightField and the heights are
+    the function's own intermediates, as terrain's: x and z through `_sr_tr_pos` (n − 1 cells), y the exact
+    v·height_scale (`_sr_xq_lin`), the normals through `_sr_hf_build` with the height scale as g; the colour the heat
+    map of unit_t(v, −1, 1)'s exact quotient, or signed_rgba on v's exact sign (a negative value rounding to −0 is blue,
+    the slice's too). Rust wrong on 65 of 69 recorded rows, the f64-once port on 58. goonj's f64 samples (and pravash's
+    water heights) broke the height-field builder: f64 slopes past 2^511 overflowed, an underflowed slope factor read 0,
+    and subnormal heights put the exact comparator's terms below its accumulator, a write past its stack buffer (the
+    water crashed). The exact path is big numbers now (`_sr_hf_exact`), taken at once outside the f64 path's range. No
+    gap. `acoustic/mode_pattern_32x32` 155 → 181 µs; the water and terrain unchanged within noise.
+  - **Next: `acoustic_render`'s balloons and decay curves**, one bite each (`acoustic_render.e.tsv`, 163 rows, retires
+    with the last). Balloons: sin and cos of πi/n and 2πj/n (π exact; primitives' `_sr_trig_prod`), acos of a dot
+    product for the nearest azimuth (compare cos of midpoints). Decay: exp(−t/τ) = 10^(−6t/RT60) exactly
+    (τ = RT60/(6 ln 10), ln 10 exact), then log10 of a sum: transcendental, the slerp pattern (f64 with a bound, then
+    arbitrary precision). It has its own replay harness (`tests/parity_acoustics.tcyr`).
     `pbr_optics` (`from_ior` through prakash, the class-R LUT) needs its own look: the composition rule. `gltf`,
     `json`, `lod` and `render_graph` belong to 0e.
   - Class C rows (`.cr.tsv`) become ordinary rows whose value is correctly rounded.

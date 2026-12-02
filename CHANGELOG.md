@@ -207,6 +207,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `src/viz.cyr`'s height-field builder, which gains a common height scale. **Changed:** a shallow-water dx past f32's
     range now builds its mesh (vertices at ±∞) where it returned none. `fluid/particles_quads_1000` 280 → 319 µs,
     `fluid/particles_billboards_1000` 258 → 453 µs, `fluid/shallow_water_64x64` 451 → 488 µs.
+  - **`acoustic_render`'s room modes re-derived from correctness** (Part 0c, M5): `validate.py`'s
+    `mode_pattern_exact`. The HeightField and the heights are the function's own intermediates, as `generate_terrain`'s,
+    and the colour comes from the exact sample. 24 emitted rows (probe P30). Rust 1.2.0 was wrong on 65 of 69 recorded
+    rows and the previous f64-once port on 58 (ADR 0002 #57); `acoustic_render.e.tsv` keeps the balloons' and decays'
+    163 rows.
+  - **The port's room modes are exact** (`src/acoustic_render.cyr`): terrain's exact vertex positions, y the exact
+    v·height_scale rounded once, the normals over the exact heights, the heat map of the exact v/2 + ½. A negative value
+    that rounds to −0 now colours blue (0, 0, +0), in room modes and in pressure slices. `acoustic/mode_pattern_32x32`
+    155 → 181 µs; the water and terrain unchanged within noise.
+  - **The height-field normals hold for any f64 heights** (`src/viz.cyr`, ADR 0002 #57): the exact path is big
+    numbers (`_sr_hf_exact`), and a vertex whose f64 slopes pass 2^500, or a mesh whose slope factor is below 2^-1000,
+    takes it at once. The water gains 6 emitted rows (probe P27); `terrain` and `heightfield_mesh` are unchanged.
   - **`acoustic_render`'s portals re-derived from correctness** (Part 0c, M5): `validate.py`'s `portal_exact`
     (`normal_to_basis`'s two normalizations exact). 5 emitted rows. Rust 1.2.0 was wrong on 206 of 219 recorded rows;
     the previous f64-once port on none (ADR 0002 #56).
@@ -519,6 +531,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   zero, filed in mabda (ledger L24).
 
 ### Fixed (M5)
+- The water's normals (`sr_shallow_water_to_mesh`, through `src/viz.cyr`'s height-field builder) took pravash's f64
+  heights and dx as if f32-sized. A slope past 2^511 squared to ∞ and one whose factor underflowed read 0 (normals of 0
+  for 0.7071 and 3.0·10^-19), a subnormal factor's few bits put slopes off by more than 16 ulps, and subnormal heights
+  beside a near-tie put a term of the exact comparator below its fixed-range accumulator, which wrote below its stack
+  buffer and crashed. The comparator is big numbers now, with no range to leave (ADR 0002 #57).
 - Seven top-level byte buffers were declared `var g[N]`, which reserves N i64 slots, 8 × their N bytes: the colour
   constants, identity matrix, full UV rect, sRGB decode table (`scripts/oracle/gen_tables.py`), cube faces, XZ quad
   indices and the circle trig table. They are `u8[N]` now: 38,472 bytes less static data in every binary, which also

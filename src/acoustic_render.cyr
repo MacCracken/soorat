@@ -12,14 +12,14 @@
 # band gain tables as vecs (`directivity_balloon_*`); a Portal and a CoupledDecay are goonj structs read through their
 # accessors; an HVec3 is three f64 (x, y, z). A mesh is an SrMeshData from the caller's allocator (src/viz.cyr).
 #
-# **Precision (D4 rule b, class E).** Rust computed in f32 from inputs goonj had already rounded to f32. Here every
-# position is computed in f64 from goonj's f64 values and rounded once to f32. The value Rust hands its colour lerp
-# (a ray segment's band-averaged energy, the decay's early fraction) is likewise computed in f64 and rounded once, and
-# the colour from it is Rust's f32 sequence (`1 − x`, then `Color::lerp`), as viz's heat maps are (M3). The meshes
-# follow viz: a heat-map value is normalized in f64 and narrowed once, and a mesh's vertices come from viz's f64
-# builders (a pressure slice's height and a room mode's heights in f64, rounded once). The transcendentals are
-# correctly rounded: the decay's exp and log10 and the balloon's cos (src/crmath_ext.cyr), the balloon's sin and acos
-# (src/crmath.cyr). Rust's f32 constants (1e-10, 0.2, f32::EPSILON, π) are widened exactly.
+# **Precision (ADR 0003).** Rust computed in f32 from inputs goonj had already rounded to f32. Ray paths, pressure
+# slices, portals and room modes are exact end to end from goonj's f64 values: each output is its exact value rounded
+# once (the casts, the f32 arithmetic and soorat's own sub-calls, `Color::lerp`, unit_t, the heat map,
+# `normal_to_basis`, the height field, being the functions' own steps; ADR 0002 #55–#57). Directivity balloons and
+# coupled decays are still class E (D4 rule b): the formula in f64, rounded once, the colour from it Rust's f32
+# sequence; their transcendentals correctly rounded, the decay's exp and log10 and the balloon's cos
+# (src/crmath_ext.cyr), the balloon's sin and acos (src/crmath.cyr). Rust's f32 constants (1e-10, 0.2, f32::EPSILON, π)
+# are widened exactly.
 
 include "lib/hisab.cyr"
 include "lib/goonj.cyr"
@@ -765,9 +765,20 @@ fn sr_coupled_decay_to_lines(decay, params, batch): i64 {
 
 # ── meshes (part b) ───────────────────────────────────────────────────────────────────
 
+# signed_rgba of an exact t into out: r is t rounded once (f32 bits), neg 1 when t is negative. signed_value_color
+# branches on t ≥ 0, so a negative t that rounds to −0 is blue (0, 0, +0), where r alone reads red (−0, 0, 0).
+fn _sr_ac_signed(r, neg, alpha, out) {
+    var c = 0;
+    if ((r & 0x7FFFFFFF) <= 0x7F800000) { c = _sr_clamp32(r, 0xBF800000, 0x3F800000); }
+    if (neg == 1) { return _sr_color_set(out, 0, 0, c ^ 0x80000000, alpha); }
+    return _sr_color_set(out, c, 0, 0, alpha);
+}
+
 # A pressure slice's colour for cell (ix, iz) into out: ctx holds the values vec, nx, ny, the layer offset y·nx, the
 # slice's finite min and max (f64), the colour mode and alpha. Pressure and Energy are the heat map of unit_t's exact
-# quotient (src/viz.cyr's _sr_xq_unit_heat); SignedPressure maps signed_t (its one rounding is the colour's).
+# quotient (src/viz.cyr's _sr_xq_unit_heat); SignedPressure signed_rgba of signed_t's exact quotient: its f32 (one
+# rounding) and its sign, negative for v < 0 (the scale, from the finite min and max, is finite: a −0 there is a
+# quotient below 2^-150).
 fn _sr_pm_color(ctx, ix, iz, out) {
     var nx = load64(ctx + 8);
     var ny = load64(ctx + 16);
@@ -775,7 +786,14 @@ fn _sr_pm_color(ctx, ix, iz, out) {
     var mn: f64 = load64(ctx + 32);
     var mx: f64 = load64(ctx + 40);
     if (load64(ctx + 48) == SR_ACOUSTIC_COLOR_MODE_SIGNED_PRESSURE) {
-        return sr_signed_rgba(sr_signed_t(v, mn, mx), load64(ctx + 56), out);
+        var r = sr_signed_t(v, mn, mx);
+        var neg = (r >> 31) & 1;
+        if (r == 0x80000000) {
+            neg = 0;
+            var zero: f64 = 0.0;
+            if (v < zero) { neg = 1; }
+        }
+        return _sr_ac_signed(r, neg, load64(ctx + 56), out);
     }
     return _sr_xq_unit_heat(v, mn, mx, load64(ctx + 56), out);
 }
@@ -863,30 +881,44 @@ fn _sr_mode_sample(ctx, ix, iz): f64 {
     return v;
 }
 
-# A room-mode height (f32 bits): the sample times the height scale (ctx + 16, f32 bits), in f64, rounded once.
-#must_use
-fn _sr_mode_height(ctx, ix, iz): i64 {
-    var v: f64 = _sr_mode_sample(ctx, ix, iz);
-    var hs: f64 = f32_to(load32(ctx + 16));
-    return f32_from(v * hs);
-}
-
-# A room-mode colour into out: Pressure and Energy heat-map v · 0.5 + 0.5 (in f64, rounded once), SignedPressure maps
-# v; alpha from ctx + 32, the mode from ctx + 24.
+# A room-mode colour into out (ctx: the pattern vec, cols, the colour mode, alpha), from the exact sample v: Pressure
+# and Energy the heat map of v·0.5 + 0.5, which is unit_t(v, −1, 1)'s quotient (src/viz.cyr's _sr_xq_unit_heat; the
+# heat map clamps as unit_t does), SignedPressure signed_rgba of v, its branch on v's sign.
 fn _sr_mode_color(ctx, ix, iz, y, out) {
     var v: f64 = _sr_mode_sample(ctx, ix, iz);
-    if (load64(ctx + 24) == SR_ACOUSTIC_COLOR_MODE_SIGNED_PRESSURE) {
-        return sr_signed_rgba(f32_from(v), load64(ctx + 32), out);
+    var zero: f64 = 0.0;
+    if (load64(ctx + 16) == SR_ACOUSTIC_COLOR_MODE_SIGNED_PRESSURE) {
+        var neg = 0;
+        if (v < zero) { neg = 1; }
+        return _sr_ac_signed(f32_from(v), neg, load64(ctx + 24), out);
     }
-    var half: f64 = 0.5;
-    var t: f64 = (v * half) + half;
-    return sr_heat_rgba(f32_from(t), load64(ctx + 32), out);
+    var one: f64 = 1.0;
+    var m1: f64 = zero - one;
+    return _sr_xq_unit_heat(v, m1, one, load64(ctx + 24), out);
+}
+
+# Vertex i of an axis of n samples over size (f32 bits), −size·0.5 + i·(size/(n − 1)) at its exact value rounded once
+# (src/terrain.cyr's _sr_tr_pos, n − 1 cells); one sample is −size·0.5 + 0·0 (Rust's spacing 0.0): +0 for a zero size.
+#must_use
+fn _sr_mode_pos(size, n, i): i64 {
+    if (n > 1) { return _sr_tr_pos(size, n - 1, i); }
+    if ((size & 0x7FFFFFFF) == 0) { return 0; }
+    var s: f64 = f32_to(size & 0xFFFFFFFF);
+    var mhalf: f64 = -0.5;
+    return f32_from(s * mhalf);
 }
 
 # The mesh of mode (a goonj ModeVisualization) into out from the allocator a: its cols × rows pattern (values in
 # [−1, 1]) as a height field over a width × depth XZ plane centred at the origin (f32 bits each), y = value ·
 # height_scale, coloured by params' mode. A non-finite sample is 0. Empty when the pattern doesn't cover cols · rows
-# (warning). out, or 0 when an allocation fails. Mirrors `mode_pattern_to_mesh`.
+# (warning), or the vertex count passes u32::MAX (warning). out, or 0 when an allocation fails. Mirrors
+# `mode_pattern_to_mesh`.
+# Exact end to end (ADR 0003): the HeightField is the function's own intermediate, as generate_terrain's, so vertex i of
+# an axis sits at −size·0.5 + i·(size/(n − 1)) exactly (_sr_mode_pos), and the slopes take the span k·size/(n − 1).
+# A height is the sample v times height_scale exactly (heightfield_mesh's finiteness test takes that exact product, so
+# it is never replaced; y rounds it once, ±∞ past f32's range, through src/viz.cyr's _sr_xq_lin), and the normals come
+# from those exact heights through _sr_hf_build with height_scale its common scale g. A non-finite height_scale makes
+# every v·height_scale non-finite: every height +0. The colours take the exact v (_sr_mode_color).
 fn sr_mode_pattern_to_mesh(mode, width, depth, height_scale, params, a, out) {
     var dims[16];
     var cols = soorat_mode_visualization_pattern_dimension(mode, 0);
@@ -898,32 +930,74 @@ fn sr_mode_pattern_to_mesh(mode, width, depth, height_scale, params, a, out) {
     if (pat != 0) { np = vec_len(pat); }
     if (sr_grid_is_backed(&dims, 2, np, "mode_pattern_to_mesh") == 0) { return _sr_mesh_empty(out); }
     _sr_debug("soorat::acoustic_render: building room mode mesh");
-    var w: f64 = f32_to(width);
-    var d: f64 = f32_to(depth);
-    var mhalf: f64 = -0.5;
-    var hf: SrHeightField;
-    var hp = &hf;
-    store64(hp, cols);
-    store64(hp + 8, rows);
-    store32(hp + 16, f32_from(w * mhalf));
-    store32(hp + 20, f32_from(d * mhalf));
-    store32(hp + 24, 0);
-    store32(hp + 28, 0);
-    if (cols > 1) {
-        var fc: f64 = f64_from(cols - 1);
-        store32(hp + 24, f32_from(w / fc));
+    var count = cols * rows;
+    if (count > 4294967295) {
+        _sr_warn("soorat::viz: height field exceeds u32 index range — skipping");
+        return _sr_mesh_empty(out);
     }
-    if (rows > 1) {
-        var fr: f64 = f64_from(rows - 1);
-        store32(hp + 28, f32_from(d / fr));
+    var sc[32];
+    if (_sr_hf_scratch(a, cols, rows, &sc) == 0) { return 0; }
+    if (_sr_mesh_alloc(a, out, count, (cols - 1) * (rows - 1) * 6) == 0) { return 0; }
+    var hs = load64(&sc);
+    var hy = load64(&sc + 8);
+    var colx = load64(&sc + 16);
+    var rowz = load64(&sc + 24);
+    var zero: f64 = 0.0;
+    var one: f64 = 1.0;
+    var nz: f64 = zero * (zero - one);             # −0: _sr_xq_lin's origin, so a zero product keeps its own sign
+    var gb = height_scale & 0xFFFFFFFF;
+    var g: f64 = f32_to(gb);
+    var gfin = 1;
+    if ((gb & 0x7F800000) == 0x7F800000) {
+        gfin = 0;
+        g = one;
     }
-    var ctx[48];
+    var pd = load64(pat);                         # the vec's data (grid_is_backed: count ≤ its length)
+    var i = 0;
+    while (i < count) {
+        var v: f64 = load64(pd + i * 8);
+        var fv: f64 = v - v;
+        if (gfin == 0) {
+            store64(hs + i * 8, zero);
+            store32(hy + i * 4, 0);
+        } else {
+            if (fv != zero) { v = zero; }
+            store64(hs + i * 8, v);
+            store32(hy + i * 4, _sr_xq_lin(nz, v, 1, g));
+        }
+        i = i + 1;
+    }
+    var wb = width & 0xFFFFFFFF;
+    var db = depth & 0xFFFFFFFF;
+    var cu = cols - 1;
+    if (cu < 1) { cu = 1; }
+    var cv = rows - 1;
+    if (cv < 1) { cv = 1; }
+    var c = 0;
+    while (c < cols) {
+        store32(colx + c * 8, _sr_mode_pos(wb, cols, c));
+        store32(colx + c * 8 + 4, _sr_uv_div(c, cu));
+        c = c + 1;
+    }
+    var r = 0;
+    while (r < rows) {
+        store32(rowz + r * 8, _sr_mode_pos(db, rows, r));
+        store32(rowz + r * 8 + 4, _sr_uv_div(r, cv));
+        r = r + 1;
+    }
+    var sp: f64[5];
+    sp[0] = f32_to(wb);
+    sp[1] = f64_from(cu);
+    sp[2] = f32_to(db);
+    sp[3] = f64_from(cv);
+    sp[4] = g;
+    var ctx[32];
     store64(&ctx, pat);
     store64(&ctx + 8, cols);
-    store64(&ctx + 16, height_scale & 0xFFFFFFFF);
-    store64(&ctx + 24, load64(params));
-    store64(&ctx + 32, load32(params + 24));
-    return sr_heightfield_mesh(hp, &_sr_mode_height, &ctx, &_sr_mode_color, &ctx, a, out);
+    store64(&ctx + 16, load64(params));
+    store64(&ctx + 24, load32(params + 24) & 0xFFFFFFFF);
+    _sr_hf_build(cols, rows, colx, rowz, hs, hy, &sp, &_sr_mode_color, &ctx, load64(out), load64(out + 16));
+    return out;
 }
 
 # The correctly rounded f32 sin, cos and acos of the f32 x (bits): the f64 function of its exact widening, rounded

@@ -7708,24 +7708,30 @@ fn _sr_xz_mesh(nx, nz, gy, edge_fn, ectx, color_fn, ctx, a, out) {
 # - An axis's slope at sample i is neg_slope's, (h[lo] − h[hi])·g·c / (k·d) with k = hi − lo: the exact heights h·g
 #   (h an f64, g a common height scale), the spacing d (an f64) and a count c ≥ 1, so the span is k·d / c.
 #   heightfield_mesh's c and g are 1 and d its dx; generate_terrain's c is the cell count, d the world size and g 1;
-#   shallow_water_to_mesh's (src/fluid_render.cyr) c is 1, d pravash's dx and g the y scale. The guard takes the exact
-#   span: a NaN d, a single sample, or |k·d| ≤ f32::EPSILON·c gives +0. An infinite d (g 1 then) gives a zero of the
-#   difference's sign over d's. An exactly zero difference of the heights h·g takes IEEE 754's sign on those exact
-#   products (+0 for a cancellation; −0 only when h[lo]·g is −0 and h[hi]·g is +0).
-# - The normal is two-phase. Its f64 evaluation is within 10·2^-53 of each component, relatively; when the component
-#   ± 2^-48 of it narrow to one f32, that is the answer. Otherwise src/crsum.cyr's _sr_step32 decides each midpoint m
-#   by the exact sign of the component² − m², a polynomial in the heights, spacings and m (_sr_hf_cmp). No component
-#   is an f32 midpoint itself: with M odd, 4^j − M² ≡ 3 mod 4 is no sum of two squares.
+#   shallow_water_to_mesh's (src/fluid_render.cyr) c is 1, d pravash's dx and g the y scale; mode_pattern_to_mesh's
+#   (src/acoustic_render.cyr) c is the sample count less 1, d the width or depth and g the height scale. The guard
+#   takes the exact span: a NaN d, a single sample, or |k·d| ≤ f32::EPSILON·c gives +0. An infinite d gives a zero of
+#   the sign of h[lo]·g − h[hi]·g over d's. An exactly zero difference of the heights h·g takes IEEE 754's sign on those
+#   exact products (+0 for a cancellation; −0 only when h[lo]·g is −0 and h[hi]·g is +0).
+# - The normal is two-phase. Where the f64 1 + sx² + sz² is at most 2^1000 (both slopes within 2^500) and the slope
+#   factors c·g/(k·d) are above 2^-1000 (or g is 0), its f64 evaluation is within 10·2^-53 of each component,
+#   relatively; when the component ± 2^-48 of it narrow to one f32, that is the answer. Otherwise (and at once for a
+#   vertex outside that range) _sr_hf_exact takes the normal as (X, Y, Z)/√S, X = Ax·Bz, Y = Bx·Bz, Z = Az·Bx and
+#   S = X² + Y² + Z², an axis's slope being A/B with A = (h[lo] − h[hi])·c·g·sgn(d) and B = k·|d| (0 and 1 for a zero
+#   slope), all big numbers (src/crsum.cyr's _sr_bn_*, so any f64 heights, spacings and scales): a candidate from them
+#   scaled into f64, then src/crsum.cyr's _sr_step32 on the exact sign of C² − m²·S at each midpoint m (C the
+#   component). No component is an f32 midpoint itself: with M odd, 4^j − M² ≡ 3 mod 4 is no sum of two squares.
 
-# 2^-23 (f32::EPSILON) and 2^-48 (the normal's fast-path bound), as f64.
+# 2^-23 (f32::EPSILON), 2^-48 (the normal's fast-path bound), and 2^500 and 2^-1000 (the f64 path's range), as f64.
 var _SR_HF_EPS32: f64 = 0x3E80000000000000;
 var _SR_HF_SLACK: f64 = 0x3CF0000000000000;
+var _SR_HF_WIDE: f64 = 0x5F30000000000000;
+var _SR_HF_FMIN: f64 = 0x0170000000000000;
 
-# Fills the axis block ax (6 slots: zero flag, p1, p2, c·g, k, d) for sample i of an axis (n samples, stride apart in
-# the f64 heights at h; spacing d, count c, height scale g), and returns the f64 slope: (p1 − p2)·c·g / (k·d), or a zero
-# by the rules above (flag 1).
-#must_use
-fn _sr_hf_axis(h, i, stride, n, d: f64, c: f64, g: f64, ax): f64 {
+# Fills the axis block ax (5 slots: zero flag, p1, p2, k, d) for sample i of an axis (n samples, stride apart in the f64
+# heights at h; spacing d, count c): the flag is 1 for a slope that is a zero by the rules above (a NaN or infinite d,
+# a single sample, the span guard). Returns ax.
+fn _sr_hf_blk(h, i, stride, n, d: f64, c: f64, ax) {
     var lo = i - 1;
     if (lo < 0) { lo = 0; }
     var hi = i + 1;
@@ -7735,150 +7741,156 @@ fn _sr_hf_axis(h, i, stride, n, d: f64, c: f64, g: f64, ax): f64 {
     var k: f64 = f64_from(hi - lo);
     var dv: f64 = d;
     var zero: f64 = 0.0;
-    var cg: f64 = c * g;                           # exact: an integer below 2^29 times an f32
     store64(ax, 1);
     store64(ax + 8, p1);
     store64(ax + 16, p2);
-    store64(ax + 24, cg);
-    store64(ax + 32, k);
-    store64(ax + 40, dv);
-    if (dv != dv || hi == lo) { return zero; }
-    var diff: f64 = p1 - p2;
+    store64(ax + 24, k);
+    store64(ax + 32, dv);
+    if (dv != dv || hi == lo) { return ax; }
     var fd: f64 = dv - dv;
-    if (fd != zero) {                              # d = ±∞: a finite difference over an infinite span
-        var neg_one: f64 = 0.0 - 1.0;
-        var nz: f64 = zero * neg_one;
-        if ((((load64(&diff) ^ load64(&dv)) >> 63) & 1) == 1) { return nz; }
-        return zero;
-    }
+    if (fd != zero) { return ax; }
     var kd: f64 = k * dv;
     var akd: f64 = _sr_abs64(kd);
     var lim: f64 = c * _SR_HF_EPS32;
-    if (akd <= lim) { return zero; }
-    store64(ax, 0);
-    var s: f64 = (diff * cg) / kd;
-    return s;
+    if (akd > lim) { store64(ax, 0); }
+    return ax;
 }
 
-# The sign (−1, 0 or 1) of the slope of the axis block ax: the difference's, over d's and c·g's.
+# −1, 0 or 1: the sign of the finite big a.
 #must_use
-fn _sr_hf_sgn(ax): i64 {
-    if (load64(ax) == 1) { return 0; }
+fn _sr_hf_bsign(a): i64 {
+    if (_sr_bn_is0(a) == 1) { return 0; }
+    if (_sr_bn_sgn(a) == 1) { return 0 - 1; }
+    return 1;
+}
+
+# The bigs A and B of the axis block ax (count c, height scale g, both finite) at out (two words): A = (p1 − p2)·c·g
+# with d's sign and B = k·|d|, or 0 and 1 for a zero slope. 1, or 0 when an allocation fails (a word then 0 or a big).
+fn _sr_hf_bn_ab(ax, c: f64, g: f64, out): i64 {
+    store64(out, 0);
+    store64(out + 8, 0);
+    if (load64(ax) == 1) {
+        store64(out, _sr_bn_new(0));
+        store64(out + 8, _sr_bn_pow2(0, 0));
+        if (load64(out) == 0 || load64(out + 8) == 0) { return 0; }
+        return 1;
+    }
     var p1: f64 = load64(ax + 8);
     var p2: f64 = load64(ax + 16);
-    var d: f64 = load64(ax + 40);
+    var k: f64 = load64(ax + 24);
+    var d: f64 = load64(ax + 32);
+    var ad: f64 = _sr_abs64(d);
     var zero: f64 = 0.0;
-    var s = 0;
-    var cg: f64 = load64(ax + 24);
-    if (p1 > p2) { s = 1; }
-    if (p1 < p2) { s = 0 - 1; }
-    if (d < zero) { s = 0 - s; }
-    if (cg < zero) { s = 0 - s; }
-    return s;
-}
-
-# Adds ±(the n0 factors at f)·B²·(m² when wm) to acc, B = k·d of the axis block o (1 for a zero axis). f has room for
-# 12 factors.
-fn _sr_hf_term(acc, f, n0, o, m: f64, wm, neg) {
-    var n = n0;
-    if (load64(o) == 0) {
-        store64(f + n * 8, load64(o + 32));
-        store64(f + n * 8 + 8, load64(o + 32));
-        store64(f + n * 8 + 16, load64(o + 40));
-        store64(f + n * 8 + 24, load64(o + 40));
-        n = n + 4;
+    var b1 = _sr_bn_f64(p1);
+    var b2 = _sr_bn_f64(p2);
+    var bc = _sr_bn_f64(c);
+    var bg = _sr_bn_f64(g);
+    var bk = _sr_bn_f64(k);
+    var bd = _sr_bn_f64(ad);
+    var ok = 0;
+    if (b1 != 0 && b2 != 0 && bc != 0 && bg != 0 && bk != 0 && bd != 0) {
+        var df = _sr_bn_add(b1, b2, 1);
+        var dc = 0;
+        if (df != 0) { dc = _sr_bn_mul(df, bc); }
+        if (dc != 0) { store64(out, _sr_bn_mul(dc, bg)); }
+        store64(out + 8, _sr_bn_mul(bk, bd));
+        _sr_bn_free3(df, dc, 0);
+        var a = load64(out);
+        if (a != 0 && load64(out + 8) != 0) {
+            ok = 1;
+            if (d < zero && _sr_bn_is0(a) == 0) { store64(a + 8, load64(a + 8) ^ 1); }
+        }
     }
-    if (wm == 1) {
-        store64(f + n * 8, m);
-        store64(f + n * 8 + 8, m);
-        n = n + 2;
-    }
-    _sr_xs_prodn(acc, f, n, neg);
-    return acc;
+    _sr_bn_free3(b1, b2, bc);
+    _sr_bn_free3(bg, bk, bd);
+    return ok;
 }
 
-# Adds ±A²·B_o²·(m² when wm) to acc, A = (p1 − p2)·c of the axis block a (nothing for a zero axis): the three terms
-# p1²c², −2·p1p2c² and p2²c².
-fn _sr_hf_a2(acc, a, o, m: f64, wm, neg) {
-    if (load64(a) == 1) { return acc; }
-    var f[96];
-    var p1 = load64(a + 8);
-    var p2 = load64(a + 16);
-    var c = load64(a + 24);
-    store64(&f, p1);
-    store64(&f + 8, p1);
-    store64(&f + 16, c);
-    store64(&f + 24, c);
-    _sr_hf_term(acc, &f, 4, o, m, wm, neg);
-    store64(&f, 0x4000000000000000);              # 2
-    store64(&f + 8, p1);
-    store64(&f + 16, p2);
-    store64(&f + 24, c);
-    store64(&f + 32, c);
-    _sr_hf_term(acc, &f, 5, o, m, wm, neg ^ 1);
-    store64(&f, p2);
-    store64(&f + 8, p2);
-    store64(&f + 16, c);
-    store64(&f + 24, c);
-    _sr_hf_term(acc, &f, 4, o, m, wm, neg);
-    return acc;
-}
-
-# Adds ±B_a²·B_o²·(m² when wm) to acc.
-fn _sr_hf_b2(acc, a, o, m: f64, wm, neg) {
-    var f[96];
-    var n = 0;
-    if (load64(a) == 0) {
-        store64(&f, load64(a + 32));
-        store64(&f + 8, load64(a + 32));
-        store64(&f + 16, load64(a + 40));
-        store64(&f + 24, load64(a + 40));
-        n = 4;
-    }
-    _sr_hf_term(acc, &f, n, o, m, wm, neg);
-    return acc;
-}
-
-# _sr_step32's comparator for a normal component: the sign of the component − m. ctx holds m, the component (0 x,
-# 1 y, 2 z), the accumulator's address and the x and z axis blocks (at 24 and 72). Where the component and m share a
-# sign, that of the component² − m² decides: with A, B an axis's slope's numerator and denominator, x̂² − m² has the
-# sign of Ax²Bz² − m²(Bx²Bz² + Ax²Bz² + Az²Bx²); ŷ's leads with Bx²Bz², ẑ's with Az²Bx².
+# _sr_step32's comparator for _sr_hf_exact: the sign of the component C − m, for the midpoint m at ctx (f64), C's sign
+# at ctx + 8 (never 0: a zero slope's component is its rule's zero before the exact path, and Y > 0) and the bigs C²
+# and S at ctx + 16 and 24. Where C and m share a sign, C² − m²·S has that of |C| − |m|. 0 when an allocation fails.
 #must_use
-fn _sr_hf_cmp(ctx): i64 {
+fn _sr_hf_bncmp(ctx): i64 {
     var m: f64 = load64(ctx);
-    var which = load64(ctx + 8);
-    var acc = load64(ctx + 16);
-    var xa = ctx + 24;
-    var za = ctx + 72;
-    var sg = 1;
-    if (which == 0) { sg = _sr_hf_sgn(xa); }
-    if (which == 2) { sg = _sr_hf_sgn(za); }
+    var sc = load64(ctx + 8);
     var zero: f64 = 0.0;
     var sm = 1;
     if (m < zero) { sm = 0 - 1; }
-    if (sg == 0) { return 0 - sm; }
-    if (sg != sm) { return sg; }
-    _sr_xs_clear(acc);
-    if (which == 0) { _sr_hf_a2(acc, xa, za, m, 0, 0); }
-    if (which == 1) { _sr_hf_b2(acc, xa, za, m, 0, 0); }
-    if (which == 2) { _sr_hf_a2(acc, za, xa, m, 0, 0); }
-    _sr_hf_b2(acc, xa, za, m, 1, 1);
-    _sr_hf_a2(acc, xa, za, m, 1, 1);
-    _sr_hf_a2(acc, za, xa, m, 1, 1);
-    return sg * _sr_xs_sign(acc);
+    if (sc != sm) { return sc; }
+    var bm = _sr_bn_f64(m);
+    var m2 = 0;
+    var ms = 0;
+    var df = 0;
+    var s = 0;
+    if (bm != 0) { m2 = _sr_bn_mul(bm, bm); }
+    if (m2 != 0) { ms = _sr_bn_mul(m2, load64(ctx + 24)); }
+    if (ms != 0) { df = _sr_bn_add(load64(ctx + 16), ms, 1); }
+    if (df != 0) { s = sc * _sr_hf_bsign(df); }
+    _sr_bn_free3(bm, m2, ms);
+    _sr_bn_free(df);
+    return s;
 }
 
-# A normal component's slow route (f32 bits): its f64 value q narrowed when q ± 2^-48·|q| narrow alike, else the exact
-# path's. ctx is _sr_hf_cmp's, with the heights, cols, rows and the spacings at 120, 128, 136, 144: this fills its two
-# axis blocks for vertex (ix, iz) first. which names the component.
+# Component which (0 x, 1 y, 2 z) of the normal (X, Y, Z)/√S from the bigs at v3 (f32 bits): scaled by 2^-T (T the
+# largest's top, so each lies below 1 and the largest is at least ½) into f64 (_sr_bn_to64: within 2^-52 of each,
+# relatively, so the component within 8·2^-53), narrowed when ± 2^-48 of it agree, else _sr_step32 on _sr_hf_bncmp
+# (ctx's words 0–31). r is the answer when an allocation fails.
 #must_use
-fn _sr_hf_slow(q: f64, which, ctx, ix, iz): i64 {
-    var r = f32_from(q);
+fn _sr_hf_exact3(v3, which, ctx, r): i64 {
+    var t = _sr_bn_top(load64(v3));
+    var j = 1;
+    while (j < 3) {
+        var tj = _sr_bn_top(load64(v3 + j * 8));
+        if (tj > t) { t = tj; }
+        j = j + 1;
+    }
+    var f: f64[3];
+    j = 0;
+    while (j < 3) {
+        var sj = _sr_bn_ldexp(load64(v3 + j * 8), 0 - t);
+        if (sj == 0) { return r; }
+        f[j] = _sr_bn_to64(sj);
+        _sr_bn_free(sj);
+        j = j + 1;
+    }
+    var xf: f64 = f[0];
+    var yf: f64 = f[1];
+    var zf: f64 = f[2];
+    var len: f64 = f64_sqrt(((xf * xf) + (yf * yf)) + (zf * zf));
+    var cf: f64 = f[which];
+    var q: f64 = cf / len;
+    var rc = f32_from(q);
     var e: f64 = _sr_abs64(q);
     e = e * _SR_HF_SLACK;
     var ql: f64 = q - e;
     var qh: f64 = q + e;
-    if (f32_from(ql) == r && f32_from(qh) == r) { return r; }
+    if (f32_from(ql) == rc && f32_from(qh) == rc) { return rc; }
+    var c = load64(v3 + which * 8);
+    var x2 = _sr_bn_mul(load64(v3), load64(v3));
+    var y2 = _sr_bn_mul(load64(v3 + 8), load64(v3 + 8));
+    var z2 = _sr_bn_mul(load64(v3 + 16), load64(v3 + 16));
+    var xy = 0;
+    var sa = 0;
+    var c2 = 0;
+    if (x2 != 0 && y2 != 0) { xy = _sr_bn_add(x2, y2, 0); }
+    if (xy != 0 && z2 != 0) { sa = _sr_bn_add(xy, z2, 0); }
+    if (sa != 0) { c2 = _sr_bn_mul(c, c); }
+    if (c2 != 0) {
+        store64(ctx + 8, _sr_hf_bsign(c));
+        store64(ctx + 16, c2);
+        store64(ctx + 24, sa);
+        r = _sr_step32(rc, &_sr_hf_bncmp, ctx);
+    }
+    _sr_bn_free3(x2, y2, z2);
+    _sr_bn_free3(xy, sa, c2);
+    return r;
+}
+
+# Component which of vertex (ix, iz)'s normal, exactly (f32 bits), from big numbers: the two axes' blocks (at ctx + 32
+# and 72) and their A and B, then X, Y and Z (_sr_hf_exact3). ctx is the builder's: the heights, cols, rows and the
+# spacings at 120, 128, 136, 144. q is the f64 path's value, rounded for the answer when an allocation fails.
+#must_use
+fn _sr_hf_exact(q: f64, which, ctx, ix, iz): i64 {
     var hs = load64(ctx + 120);
     var cols = load64(ctx + 128);
     var rows = load64(ctx + 136);
@@ -7888,10 +7900,38 @@ fn _sr_hf_slow(q: f64, which, ctx, ix, iz): i64 {
     var dz: f64 = load64(sp + 16);
     var cz: f64 = load64(sp + 24);
     var g: f64 = load64(sp + 32);
-    var sx: f64 = _sr_hf_axis(hs + iz * cols * 8, ix, 1, cols, dx, cx, g, ctx + 24);
-    var sz: f64 = _sr_hf_axis(hs + ix * 8, iz, cols, rows, dz, cz, g, ctx + 72);
-    store64(ctx + 8, which);                       # sx and sz are the fast path's; the blocks are what the steps need
-    return _sr_step32(r, &_sr_hf_cmp, ctx);
+    _sr_hf_blk(hs + iz * cols * 8, ix, 1, cols, dx, cx, ctx + 32);
+    _sr_hf_blk(hs + ix * 8, iz, cols, rows, dz, cz, ctx + 72);
+    var r = f32_from(q);
+    var ab[32];
+    var okx = _sr_hf_bn_ab(ctx + 32, cx, g, &ab);
+    var okz = _sr_hf_bn_ab(ctx + 72, cz, g, &ab + 16);
+    if (okx == 1 && okz == 1) {
+        var v3[24];
+        store64(&v3, _sr_bn_mul(load64(&ab), load64(&ab + 24)));
+        store64(&v3 + 8, _sr_bn_mul(load64(&ab + 8), load64(&ab + 24)));
+        store64(&v3 + 16, _sr_bn_mul(load64(&ab + 16), load64(&ab + 8)));
+        if (load64(&v3) != 0 && load64(&v3 + 8) != 0 && load64(&v3 + 16) != 0) {
+            r = _sr_hf_exact3(&v3, which, ctx, r);
+        }
+        _sr_bn_free3(load64(&v3), load64(&v3 + 8), load64(&v3 + 16));
+    }
+    _sr_bn_free3(load64(&ab), load64(&ab + 8), 0);
+    _sr_bn_free3(load64(&ab + 16), load64(&ab + 24), 0);
+    return r;
+}
+
+# A normal component's slow route (f32 bits): its f64 value q narrowed when q ± 2^-48·|q| narrow alike, else the exact
+# path's (_sr_hf_exact).
+#must_use
+fn _sr_hf_slow(q: f64, which, ctx, ix, iz): i64 {
+    var r = f32_from(q);
+    var e: f64 = _sr_abs64(q);
+    e = e * _SR_HF_SLACK;
+    var ql: f64 = q - e;
+    var qh: f64 = q + e;
+    if (f32_from(ql) == r && f32_from(qh) == r) { return r; }
+    return _sr_hf_exact(q, which, ctx, ix, iz);
 }
 
 # A normal component (f32 bits) from its f64 value q (within 10·2^-53 of it, relatively, so within 10 of its f64
@@ -7906,6 +7946,15 @@ fn _sr_hf_comp(q: f64, which, ctx, ix, iz): i64 {
     var gap = (bq & 0x1FFFFFFF) - 0x10000000;
     if ((ex > 896 && ex < 1151 && (gap > 64 || gap < 0 - 64)) || (bq << 1) == 0) { return f32_from(qv); }
     return _sr_hf_slow(qv, which, ctx, ix, iz);
+}
+
+# A wide vertex's x or z component (f32 bits): for a slope that is an exact zero (z 1) the zero s, its sign the rules';
+# else _sr_hf_exact's (an f64 s may have underflowed, or come from a factor that did).
+#must_use
+fn _sr_hf_wide(s: f64, z, which, ctx, ix, iz): i64 {
+    if (z == 1) { return f32_from(s); }
+    var zero: f64 = 0.0;
+    return _sr_hf_exact(zero, which, ctx, ix, iz);
 }
 
 # An axis's slope rule for a span of k samples: 0 when it is c·g / (k·d) times the difference (written at f), 1 when the
@@ -7943,6 +7992,36 @@ fn _sr_hf_zsign(p1: f64, p2: f64, g: f64): i64 {
     return 0;
 }
 
+# 1 when rule r's factor at f (rule 0) is below 2^-1000 for a nonzero g: c·g/(k·d) underflowed (to a subnormal, or to 0,
+# or k·d overflowed), so a slope from it is off the f64 path's bound. (A zero g makes every slope an exact zero.)
+#must_use
+fn _sr_hf_fsmall(r, f, g: f64): i64 {
+    var zero: f64 = 0.0;
+    if (r != 0 || g == zero) { return 0; }
+    var fk: f64 = load64(f);
+    var a: f64 = _sr_abs64(fk);
+    if (a < _SR_HF_FMIN) { return 1; }
+    return 0;
+}
+
+# An f64 carrying the sign of the exact difference p1·g − p2·g, from df = p1 − p2 in f64 (whose sign is exact): df·g
+# for a nonzero df and g (an underflow or overflow keeps the sign), else the zero _sr_hf_zsign gives. Rule 2 takes it
+# when g is not 1.
+#must_use
+fn _sr_hf_gdiff(p1: f64, p2: f64, df: f64, g: f64): f64 {
+    var zero: f64 = 0.0;
+    if (df != zero && g != zero) {
+        var dg: f64 = df * g;
+        return dg;
+    }
+    if (_sr_hf_zsign(p1, p2, g) == 1) {
+        var one: f64 = 1.0;
+        var nz: f64 = zero * (zero - one);
+        return nz;
+    }
+    return zero;
+}
+
 # The slope from the difference p1 − p2 under rule 1 (+0) or 2 (a zero of the difference's sign over the infinite
 # spacing d's). Under rule 0 the builder takes diff·fk inline: within 3·2^-53 of the exact slope, since the difference,
 # the factor and the product each round once.
@@ -7965,11 +8044,10 @@ fn _sr_hf_apply(diff: f64, rule, d: f64): f64 {
 # column's x and u (f32 bits, 8 bytes a column), rowz each row's z and v, hs the exact heights (f64) and hy their y
 # (f32 bits, 4 bytes each); sp = (dx, cx, dz, cz, g) are the spacings, counts and the common height scale (f64; g 1
 # for heights that are themselves exact). Colours come from color_fn(cctx, ix, iz, y, out). Each axis's rule and factor
-# for spans of 1 and 2 samples is computed once.
+# for spans of 1 and 2 samples is computed once. A vertex whose f64 slopes leave the f64 path's range takes the exact
+# path for its components (_sr_hf_wide, _sr_hf_exact).
 fn _sr_hf_build(cols, rows, colx, rowz, hs, hy, sp, color_fn, cctx, vb, ib) {
-    var acc[1072];
     var ctx[160];
-    store64(&ctx + 16, &acc);
     store64(&ctx + 120, hs);
     store64(&ctx + 128, cols);
     store64(&ctx + 136, rows);
@@ -7990,6 +8068,13 @@ fn _sr_hf_build(cols, rows, colx, rowz, hs, hy, sp, color_fn, cctx, vb, ib) {
     var rx2 = _sr_hf_rule(dx, cx, g, two, &fx + 8);
     var rz1 = _sr_hf_rule(dz, cz, g, one, &fz);
     var rz2 = _sr_hf_rule(dz, cz, g, two, &fz + 8);
+    var fbad = 0;                                  # a factor below 2^-1000: every vertex takes the exact path
+    if (_sr_hf_fsmall(rx1, &fx, g) + _sr_hf_fsmall(rx2, &fx + 8, g) + _sr_hf_fsmall(rz1, &fz, g)
+        + _sr_hf_fsmall(rz2, &fz + 8, g) > 0) {
+        fbad = 1;
+    }
+    var wlim: f64 = _SR_HF_WIDE * _SR_HF_WIDE;     # the f64 path's 1 + sx² + sz² is at most wlim (slopes within 2^500)
+    if (fbad == 1) { wlim = zero - one; }
     var iz = 0;
     while (iz < rows) {
         var row = hs + iz * cols * 8;
@@ -8025,7 +8110,11 @@ fn _sr_hf_build(cols, rows, colx, rowz, hs, hy, sp, color_fn, cctx, vb, ib) {
                 sx = zero;
                 if ((_sr_hf_zsign(ax1, ax2, g) ^ ((load64(&dx) >> 63) & 1)) == 1) { sx = zero * (zero - one); }
             }
-            if (rx != 0) { sx = _sr_hf_apply(dfx, rx, dx); }
+            if (rx != 0) {
+                var dgx: f64 = dfx;
+                if (gen == 1 && rx == 2) { dgx = _sr_hf_gdiff(ax1, ax2, dfx, g); }
+                sx = _sr_hf_apply(dgx, rx, dx);
+            }
             var az1: f64 = load64(hs + (zlo * cols + ix) * 8);
             var az2: f64 = load64(hs + (zhi * cols + ix) * 8);
             var dfz: f64 = az1 - az2;
@@ -8034,7 +8123,11 @@ fn _sr_hf_build(cols, rows, colx, rowz, hs, hy, sp, color_fn, cctx, vb, ib) {
                 sz = zero;
                 if ((_sr_hf_zsign(az1, az2, g) ^ ((load64(&dz) >> 63) & 1)) == 1) { sz = zero * (zero - one); }
             }
-            if (rz != 0) { sz = _sr_hf_apply(dfz, rz, dz); }
+            if (rz != 0) {
+                var dgz: f64 = dfz;
+                if (gen == 1 && rz == 2) { dgz = _sr_hf_gdiff(az1, az2, dfz, g); }
+                sz = _sr_hf_apply(dgz, rz, dz);
+            }
             var w: f64 = ((sx * sx) + one) + (sz * sz);
             var len: f64 = f64_sqrt(w);
             var qx: f64 = sx / len;
@@ -8046,30 +8139,41 @@ fn _sr_hf_build(cols, rows, colx, rowz, hs, hy, sp, color_fn, cctx, vb, ib) {
             store32(v, load32(colx + ix * 8));
             store32(v + 4, yb);
             store32(v + 8, load32(rowz + iz * 8));
-            # Each component: q narrowed when its low 29 bits are more than 64 from a midpoint's (_sr_hf_comp's test).
-            var bq = load64(&qx);
-            var gq = (bq & 0x1FFFFFFF) - 0x10000000;
-            var eq = (bq >> 52) & 0x7FF;
-            if (eq > 896 && eq < 1151 && (gq > 64 || gq < 0 - 64)) {
-                store32(v + 12, f32_from(qx));
+            if (w > wlim) {                        # an overflow is ∞; no slope is NaN
+                var zx = 0;                        # the slope an exact zero: by its rule, equal heights or g 0
+                if (rx != 0 || dfx == zero || g == zero) { zx = 1; }
+                var zz = 0;
+                if (rz != 0 || dfz == zero || g == zero) { zz = 1; }
+                store32(v + 12, _sr_hf_wide(sx, zx, 0, &ctx, ix, iz));
+                store32(v + 16, _sr_hf_exact(zero, 1, &ctx, ix, iz));
+                store32(v + 20, _sr_hf_wide(sz, zz, 2, &ctx, ix, iz));
             } else {
-                store32(v + 12, _sr_hf_comp(qx, 0, &ctx, ix, iz));
-            }
-            bq = load64(&qy);
-            gq = (bq & 0x1FFFFFFF) - 0x10000000;
-            eq = (bq >> 52) & 0x7FF;
-            if (eq > 896 && eq < 1151 && (gq > 64 || gq < 0 - 64)) {
-                store32(v + 16, f32_from(qy));
-            } else {
-                store32(v + 16, _sr_hf_comp(qy, 1, &ctx, ix, iz));
-            }
-            bq = load64(&qz);
-            gq = (bq & 0x1FFFFFFF) - 0x10000000;
-            eq = (bq >> 52) & 0x7FF;
-            if (eq > 896 && eq < 1151 && (gq > 64 || gq < 0 - 64)) {
-                store32(v + 20, f32_from(qz));
-            } else {
-                store32(v + 20, _sr_hf_comp(qz, 2, &ctx, ix, iz));
+                # Each component: q narrowed when its low 29 bits are more than 64 from a midpoint's (_sr_hf_comp's
+                # test, inline).
+                var bq = load64(&qx);
+                var gq = (bq & 0x1FFFFFFF) - 0x10000000;
+                var eq = (bq >> 52) & 0x7FF;
+                if (eq > 896 && eq < 1151 && (gq > 64 || gq < 0 - 64)) {
+                    store32(v + 12, f32_from(qx));
+                } else {
+                    store32(v + 12, _sr_hf_comp(qx, 0, &ctx, ix, iz));
+                }
+                bq = load64(&qy);
+                gq = (bq & 0x1FFFFFFF) - 0x10000000;
+                eq = (bq >> 52) & 0x7FF;
+                if (eq > 896 && eq < 1151 && (gq > 64 || gq < 0 - 64)) {
+                    store32(v + 16, f32_from(qy));
+                } else {
+                    store32(v + 16, _sr_hf_comp(qy, 1, &ctx, ix, iz));
+                }
+                bq = load64(&qz);
+                gq = (bq & 0x1FFFFFFF) - 0x10000000;
+                eq = (bq >> 52) & 0x7FF;
+                if (eq > 896 && eq < 1151 && (gq > 64 || gq < 0 - 64)) {
+                    store32(v + 20, f32_from(qz));
+                } else {
+                    store32(v + 20, _sr_hf_comp(qz, 2, &ctx, ix, iz));
+                }
             }
             store32(v + 24, load32(colx + ix * 8 + 4));
             store32(v + 28, load32(rowz + iz * 8 + 4));

@@ -3249,6 +3249,10 @@ class Rd:
     def fs(self):
         return [self.f() for _ in range(int(self.tok("v")))]
 
+    def nums(self):
+        """`v:n` then n values, each an f32 (`g:`) or an f64 (`f:`)."""
+        return [self.f() if self.t[self.k].startswith("f:") else self.g() for _ in range(int(self.tok("v")))]
+
     def ints(self):
         return [self.i() for _ in range(int(self.tok("v")))]
 
@@ -5605,30 +5609,6 @@ def pressure_slice_ref(dims, vals, org, sp, y, mode, alpha, f32):
     return xz_mesh(nx, nz, org[0], org[2], gy, sp, sp, f32, color)
 
 
-def mode_pattern_ref(dims, pat, w, d, hs, mode, alpha, f32):
-    """`mode_pattern_to_mesh`'s mesh (heights and colours are the same in f32 and in f64 once)."""
-    cols, rws = dims
-    n = cols * rws
-    if n == 0 or n > len(pat):
-        return [], []
-
-    def sample(ix, iz):
-        v = pat[iz * cols + ix]
-        return v if math.isfinite(v) else 0.0
-
-    def height(ix, iz):
-        return r32(sample(ix, iz) * hs)
-
-    def color(ix, iz, _y):
-        v = sample(ix, iz)
-        if mode == 1:
-            return signed_color(v)[0:3] + [alpha]
-        return heat_map(r32(r32(v * 0.5) + 0.5))[0:3] + [alpha]
-    dx = r32(w / (cols - 1)) if cols > 1 else 0.0
-    dz = r32(d / (rws - 1)) if rws > 1 else 0.0
-    return hf_mesh(cols, rws, r32(-w * 0.5), r32(-d * 0.5), dx, dz, height, color, f32)
-
-
 def nearest_idx(values, target, q):
     """Rust's nearest_index: the first finite value at the least |v − target| (a NaN distance after every number)."""
     best, bk = None, None
@@ -5789,13 +5769,16 @@ def m5_heat_extra(module, fn):
 # - ray_paths_to_lines: a segment's colour start.lerp(end, 1 − e) channel by channel, e = Σ energies / 8 clamped to
 #   [0, 1] (0 when not finite) exactly: a + (b − a)·(1 − e) = (8b + (a − b)·Σe)/8.
 # - pressure_map_slice: the slice's height origin.y + y·spacing and its edges origin + i·spacing exact; a colour the
-#   heat map of unit_t's exact quotient, or signed_rgba(signed_t) (one rounding already).
+#   heat map of unit_t's exact quotient, or signed_rgba of signed_t's exact quotient (its branch on the quotient's
+#   sign: a negative one that rounds to −0 is blue).
 # - portal_to_lines: normal_to_basis's two normalizations exact (portal_exact: a coordinate is a rational part and up to
 #   two terms k/√s, signed by two squarings).
-# - mode_pattern_to_mesh, directivity_balloon_to_mesh and coupled_decay_to_lines wait for their bites (`keep`,
-#   acoustic_render.e.tsv).
+# - mode_pattern_to_mesh: its HeightField (origin −size·0.5, spacing size/(n − 1)) and the heights v·height_scale are
+#   its own intermediates, as generate_terrain's, so every vertex is exact through _hf_core; a colour the heat map of
+#   the exact v·0.5 + 0.5 or signed_rgba of v.
+# - directivity_balloon_to_mesh and coupled_decay_to_lines wait for their bites (`keep`, acoustic_render.e.tsv).
 
-ACOUSTIC_KEEP = ("mode_pattern_to_mesh", "directivity_balloon_to_mesh", "coupled_decay_to_lines")
+ACOUSTIC_KEEP = ("directivity_balloon_to_mesh", "coupled_decay_to_lines")
 
 
 def _ac_lerp(a, b, t):
@@ -5846,7 +5829,7 @@ def pressure_slice_exact(dims, vals, org, sp, y, mode, alpha):
     def color(ix, iz):
         v = sl[iz * nx + ix]
         if mode == 1:
-            return signed_color(signed_t_exact(v, mn, mx, False))[0:3] + [alpha]
+            return signed_exact(signed_t_z(v, mn, mx)) + [alpha]
         return heat_exact(grid_t_exact(v, mn, mx))[0:3] + [alpha]
     gy = _th_out(_th_op('+', _th_z(org[1]), _th_op('*', (_Q(y), 0), _th_z(sp))))
     vs, idx = [], []
@@ -5863,6 +5846,64 @@ def pressure_slice_exact(dims, vals, org, sp, y, mode, alpha):
                 vs.append(list(pos) + [0.0, 1.0, 0.0] + list(uv) + col)
             idx += [b + i for i in (0, 3, 2, 0, 2, 1)]
     return vs, idx
+
+
+def signed_t_z(v, mn, mx):
+    """signed_t's exact quotient v / max(|min|, |max|) as a z-value; a float where signed_t's value is a literal 0 (a
+    non-finite v, a scale NaN or ≤ f64::EPSILON) or IEEE 754's zero over an infinite scale."""
+    sc = abs_scale(mn, mx)
+    if not math.isfinite(v) or math.isnan(sc) or sc <= 2.0 ** -52:
+        return 0.0
+    if math.isinf(sc):
+        return _zero_of(_z(v))
+    return _zdiv(_z(v), (_Q(sc), 0))
+
+
+def signed_exact(t):
+    """signed_value_color's r, g, b at the exact t (a z-value, or a float that is exactly the value): t clamped to
+    [−1, 1], red (t, 0, 0) where t ≥ 0 (a −0 included), else blue (0, 0, −t), each channel rounded once. The branch
+    takes t's exact sign: a negative t that rounds to −0 is blue, (0, 0, +0)."""
+    if isinstance(t, float):
+        return signed_color(t)[0:3]
+    q = min(max(t[0], _Q(-1)), _Q(1))
+    if q < 0:
+        return [0.0, 0.0, _out((-q, 0))]
+    return [_out((q, t[1])), 0.0, 0.0]
+
+
+def _mode_axis(size, n):
+    """mode_pattern_to_mesh's vertex coordinates along an axis of n samples, −size·0.5 + i·(size/(n − 1)) (one sample:
+    Rust's spacing 0.0, so −size·0.5 + 0·0), and that spacing as _hf_slope takes it."""
+    if n > 1:
+        return _terrain_axis(size, n - 1)
+    if not math.isfinite(size):
+        return [r32(-size * 0.5 + 0.0 * 0.0)], 0.0
+    return [_out(_zadd(_zmul(_zneg(_z(size)), _ZHALF), _zmul(_Z0, _Z0)))], _Z0
+
+
+def mode_color_exact(v, mode, alpha):
+    """mode_pattern_to_mesh's colour of a finite sample v: Pressure and Energy the heat map of the exact v·0.5 + 0.5,
+    SignedPressure signed_rgba of v (its branch on v's sign)."""
+    if mode == 1:
+        return signed_exact(_z(v)) + [alpha]
+    return heat_exact(_zadd(_zmul(_z(v), _ZHALF), _ZHALF))[0:3] + [alpha]
+
+
+def mode_pattern_exact(dims, pat, w, d, hs, mode, alpha):
+    """mode_pattern_to_mesh at its exact values: the HeightField is the function's own intermediate (as
+    generate_terrain's), so vertex i of an axis sits at −size·0.5 + i·(size/(n − 1)) exactly; a height is the sample v
+    (0 when not finite) times height_scale exactly, every height +0 when the scale is not finite (v·scale is then
+    never finite); the slopes are over those exact heights and the exact spacing; a colour comes from the exact v."""
+    cols, rws = dims
+    n = cols * rws
+    if n == 0 or n > len(pat) or n > 0xFFFFFFFF:
+        return [], []
+    sm = [v if math.isfinite(v) else 0.0 for v in pat[:n]]
+    xs, dx = _mode_axis(w, cols)
+    zs, dz = _mode_axis(d, rws)
+    hz = [_zmul(_z(v), _z(hs)) if math.isfinite(hs) else _Z0 for v in sm]
+    return _hf_core(cols, rws, xs, zs, hz, [_out(h) for h in hz], dx, dz,
+                    lambda ix, iz, y: mode_color_exact(sm[iz * cols + ix], mode, alpha))
 
 
 def _sgq(x):
@@ -5997,6 +6038,10 @@ def acoustic_render_reference(fn, ins, outs):
         return seq_tokens(flat(vs), idx)
     if fn == "portal_to_lines":
         return seq_tokens(portal_exact(rd.gs(), rd.gs(), rd.g(), rd.g(), rd.gs(), rd.g()))
+    if fn == "mode_pattern_to_mesh":
+        dims = [rd.i(), rd.i()]
+        vs, idx = mode_pattern_exact(dims, rd.nums(), rd.g(), rd.g(), rd.g(), rd.i(), rd.g())
+        return seq_tokens(flat(vs), idx)
     raise KeyError(fn)
 
 
@@ -6022,10 +6067,77 @@ def _ac_portal_row(pos, n, w, h, length, what):
     return ("portal_to_lines", " ".join(toks), "v:0", f"{EMITTED}probe P30: {what}")
 
 
+def _ac_mode_row(dims, pat, w, d, hs, mode, alpha, what):
+    """A mode_pattern_to_mesh row: a sample that is an f32 is written `g:`, any other (goonj's f64) `f:`."""
+    toks = [f"i:{x}" for x in dims] + [f"v:{len(pat)}"]
+    toks += [_gt(v) if math.isnan(v) or r32(v) == v else _f64t(v) for v in pat]
+    toks += [_gt(w), _gt(d), _gt(hs), f"i:{mode}", _gt(alpha)]
+    return ("mode_pattern_to_mesh", " ".join(toks), "v:0 v:0", f"{EMITTED}probe P30: {what}")
+
+
+def acoustic_mode_extra():
+    """Emitted mode_pattern_to_mesh rows (ADR 0003): y = v·height_scale near an f32 midpoint (probe P27's heights), the
+    heat map of v·0.5 + 0.5 where f64 drops v's low bits, signed colours of zeros and of a negative v that rounds to
+    −0, a one-sample axis whose −size·0.5 ties, probe P21's normal near-ties under height scales 1 and −1, non-finite
+    and zero height scales and samples, an infinite width beside a negative scale, and samples past f32's range."""
+    big, tiny = 2.0 ** 1000, 2.0 ** -1000
+    (h0, y0), (h1, y1) = P27_HEIGHTS
+    rows = [
+        _ac_mode_row([2, 1], [h0, 0.25], 1.0, 1.0, y0, 0, 1.0, "v·3 within f64's reach of an f32 midpoint"),
+        _ac_mode_row([2, 1], [h1, -0.25], 1.0, 1.0, y1, 2, 1.0, "v·5 within f64's reach of an f32 midpoint"),
+        _ac_mode_row([4, 2], [2.0 ** -60, -(2.0 ** -60), 1 - 2.0 ** -53, -1 + 2.0 ** -53, -1.0, -0.5, 0.0, 0.5], 4.0,
+                     2.0, 0.5, 0, 0.75, "t = v/2 + ½ just off ½ (f64's v + 1 drops 2^-60), just under 1 and above 0; "
+                     "every band's edge"),
+        _ac_mode_row([3, 2], [1.0, 1.5, -1.0, -1.5, 3.0, -3e38], 2.0, 2.0, 1.0, 2, 1.0, "Energy: samples at and past ±1 "
+                     "(the heat map clamps)"),
+        _ac_mode_row([4, 2], [-(2.0 ** -200), -0.0, 2.0 ** -200, -(2.0 ** -150), -(2.0 ** -149), -1.5, 1.5, 0.0], 3.0,
+                     1.0, 1.0, 1, 0.5, "signed: a negative v that rounds to −0 is blue (0, 0, +0); −0 red; clamps"),
+        _ac_mode_row([1, 1], [0.5], 2.0 ** -149, -(2.0 ** -149), 2.0, 0, 1.0,
+                     "one sample: −size·0.5 = ∓2^-150 ties to ∓0 (Rust's −0 + 0·0 is +0)"),
+        _ac_mode_row([1, 2], [0.5, -0.5], 0.0, -0.0, 2.0, 0, 1.0, "one column of size +0 (−0·0.5 + 0·0 is +0), a "
+                     "depth −0"),
+    ]
+    for comp, a, b in P21_NORMAL_TIES[0:3:2]:
+        for sc in (1.0, -1.0):
+            rows.append(_ac_mode_row([2, 1], [from_bits(a), from_bits(b)], 1.0, 1.0, sc, 0, 1.0,
+                                     f"probe P21's {comp} normal near-tie, height scale {sc:g}"))
+    rows += [
+        _ac_mode_row([3, 2], [0.5, math.nan, math.inf, -math.inf, -0.0, 0.0], 2.0, 2.0, -2.0, 1, 1.0,
+                     "non-finite samples are 0: y = 0·(−2) = −0; zero differences' signs over a negative scale"),
+        _ac_mode_row([3, 2], [0.5, -0.25, 1.0, 0.0, -1.0, 0.75], 2.0, 2.0, math.inf, 0, 1.0,
+                     "an infinite height scale: every v·scale non-finite, every height +0"),
+        _ac_mode_row([3, 2], [0.5, -0.25, 1.0, 0.0, -1.0, 0.75], 2.0, 2.0, math.nan, 2, 1.0, "a NaN height scale"),
+        _ac_mode_row([3, 2], [0.5, -0.25, 1.0, 0.0, -0.0, 0.75], 2.0, 2.0, -0.0, 0, 1.0,
+                     "height scale −0: heights ±0, zero slopes signed by IEEE 754 on the exact products"),
+        _ac_mode_row([3, 2], [0.5, -0.25, 1.0, 0.0, -1.0, 0.75], math.inf, 2.0, -2.0, 0, 1.0,
+                     "an infinite width beside a negative scale: x NaN, x slopes zeros of (h·g)'s difference over +∞"),
+        _ac_mode_row([3, 2], [0.5, 1.0, 0.25, -0.5, -1.0, 0.75], math.inf, 2.0, 0.0, 0, 1.0,
+                     "an infinite width beside a scale of +0: h·0 − h'·0 is +0 (or −0 − +0), not (h − h')·0"),
+        _ac_mode_row([3, 2], [0.5, -0.25, 1.0, 0.0, -1.0, 0.75], -2.0, math.nan, 0.5, 1, 1.0,
+                     "a negative width and a NaN depth"),
+        _ac_mode_row([3, 2], [1e300, 0.0, -1e300, 2.0 ** -1074, 1e-300, -(2.0 ** 1023)], 1.0, 2.0, 1.0, 0, 1.0,
+                     "f64 samples past f32's range: y ±∞, slopes past f64's square"),
+        _ac_mode_row([2, 2], [1e300, 0.0, 1e300, 0.0], 1.0, -2.0, 1.0, 0, 1.0,
+                     "slopes past f64's square beside z slopes of −0 (equal samples over a negative depth)"),
+        _ac_mode_row([3, 3], [big, big * 1.5, big, big * 0.5, big, big * 2, big, big, big], 2.0, 2.0, 0.75, 0, 1.0,
+                     "samples near 2^1000: moderate slopes over heights whose squares pass f64's range"),
+        _ac_mode_row([3, 3], [tiny, tiny * 1.5, tiny, tiny * 0.5, tiny, tiny * 2, tiny, tiny, tiny], 2.0 ** -120,
+                     2.0 ** -120, 2.0 ** -20, 0, 1.0, "samples near 2^-1000 over spacings near 2^-120"),
+    ]
+    sub = 3 * 2.0 ** -1074
+    for (comp, a, b), sc in ((P21_NORMAL_TIES[0], 1.0), (P21_NORMAL_TIES[2], 0.75)):
+        c = sub - (from_bits(a) - from_bits(b)) / sc
+        rows.append(_ac_mode_row([2, 2], [sub, 5 * 2.0 ** -1074, c, 0.25], 1.0, 1.0, sc, 0, 1.0,
+                                 f"vertex 0's z slope at probe P21's {comp} near-tie, its x slope from subnormal "
+                                 f"samples (−2^-1073·{sc:g}): the exact path carries both"))
+    return rows
+
+
 def acoustic_render_extra():
     """Emitted acoustic_render rows (ADR 0003): ray colours at and just past a midpoint (an energy 2^-60 that f64's
     sum drops), the clamp's ends exactly and just inside, zeros; pressure slices at the heat map's band edges, with
-    f64-only origins' cousins (large indices), signed zeros and non-finite values."""
+    f64-only origins' cousins (large indices), signed zeros and non-finite values, and a negative quotient below
+    2^-150; room modes (acoustic_mode_extra)."""
     m = 0.5 + 3 * 2.0 ** -25                          # an f32 midpoint whose even neighbour lies above it
     e8 = 8 * (1 - m)                                  # 4 − 3·2^-22, an f32: S/8 = 1 − m, so t = m
     z8 = [0.0] * 6
@@ -6061,8 +6173,10 @@ def acoustic_render_extra():
                       "signed: −0, +0 and 1 over a scale of 1; origin and spacing −0"),
         _ac_slice_row([2, 3, 1], [1.0, 2.0, 0.5, 3e38, math.nan, -math.inf], (1e30, -3.0, 1e-30), 1e30, 2, 0, 1.0,
                       "a slice of NaN and −∞ (the zero colour), origin and spacing 10^30 apart in exponent"),
+        _ac_slice_row([4, 1, 1], [-(2.0 ** -149), 2.0, -(2.0 ** -126), 0.5], (0.0, 0.0, 0.0), 1.0, 0, 1, 1.0,
+                      "signed: −2^-149 over a scale of 2 is −2^-150, which rounds to −0: blue (0, 0, +0)"),
     ]
-    return rows
+    return rows + acoustic_mode_extra()
 
 
 def check_acoustic():
@@ -6076,8 +6190,8 @@ def check_acoustic():
     if not os.path.exists(path):
         return bad, erows, gains
     bad += rederive_module("acoustic_render", "each output at its exact value rounded once (scripts/oracle/validate.py's "
-                           "acoustic_render_reference); mode_pattern_to_mesh, directivity_balloon_to_mesh and "
-                           "coupled_decay_to_lines wait for their bites (Rust's outputs, acoustic_render.e.tsv)", acoustic_render_reference, acoustic_render_extra(),
+                           "acoustic_render_reference); directivity_balloon_to_mesh and coupled_decay_to_lines "
+                           "wait for their bites (Rust's outputs, acoustic_render.e.tsv)", acoustic_render_reference, acoustic_render_extra(),
                            keep=ACOUSTIC_KEEP)
     _, body = rows(path)
     for fn, _cls, ins, outs, note in body:
@@ -6090,13 +6204,6 @@ def check_acoustic():
             ok = decay_rust_ok(dc_in, prm, want)
             once = decay_vertices(decay_steps(dc_in, prm, ident, lambda i, k, x: cr_exp(x), lambda i, x: cr_log10(x),
                                               CR_LN10))
-        elif fn == "mode_pattern_to_mesh":
-            dims = [rd.i(), rd.i()]
-            pat, w, d, hs, mode, alpha = rd.gs(), rd.g(), rd.g(), rd.g(), rd.i(), rd.g()
-            vs, idx = mode_pattern_ref(dims, pat, w, d, hs, mode, alpha, True)
-            ok = same(flat(vs), want) and idx == i_values(outs)
-            vs_e, once_idx = mode_pattern_ref(dims, pat, w, d, hs, mode, alpha, False)
-            once = flat(vs_e)
         elif fn == "directivity_balloon_to_mesh":
             az, el = rd.gs(), rd.gs()
             bands = [rd.gs() for _ in range(8)]
@@ -6113,7 +6220,7 @@ def check_acoustic():
             continue
         n, d = gains.get(fn, (0, 0))
         if not same(once, want):
-            mesh_fn = fn in ("mode_pattern_to_mesh", "directivity_balloon_to_mesh")
+            mesh_fn = fn == "directivity_balloon_to_mesh"
             toks = seq_tokens(once, once_idx if mesh_fn else None)
             erows.append(f"{fn}\t{ins}\t{toks}\t{note}: f64 once vs Rust f32")
             d += 1
@@ -7184,6 +7291,25 @@ def fluid_render_extra_rows():
         a, b = from_bits(h0), from_bits(h1)
         rows.append(_fl_water_row(2, 2, 1.0, [a, b, a, b], -1.0,
                                   f"probe P21's normal {which} near an f32 midpoint, under y_scale −1"))
+    # pravash's heights and dx span f64's range: the normals' exact path takes any of them (src/viz.cyr's _sr_hf_exact)
+    rows.append(_fl_water_row(3, 2, 1.0, [1e300, 0.0, -1e300, 2.0 ** -1074, 1e-300, -(2.0 ** 1023)], 1.0,
+                              "heights past f32's range: slopes past f64's square (the exact path)"))
+    rows.append(_fl_water_row(3, 2, 2.0 ** 1000, [2.0 ** 1020, 3 * 2.0 ** 1018, -(2.0 ** 1021), 2.0 ** 1019, 0.0,
+                                                  -(2.0 ** 1020)], 2.0 ** -10,
+                              "dx 2^1000 under y_scale 2^-10: a slope factor below 2^-1000 (the exact path)"))
+    rows.append(_fl_water_row(3, 2, 2.0 ** 1023, [1.5 * 2.0 ** 1022, 2.0 ** 1021, 2.0 ** 1022, 3 * 2.0 ** 1020, 0.0,
+                                                  1.25 * 2.0 ** 1021], r32(0.7 * 2.0 ** -60),
+                              "dx 2^1023 under y_scale 0.7·2^-60: the slope factor y_scale/dx underflows to 0"))
+    rows.append(_fl_water_row(3, 2, 2.0 ** 1023, [1.5 * 2.0 ** 1022, 2.0 ** 1021, 2.0 ** 1022, 3 * 2.0 ** 1020, 0.0,
+                                                  1.25 * 2.0 ** 1021], r32(0.7 * 2.0 ** -40),
+                              "dx 2^1023 under y_scale 0.7·2^-40: a subnormal slope factor of 11 bits, so f64's slopes "
+                              "are off by up to 2^-11"))
+    sub = 3 * 2.0 ** -1074
+    for (which, h0, h1), ys in ((P21_NORMAL_TIES[0], 1.0), (P21_NORMAL_TIES[2], 0.75)):
+        c = sub - (from_bits(h0) - from_bits(h1)) / ys
+        rows.append(_fl_water_row(2, 2, 1.0, [sub, 5 * 2.0 ** -1074, c, 0.25], ys,
+                                  f"vertex 0's z slope at probe P21's {which} near-tie, its x slope from subnormal "
+                                  f"heights: the exact path carries both"))
     return rows
 
 
