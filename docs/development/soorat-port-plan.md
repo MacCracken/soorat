@@ -490,8 +490,8 @@ Rules:
   - `viz`'s normalizations and heatmap (Part 0c) have no gap. `_sr_viz_t`'s exact path settles every midpoint over the
     whole f64 range (`src/crsum.cyr`'s fixed-point accumulator), and the heatmap's edges are exact sums (port-parity
     §4.1).
-  - Nor do the height fields and terrain (Part 0c). Each normal component's exact path signs a polynomial with
-    `_sr_xs_prodn`, and no component is a midpoint itself (port-parity §4.1).
+  - Nor do the height fields and terrain (Part 0c). Each normal component's exact path signs a polynomial on big
+    numbers over any f64 heights (`_sr_hf_exact`), and no component is a midpoint itself (port-parity §4.1, §6.16).
   - Nor do `animation`'s brackets, lerps, local transforms, world transforms and joint matrices (Part 0c). The joint
     chains fall back from f64 to double-doubles to exact dyadic numbers (port-parity §4.4).
   - `animation`'s `slerp` and rotation tracks (Part 0c): correctly rounded unless an output, a zero's sign or the
@@ -514,6 +514,10 @@ Rules:
   - Nor do acoustic ray colours and pressure slices (exact sums over 8 and `_sr_xq_*`; port-parity §6.14), nor
     portals (two radicals, signed by two squarings on big numbers; §6.15), nor room modes (terrain's positions, exact
     heights, and height-field normals decided on big numbers over any f64 heights; §6.16).
+  - `acoustic_render`'s directivity balloons (Part 0c): the circles' gap above, a position or a nearest-azimuth
+    decision within 2^-130 of its tie without being on it. There a position is the f32 nearest its triple-double
+    value and a lookup takes the tie (the first azimuth). Exact ties are right: a rational direction product (a k/4)
+    is named exactly, and the lookup's one exact tie (m = 0 at d·front = 1) is the tie it takes (port-parity §6.17).
 - **Class G belongs to one machine.** The render corpus is recorded on the dev box and replayed there. CI runs classes A–E and R, and the GPU smoke tests skip without an adapter. Class G is gated per milestone locally, as mabda's HW gates are.
 - **D4(a) wins ties.** If a value is both bound for the GPU and quantized (for example a u8 vertex colour), it is quantized from Rust's f32 sequence.
 

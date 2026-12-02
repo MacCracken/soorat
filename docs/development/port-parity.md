@@ -2338,3 +2338,50 @@ interleaved with HEAD on one core, 178 → 208 µs). The height-field builder's 
 `fluid/shallow_water_64x64` 488 → 492 µs and `terrain/generate_256x256` 6.05 → 6.16 ms, within the run's noise (the
 untouched `acoustic/portal` and `color/lerp` moved 1–3% too); the first cut, with the inline component checks moved into
 a function and the range test on |s| through calls, cost them 5%, and one comparison on 1 + sx² + sz² replaced it.
+
+### 6.17 Part 0c: acoustic directivity balloons against the correct value (2026-12-02)
+
+`validate.py`'s `balloon_exact` takes θ = π·i/lat and φ = 2π·j/lon exactly (π exact: ADR 0003's constants rule), the
+direction (sin θ cos φ, cos θ, sin θ sin φ), the front normalized exactly (its guard on the exact length), the lookup
+angle acos(d·front) and its nearest azimuth at exact distances, and the gain as the exact band mean S/8 of goonj's f64
+gains (a missing or non-finite one 1, S summed from −0 as Rust does). A position is c + d·r with r = base + gain·scale,
+the normal d, the UVs j/lon and i/lat, the colour the heat map of S/8, each rounded once. The lookup compares c with
+cos m at rising decimal precision for each midpoint m of two azimuths; a direction product is taken as rational where
+it lies within 10^-150 of a k/4 at 200 digits. Rust 1.2.0 (ADR 0002 #58):
+
+| Function | Rows | Rust wrong | The previous port wrong |
+|---|---|---|---|
+| `directivity_balloon_to_mesh` | 87 | 49 of 51 recorded (16,978 values: 6,621 by one ulp, 7,576 by 2–16, 2,781 by more) | 49 (15,463), and all 36 emitted |
+
+Rust's f32 π sits 8.7·10^-8 above π, so every angle moves and components near zero are off by many ulps; the previous
+port kept that π for Rust's lookup sequence (`PART0`) and narrowed the gain before the heat map. The port now builds
+the direction from `src/debug_geom.cyr`'s angle data and primitives' `_sr_trig_prod`, as the sphere does, and
+rounds each position from f64 within a bound, else from big numbers (`_sr_bl_posx`: r exactly from the gains, d exactly
+where rational, else a triple-double within 2^-140). A product of irrational factors is rational only where it is
+(sin(θ+φ) + sin(θ−φ))/2 or (cos(θ−φ) − cos(θ+φ))/2 with two of Niven's cosines or the pentagon pair cos 36° − cos 72° =
+½ (Conway and Jones), always a k/4; `_sr_bl_drat` names those from the angles' integers, so c + ¾·r or c + ¼·r on an
+f32 midpoint rounds to even. A unit test checks the classification against a numeric one for every product over grids
+up to 24 × 30. The lookup takes θ̃ = acos(c̃) in f64 within eθ (2δc/√(1 − |c|), or √(8(1 − |c| + δc)) near the poles),
+decided when every other azimuth is farther by 2eθ; else it compares pairwise against m by the exact sign of P² −
+cos²m·F (c = P/√F; `_sr_mp_sc`'s cos m within 2^-160) with the signs of P and cos m. Where those bounds don't decide it
+takes the tie (the first azimuth), as slerp does: θ = m only for m = 0 with d·front = 1 (front (0, 3, 0) at the pole
+between ±¼), and elsewhere never, cos of a nonzero rational being transcendental. The colour's band comes from exact
+signs of S against 0, 2, 4, 6 and 8 on `src/crsum.cyr`'s accumulator (TwoSum's distillation overflowed on gains of
+1.7·10^308: a row caught it), its channels (c ± S)/2 from `_sr_cr_sum_f32`, or big numbers past 2^1000. The heat map
+is continuous at its band edges, so the comparisons' strictness there never changes a colour.
+
+36 emitted rows (probe P30) pin each step: see ADR 0002 #58. `tests/acoustic_render.tcyr` builds 120 seeded balloons
+with `_sr_xq_slack` at 2^-20 and requires the same bits. Over grids up to 64 × 64, 6,964 direction products are rational
+and 5,812 of their triple-doubles are not exactly the k/4, so the exact naming is what makes those ties right. Mutation:
+26 mutants: 20 fail rows or tests (three through unit tests only: the pentagon branch through the classification check,
+two comparator faults through the agreement test); three marked code that could not change an output, now removed (a
+bound check on the big-number position, whose nearest f32 is the answer whether or not the bound decides; an infinite
+front's special case, which NaN's comparisons already give; an exact zero factor's shortcut, whose triple-double is
+exactly 0 at a quadrant); three are equivalent: a different sound bound on the lookup near the poles, and two faults in
+the one-pass lookup's tie tracking (a later duplicate taking over, duplicates counted as rivals), which leave a zero
+margin and so the exact path, which is right. Survivors pointed at rows: lookups where f64's acos misjudges (rings at
+π/64, π/50, π/40), ties that round down as well as up, the comparator's both-negative case (π − atan 2^-20), gains whose
+partial sums pass f64's largest. Speed: `acoustic/balloon_32x64` 1.73 → 1.39 ms (−20%; interleaved with HEAD on one
+core, 1.72 → 1.38 ms). The first exact cut ran 5.5 ms: every coordinate whose d is an exact zero (the poles, where sin φ
+or cos φ is 0) landed on 0 in f64 and went to big numbers, and the lookup made two passes calling helpers per azimuth;
+an exact zero d now gives c at once, and the lookup is one pass of bit operations.

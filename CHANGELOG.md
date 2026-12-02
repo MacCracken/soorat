@@ -207,6 +207,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `src/viz.cyr`'s height-field builder, which gains a common height scale. **Changed:** a shallow-water dx past f32's
     range now builds its mesh (vertices at ±∞) where it returned none. `fluid/particles_quads_1000` 280 → 319 µs,
     `fluid/particles_billboards_1000` 258 → 453 µs, `fluid/shallow_water_64x64` 451 → 488 µs.
+  - **`acoustic_render`'s directivity balloons re-derived from correctness** (Part 0c, M5): `validate.py`'s
+    `balloon_exact` (π exact; the normalization, the lookup's acos and distances and the band mean exact). 36 emitted
+    rows. Rust 1.2.0 was wrong on 49 of 51 recorded rows and the previous f64-once port on 49 (ADR 0002 #58);
+    `acoustic_render.e.tsv` keeps the decays' 114 rows.
+  - **The port's balloons are exact** (`src/acoustic_render.cyr`): the sphere's exact directions, positions from f64
+    within a bound or big numbers, rational direction products (¾, ¼) named exactly so a position on an f32 midpoint
+    rounds to even, the nearest azimuth by exact signs, the heat map of the exact band mean. `acoustic/balloon_32x64`
+    1.73 → 1.39 ms.
   - **`acoustic_render`'s room modes re-derived from correctness** (Part 0c, M5): `validate.py`'s
     `mode_pattern_exact`. The HeightField and the heights are the function's own intermediates, as `generate_terrain`'s,
     and the colour comes from the exact sample. 24 emitted rows (probe P30). Rust 1.2.0 was wrong on 65 of 69 recorded

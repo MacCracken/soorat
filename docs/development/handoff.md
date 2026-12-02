@@ -497,11 +497,16 @@ This is large, so take small bites (CLAUDE.md, *Task Sizing*), each gated.
     and subnormal heights put the exact comparator's terms below its accumulator, a write past its stack buffer (the
     water crashed). The exact path is big numbers now (`_sr_hf_exact`), taken at once outside the f64 path's range. No
     gap. `acoustic/mode_pattern_32x32` 155 → 181 µs; the water and terrain unchanged within noise.
-  - **Next: `acoustic_render`'s balloons and decay curves**, one bite each (`acoustic_render.e.tsv`, 163 rows, retires
-    with the last). Balloons: sin and cos of πi/n and 2πj/n (π exact; primitives' `_sr_trig_prod`), acos of a dot
-    product for the nearest azimuth (compare cos of midpoints). Decay: exp(−t/τ) = 10^(−6t/RT60) exactly
-    (τ = RT60/(6 ln 10), ln 10 exact), then log10 of a sum: transcendental, the slerp pattern (f64 with a bound, then
-    arbitrary precision). It has its own replay harness (`tests/parity_acoustics.tcyr`).
+  - **M5, bite 8: done 2026-12-02** (`acoustic_render`'s directivity balloons; ADR 0002 #58). π exact; the direction
+    as the sphere's; positions in f64 within a bound, else big numbers; a rational product of irrational factors is
+    always a k/4 (Niven's cosines or the pentagon pair, Conway and Jones), named exactly by `_sr_bl_drat`, so a
+    position on a midpoint rounds to even; the nearest azimuth in f64 with a margin, else by the exact sign of P² −
+    cos²m·F, the tie taken when undecided (exact for m = 0 at d·front = 1). Rust wrong on 49 of 51 recorded rows, the
+    f64-once port on 49 and all 36 emitted. `acoustic/balloon_32x64` 1.73 → 1.39 ms.
+  - **Next: `acoustic_render`'s decay curves**, the last of `acoustic_render.e.tsv` (114 rows, retired with it):
+    exp(−t/τ) = 10^(−6t/RT60) exactly (τ = RT60/(6 ln 10), ln 10 exact), then log10 of a sum: transcendental, the
+    slerp pattern (f64 with a bound, then arbitrary precision). It has its own replay harness
+    (`tests/parity_acoustics.tcyr`).
     `pbr_optics` (`from_ior` through prakash, the class-R LUT) needs its own look: the composition rule. `gltf`,
     `json`, `lod` and `render_graph` belong to 0e.
   - Class C rows (`.cr.tsv`) become ordinary rows whose value is correctly rounded.

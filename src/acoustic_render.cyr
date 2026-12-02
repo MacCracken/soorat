@@ -13,13 +13,11 @@
 # accessors; an HVec3 is three f64 (x, y, z). A mesh is an SrMeshData from the caller's allocator (src/viz.cyr).
 #
 # **Precision (ADR 0003).** Rust computed in f32 from inputs goonj had already rounded to f32. Ray paths, pressure
-# slices, portals and room modes are exact end to end from goonj's f64 values: each output is its exact value rounded
-# once (the casts, the f32 arithmetic and soorat's own sub-calls, `Color::lerp`, unit_t, the heat map,
-# `normal_to_basis`, the height field, being the functions' own steps; ADR 0002 #55–#57). Directivity balloons and
-# coupled decays are still class E (D4 rule b): the formula in f64, rounded once, the colour from it Rust's f32
-# sequence; their transcendentals correctly rounded, the decay's exp and log10 and the balloon's cos
-# (src/crmath_ext.cyr), the balloon's sin and acos (src/crmath.cyr). Rust's f32 constants (1e-10, 0.2, f32::EPSILON, π)
-# are widened exactly.
+# slices, portals, room modes and directivity balloons are exact end to end from goonj's f64 values: each output is its
+# exact value rounded once (the casts, the f32 arithmetic and soorat's own sub-calls, `Color::lerp`, unit_t, the heat
+# map, `normal_to_basis`, the height field, being the functions' own steps; π exact; ADR 0002 #55–#58). Coupled decays
+# are still class E (D4 rule b): the formula in f64, rounded once, the colour from it Rust's f32 sequence; their exp and
+# log10 correctly rounded (src/crmath_ext.cyr). Rust's f32 constants (1e-10, 0.2, f32::EPSILON) are widened exactly.
 
 include "lib/hisab.cyr"
 include "lib/goonj.cyr"
@@ -1000,48 +998,56 @@ fn sr_mode_pattern_to_mesh(mode, width, depth, height_scale, params, a, out) {
     return out;
 }
 
-# The correctly rounded f32 sin, cos and acos of the f32 x (bits): the f64 function of its exact widening, rounded
-# once (glibc's sinf, cosf and acosf, which Rust calls, are within 1 ulp of these; ADR 0002 #16).
-#must_use
-fn _sr_ac_sin32(x): i64 {
-    var w: f64 = f32_to(x);
-    var r: f64 = _sr_km_cr_sin(w);
-    return f32_from(r);
-}
+# ── directivity balloons (ADR 0003) ───────────────────────────────────────────────────────────────
+# directivity_balloon_to_mesh at its exact values (validate.py's balloon_exact). θ = π·i/lat and φ = 2π·j/lon exactly
+# (π exact: the constants rule); the direction d = (sin θ cos φ, cos θ, sin θ sin φ); the front normalized exactly, its
+# guard on the exact length; the lookup angle acos(d·front) and its nearest azimuth at exact distances (the first of
+# equal ones); the gain the exact band mean S/8 (goonj's f64 gains, a missing or non-finite one 1, S summed from −0 as
+# Rust does). Each output is rounded once: a position c + d·r with r = base + gain·scale, the normal d (as the sphere's,
+# src/primitives.cyr), the UVs j/lon and i/lat, the colour the heat map of S/8.
+# - **Direction.** src/debug_geom.cyr's angle data: fast sin and cos (within 2^-49; Niven's rational values exact) and
+#   accurate triple-doubles. A product sin·cos of irrational factors is rational only where (sin(θ+φ) + sin(θ−φ))/2 or
+#   (cos(θ−φ) − cos(θ+φ))/2 sums two of Niven's cosines or the pentagon pair cos 36° − cos 72° = ½ (Conway and Jones):
+#   _sr_bl_drat names those, each a k/4, exactly.
+# - **Lookup.** In f64 with a bound: θ̃ = acos(c̃) within eθ, the nearest azimuth by θ̃ when every other is farther by
+#   more than 2eθ. Else pairwise: θ against the midpoint m = (a + b)/2, by θ̃ ± eθ, else exactly by the sign of
+#   P² − cos²m·F (c = P/√F, P = d·f, F = |f|², cos m from src/crsum.cyr's _sr_mp_sc) and the signs of P and cos m.
+#   Where those bounds (P's 2^-140, cos m's 2^-160) don't decide, it takes the tie, the first azimuth, as slerp does:
+#   so the one exact tie, m = 0 with c = 1, is right; elsewhere θ is never m (cos of a nonzero rational is
+#   transcendental), the gap plan §5 names.
+# - **Gain and colour.** Per azimuth, once: S's terms, the heat map from exact signs of S against 0, 2, 4, 6 and 8 and
+#   channels S/2, (4 − S)/2, (S − 4)/2, (8 − S)/2 summed exactly (src/crsum.cyr's _sr_cr_sum_f32).
+# - **Positions.** c + d·r in f64 within a bound (_sr_xq_slack), else big numbers: r exactly, d exactly where
+#   rational, else its triple-double within 2^-140, the f32 nearest when that doesn't decide (irrational, never on a
+#   midpoint: plan §5's 2^-130 gap, as the circles'). Non-finite sizes: IEEE 754 on the exact terms (stand-ins of
+#   their signs).
 
-#must_use
-fn _sr_ac_cos32(x): i64 {
-    var w: f64 = f32_to(x);
-    var r: f64 = _sr_km_cr_cos(w);
-    return f32_from(r);
-}
+# 2^-140 (an accurate direction's relative bound), 2^-160 (cos m's bound), 2^-52 and 2^-51 (an f64 rounding's), as f64.
+var _SR_BL_ACC: f64 = 0x2730000000000000;
+var _SR_BL_CM: f64 = 0x35F0000000000000;
+var _SR_BL_U52: f64 = 0x3CB0000000000000;
+var _SR_BL_U51: f64 = 0x3CC0000000000000;
+var _SR_BL_MIN: f64 = 0x0010000000000000;       # 2^-1022
+var _SR_BL_EPS2: f64 = 0xBD10000000000000;      # −2^-46: |f| > f32::EPSILON exactly when |f|² > 2^-46
 
+# The index of the finite value in the f64 vec values nearest 0 (exact |v|), the first of equal ones, or -1. Mirrors
+# `nearest_index(elevations, 0.0)`.
 #must_use
-fn _sr_ac_acos32(x): i64 {
-    var w: f64 = f32_to(x);
-    var r: f64 = _sr_km_cr_acos(w);
-    return f32_from(r);
-}
-
-# The index of the finite value in the f64 vec values nearest to target (f32 bits), each value narrowed to f32 and
-# its distance |v − target| an f32, as Rust computes it: the first of equal distances, a NaN distance after every
-# number (`min_by` on `total_cmp`: for these non-negative distances, the order of their bits), or -1 when none is
-# finite. Mirrors `nearest_index`.
-#must_use
-fn _sr_nearest_index(values, target): i64 {
+fn _sr_bl_nearest0(values): i64 {
     if (values == 0) { return 0 - 1; }
     var best = 0 - 1;
-    var bk = 0;
+    var bv: f64 = 0.0;
+    var zero: f64 = 0.0;
     var n = vec_len(values);
     var i = 0;
     while (i < n) {
-        var w: f64 = vec_get(values, i);
-        var v = f32_from(w);
-        if ((v & 0x7F800000) != 0x7F800000) {
-            var k = _sr_f32_sub(v, target) & 0x7FFFFFFF;
-            if (best < 0 || k < bk) {
+        var v: f64 = vec_get(values, i);
+        if (_sr_f64_finite(v) == 1) {
+            var av: f64 = v;
+            if (av < zero) { av = zero - av; }
+            if (best < 0 || av < bv) {
                 best = i;
-                bk = k;
+                bv = av;
             }
         }
         i = i + 1;
@@ -1049,45 +1055,577 @@ fn _sr_nearest_index(values, target): i64 {
     return best;
 }
 
-# The broadband gain of balloon for the lookup angle tha (f32 bits) at elevation el (an index, or -1): the mean, in
-# f64 over the 8 bands, of the gain at the azimuth nearest tha, a missing or non-finite one read as the reference 1
-# (as is everything when el or the azimuth is missing). Mirrors `balloon_broadband_gain`.
+# cos 2π·p/d (integers, d > 0) as a0 + a1·√5 at out (two f64) where it is one of Niven's rational values (returns 1, a1
+# 0) or of the pentagon's family cos 36°, 72°, 108°, 144° (returns 2, a1 ±¼); 0 otherwise.
+fn _sr_bl_cosq(p, d, out): i64 {
+    var t = p % d;
+    if (t < 0) { t = t + d; }
+    store64(out + 8, 0);
+    if ((12 * t) % d == 0) {
+        var k = (12 * t) / d;
+        var v = 0 - 1;
+        if (k == 0) { v = 0x3FF0000000000000; }
+        if (k == 2 || k == 10) { v = 0x3FE0000000000000; }
+        if (k == 3 || k == 9) { v = 0; }
+        if (k == 4 || k == 8) { v = 0xBFE0000000000000; }
+        if (k == 6) { v = 0xBFF0000000000000; }
+        if (v != 0 - 1) {
+            store64(out, v);
+            return 1;
+        }
+    }
+    if ((10 * t) % d == 0) {
+        var m = (10 * t) / d;
+        var q = 0x3FD0000000000000;               # ¼
+        var nq = 0xBFD0000000000000;
+        if (m == 1 || m == 9) {
+            store64(out, q);
+            store64(out + 8, q);
+            return 2;
+        }
+        if (m == 2 || m == 8) {
+            store64(out, nq);
+            store64(out + 8, q);
+            return 2;
+        }
+        if (m == 3 || m == 7) {
+            store64(out, q);
+            store64(out + 8, nq);
+            return 2;
+        }
+        if (m == 4 || m == 6) {
+            store64(out, nq);
+            store64(out + 8, nq);
+            return 2;
+        }
+    }
+    return 0;
+}
+
+# 1 when direction component k (0: sin θ cos φ; 2: sin θ sin φ), whose factors are both irrational, is rational, its
+# value (a k/4) at out: (cos u + cos v)/2 with u = θ + φ − ¼ turn, v = θ − φ − ¼ turn, or (cos u − cos v)/2 with
+# u = θ − φ, v = θ + φ, in turns of 4·lat·lon (θ = i/(2·lat) turn, φ = j/lon turn); rational exactly when both cosines
+# are Niven's, or both the pentagon's with their √5 parts cancelling.
+fn _sr_bl_drat(i, lat, j, lon, k, out): i64 {
+    var d = 4 * lat * lon;
+    var a = 2 * i * lon;
+    var b = 4 * j * lat;
+    var q = lat * lon;
+    var u = a + b - q;
+    var v = a - b - q;
+    var sv: f64 = 1.0;
+    if (k == 2) {
+        u = a - b;
+        v = a + b;
+        sv = -1.0;
+    }
+    var cu: f64[2];
+    var cv: f64[2];
+    var ku = _sr_bl_cosq(u, d, &cu);
+    var kv = _sr_bl_cosq(v, d, &cv);
+    if (ku == 0 || ku != kv) { return 0; }
+    var zero: f64 = 0.0;
+    var s1: f64 = cu[1] + (sv * cv[1]);
+    if (s1 != zero) { return 0; }
+    var half: f64 = 0.5;
+    var r: f64 = (cu[0] + (sv * cv[0])) * half;
+    store64(out, load64(&r));
+    return 1;
+}
+
+# 1 when the f64 x is −0.
 #must_use
-fn _sr_balloon_gain(balloon, el, tha): f64 {
+fn _sr_bl_nz(x: f64): i64 {
+    var xv: f64 = x;
+    if (load64(&xv) == 0x8000000000000000) { return 1; }
+    return 0;
+}
+
+# The sign (−1, 0 or 1) of S − c, S the exact sum of the 8 f64 at t and c an f64: src/crsum.cyr's accumulator, exact
+# over f64's whole range (gains past its largest sum).
+#must_use
+fn _sr_bl_ssign(t, c: f64): i64 {
+    var acc[1072];
+    _sr_xs_clear(&acc);
     var one: f64 = 1.0;
-    var azs = directivity_balloon_azimuths(balloon);
-    var az = _sr_nearest_index(azs, tha);
-    if (az < 0 || el < 0) { return one; }
-    var flat = el * vec_len(azs) + az;
-    var nz = 0x8000000000000000;
+    var k = 0;
+    while (k < 8) {
+        var x: f64 = load64(t + k * 8);
+        _sr_xs_prod(&acc, x, one, 0);
+        k = k + 1;
+    }
+    _sr_xs_prod(&acc, c, one, 1);
+    return _sr_xs_sign(&acc);
+}
+
+# (c ± S)/2 rounded once to f32 (bits; neg 1 takes −S), S the exact sum of the 8 f64 at t: src/crsum.cyr's exact sum
+# while every term is within 2^1000 (its partial sums then stay finite), else big numbers. A zero is +0.
+#must_use
+fn _sr_bl_chan(t, c: f64, neg): i64 {
+    var w: f64[9];
+    var zero: f64 = 0.0;
+    var lim: f64 = 0x7E70000000000000;            # 2^1000
+    var wide = 0;
+    var k = 0;
+    while (k < 8) {
+        var x: f64 = load64(t + k * 8);
+        if (neg == 1) { x = zero - x; }
+        w[k] = x;
+        var ax: f64 = _sr_abs64(x);
+        if (ax > lim) { wide = 1; }
+        k = k + 1;
+    }
+    w[8] = c;
+    if (wide == 0) {
+        var two: f64 = 2.0;
+        return _sr_cr_sum_f32(&w, 9, two, 0);
+    }
+    var sb = _sr_bn_new(0);
+    k = 0;
+    while (k < 9 && sb != 0) {
+        var xv: f64 = w[k];
+        var xb = _sr_bn_f64(xv);
+        var ns = 0;
+        if (xb != 0) { ns = _sr_bn_add(sb, xb, 0); }
+        _sr_bn_free3(xb, sb, 0);
+        sb = ns;
+        k = k + 1;
+    }
+    var r = 0;
+    if (sb != 0) {
+        var hb = _sr_bn_ldexp(sb, 0 - 1);
+        if (hb != 0) { r = _sr_bn_f32(hb); }
+        _sr_bn_free(hb);
+    }
+    _sr_bn_free(sb);
+    return r;
+}
+
+# The heat map of the gain S/8 into out (4 f32, alpha 1), S the exact sum of the 8 f64 at t (zneg 1 when every term is
+# −0, so S is −0): t clamped to [0, 1], its band by S against 0, 2, 4, 6 and 8 exactly, each channel rounded once.
+fn _sr_bl_heat(t, zneg, out) {
+    var z: f64 = 0.0;
+    var two: f64 = 2.0;
+    var four: f64 = 4.0;
+    var six: f64 = 6.0;
+    var eight: f64 = 8.0;
+    var one = 0x3F800000;
+    var s0 = _sr_bl_ssign(t, z);
+    if (s0 < 0) { return _sr_color_set(out, 0, 0, one, one); }
+    if (s0 == 0) {
+        var gz = 0;
+        if (zneg == 1) { gz = 0x80000000; }
+        return _sr_color_set(out, 0, gz, one, one);
+    }
+    if (_sr_bl_ssign(t, eight) >= 0) { return _sr_color_set(out, one, 0, 0, one); }
+    if (_sr_bl_ssign(t, two) < 0) { return _sr_color_set(out, 0, _sr_bl_chan(t, z, 0), one, one); }
+    if (_sr_bl_ssign(t, four) < 0) { return _sr_color_set(out, 0, one, _sr_bl_chan(t, four, 1), one); }
+    var m4: f64 = z - four;
+    if (_sr_bl_ssign(t, six) < 0) { return _sr_color_set(out, _sr_bl_chan(t, m4, 0), one, 0, one); }
+    return _sr_color_set(out, one, _sr_bl_chan(t, eight, 1), 0, one);
+}
+
+# An azimuth slot (128 bytes, zeroed): 0 filled flag, 8 the colour (4 f32), 24 S's f64 sum, 32 Σ|terms|, 40 zneg, 48
+# the 8 terms, 112 r̃ = base + scale·(S̃/8), 120 its magnitude A = |base| + |scale|·Σ|terms|/8. Slot k < naz is azimuth
+# k's at elevation el; slot naz the reference gain 1 (eight 1s). Filled on first use; returns s.
+fn _sr_bl_slot(balloon, el, naz, k, br: f64, gs: f64, s) {
+    if (load64(s) == 1) { return s; }
+    var one: f64 = 1.0;
+    var nz: f64 = 0.0;
+    nz = nz * (nz - one);
+    var t = s + 48;
+    var flat = el * naz + k;
     var sum: f64 = nz;
+    var mag: f64 = 0.0;
+    var zneg = 1;
     var b = 0;
     while (b < NUM_BANDS) {
-        var g = directivity_balloon_gain_band(balloon, b);
         var gv: f64 = one;
-        if (g != 0 && flat < vec_len(g)) {
-            var x: f64 = vec_get(g, flat);
-            if (_sr_f64_finite(x) == 1) { gv = x; }
+        if (k < naz) {
+            var g = directivity_balloon_gain_band(balloon, b);
+            if (g != 0 && flat < vec_len(g)) {
+                var x: f64 = vec_get(g, flat);
+                if (_sr_f64_finite(x) == 1) { gv = x; }
+            }
         }
+        store64(t + b * 8, gv);
+        if (_sr_bl_nz(gv) == 0) { zneg = 0; }
         sum = sum + gv;
+        var ag: f64 = _sr_abs64(gv);
+        mag = mag + ag;
         b = b + 1;
     }
-    var nb: f64 = f64_from(NUM_BANDS);
-    var r: f64 = sum / nb;
-    return r;
+    store64(s + 24, sum);
+    store64(s + 32, mag);
+    store64(s + 40, zneg);
+    _sr_bl_heat(t, zneg, s + 8);
+    var eighth: f64 = 0.125;
+    var rt: f64 = br + (gs * (sum * eighth));
+    var abr: f64 = _sr_abs64(br);
+    var ags: f64 = _sr_abs64(gs);
+    var am: f64 = abr + (ags * (mag * eighth));
+    store64(s + 112, rt);
+    store64(s + 120, am);
+    store64(s, 1);
+    return s;
+}
+
+# The lookup's context (_sr_bl_* ctx, 256 bytes): 0 the azimuths' data, 8 naz, 24 the normalized front (3 f64), 48 f
+# (3 f64: the f32 values, or 0, 0, 1), 72 F = |f|² (the f64 sum), 80 lat, 88 lon, 96 i, 104 j, 112 the accurate data's
+# vertex (i·(lon + 1) + j, or -1), 120 the accurate sin θ, cos θ (6 f64) and sin φ, cos φ (6 f64) to 216, 216 θ's and
+# 224 φ's flag words, 232 the largest finite |azimuth|.
+
+# Fills ctx's accurate angle data for vertex (i, j) once.
+fn _sr_bl_acc(ctx) {
+    var key = load64(ctx + 96) * (load64(ctx + 88) + 1) + load64(ctx + 104);
+    if (load64(ctx + 112) == key) { return ctx; }
+    _sr_circ_angle_acc(load64(ctx + 96), 2 * load64(ctx + 80), ctx + 120);
+    _sr_circ_angle_acc(load64(ctx + 104), load64(ctx + 88), ctx + 168);
+    store64(ctx + 112, key);
+    return ctx;
+}
+
+# Direction component k of ctx's vertex as a big: exact where rational (exact 1 at *ex), else its triple-double
+# (within 2^-140 of it; *ex 0). dv is its fast value (exact when rational by the flags). 0 when an allocation fails.
+fn _sr_bl_dbig(ctx, k, dv: f64, ex): i64 {
+    var ft = load64(ctx + 216);
+    var fp = load64(ctx + 224);
+    var e0 = ft & 1;                              # sin θ exact
+    var e1 = (ft >> 1) & 1;                       # cos θ exact
+    var ep = (fp >> 1) & 1;                       # cos φ exact
+    if (k == 2) { ep = fp & 1; }                  # sin φ exact
+    store64(ex, 1);
+    if (k == 1 && e1 == 1) { return _sr_bn_f64(dv); }
+    if (k != 1 && e0 == 1 && ep == 1) { return _sr_bn_f64(dv); }   # rational factors: their f64 product is exact
+    if (k != 1 && e0 == 0 && ep == 0) {
+        var rq: f64[1];
+        if (_sr_bl_drat(load64(ctx + 96), load64(ctx + 80), load64(ctx + 104), load64(ctx + 88), k, &rq) == 1) {
+            var rv: f64 = rq[0];
+            return _sr_bn_f64(rv);
+        }
+    }
+    store64(ex, 0);                               # an exact zero factor's triple-double is 0 too (a quadrant angle)
+    _sr_bl_acc(ctx);
+    var p0: f64 = 0.0;
+    var p1: f64 = 0.0;
+    var p2: f64 = 0.0;
+    if (k == 1) {
+        p0 = load64(ctx + 144);
+        p1 = load64(ctx + 152);
+        p2 = load64(ctx + 160);
+    } else {
+        var ph = ctx + 192;                       # cos φ
+        if (k == 2) { ph = ctx + 168; }           # sin φ
+        var a0: f64 = load64(ctx + 120);
+        var a1: f64 = load64(ctx + 128);
+        var a2: f64 = load64(ctx + 136);
+        var b0: f64 = load64(ph);
+        var b1: f64 = load64(ph + 8);
+        var b2: f64 = load64(ph + 16);
+        var q0, q1, q2 = _sr_km_td_mul(a0, a1, a2, b0, b1, b2);
+        p0 = q0;
+        p1 = q1;
+        p2 = q2;
+    }
+    var x0 = _sr_bn_f64(p0);
+    var x1 = _sr_bn_f64(p1);
+    var x2 = _sr_bn_f64(p2);
+    var s = 0;
+    if (x0 != 0 && x1 != 0 && x2 != 0) {
+        var s1 = _sr_bn_add(x0, x1, 0);
+        if (s1 != 0) { s = _sr_bn_add(s1, x2, 0); }
+        _sr_bn_free(s1);
+    }
+    _sr_bn_free3(x0, x1, x2);
+    return s;
+}
+
+# The sign of c − cos m for c = d·front of ctx's vertex (fast direction d0, d1, d2) and m the big midpoint: P² against
+# cos²m·F with the signs of P = d·f and cos m, each within its bound (P's from the triple-doubles, 2^-140; cos m's
+# 2^-160). 0 when that doesn't decide (within 2^-120) or an allocation fails.
+#must_use
+fn _sr_bl_cmpx(ctx, d0: f64, d1: f64, d2: f64, mb): i64 {
+    var dv: f64[3];
+    dv[0] = d0;
+    dv[1] = d1;
+    dv[2] = d2;
+    var zero: f64 = 0.0;
+    var p = _sr_bn_new(0);
+    var f2 = _sr_bn_new(0);
+    var pe: f64 = 0.0;
+    var k = 0;
+    while (k < 3 && p != 0 && f2 != 0) {
+        var fk: f64 = load64(ctx + 48 + k * 8);
+        var ex[8];
+        var db = _sr_bl_dbig(ctx, k, dv[k], &ex);
+        var fb = _sr_bn_f64(fk);
+        var np = 0;
+        var nf = 0;
+        if (db != 0 && fb != 0) {
+            var pr = _sr_bn_mul(db, fb);
+            var ff = _sr_bn_mul(fb, fb);
+            if (pr != 0) { np = _sr_bn_add(p, pr, 0); }
+            if (ff != 0) { nf = _sr_bn_add(f2, ff, 0); }
+            _sr_bn_free3(pr, ff, 0);
+        }
+        if (load64(&ex) == 0) {
+            var ad: f64 = _sr_abs64(dv[k]);
+            var af: f64 = _sr_abs64(fk);
+            pe = pe + ((ad * af) * _SR_BL_ACC);
+        }
+        _sr_bn_free3(db, fb, 0);
+        _sr_bn_free3(p, f2, 0);
+        p = np;
+        f2 = nf;
+        k = k + 1;
+    }
+    var cm = _sr_mp_sc(mb, 0 - 160, 1);
+    var s = 0;
+    if (p != 0 && f2 != 0 && cm != 0) {
+        var pv: f64 = _sr_bn_to64(p);
+        var kv: f64 = _sr_bn_to64(cm);
+        var fv: f64 = _sr_bn_to64(f2);
+        var ap: f64 = _sr_abs64(pv);
+        var ak: f64 = _sr_abs64(kv);
+        var tiny: f64 = _SR_BL_CM;
+        var four: f64 = 4.0;
+        var sp = 0;
+        if (ap > pe * four) { sp = _sr_hf_bsign(p); }
+        var sk = 0;
+        if (ak > tiny * four) { sk = _sr_hf_bsign(cm); }
+        var rf: f64 = f64_sqrt(fv);
+        if (sp != 0 && sk != 0 && sp != sk) { s = sp; }
+        if (sp == 0 && sk != 0 && ak > (four * pe) / rf) { s = 0 - sk; }
+        if (sk == 0 && sp != 0 && ap > (four * tiny) * rf) { s = sp; }
+        if (sp != 0 && sp == sk) {
+            var p2 = _sr_bn_mul(p, p);
+            var k2 = _sr_bn_mul(cm, cm);
+            var kf = 0;
+            if (k2 != 0) { kf = _sr_bn_mul(k2, f2); }
+            if (p2 != 0 && kf != 0) {
+                var dd = _sr_bn_add(p2, kf, 1);
+                if (dd != 0) {
+                    var dvv: f64 = _sr_bn_to64(dd);
+                    var adv: f64 = _sr_abs64(dvv);
+                    var e: f64 = (((ap * pe) + (pe * pe)) + ((ak * fv) * tiny)) * four;
+                    if (adv > e) { s = sp * _sr_hf_bsign(dd); }
+                }
+                _sr_bn_free(dd);
+            }
+            _sr_bn_free3(p2, k2, kf);
+        }
+    }
+    _sr_bn_free3(p, f2, cm);
+    return s;
+}
+
+# The sign of θ − m, θ = acos(d·front) of ctx's vertex (θ̃ within eθ) and m = (a + b)/2: 0 for the tie taken (m = 0
+# with d·front within 2^-120 of 1, or undecided).
+#must_use
+fn _sr_bl_side(ctx, a: f64, b: f64, th: f64, eth: f64, d0: f64, d1: f64, d2: f64): i64 {
+    var zero: f64 = 0.0;
+    var half: f64 = 0.5;
+    var sum: f64 = a + b;                         # its sign is the exact sum's
+    if (sum < zero) { return 1; }
+    var tl: f64 = th - eth;
+    if (sum == zero) {                            # m = 0: θ > 0 unless d·front = 1, the tie
+        if (tl > zero) { return 1; }
+        var r = 1;
+        var bz = _sr_bn_new(0);
+        if (bz != 0 && _sr_bl_cmpx(ctx, d0, d1, d2, bz) >= 0) { r = 0; }   # the sign of c − cos 0
+        _sr_bn_free(bz);
+        return r;
+    }
+    var m: f64 = sum * half;
+    var am: f64 = _sr_abs64(m);
+    var em: f64 = (am * _SR_BL_U52) + _SR_BL_MIN;
+    var mh: f64 = m + em;
+    var ml: f64 = m - em;
+    if (tl > mh) { return 1; }
+    var th2: f64 = th + eth;
+    if (th2 < ml) { return 0 - 1; }
+    var b1 = _sr_bn_f64(a);
+    var b2 = _sr_bn_f64(b);
+    var s = 0;
+    if (b1 != 0 && b2 != 0) {
+        var bs = _sr_bn_add(b1, b2, 0);
+        if (bs != 0) {
+            var mb = _sr_bn_ldexp(bs, 0 - 1);
+            if (mb != 0) { s = 0 - _sr_bl_cmpx(ctx, d0, d1, d2, mb); }
+            _sr_bn_free(mb);
+        }
+        _sr_bn_free(bs);
+    }
+    _sr_bn_free3(b1, b2, 0);
+    return s;
+}
+
+# The nearest azimuth's index to θ = acos(d·front) for ctx's vertex (fast direction d0, d1, d2), or -1 when none is
+# finite: by θ̃ in f64 when its margin decides, else pairwise by _sr_bl_side.
+#must_use
+fn _sr_bl_lookup(ctx, d0: f64, d1: f64, d2: f64): i64 {
+    var az = load64(ctx);
+    var naz = load64(ctx + 8);
+    var zero: f64 = 0.0;
+    var one: f64 = 1.0;
+    var f0: f64 = load64(ctx + 24);
+    var f1: f64 = load64(ctx + 32);
+    var f2: f64 = load64(ctx + 40);
+    var t0: f64 = d0 * f0;
+    var t1: f64 = d1 * f1;
+    var t2: f64 = d2 * f2;
+    var c: f64 = (t0 + t1) + t2;
+    var a0: f64 = load64(&t0) & 0x7FFFFFFFFFFFFFFF;
+    var a1: f64 = load64(&t1) & 0x7FFFFFFFFFFFFFFF;
+    var a2: f64 = load64(&t2) & 0x7FFFFFFFFFFFFFFF;
+    var k32: f64 = 32.0;
+    var dc: f64 = (((a0 + a1) + a2) * (k32 * _sr_xq_slack)) + _SR_XQ_TINY;
+    var cl: f64 = c;
+    if (cl > one) { cl = one; }
+    if (cl < zero - one) { cl = zero - one; }
+    var th: f64 = _sr_km_cr_acos(cl);
+    var acl: f64 = load64(&cl) & 0x7FFFFFFFFFFFFFFF;
+    var u: f64 = one - acl;
+    var eth: f64 = 0.0;
+    var two: f64 = 2.0;
+    if (u > two * dc) {
+        eth = (two * dc) / f64_sqrt(u);
+    } else {
+        var eight: f64 = 8.0;
+        eth = f64_sqrt(eight * (u + dc));
+    }
+    eth = (eth + (th * _SR_BL_U51)) + _SR_XQ_TINY;
+    # One pass: the nearest azimuth (the first of equal distances) and the least distance dn among the other values.
+    var best = 0 - 1;
+    var bd: f64 = 0.0;
+    var bv = 0;
+    var dn: f64 = 0x7FF0000000000000;
+    var k = 0;
+    while (k < naz) {
+        var av = load64(az + k * 8);
+        if ((av & 0x7FF0000000000000) != 0x7FF0000000000000) {
+            var a: f64 = load64(az + k * 8);
+            var t: f64 = a - th;
+            var dk: f64 = load64(&t) & 0x7FFFFFFFFFFFFFFF;
+            if (best < 0) {
+                best = k;
+                bd = dk;
+                bv = av;
+            } elif (dk < bd) {
+                if (bd < dn) { dn = bd; }
+                best = k;
+                bd = dk;
+                bv = av;
+            } elif (av != bv && dk < dn) {
+                dn = dk;
+            }
+        }
+        k = k + 1;
+    }
+    if (best < 0) { return best; }
+    var amax: f64 = load64(ctx + 232);
+    var e8: f64 = 8.0;
+    var marg: f64 = (two * eth) + (((amax + amax) + e8) * _SR_BL_U51);
+    if (dn - bd > marg || bd != bd) { return best; }       # a NaN θ (an infinite front): the first finite azimuth
+    best = 0 - 1;
+    k = 0;
+    while (k < naz) {
+        var a: f64 = load64(az + k * 8);
+        if (_sr_f64_finite(a) == 1) {
+            if (best < 0) {
+                best = k;
+            } else {
+                var b: f64 = load64(az + best * 8);
+                if (a != b) {
+                    var s = _sr_bl_side(ctx, a, b, th, eth, d0, d1, d2);
+                    if (s != 0 && ((a < b && s < 0) || (a > b && s > 0))) { best = k; }
+                }
+            }
+        }
+        k = k + 1;
+    }
+    return best;
+}
+
+# Position coordinate c + d·r of ctx's vertex exactly (f32 bits): k the component, d its fast value, the slot s's terms
+# (S), br and gs the base and scale (finite): r = br + gs·S/8 and d as big numbers, x rounded once. Exact where d is
+# rational; else d is its triple-double, within 2^-140, and x the f32 nearest that value: the correctly rounded one
+# unless x lies within 2^-130 of a midpoint (plan §5's gap; an irrational x is never on one). An exact zero takes IEEE
+# 754's sign on the exact terms. Falls back to the f64 value xf when an allocation fails.
+#must_use
+fn _sr_bl_posx(ctx, k, c: f64, d: f64, s, br: f64, gs: f64, xf: f64): i64 {
+    var res = f32_from(xf);
+    var ex[8];
+    var db = _sr_bl_dbig(ctx, k, d, &ex);         # *ex: exact or not (the rounding is the same either way)
+    var sb = _sr_bn_new(0);
+    var b = 0;
+    while (b < NUM_BANDS && sb != 0) {
+        var tv: f64 = load64(s + 48 + b * 8);
+        var tb = _sr_bn_f64(tv);
+        var ns = 0;
+        if (tb != 0) { ns = _sr_bn_add(sb, tb, 0); }
+        _sr_bn_free3(tb, sb, 0);
+        sb = ns;
+        b = b + 1;
+    }
+    var gb = _sr_bn_f64(gs);
+    var bb = _sr_bn_f64(br);
+    var cb = _sr_bn_f64(c);
+    var gsb = 0;
+    var rb = 0;
+    var x = 0;
+    if (sb != 0 && gb != 0) { gsb = _sr_bn_mul(sb, gb); }
+    if (gsb != 0) {
+        var g8 = _sr_bn_ldexp(gsb, 0 - 3);
+        if (g8 != 0 && bb != 0) { rb = _sr_bn_add(bb, g8, 0); }
+        _sr_bn_free(g8);
+    }
+    if (rb != 0 && db != 0 && cb != 0) {
+        var pb = _sr_bn_mul(db, rb);
+        if (pb != 0) { x = _sr_bn_add(cb, pb, 0); }
+        _sr_bn_free(pb);
+    }
+    if (x != 0) {
+        res = _sr_bn_f32(x);
+        if (_sr_bn_is0(x) == 1) { res = _sr_bl_zero(c, d, rb, s, br, gs); }
+    }
+    _sr_bn_free3(db, sb, gb);
+    _sr_bn_free3(bb, cb, gsb);
+    _sr_bn_free3(rb, x, 0);
+    return res;
+}
+
+# The IEEE sign of an exactly zero c + d·r (f32 bits, ±0). It is −0 only when c is −0 and d·r is a −0 (a nonzero c
+# cancelling, or +0, gives +0). d·r is a zero there: d's sign (its fast value's, an exact zero's own sign) xor r's,
+# r's being the exact r's (rb) or, when r is exactly zero, its own zero's: −0 only when base is −0 and gain·scale is a
+# −0 (a zero gain, S exactly 0, signed −0 when every term is −0, or a zero scale).
+#must_use
+fn _sr_bl_zero(c: f64, d: f64, rb, s, br: f64, gs: f64): i64 {
+    if (_sr_bl_nz(c) == 0) { return 0; }
+    var dv: f64 = d;
+    var dn = (load64(&dv) >> 63) & 1;
+    var rn = 0;
+    if (_sr_bn_is0(rb) == 0) {
+        rn = _sr_bn_sgn(rb);
+    } else {
+        var zero: f64 = 0.0;
+        var ss = _sr_bl_ssign(s + 48, zero);
+        var gn = 0;
+        if (ss < 0) { gn = 1; }
+        if (ss == 0) { gn = load64(s + 40); }
+        var gv: f64 = gs;
+        var pn = gn ^ ((load64(&gv) >> 63) & 1);
+        if (_sr_bl_nz(br) == 1 && (ss == 0 || gs == zero) && pn == 1) { rn = 1; }
+    }
+    if ((dn ^ rn) == 1) { return 0x80000000; }
+    return 0;
 }
 
 # The mesh of balloon (a goonj DirectivityBalloon) into out from the allocator a: a lat × lon sphere about center
 # (3 f32) whose radius in each direction is base_radius + gain · gain_scale (f32 bits), gain the broadband gain off
 # the front axis (3 f32; +Z when shorter than f32::EPSILON) at the elevation nearest 0, coloured by the heat map of
 # the gain. lat_segments and lon_segments are clamped to 1024; fewer than 2 or 3 gives an empty mesh. Triangles face
-# outward. out, or 0 when an allocation fails. Mirrors `directivity_balloon_to_mesh`.
-#
-# The vertices are the f64 formula, rounded once (sin and cos correctly rounded). The gain lookup (which azimuth and
-# elevation, an index) follows Rust's f32 sequence (D4 rule a), its sin, cos and acos correctly rounded: with f32 π
-# just above π, sin θ at the bottom pole is −8.7e-8, so in f64 the pole's lookup angle wanders around π/2, where a
-# table symmetric about it ties, and neighbouring pole vertices take different gains; Rust's f32 rounding makes them
-# tie alike.
+# outward. out, or 0 when an allocation fails. Mirrors `directivity_balloon_to_mesh`; exact (this section's header).
 fn sr_directivity_balloon_to_mesh(balloon, center, front, base_radius, gain_scale, lat_segments, lon_segments, a, out) {
     var lat = lat_segments & 0xFFFFFFFF;
     var lon = lon_segments & 0xFFFFFFFF;
@@ -1095,79 +1633,187 @@ fn sr_directivity_balloon_to_mesh(balloon, center, front, base_radius, gain_scal
     if (lat > SR_MAX_SEGMENTS) { lat = SR_MAX_SEGMENTS; }
     if (lon > SR_MAX_SEGMENTS) { lon = SR_MAX_SEGMENTS; }
     _sr_debug("soorat::acoustic_render: building directivity balloon");
-    var f0 = load32(front);
-    var f1 = load32(front + 4);
-    var f2 = load32(front + 8);
-    var fss = _sr_f32_add(_sr_f32_add(_sr_f32_mul(f0, f0), _sr_f32_mul(f1, f1)), _sr_f32_mul(f2, f2));
-    var fsw: f64 = f32_to(fss);
-    var flen = f32_from(f64_sqrt(fsw));
-    var flw: f64 = f32_to(flen);
-    if (flw > _SR_F32_EPS) {
-        f0 = _sr_f32_div(f0, flen);
-        f1 = _sr_f32_div(f1, flen);
-        f2 = _sr_f32_div(f2, flen);
-    } else {
-        f0 = 0;
-        f1 = 0;
-        f2 = 0x3F800000;
+    var zero: f64 = 0.0;
+    var one: f64 = 1.0;
+    var ctx[256];
+    memset(&ctx, 0, 256);
+    var k = 0;
+    var azs = directivity_balloon_azimuths(balloon);
+    var naz = 0;
+    if (azs != 0) {
+        naz = vec_len(azs);
+        store64(&ctx, load64(azs));
     }
-    var el = _sr_nearest_index(directivity_balloon_elevations(balloon), 0);
+    store64(&ctx + 8, naz);
+    var amax: f64 = 0.0;
+    k = 0;
+    while (k < naz) {
+        var av: f64 = vec_get(azs, k);
+        var aa: f64 = load64(&av) & 0x7FFFFFFFFFFFFFFF;
+        if (_sr_f64_finite(av) == 1 && aa > amax) { amax = aa; }
+        k = k + 1;
+    }
+    store64(&ctx + 232, amax);
+    store64(&ctx + 80, lat);
+    store64(&ctx + 88, lon);
+    store64(&ctx + 112, 0 - 1);
+    var fw: f64[3];
+    var fnan = 0;
+    var finf = 0;
+    k = 0;
+    while (k < 3) {
+        var fx: f64 = f32_to(load32(front + k * 4) & 0xFFFFFFFF);
+        fw[k] = fx;
+        if (fx != fx) { fnan = 1; }
+        var ff: f64 = fx - fx;
+        if (ff != zero && fx == fx) { finf = 1; }
+        k = k + 1;
+    }
+    var fz = 0;                                   # the default +Z
+    if (fnan == 1) {
+        fz = 1;
+    } elif (finf == 0) {                          # the guard |f| > f32::EPSILON, on the exact |f|²
+        var sq: f64[4];
+        sq[0] = fw[0] * fw[0];                    # exact: an f32 squared
+        sq[1] = fw[1] * fw[1];
+        sq[2] = fw[2] * fw[2];
+        sq[3] = _SR_BL_EPS2;
+        if (_sr_exact_sign(&sq, 4) <= 0) { fz = 1; }
+    }
+    # An infinite front passes the guard: f/∞ holds a NaN, so every d·f, θ and distance is NaN, and the first finite
+    # azimuth wins (_sr_bl_lookup's comparisons are false), as Rust's total_cmp gives.
+    if (fz == 1) {
+        fw[0] = zero;
+        fw[1] = zero;
+        fw[2] = one;
+    }
+    var fs: f64 = ((fw[0] * fw[0]) + (fw[1] * fw[1])) + (fw[2] * fw[2]);
+    var fl: f64 = f64_sqrt(fs);
+    k = 0;
+    while (k < 3) {
+        var fv: f64 = fw[k];
+        store64(&ctx + 48 + k * 8, fv);
+        var fq: f64 = fv / fl;
+        store64(&ctx + 24 + k * 8, fq);
+        k = k + 1;
+    }
+    store64(&ctx + 72, fs);
+    var el = _sr_bl_nearest0(directivity_balloon_elevations(balloon));
     if (_sr_mesh_alloc(a, out, (lat + 1) * (lon + 1), lat * lon * 6) == 0) { return 0; }
-    var trig = alloc_via(a, (lon + 1) * 24);
-    if (trig == 0) { return 0; }
-    var pi: f64 = _SR_PI32;
-    var two: f64 = 2.0;
-    var flon: f64 = f64_from(lon);
-    var flat: f64 = f64_from(lat);
-    var pi32 = 0x40490FDB;
-    var tau32 = 0x40C90FDB;
-    var lon32 = f32_from(flon);
-    var lat32 = f32_from(flat);
+    var trig = alloc_via(a, (lon + 1) * 32);
+    var slots = alloc_via(a, (naz + 1) * 128);
+    if (trig == 0 || slots == 0) { return 0; }
+    memset(slots, 0, (naz + 1) * 128);
     var j = 0;
     while (j <= lon) {
-        var fj: f64 = f64_from(j);
-        var phi: f64 = ((two * pi) * fj) / flon;
-        store64(trig + j * 24, _sr_km_cr_sin(phi));
-        store64(trig + j * 24 + 8, _sr_km_cr_cos(phi));
-        var ph32 = _sr_f32_div(_sr_f32_mul(tau32, f32_from(fj)), lon32);
-        store32(trig + j * 24 + 16, _sr_ac_sin32(ph32));
-        store32(trig + j * 24 + 20, _sr_ac_cos32(ph32));
+        _sr_circ_angle(j, lon, trig + j * 32);
+        store64(trig + j * 32 + 24, _sr_uv_div(j, lon));
         j = j + 1;
     }
-    var cx: f64 = f32_to(load32(center));
-    var cy: f64 = f32_to(load32(center + 4));
-    var cz: f64 = f32_to(load32(center + 8));
-    var br: f64 = f32_to(base_radius);
-    var gs: f64 = f32_to(gain_scale);
+    var cw: f64[3];
+    cw[0] = f32_to(load32(center) & 0xFFFFFFFF);
+    cw[1] = f32_to(load32(center + 4) & 0xFFFFFFFF);
+    cw[2] = f32_to(load32(center + 8) & 0xFFFFFFFF);
+    var br: f64 = f32_to(base_radius & 0xFFFFFFFF);
+    var gs: f64 = f32_to(gain_scale & 0xFFFFFFFF);
+    var fbr: f64 = br - br;
+    var fgs: f64 = gs - gs;
+    var rfin = 0;
+    if (fbr == zero && fgs == zero) { rfin = 1; }
+    var ke: f64 = _SR_PR_ERR;
+    var k32: f64 = 32.0;
+    var big: f64 = 0x7E70000000000000;            # 2^1000: a radius magnitude the f64 path takes
     var vb = load64(out);
-    var k = 0;
+    var vi = 0;
+    var pa: f64[3];
     var i = 0;
     while (i <= lat) {
-        var fi: f64 = f64_from(i);
-        var th: f64 = (pi * fi) / flat;
-        var st: f64 = _sr_km_cr_sin(th);
-        var ct: f64 = _sr_km_cr_cos(th);
-        var th32 = _sr_f32_div(_sr_f32_mul(pi32, f32_from(fi)), lat32);
-        var st32 = _sr_ac_sin32(th32);
-        var ct32 = _sr_ac_cos32(th32);
+        _sr_circ_angle(i, 2 * lat, &pa);
+        var st: f64 = pa[0];
+        var ct: f64 = pa[1];
+        var ft = load64(&pa + 16);
+        var es = ft & 1;
+        var ec = (ft >> 1) & 1;
+        store64(&ctx + 96, i);
+        store64(&ctx + 216, ft);
+        var ny = _sr_circ_pos(zero, one, ct, ec, i, 2 * lat, 1);
+        var vv = _sr_uv_div(i, lat);
         j = 0;
         while (j <= lon) {
-            var sph: f64 = load64(trig + j * 24);
-            var cph: f64 = load64(trig + j * 24 + 8);
-            var dx32 = _sr_f32_mul(st32, load32(trig + j * 24 + 20));
-            var dz32 = _sr_f32_mul(st32, load32(trig + j * 24 + 16));
-            var c32 = _sr_f32_add(_sr_f32_add(_sr_f32_mul(dx32, f0), _sr_f32_mul(ct32, f1)), _sr_f32_mul(dz32, f2));
-            var gain: f64 = _sr_balloon_gain(balloon, el, _sr_ac_acos32(_sr_clamp32(c32, 0xBF800000, 0x3F800000)));
-            var d0: f64 = st * cph;
-            var d2: f64 = st * sph;
-            var r: f64 = br + (gain * gs);
-            var v = vb + k * 48;
-            _sr_put3(v, cx + (d0 * r), cy + (ct * r), cz + (d2 * r));
-            _sr_put3(v + 12, d0, ct, d2);
-            var fj2: f64 = f64_from(j);
-            _sr_put2(v + 24, fj2 / flon, fi / flat);
-            sr_visualization_heat_map(f32_from(gain), v + 32);
-            k = k + 1;
+            var t = trig + j * 32;
+            var sp: f64 = load64(t);
+            var cp: f64 = load64(t + 8);
+            var fp = load64(t + 16);
+            store64(&ctx + 104, j);
+            store64(&ctx + 224, fp);
+            var d0: f64 = st * cp;
+            var d2: f64 = st * sp;
+            var a0: f64 = load64(&d0) & 0x7FFFFFFFFFFFFFFF;
+            var e0: f64 = a0 * ke;
+            var nx = f32_from(d0 - e0);
+            if (nx != f32_from(d0 + e0)) {
+                nx = _sr_trig_prod(st, es, i, 2 * lat, 0, cp, (fp >> 1) & 1, j, lon, 1, one);
+            }
+            var a2: f64 = load64(&d2) & 0x7FFFFFFFFFFFFFFF;
+            var e2: f64 = a2 * ke;
+            var nz = f32_from(d2 - e2);
+            if (nz != f32_from(d2 + e2)) { nz = _sr_trig_prod(st, es, i, 2 * lat, 0, sp, fp & 1, j, lon, 0, one); }
+            var azi = naz;
+            if (el >= 0) {
+                azi = _sr_bl_lookup(&ctx, d0, ct, d2);
+                if (azi < 0) { azi = naz; }
+            }
+            var s = slots + azi * 128;
+            if (load64(s) == 0) { _sr_bl_slot(balloon, el, naz, azi, br, gs, s); }
+            var v = vb + vi * 48;
+            var rt: f64 = load64(s + 112);
+            var am: f64 = load64(s + 120);
+            var dk: f64[3];
+            dk[0] = d0;
+            dk[1] = ct;
+            dk[2] = d2;
+            var q = 0;
+            while (q < 3) {
+                var c: f64 = cw[q];
+                var d: f64 = dk[q];
+                var fc: f64 = c - c;
+                var r = 0;
+                if (rfin == 0) {
+                    var gsig: f64 = zero;                 # the gain's stand-in: its sign (a zero's sign never matters)
+                    var sg = _sr_bl_ssign(s + 48, zero);
+                    if (sg > 0) { gsig = one; }
+                    if (sg < 0) { gsig = zero - one; }
+                    var rs: f64 = br + (gsig * gs);
+                    var xs: f64 = c + (d * rs);
+                    r = f32_from(xs);
+                } elif (fc != zero) {
+                    r = f32_from(c);
+                } elif (d == zero && (load64(&c) != 0x8000000000000000)) {
+                    r = f32_from(c);                      # d exactly 0 (a zero factor): c + ±0 is c, +0 for c = +0
+                } else {
+                    var x: f64 = c + (d * rt);
+                    var ad: f64 = load64(&d) & 0x7FFFFFFFFFFFFFFF;
+                    var ac: f64 = load64(&c) & 0x7FFFFFFFFFFFFFFF;
+                    var ax: f64 = load64(&x) & 0x7FFFFFFFFFFFFFFF;
+                    var eb: f64 = ((((k32 * ad) * am) + ac) + ax) * _sr_xq_slack;
+                    eb = eb + _SR_XQ_TINY;
+                    var xl: f64 = x - eb;
+                    var xh: f64 = x + eb;
+                    r = f32_from(xl);
+                    if (am >= big || r != f32_from(xh) || ax != ax) {
+                        r = _sr_bl_posx(&ctx, q, c, d, s, br, gs, x);
+                    }
+                }
+                store32(v + q * 4, r);
+                q = q + 1;
+            }
+            store32(v + 12, nx);
+            store32(v + 16, ny);
+            store32(v + 20, nz);
+            store32(v + 24, load64(t + 24));
+            store32(v + 28, vv);
+            memcpy(v + 32, s + 8, 16);
+            vi = vi + 1;
             j = j + 1;
         }
         i = i + 1;

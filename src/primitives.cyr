@@ -14,10 +14,6 @@
 # Rust 1.2.0 takes f32 angles and f32 sin and cos (ADR 0002 #40): wrong on every sphere and cylinder row and 3 of 7
 # planes. The cube is constants.
 
-# std::f32::consts::PI widened: src/acoustic_render.cyr's Rust-sequence path keeps it until that module's Part 0 bite
-# (PART0).
-var _SR_PI32: f64 = f32_to(0x40490FDB);
-
 # White, as an SrVertex3D's color (two words).
 var _SR_WHITE_LO = 0x3F8000003F800000;
 var _SR_WHITE_HI = 0x3F8000003F800000;

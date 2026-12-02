@@ -3181,15 +3181,6 @@ def flat(vs):
     return [x for v in vs for x in v]
 
 
-def explain_vertices(rust, mine, alts):
-    """True when every 12-float vertex of Rust's that differs from mine equals one of alts(k)'s candidates."""
-    for k in range(len(mine) // 12):
-        got = rust[12 * k:12 * k + 12]
-        if not same(mine[12 * k:12 * k + 12], got) and not any(same(a, got) for a in alts(k)):
-            return False
-    return True
-
-
 def unit_t_ref(v, mn, mx):
     rng = mx - mn
     if not math.isfinite(v) or math.isnan(rng) or rng <= 2.220446049250313e-16:
@@ -5609,102 +5600,237 @@ def pressure_slice_ref(dims, vals, org, sp, y, mode, alpha, f32):
     return xz_mesh(nx, nz, org[0], org[2], gy, sp, sp, f32, color)
 
 
-def nearest_idx(values, target, q):
-    """Rust's nearest_index: the first finite value at the least |v − target| (a NaN distance after every number)."""
-    best, bk = None, None
-    for i, v in enumerate(values):
-        if not math.isfinite(v):
+# ── directivity_balloon_to_mesh: the correctness reference (ADR 0003) ──────────────────────────────────────────────
+# θ = π·i/lat and φ = 2π·j/lon exactly (π exact: the constants rule); the direction (sin θ cos φ, cos θ, sin θ sin φ)
+# exactly; the front normalized exactly (its guard on the exact length); the lookup angle acos(dir·front) exactly, its
+# nearest azimuth by exact distances (the first of equal ones); the gain the exact band mean S/8 (goonj's f64 gains, a
+# missing or non-finite one 1, the sum from −0 as Rust's); the radius base + gain·scale, each position centre +
+# dir·radius, the normal the direction, the UVs j/lon and i/lat and the colour the heat map of the gain, each rounded
+# once. A direction component is rational only where Niven's theorem or the pentagon pair cos 36° − cos 72° = ½ makes it
+# so (a k/4: Conway and Jones); `_bl_d` takes such a value exactly when it lies within 10^-150 of a k/4 at 200 digits.
+
+_BL_TIE_DIGITS = 400
+
+
+def _bl_factors(ti, tj, k):
+    """Direction component k's factors (t, which): sin (0) or cos (1) of 2πt."""
+    return [[(ti, 0), (tj, 1)], [(ti, 1)], [(ti, 0), (tj, 0)]][k]
+
+
+_BL_D = {}
+
+
+def _bl_d(ti, tj, k, digits):
+    """Direction component k as (value, err): an exact Fraction (err 0) where it is rational, else an approximation at
+    digits with its bound."""
+    key = (ti, tj, k)
+    fs = _bl_factors(ti, tj, k)
+    ex = [_trig_exact(t, w) for t, w in fs]
+    if all(e is not None for e in ex):
+        v = _Q(1)
+        for e in ex:
+            v *= e
+        return v, _Q(0)
+    if any(e == 0 for e in ex if e is not None):
+        return _Q(0), _Q(0)
+    if key not in _BL_D:                           # rational? (a k/4 within 10^-150 at 200 digits)
+        val, top = _Q(1), _Q(1)
+        for (t, w), e in zip(fs, ex):
+            sv, cv, err = _sc2pi(t, 200)
+            v = e if e is not None else (sv if w == 0 else cv)
+            er = _Q(0) if e is not None else err
+            val *= v
+            top *= abs(v) + er
+        q = _Q(round(val * 4), 4)
+        _BL_D[key] = q if abs(val - q) < _Q(1, 10 ** 150) else None
+    if _BL_D[key] is not None:
+        return _BL_D[key], _Q(0)
+    val, top = _Q(1), _Q(1)
+    for (t, w), e in zip(fs, ex):
+        sv, cv, err = _sc2pi(t, digits)
+        v = e if e is not None else (sv if w == 0 else cv)
+        er = _Q(0) if e is not None else err
+        val *= v
+        top *= abs(v) + er
+    return val, top - abs(val)
+
+
+def _bl_zero_sign(ti, tj, k):
+    """The IEEE sign bit of an exactly zero direction component: its factors' signs xor-ed (a zero factor is +0)."""
+    sign = 0
+    for t, w in _bl_factors(ti, tj, k):
+        e = _trig_exact(t, w)
+        v = e if e is not None else (_sc2pi(t, 40)[0] if w == 0 else _sc2pi(t, 40)[1])
+        sign ^= 1 if v < 0 else 0
+    return sign
+
+
+def _dec_sqrt_q(x, digits):
+    """√x (a Fraction ≥ 0) as a Fraction within 10^-digits·max(1, √x)."""
+    with decimal.localcontext() as ctx:
+        ctx.prec = digits + 20
+        r = (decimal.Decimal(x.numerator) / decimal.Decimal(x.denominator)).sqrt()
+    return _Q(r)
+
+
+def _dec_cos_q(m, digits):
+    """cos m (a Fraction, |m| ≤ 4) as (Fraction, err)."""
+    with decimal.localcontext() as ctx:
+        ctx.prec = digits + 10
+        _, c = _dec_taylor(decimal.Decimal(m.numerator) / decimal.Decimal(m.denominator),
+                           decimal.Decimal(10) ** -(digits + 8))
+    return _Q(c), _Q(1, 10 ** digits)
+
+
+def _bl_c(ti, tj, fq, F, digits):
+    """dir·front at digits as (value, err): (Σ d_k·f_k)/√F, f Fractions, F = Σ f²."""
+    val, err = _Q(0), _Q(0)
+    for k in range(3):
+        if fq[k] == 0:
             continue
-        dd = abs(q(v - target))
-        if best is None or (math.isnan(bk) and not math.isnan(dd)) or (not math.isnan(dd) and dd < bk):
-            best, bk = i, dd
+        v, e = _bl_d(ti, tj, k, digits)
+        val += v * fq[k]
+        err += e * abs(fq[k])
+    s = _dec_sqrt_q(F, digits)
+    se = _Q(1, 10 ** digits) * max(_Q(1), s)
+    c = val / s
+    return c, (err + abs(val) * se / s) / (s - se) + _Q(1, 10 ** digits)
+
+
+def _bl_side(ti, tj, fq, F, m):
+    """The sign of θL − m, θL = acos(dir·front) ∈ [0, π], m a Fraction: 0 for a tie (m = 0 with dir·front = 1, or
+    undecided at _BL_TIE_DIGITS, where the port takes the tie too)."""
+    if m < 0:
+        return 1
+    if m == 0:
+        c, e = _bl_c(ti, tj, fq, F, _BL_TIE_DIGITS)
+        return 0 if c + e >= 1 - _Q(1, 10 ** 300) else 1
+    if m > _Q(_dec_pi_at(60)) + _Q(1, 10 ** 50):
+        return -1
+    digits = 40
+    while digits <= _BL_TIE_DIGITS:
+        c, e = _bl_c(ti, tj, fq, F, digits)
+        cm, ce = _dec_cos_q(m, digits)
+        if c - e > cm + ce:
+            return -1
+        if c + e < cm - ce:
+            return 1
+        digits *= 2
+    return 0
+
+
+def _bl_nearest(az, side):
+    """nearest_index(azimuths, θL) at exact distances: the first finite azimuth of least |a − θL|. side(m) is the sign
+    of θL − m (memoized here)."""
+    memo = {}
+    best = None
+    for k, a in enumerate(az):
+        if not math.isfinite(a):
+            continue
+        if best is None:
+            best = k
+            continue
+        b = az[best]
+        if a == b:
+            continue
+        m = (_Q(a) + _Q(b)) / 2
+        if m not in memo:
+            memo[m] = side(m)
+        s = memo[m]
+        if s != 0 and ((a < b and s < 0) or (a > b and s > 0)):
+            best = k
     return best
 
 
-_CR_ACOS = {}
+def _bl_gain(az, el, gains, azi, eli):
+    """The band mean S/8 as a z-value (the sum from −0, so S is −0 only when every term is −0), or 1 (a literal) when
+    the azimuth or elevation is missing."""
+    if azi is None or eli is None:
+        return _Z1
+    flat_i = eli * len(az) + azi
+    terms = [g[flat_i] if flat_i < len(g) and math.isfinite(g[flat_i]) else 1.0 for g in gains]
+    s = sum((_Q(v) for v in terms), _Q(0))
+    if s != 0:
+        return (s / 8, 1 if s < 0 else 0)
+    return (_Q(0), 1 if all(v == 0 and math.copysign(1.0, v) < 0 for v in terms) else 0)
 
 
-def cr_acos_cached(x):
-    if x not in _CR_ACOS or math.isnan(x):
-        _CR_ACOS[x] = cr_acos(x)
-    return _CR_ACOS[x]
+def _bl_pos(c, ti, tj, k, rz):
+    """c + d_k·r at its exact value rounded once (rz the radius as a z-value)."""
+    d, e = _bl_d(ti, tj, k, 40)
+    if e == 0:
+        dz = (d, _bl_zero_sign(ti, tj, k)) if d == 0 else _zq(d)
+        return _out(_zadd(_z(c), _zmul(dz, rz)))
+    if rz[0] == 0:
+        return _out(_zadd(_z(c), (_Q(0), (1 if d < 0 else 0) ^ rz[1])))
+    digits = 40
+    while True:
+        d, e = _bl_d(ti, tj, k, digits)
+        val = _Q(c) + d * rz[0]
+        bound = abs(rz[0]) * e
+        lo, hi = val - bound, val + bound
+        if lo > 0 or hi < 0:
+            x, y = _rn32_q(lo), _rn32_q(hi)
+            if bits(x) == bits(y):
+                return x
+        digits *= 2
+        if digits > 5000:
+            raise ValueError("balloon reference: a position undecided at 5000 digits")
 
 
-def balloon_ref(az, el, gains, center, front, base, scale, lat, lon, f32, trig=None):
-    """`directivity_balloon_to_mesh`'s mesh. The gain lookup (which azimuth and elevation) is Rust's f32 sequence on
-    both paths, its sin, cos and acos correctly rounded to f32 (or, on Rust's path, as `trig(i, j, kind, x)` gives
-    them). The vertices and the band average are Rust's f32 (f32 true) or the f64 formula with sin and cos correctly
-    rounded (class E)."""
-    q = _q(f32)
+def _bl_stand(z):
+    """An f64 stand-in for the exact z-value z in IEEE 754 arithmetic with an infinity: its sign, or its signed zero."""
+    if z[0] == 0:
+        return -0.0 if z[1] else 0.0
+    return -1.0 if z[0] < 0 else 1.0
+
+
+def balloon_exact(az, el, gains, center, front, base, scale, lat, lon):
+    """directivity_balloon_to_mesh at its exact values (the section's notes)."""
     if lat < 2 or lon < 3:
         return [], []
     lat, lon = min(lat, 1024), min(lon, 1024)
-    if f32:
-        s32 = lambda i, j, k, x: trig(i, j, k, x) if trig else trig_cr(math.sin, x)
-        c32 = lambda i, j, k, x: trig(i, j, k, x) if trig else trig_cr(math.cos, x)
-        a32 = lambda c: math.nan if math.isnan(c) else r32(math.acos(c))
+    fmode, fq, F = "f", None, None
+    if any(math.isnan(x) for x in front):
+        fmode = "z"
+    elif any(math.isinf(x) for x in front):
+        fmode = "nan"                              # front/∞: a NaN component, so every dir·front is NaN
     else:
-        s32 = lambda i, j, k, x: r32(cr_sin(x))
-        c32 = lambda i, j, k, x: r32(cr_cos(x))
-        a32 = lambda c: math.nan if math.isnan(c) else r32(cr_acos_cached(c))
-    ss = r32(r32(r32(front[0] * front[0]) + r32(front[1] * front[1])) + r32(front[2] * front[2]))
-    fl = r32(math.sqrt(ss)) if not math.isnan(ss) else math.nan
-    fv = [r32(x / fl) for x in front] if fl > EPS32 else [0.0, 0.0, 1.0]
-    eli = nearest_idx(el, 0.0, r32)
+        fq = [_Q(x) for x in front]
+        F = sum((x * x for x in fq), _Q(0))
+        if F <= _Q(1, 2 ** 46):                    # |front| ≤ f32::EPSILON, exactly
+            fmode = "z"
+    if fmode == "z":
+        fq, F, fmode = [_Q(0), _Q(0), _Q(1)], _Q(1), "f"
+    eli = None
+    for k, e in enumerate(el):
+        if math.isfinite(e) and (eli is None or abs(e) < abs(el[eli])):
+            eli = k
+    rfin = math.isfinite(base) and math.isfinite(scale)
     vs = []
     for i in range(lat + 1):
-        th32 = r32(r32(PI32 * i) / lat)
-        st32, ct32 = s32(i, -1, "st", th32), c32(i, -1, "ct", th32)
-        th = q(q(PI32 * i) / lat)
-        st, ct = (st32, ct32) if f32 else (cr_sin(th), cr_cos(th))
+        ti = _Q(i, 2 * lat)
         for j in range(lon + 1):
-            ph32 = r32(r32(TAU32 * j) / lon)
-            sp32, cp32 = s32(i, j, "sp", ph32), c32(i, j, "cp", ph32)
-            d32 = [r32(st32 * cp32), ct32, r32(st32 * sp32)]
-            c = clamp32(r32(r32(r32(d32[0] * fv[0]) + r32(d32[1] * fv[1])) + r32(d32[2] * fv[2])), -1.0, 1.0)
-            azi = nearest_idx(az, a32(c), r32)
-            if azi is None or eli is None:
-                gain = 1.0
+            tj = _Q(j, lon)
+            if fmode == "nan":
+                azi = next((k for k, a in enumerate(az) if math.isfinite(a)), None)
             else:
-                flat_i = eli * len(az) + azi
-                sm = -0.0
-                for g in gains:
-                    v = g[flat_i] if flat_i < len(g) and math.isfinite(g[flat_i]) else 1.0
-                    sm = q(sm + v)
-                gain = q(sm / 8.0)
-            if f32:
-                dv = d32
-            else:
-                ph = (2.0 * PI32 * j) / lon
-                dv = [st * cr_cos(ph), ct, st * cr_sin(ph)]
-            r = q(base + q(gain * scale))
-            pos = [q(center[k] + q(dv[k] * r)) for k in range(3)]
-            vs.append(vtx(pos, dv, (q(j / lon), q(i / lat)), heat_map(r32(gain))))
+                azi = _bl_nearest(az, lambda m: _bl_side(ti, tj, fq, F, m))
+            gz = _bl_gain(az, el, gains, azi, eli)
+            nrm = [_prod_ref(_Q(1), _bl_factors(ti, tj, k)) for k in range(3)]
+            pos = []
+            for k in range(3):
+                if rfin and math.isfinite(center[k]):
+                    pos.append(_bl_pos(center[k], ti, tj, k, _zadd(_z(base), _zmul(gz, _z(scale)))))
+                elif rfin:                         # a non-finite centre plus a finite d·r
+                    pos.append(r32(center[k]))
+                else:                              # base + gain·scale is ±∞ or NaN: IEEE 754 on stand-ins
+                    r = base + _bl_stand(gz) * scale
+                    d, e = _bl_d(ti, tj, k, 40)
+                    ds = (-0.0 if _bl_zero_sign(ti, tj, k) else 0.0) if d == 0 else (-1.0 if d < 0 else 1.0)
+                    pos.append(r32(center[k] + ds * r))
+            vs.append(vtx(pos, nrm, (_rn32_q(_Q(j, lon)), _rn32_q(_Q(i, lat))), heat_exact(gz)))
     return vs, lattice(lat, lon)
-
-
-def balloon_rust_ok(args, rust_f, rust_i):
-    """Whether Rust's balloon explains the corpus row, glibc's sinf and cosf each correctly rounded or 1 ulp off (per
-    vertex, where a vertex differs)."""
-    vs, idx = balloon_ref(*args, True)
-    if idx != rust_i or len(flat(vs)) != len(rust_f):
-        return False
-    lat, lon = min(args[7], 1024), min(args[8], 1024)
-
-    def alts(k):
-        i, j = divmod(k, lon + 1)
-        out = []
-        for d in itertools.product((0, -1, 1), repeat=4):
-            if d == (0, 0, 0, 0):
-                continue
-            pick = {"st": d[0], "ct": d[1], "sp": d[2], "cp": d[3]}
-
-            def trig(ii, jj, kind, x, pick=pick):
-                f = math.sin if kind in ("st", "sp") else math.cos
-                return ulp_step(trig_cr(f, x), pick[kind] if ii == i and jj in (j, -1) else 0)
-            out.append(flat(balloon_ref(*args, True, trig=trig)[0])[12 * k:12 * k + 12])
-        return out
-    return explain_vertices(rust_f, flat(vs), alts)
 
 
 # ── M5's producer-free modules: acoustic, thermo, fluid (the correctness reference, ADR 0003) ─────────────────────
@@ -5776,9 +5902,10 @@ def m5_heat_extra(module, fn):
 # - mode_pattern_to_mesh: its HeightField (origin −size·0.5, spacing size/(n − 1)) and the heights v·height_scale are
 #   its own intermediates, as generate_terrain's, so every vertex is exact through _hf_core; a colour the heat map of
 #   the exact v·0.5 + 0.5 or signed_rgba of v.
-# - directivity_balloon_to_mesh and coupled_decay_to_lines wait for their bites (`keep`, acoustic_render.e.tsv).
+# - directivity_balloon_to_mesh: balloon_exact (its section above).
+# - coupled_decay_to_lines waits for its bite (`keep`, acoustic_render.e.tsv).
 
-ACOUSTIC_KEEP = ("directivity_balloon_to_mesh", "coupled_decay_to_lines")
+ACOUSTIC_KEEP = ("coupled_decay_to_lines",)
 
 
 def _ac_lerp(a, b, t):
@@ -6042,6 +6169,11 @@ def acoustic_render_reference(fn, ins, outs):
         dims = [rd.i(), rd.i()]
         vs, idx = mode_pattern_exact(dims, rd.nums(), rd.g(), rd.g(), rd.g(), rd.i(), rd.g())
         return seq_tokens(flat(vs), idx)
+    if fn == "directivity_balloon_to_mesh":
+        az, el = rd.nums(), rd.nums()
+        bands = [rd.nums() for _ in range(8)]
+        vs, idx = balloon_exact(az, el, bands, rd.gs(), rd.gs(), rd.g(), rd.g(), rd.i(), rd.i())
+        return seq_tokens(flat(vs), idx)
     raise KeyError(fn)
 
 
@@ -6133,11 +6265,134 @@ def acoustic_mode_extra():
     return rows
 
 
+def _ac_balloon_row(az, el, bands, center, front, base, scale, lat, lon, what):
+    """A directivity_balloon_to_mesh row: a table value that is an f32 is written `g:`, any other (goonj's f64) `f:`."""
+    def num(v):
+        return _gt(v) if math.isnan(v) or r32(v) == v else _f64t(v)
+    toks = [f"v:{len(az)}"] + [num(v) for v in az] + [f"v:{len(el)}"] + [num(v) for v in el]
+    for b in bands:
+        toks += [f"v:{len(b)}"] + [num(v) for v in b]
+    toks += ["v:3"] + [_gt(x) for x in center] + ["v:3"] + [_gt(x) for x in front]
+    toks += [_gt(base), _gt(scale), f"i:{lat}", f"i:{lon}"]
+    return ("directivity_balloon_to_mesh", " ".join(toks), "v:0 v:0", f"{EMITTED}probe P30: {what}")
+
+
+def _bl_split(x):
+    """Three f64 summing to the Fraction x within 2^-150 of it, relatively."""
+    out = []
+    for _ in range(3):
+        f = float(x)
+        out.append(f)
+        x -= _Q(f)
+    return out
+
+
+def acoustic_balloon_extra():
+    """Emitted directivity_balloon_to_mesh rows (ADR 0003): rational direction products (sin 60° cos 30° and
+    sin 60° sin 60° = ¾, the pentagon's sin 18° cos 36° = ¼) putting a position exactly on an f32 midpoint; positions
+    2^-70 either side of a midpoint for an irrational d (r composed of f64 gains); lookups 2^-54 or so either side of an
+    azimuth midpoint, and the exact tie m = 0 at d·front = 1; heat-map channels past f64's sum of the gains; zero signs;
+    non-finite sizes, centres and fronts; the front's ε guard either side; elevation ties; gains past f64's sum."""
+    z8 = [[0.0]] * 8
+    one8 = [[1.0]] * 8
+    rows = [
+        _ac_balloon_row([0.0], [0.0], one8, (1.0, 0.0, 1.0), (0.0, 0.0, 1.0), 2.0 ** -22, 0.0, 3, 12,
+                        "sin 60° cos 30° = ¾ (x) and sin 60° sin 60° = ¾ (z) at vertex (1, 1) and (1, 2): 1 + ¾·2^-22, "
+                        "an f32 midpoint, to even"),
+        _ac_balloon_row([0.0], [0.0], one8, (1.0, 0.0, 0.0), (0.0, 0.0, 1.0), 3 * 2.0 ** -22, 0.0, 10, 10,
+                        "the pentagon's sin 18° cos 36° = ¼ at vertex (1, 1): 1 + ¼·3·2^-22, an f32 midpoint"),
+        _ac_balloon_row([0.0], [0.0], one8, (1 + 2.0 ** -23, 0.0, 1 + 2.0 ** -23), (0.0, 0.0, 1.0), 2.0 ** -22, 0.0, 3,
+                        12, "the ¾ products' twins: 1 + 2^-23 + ¾·2^-22, a midpoint whose even neighbour lies below"),
+        _ac_balloon_row([0.0], [0.0], one8, (1 + 2.0 ** -23, 0.0, 0.0), (0.0, 0.0, 1.0), 3 * 2.0 ** -22, 0.0, 10, 10,
+                        "the pentagon's twin: 1 + 2^-23 + ¼·3·2^-22, its even neighbour below"),
+    ]
+    th = _bl_d(_Q(3, 16), _Q(3, 16), 2, 60)[0]          # front +Z, vertex (3, 3) of 8 × 16: d·f = sin² 67.5°
+    tl = math.acos(float(th))
+    for nudge in (0, 1):
+        b = tl + 0.25
+        a = 2 * tl - b
+        if nudge:
+            b = math.nextafter(b, math.inf)
+        rows.append(_ac_balloon_row([a, b], [0.0], [[0.25, 0.75]] * 8, (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), 1.0, 1.0,
+                                    8, 16, f"acos(sin² 67.5°) within f64's reach of the azimuth midpoint (nudge "
+                                    f"{nudge}): the exact comparison"))
+    x = _Q(1, 2 ** 20)                                  # front (0, ±1, 2^-20): at the poles θ = atan 2^-20 or π − it
+    at = sum((_Q((-1) ** k, 2 * k + 1) * x ** (2 * k + 1) for k in range(12)), _Q(0))
+    for fy, th in ((1.0, at), (-1.0, _Q(_dec_pi_at(80)) - at)):
+        for sg in (1, -1):
+            a = float(th - _Q(1, 4))
+            b = float(2 * (th + sg * _Q(1, 2 ** 36)) - _Q(a))
+            side = "below" if sg > 0 else "above"
+            rows.append(_ac_balloon_row([a, b], [0.0], [[0.25, 0.75]] * 8, (0.0, 0.0, 0.0), (0.0, fy, 2.0 ** -20), 1.0,
+                                        1.0, 2, 3, f"front (0, {fy:g}, 2^-20): the pole's θ 2^-36 {side} the azimuth "
+                                        f"midpoint, where f64's acos near ±1 errs by about 2^-32"))
+    for lt in (64, 50, 40):                             # front +Y: ring 1's θ is π/lat, f64's c the fast cos of it
+        th = _Q(_dec_pi_at(80)) / lt
+        for sg in (1, -1):
+            a = float(th - _Q(1, 4))
+            b = float(2 * (th + sg * _Q(1, 2 ** 52)) - _Q(a))
+            side = "below" if sg > 0 else "above"
+            rows.append(_ac_balloon_row([a, b], [0.0], [[0.25, 0.75]] * 8, (0.0, 0.0, 0.0), (0.0, 1.0, 0.0), 1.0, 1.0,
+                                        lt, 3, f"front +Y, lat {lt}: ring 1's θ = π/{lt} 2^-52 {side} the azimuth "
+                                        f"midpoint, about f64's error in acos of the fast cos"))
+    rows.append(_ac_balloon_row([-0.25, 0.25, 1.0], [0.0], [[0.25, 0.75, 0.5]] * 8, (0.0, 0.0, 0.0), (0.0, 3.0, 0.0),
+                                1.0, 1.0, 4, 6, "front (0, 3, 0): at the pole d·front = 1 exactly, so θ = 0 ties −¼ "
+                                "and ¼ (the first wins)"))
+    d0 = _bl_d(_Q(2, 14), _Q(1, 9), 0, 100)[0]          # vertex (2, 1) of 7 × 9: sin(2π/7)·cos(2π/9), irrational
+    for sg in (1, -1):
+        r = (_Q(1, 2 ** 24) + sg * _Q(1, 2 ** 70)) / d0
+        g = _bl_split(r)
+        rows.append(_ac_balloon_row([0.0], [0.0], [[g[0]], [g[1]], [g[2]]] + [[0.0]] * 5, (1.0, 0.0, 0.0),
+                                    (0.0, 0.0, 1.0), 0.0, 8.0, 7, 9, f"x at vertex (2, 1) is 1 + 2^-24 "
+                                    f"{'+' if sg > 0 else '−'} 2^-70: r is three f64 gains, f64's sum drops the last"))
+    rows += [
+        _ac_balloon_row([0.0], [0.0], [[1 + 2.0 ** -24], [2.0 ** -69]] + [[0.0]] * 6, (0.0, 0.0, 0.0), (0.0, 0.0, 1.0),
+                        1.0, 0.0, 2, 3, "S = 1 + 2^-24 + 2^-69: green S/2 just past the midpoint 0.5 + 2^-25 (f64's "
+                        "sum ties it)"),
+        _ac_balloon_row([0.0], [0.0], [[4.0], [-(2.0 ** -60)]] + [[0.0]] * 6, (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), 1.0,
+                        0.0, 2, 3, "S = 4 − 2^-60: blue (4 − S)/2 = 2^-61, where f64's S is 4, a band edge"),
+        _ac_balloon_row([0.0], [0.0], [[2.0], [4.0], [-6.0]] + [[0.0]] * 5, (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), 1.0, 0.0,
+                        2, 3, "S = 0 by cancellation: +0 (t = +0)"),
+        _ac_balloon_row([0.0], [0.0], [[-0.0]] * 8, (-0.0, -0.0, -0.0), (0.0, 0.0, 1.0), -0.0, 0.0, 2, 4,
+                        "every gain −0 (green −0), base −0 and scale 0 (r = −0), a −0 centre: IEEE 754's zeros"),
+        _ac_balloon_row([0.0], [0.0], one8, (1.0, 2.0, 3.0), (0.0, 0.0, 1.0), math.inf, 1.0, 2, 4,
+                        "base +∞: every position ±∞, NaN where d is an exact zero"),
+        _ac_balloon_row([0.0], [0.0], [[1.0], [-1.0]] + [[0.0]] * 6, (1.0, 2.0, 3.0), (0.0, 0.0, 1.0), 1.0, math.inf,
+                        2, 4, "scale +∞ beside a gain of exactly 0: 0·∞, every position NaN"),
+        _ac_balloon_row([0.0], [0.0], one8, (1.0, 2.0, 3.0), (0.0, 0.0, 1.0), 1.0, math.nan, 2, 3, "scale NaN"),
+        _ac_balloon_row([0.0], [0.0], one8, (math.inf, math.nan, -math.inf), (0.0, 0.0, 1.0), 1.0, 1.0, 2, 3,
+                        "a non-finite centre beside a finite radius"),
+        _ac_balloon_row([math.nan, 0.5, 1.0], [0.0], [[0.25, 0.5, 0.75]] * 8, (0.0, 0.0, 0.0), (math.inf, 0.0, 0.0),
+                        1.0, 1.0, 2, 4, "front (∞, 0, 0): every d·front NaN, the first finite azimuth"),
+        _ac_balloon_row([0.0, 1.0, 2.0], [0.0], [[0.25, 0.5, 0.75]] * 8, (0.0, 0.0, 0.0), (2.0 ** -23, 0.0, 0.0), 1.0,
+                        1.0, 3, 4, "|front| = f32::EPSILON exactly: not past it, so +Z"),
+        _ac_balloon_row([0.0, 1.0, 2.0], [0.0], [[0.25, 0.5, 0.75]] * 8, (0.0, 0.0, 0.0),
+                        (from_bits(0x34000001), 0.0, 0.0), 1.0, 1.0, 3, 4, "|front| an ulp past f32::EPSILON: +X"),
+        _ac_balloon_row([0.0, 1.0], [math.nan, -0.5, 0.5, 0.75], [[0.25, 0.5, 0.75, 1.0, 0.1, 0.2, 0.3, 0.4]] * 8,
+                        (0.0, 0.0, 0.0), (0.0, 1.0, 0.0), 1.0, 1.0, 2, 3,
+                        "elevations NaN, −½, ½: the nearest to 0 is −½ (the first of a tie)"),
+        _ac_balloon_row([0.0, 1.0, 0.0, -1.0], [0.0], [[0.25, 0.5, 0.75, 1.0]] * 8, (0.0, 0.0, 0.0), (0.0, 1.0, 0.0),
+                        1.0, 1.0, 2, 4, "azimuths repeated (0 twice) and negative: at the pole θ = 0, the first 0"),
+        _ac_balloon_row([0.0], [0.0], [[1e308], [-1e308], [1e308], [-1e308], [1.0]] + [[0.0]] * 3, (1.0, 2.0, 3.0),
+                        (0.0, 0.0, 1.0), 1.0, 1.0, 2, 3, "Σ|gain| past f64's largest, S = 1: the f64 path's bound is "
+                        "NaN where d is an exact zero (the poles)"),
+        _ac_balloon_row([0.0], [0.0], [[1e308], [1e308], [-1e308], [-1e308], [3.0]] + [[0.0]] * 3, (0.0, 0.0, 0.0),
+                        (0.0, 0.0, 1.0), 1.0, 1.0, 2, 3, "S = 3 from gains whose partial sums pass f64's largest: "
+                        "blue (4 − S)/2 = ½ by big numbers"),
+        _ac_balloon_row([0.0], [0.0], [[1.7e308], [1.7e308], [-1e308]] + [[0.0]] * 5, (1.0, 1.0, 1.0),
+                        (0.0, 0.0, 1.0), 0.0, 2.0 ** -100, 3, 4,
+                        "gains past f64's sum: S exact, positions by big numbers, the heat map clamped to 1"),
+        _ac_balloon_row([0.0], [0.0], z8, (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), 1.0, 1.0, 2, 3,
+                        "every gain 0: t = +0, the heat map's blue"),
+    ]
+    return rows
+
+
 def acoustic_render_extra():
     """Emitted acoustic_render rows (ADR 0003): ray colours at and just past a midpoint (an energy 2^-60 that f64's
     sum drops), the clamp's ends exactly and just inside, zeros; pressure slices at the heat map's band edges, with
     f64-only origins' cousins (large indices), signed zeros and non-finite values, and a negative quotient below
-    2^-150; room modes (acoustic_mode_extra)."""
+    2^-150; room modes (acoustic_mode_extra) and balloons (acoustic_balloon_extra)."""
     m = 0.5 + 3 * 2.0 ** -25                          # an f32 midpoint whose even neighbour lies above it
     e8 = 8 * (1 - m)                                  # 4 − 3·2^-22, an f32: S/8 = 1 − m, so t = m
     z8 = [0.0] * 6
@@ -6176,7 +6431,7 @@ def acoustic_render_extra():
         _ac_slice_row([4, 1, 1], [-(2.0 ** -149), 2.0, -(2.0 ** -126), 0.5], (0.0, 0.0, 0.0), 1.0, 0, 1, 1.0,
                       "signed: −2^-149 over a scale of 2 is −2^-150, which rounds to −0: blue (0, 0, +0)"),
     ]
-    return rows + acoustic_mode_extra()
+    return rows + acoustic_mode_extra() + acoustic_balloon_extra()
 
 
 def check_acoustic():
@@ -6190,8 +6445,8 @@ def check_acoustic():
     if not os.path.exists(path):
         return bad, erows, gains
     bad += rederive_module("acoustic_render", "each output at its exact value rounded once (scripts/oracle/validate.py's "
-                           "acoustic_render_reference); directivity_balloon_to_mesh and coupled_decay_to_lines "
-                           "wait for their bites (Rust's outputs, acoustic_render.e.tsv)", acoustic_render_reference, acoustic_render_extra(),
+                           "acoustic_render_reference); coupled_decay_to_lines waits for its bite (Rust's outputs, "
+                           "acoustic_render.e.tsv)", acoustic_render_reference, acoustic_render_extra(),
                            keep=ACOUSTIC_KEEP)
     _, body = rows(path)
     for fn, _cls, ins, outs, note in body:
@@ -6204,13 +6459,6 @@ def check_acoustic():
             ok = decay_rust_ok(dc_in, prm, want)
             once = decay_vertices(decay_steps(dc_in, prm, ident, lambda i, k, x: cr_exp(x), lambda i, x: cr_log10(x),
                                               CR_LN10))
-        elif fn == "directivity_balloon_to_mesh":
-            az, el = rd.gs(), rd.gs()
-            bands = [rd.gs() for _ in range(8)]
-            args = (az, el, bands, rd.gs(), rd.gs(), rd.g(), rd.g(), rd.i(), rd.i())
-            ok = balloon_rust_ok(args, want, i_values(outs))
-            vs_e, once_idx = balloon_ref(*args, False)
-            once = flat(vs_e)
         else:
             ok, once = False, None
             print(f"acoustic_render: {fn}: no re-derivation in validate.py")
@@ -6220,8 +6468,7 @@ def check_acoustic():
             continue
         n, d = gains.get(fn, (0, 0))
         if not same(once, want):
-            mesh_fn = fn == "directivity_balloon_to_mesh"
-            toks = seq_tokens(once, once_idx if mesh_fn else None)
+            toks = seq_tokens(once)
             erows.append(f"{fn}\t{ins}\t{toks}\t{note}: f64 once vs Rust f32")
             d += 1
         gains[fn] = (n + 1, d)
