@@ -523,6 +523,10 @@ Rules:
     triple-doubles' sign. Exact ties are right: a rational log10 E (one 10^x term, equal exponents) or f (0, 1, ½, aₑ,
     factors 10^k apart) is exact, and log10 1e-10f32 is irrational, so a one-term floor test is never a tie
     (port-parity §6.18).
+  - `pbr_optics` (Part 0c): F0 has no gap (exact steps on big numbers). A LUT byte inherits prakash 2.15.2's f64
+    integration, which is not correctly rounded: a byte differs from the correct one only where that f64 lands across
+    a byte boundary from the exact value. No texel of the 64 rows does; under ADR 0003's composition rule such a row
+    would wait on prakash (port-parity §6.19).
 - **Class G belongs to one machine.** The render corpus is recorded on the dev box and replayed there. CI runs classes A–E and R, and the GPU smoke tests skip without an adapter. Class G is gated per milestone locally, as mabda's HW gates are.
 - **D4(a) wins ties.** If a value is both bound for the GPU and quantized (for example a u8 vertex colour), it is quantized from Rust's f32 sequence.
 

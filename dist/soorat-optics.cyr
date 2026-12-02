@@ -15437,15 +15437,124 @@ fn SrColor_from_wavelength(nm, out): Option {
 # - **F0 stays 1.2.0's formula** (`_sr_ior_to_f0`): 2.15.2's `pbr_ior_to_f0` returns NaN for an index of refraction
 #   that is not finite and positive, where 1.2.0 (and Rust's `from_ior`) compute ((1 − n)/(1 + n))² for any n.
 #   Otherwise the two agree.
+#
+# Both are prakash's typed f64 results passed through soorat's own step, so each is correct at prakash's correct value
+# (ADR 0003's composition rule): F0 rounded once to f64, then narrowed; a LUT byte the exact quantization of the f64.
 
-# F0 = ((1 − ior) / (1 + ior))² in f64, for any ior (prakash 1.2.0's `ior_to_f0`).
+# The sign of 2N − (a + b)·D (bigs N, D > 0; f64 a, b): N/D against the midpoint (a + b)/2. 2 when an allocation
+# fails.
+#must_use
+fn _sr_f0_cmp(n2, d, a: f64, b: f64): i64 {
+    var ab = _sr_bn_f64(a);
+    var bb = _sr_bn_f64(b);
+    var s = 2;
+    var m = 0;
+    if (ab != 0 && bb != 0) { m = _sr_bn_add(ab, bb, 0); }
+    var md = 0;
+    if (m != 0) { md = _sr_bn_mul(m, d); }
+    if (md != 0) {
+        var df = _sr_bn_add(n2, md, 1);
+        if (df != 0) { s = _sr_hf_bsign(df); }
+        _sr_bn_free(df);
+    }
+    _sr_bn_free3(ab, bb, m);
+    _sr_bn_free(md);
+    return s;
+}
+
+# x + y exactly as a big (f64 x, y), or 0.
+#must_use
+fn _sr_f0_pair(x: f64, y: f64): i64 {
+    var a = _sr_bn_f64(x);
+    var b = _sr_bn_f64(y);
+    var r = 0;
+    if (a != 0 && b != 0) { r = _sr_bn_add(a, b, 0); }
+    _sr_bn_free3(a, b, 0);
+    return r;
+}
+
+# The f64 nearest the exact F = N/D, ties to even, from its estimate f > 0 within a few ulps: f steps to its upper (or
+# lower) neighbour while N/D lies past the midpoint between them, by exact signs on big numbers (N = (1 − n)²,
+# D = (1 + n)², each 1 ± n exactly as an f64 pair). f itself when an allocation fails.
+#must_use
+fn _sr_f0_exact(s: f64, se: f64, d: f64, de: f64, f: f64): i64 {
+    var sn = _sr_f0_pair(s, se);
+    var sd = _sr_f0_pair(d, de);
+    var nn = 0;
+    var dd = 0;
+    if (sn != 0) { nn = _sr_bn_mul(sn, sn); }
+    if (sd != 0) { dd = _sr_bn_mul(sd, sd); }
+    var two = _sr_bn_pow2(1, 0);
+    var n2 = 0;
+    if (nn != 0 && two != 0) { n2 = _sr_bn_mul(nn, two); }
+    var r: f64 = f;
+    if (n2 != 0 && dd != 0) {
+        var j = 0;
+        while (j < 64) {                          # within a few ulps: the loop ends in a few steps
+            var ub = load64(&r) + 1;
+            var lb = load64(&r) - 1;
+            var up: f64 = 0.0;
+            var lo: f64 = 0.0;
+            store64(&up, ub);
+            store64(&lo, lb);
+            var ch = _sr_f0_cmp(n2, dd, r, up);
+            if (ch == 2) {
+                j = 64;
+            } elif (ch > 0) {
+                r = up;
+            } elif (ch == 0) {
+                if ((ub & 1) == 0) { r = up; }    # a tie: the even of the two
+                j = 64;
+            } else {
+                var cl = _sr_f0_cmp(n2, dd, lo, r);
+                if (cl == 2) {
+                    j = 64;
+                } elif (cl < 0) {
+                    r = lo;
+                } elif (cl == 0) {
+                    if ((lb & 1) == 0) { r = lo; }
+                    j = 64;
+                } else {
+                    j = 64;
+                }
+            }
+            j = j + 1;
+        }
+    }
+    _sr_bn_free3(sn, sd, nn);
+    _sr_bn_free3(dd, two, n2);
+    return r;
+}
+
+# F0 = ((1 − ior)/(1 + ior))² (prakash 1.2.0's `ior_to_f0`, for any ior) at its correct f64, f64 bits: the exact
+# value rounded once. The f64 formula on the exact pairs 1 − n and 1 + n (TwoSum) is within 2^-49 of F; that decides
+# where it also decides the f32 soorat narrows to (RN32 of every f64 in the bound being one value, RN32 of RN64(F)
+# is it), else _sr_f0_exact. n = −1 is 2/+0 squared, +∞; a non-finite n IEEE 754's f64 formula (NaN). F lies in
+# [2^-108, 2^108] or is 0 (n = 1): no overflow or underflow. The exact pairs (TwoSum) only on the exact path.
 #must_use
 fn _sr_ior_to_f0(ior): i64 {
     var x: f64 = ior;
     var one: f64 = 1.0;
-    var r: f64 = (one - x) / (one + x);
+    var zero: f64 = 0.0;
+    var fx: f64 = x - x;
+    var m1: f64 = zero - one;
+    if (fx != zero || x == m1) {
+        var r0: f64 = (one - x) / (one + x);
+        var f0: f64 = r0 * r0;
+        return f0;
+    }
+    var sv: f64 = one - x;
+    var dv: f64 = one + x;
+    var r: f64 = sv / dv;
     var f: f64 = r * r;
-    return f;
+    var u49: f64 = 0x3CE0000000000000;            # 2^-49: the formula's 7 roundings of 2^-53, with room
+    var eb: f64 = f * u49;
+    var fl: f64 = f - eb;
+    var fh: f64 = f + eb;
+    if (f32_from(fl) == f32_from(fh)) { return f; }
+    var s, se = _sr_km_two_sum(one, zero - x);    # 1 − n and 1 + n exactly (their f64s are sv and dv)
+    var d, de = _sr_km_two_sum(one, x);
+    return _sr_f0_exact(s, se, d, de, f);
 }
 
 # A dielectric of base_color (an SrColor) whose `_pad0` holds the reflectance F0 of the index of refraction ior (f64
@@ -15457,8 +15566,10 @@ fn SrMaterialUniforms_from_ior(base_color, ior, roughness, out) {
     return out;
 }
 
-# (v.clamp(0, 1) · 255).round() as u8 for an f64 v: NaN gives 0, halves round away from zero (the fraction taken
-# exactly, not floor(y + 0.5), which rounds k + 0.49999999999999994 up).
+# (v.clamp(0, 1) · 255).round() as u8 for an f64 v, the product exact: NaN gives 0, halves round away from zero. The
+# f64 product p = RN(x·255) lands on k + ½ only from within half its ulp (no f64 x gives x·255 = k + ½ exactly:
+# (2k + 1)/510 is not dyadic), and there its TwoProduct error says which side; elsewhere p's fraction, taken exactly,
+# decides (not floor(p + 0.5), which rounds k + 0.49999999999999994 up).
 #must_use
 fn _sr_lut_q8(v: f64): i64 {
     if (v != v) { return 0; }
@@ -15469,11 +15580,11 @@ fn _sr_lut_q8(v: f64): i64 {
     if (x > one) { x = one; }
     var k: f64 = 255.0;
     var h: f64 = 0.5;
-    var y: f64 = x * k;
+    var y, e = _sr_km_two_prod(x, k);
     var fl: f64 = f64_floor(y);
     var r = f64_to(fl);
     var frac: f64 = y - fl;
-    if (frac >= h) { r = r + 1; }
+    if (frac > h || (frac == h && e >= zero)) { r = r + 1; }
     return r;
 }
 

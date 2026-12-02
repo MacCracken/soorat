@@ -73,6 +73,32 @@ fn main() {
     }
     assert(lo >= 240 && hi <= 256, "red + green within [240, 256] at roughness 1/32");
 
+    # Cyrius-only (ADR 0003): the LUT byte quantizes the f64 exactly. x = 0x3f60101010101010 has x·255 just below ½,
+    # where the f64 product is ½ itself (floor(p + 0.5) would give 1); x = 0x3fb0909090909091 just above 16.5, 17.
+    test_group("brdf_lut_byte_exact");
+    var xb: f64 = 0.0;
+    store64(&xb, 0x3F60101010101010);
+    assert_eq(_sr_lut_q8(xb), 0, "x·255 = ½ − δ rounds to 0");
+    store64(&xb, 0x3FB0909090909091);
+    assert_eq(_sr_lut_q8(xb), 17, "x·255 = 16.5 + δ rounds to 17");
+
+    # Cyrius-only (ADR 0003): F0's exact step finds the f64 nearest N/D from an estimate several ulps off, both ways:
+    # n = 3 has F0 = ¼ exactly; started 5 ulps above and 5 below, it returns ¼.
+    test_group("f0_exact_steps_to_the_nearest");
+    var three: f64 = 3.0;
+    var one: f64 = 1.0;
+    var zero: f64 = 0.0;
+    var s0, s1 = _sr_km_two_sum(one, zero - three);
+    var d0, d1 = _sr_km_two_sum(one, three);
+    var qa: f64 = 0.25;
+    var qu: f64 = 0.0;
+    var qd: f64 = 0.0;
+    store64(&qu, load64(&qa) + 5);
+    store64(&qd, load64(&qa) - 5);
+    var ru: f64 = _sr_f0_exact(s0, s1, d0, d1, qu);
+    var rd: f64 = _sr_f0_exact(s0, s1, d0, d1, qd);
+    assert(ru == qa && rd == qa, "¼ from 5 ulps above and below");
+
     return assert_summary();
 }
 

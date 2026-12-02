@@ -24,10 +24,9 @@ We are porting **away from Rust to Cyrius**.
 - **Rust 1.2.0** (tag `1.2.0`) is frozen in `rust-old/` as the functionality reference.
 - **The Cyrius port (2.0.0) has M0–M5 ported: the whole CPU track** (last commit `f183f77`, "balloons").
   - **What "passing" means today is not yet correctness everywhere.** The corpus (29 golden modules) holds 26,975
-    rows recorded from Rust by a Rust generator, plus 652 that Part 0 emitted. After 0c's bites through M4 and M5
-    (`acoustic_render` complete), the 1,945 rows of `constants`, `layout`, `gltf`, `json`, `lod`, `pbr_optics` and
-    `render_graph` still expect **Rust's outputs**, less those a side table overrides. The other 25,682 expect the
-    correct value:
+    rows recorded from Rust by a Rust generator, plus 670 that Part 0 emitted. With Part 0c complete, the 1,831 rows of
+    `constants`, `layout`, `gltf`, `json`, `lod` and `render_graph` still expect **Rust's outputs**, less those a side
+    table overrides (0d and 0e). The other 25,814 expect the correct value:
     - the 1,436 `math` rows, re-derived (0b);
     - the 3,439 `color` rows, re-derived (0c), 42 of them emitted;
     - the 1,077 `lights` rows, re-derived (0c), 11 of them emitted;
@@ -46,9 +45,10 @@ We are porting **away from Rust to Cyrius**.
     - the 169 `fluid_render` rows, re-derived (0c), 26 emitted;
     - the 309 `thermo_render` rows, re-derived (0c), 73 emitted;
     - the 875 `acoustic_render` rows, re-derived (0c), 123 emitted;
-    - and side tables override 75 of the Rust-recorded rows: 1 correctly rounded, 49 adopted (R) and 25 under ADR 0002
-      #14. No class E (Rust's formula in f64 with its f32 constants) is left.
-    - So for those 1,945 rows "all pass" means that the port reproduces Rust where no side table overrides it.
+    - the 132 `pbr_optics` rows, re-derived (0c), 18 emitted;
+    - and side tables override 26 of the Rust-recorded rows: 1 correctly rounded and 25 under ADR 0002 #14. No class E
+      (Rust's formula in f64 with its f32 constants) or R (an adopted formula's table) is left.
+    - So for those 1,831 rows "all pass" means that the port reproduces Rust where no side table overrides it.
     - Probe P2 found Rust's f32 matrix math correctly rounded on only 37–78 % of its outputs.
     - Re-deriving the corpus from correctness is **Part 0** below, and it comes before M6.
   - The Rust-test ledger counts 502 tests: 316 ported, 28 n/a, 40 deferred and 118 pending (M6 64, M7 4, M8 35, M9
@@ -516,14 +516,22 @@ This is large, so take small bites (CLAUDE.md, *Task Sizing*), each gated.
     RN(dn) ≥ 1 for a dn within 2^-54 under 1. It also caught one in `validate.py`'s `_dc_rn32` (a negative value on a
     midpoint to f64 precision took ties to even: `ulp_step` steps bits). `acoustic/coupled_decay_100` 30.7 → 61.1 µs (the first exact cut ran 202 µs:
     rational colours, floors and near-integer k all on big numbers, and the constants recomputed every curve).
-  - **Next: Part 0c's last module, `pbr_optics`** (`from_ior` through prakash, the class-R LUT): the composition rule.
-    Then 0d (the generated sources) and 0e (`gltf`, `json`, `lod`, `render_graph`).
-  - Class C rows (`.cr.tsv`) become ordinary rows whose value is correctly rounded.
-  - Class R (`pbr_optics.r.tsv`, prakash 2.15.2's LUT) is checked against the LUT integral, not against either
-    implementation.
+  - **`pbr_optics`: done 2026-12-02** (ADR 0002 #60; Part 0c is complete, and `pbr_optics.r.tsv` is retired). Both
+    functions pass prakash's typed f64 through soorat's own step, so the composition rule applies: F0 is prakash
+    1.2.0's ((1 − n)/(1 + n))² rounded once to f64, then narrowed (`_sr_ior_to_f0`: the f64 formula within 2^-49, else
+    exact steps on big numbers); a LUT byte is the exact quantization of prakash 2.15.2's integration rounded to f64
+    (`_sr_lut_q8` takes x·255's TwoProduct error on a half). `validate.py` evaluates the LUT as directed-rounding
+    decimal intervals (4.5 s for the 64 rows). Rust right on all 50 recorded `from_ior` rows and wrong on 4 of 18
+    emitted (its three-rounding f64), the previous port on the same 4; the LUT rows agree with the retired R table. The
+    LUT inherits prakash's f64 integration, not correctly rounded (plan §5's gap; no texel of the rows is affected).
+    `pbr/from_ior_256` (new) 5.9 → 8.1 µs; the LUT unchanged.
+  - **Next: 0d, the generated sources** (below), then 0e (`gltf`, `json`, `lod`, `render_graph`) and 0f.
+  - Class C rows (`.cr.tsv`) become ordinary rows whose value is correctly rounded: the one left, `gltf.cr.tsv`,
+    folds in with `gltf` (0e).
+  - Class R: done (`pbr_optics.r.tsv` retired, #60; the LUT rows hold its formula's exact value).
 - **0d. The generated sources taken from Rust's values.**
-  - `src/tables_data.cyr`: today it holds Rust's 256 sRGB decode values. Regenerate it as the correctly rounded
-    sRGB EOTF of each byte, in `gen_tables.py`.
+  - `src/tables_data.cyr`: done in `tables`' bite (2026-11-18): `gen_tables.py` writes the correctly rounded sRGB
+    EOTF of each byte and the exact encode thresholds.
   - `src/layout.cyr`: today it holds Rust's measured `#[repr(C)]` offsets. Check it against the WGSL layout rules
     for each GPU-facing struct, in `gen_layout.py`.
 - **0e. The non-numeric modules, against their specifications.**

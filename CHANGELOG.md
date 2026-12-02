@@ -207,6 +207,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `src/viz.cyr`'s height-field builder, which gains a common height scale. **Changed:** a shallow-water dx past f32's
     range now builds its mesh (vertices at ±∞) where it returned none. `fluid/particles_quads_1000` 280 → 319 µs,
     `fluid/particles_billboards_1000` 258 → 453 µs, `fluid/shallow_water_64x64` 451 → 488 µs.
+  - **`pbr_optics` re-derived from correctness** (Part 0c, M4; ADR 0002 #60): `validate.py`'s `pbr_optics_reference`.
+    Through ADR 0003's composition rule, F0 is prakash 1.2.0's ((1 − n)/(1 + n))² rounded once to f64 and narrowed,
+    and a LUT byte the exact quantization of prakash 2.15.2's integration rounded once to f64 (evaluated as decimal
+    intervals). 18 emitted rows. Rust 1.2.0 was right on all 50 recorded `from_ior` rows and wrong on 4 of the 18
+    emitted (its three-rounding f64), and wrong on 49 of 64 LUT rows (#27's remap); the previous port on the same 4.
+    **Part 0c is complete**: every re-derived module holds the correct value, and `pbr_optics.r.tsv` is retired.
+  - **The port's F0 and LUT bytes are exact** (`src/pbr_optics.cyr`): `_sr_ior_to_f0` returns F0 correctly rounded to
+    f64 (the formula within a bound, else exact steps on big numbers), and `_sr_lut_q8` rounds the exact x·255.
+    `pbr/from_ior_256` (new) 5.9 → 8.1 µs; `pbr/brdf_lut_32x32_256` unchanged.
   - **`acoustic_render`'s decay curves re-derived from correctness** (Part 0c, M5): `validate.py`'s `decay_exact`
     (τ = RT60/(6 ln 10) with ln 10 exact, so each factor is 10^(−6t/RT60); t, E, its floor, log10 E, the clamp, the
     early share and the lerp the function's own steps). 50 emitted rows (probe P30). Rust 1.2.0 was wrong on 116 of

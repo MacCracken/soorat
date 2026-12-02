@@ -5323,100 +5323,222 @@ def f64_div(a, b):
     return a / b
 
 
-def ggx_g1(ndv, rough):
-    r = rough + 1.0
-    k = (r * r) / 8.0
-    nd = min(max(ndv, 0.0), 1.0)
-    return nd / ((nd * (1.0 - k) + k) + 1e-15)
+# ── pbr_optics (ADR 0003, Part 0c): F0 and the BRDF LUT at their correct values ─────────────────────────────────────
+# Both pass prakash's typed f64 results through soorat's own steps (ADR 0003's composition rule): each is prakash's
+# formula evaluated exactly, rounded once to f64, then soorat's step applied exactly (narrowing F0 to f32; the LUT's
+# byte, (v.clamp(0, 1)·255).round()). The LUT's formula is Cyrius prakash 2.15.2's pbr_integrate_brdf_lut (ADR 0002
+# #27): Hammersley points, GGX half-vectors at φ = 2π·ξ₂ (τ exact: the constants rule), Smith with the image-based-
+# lighting k = α/2, and the declared f64 guards (1e-15, the n·v floor 1/1000) as they are.
+
+_PBR_EPS15 = struct.unpack("<d", struct.pack("<Q", 0x3CD203AF9EE75616))[0]   # prakash's _pbr_eps15(), as declared
+_PBR_NDV_MIN = 1.0 / 1000.0                       # prakash's _pbr_r(1, 1000): the f64 quotient, as declared
 
 
-def brdf_integrate(ndv0, rough, n):
-    """prakash 1.2.0's integrate_brdf_lut, in Python's (glibc's) f64."""
-    ndv = min(max(ndv0, 0.001), 1.0)
-    v = [math.sqrt(1.0 - ndv * ndv), 0.0, ndv]
-    scale = bias = 0.0
-    inv = f64_div(1.0, float(n))
-    for i in range(n):
-        xi1 = i * inv
-        xi2 = int(f"{i:032b}"[::-1], 2) * 2.3283064365386963e-10
-        a = rough * rough
-        a2 = a * a
-        ct = math.sqrt((1.0 - xi1) / (1.0 + (a2 - 1.0) * xi1))
-        st2 = 1.0 - ct * ct
-        st = math.sqrt(st2) if st2 >= 0 else 0.0
-        phi = math.tau * xi2
-        h = [st * math.cos(phi), st * math.sin(phi), ct]
-        vdh = max(v[0] * h[0] + v[1] * h[1] + v[2] * h[2], 0.0)
-        l2 = 2.0 * vdh * h[2] - v[2]
-        ndl, ndh = max(l2, 0.0), max(h[2], 0.0)
-        if ndl > 0.0:
-            g = ggx_g1(ndv, rough) * ggx_g1(ndl, rough)
-            gvis = (g * vdh) / (ndh * ndv + 1e-15)
-            x = 1.0 - vdh
-            fc = x * ((x * x) * (x * x))
-            scale += gvis * (1.0 - fc)
-            bias += gvis * fc
-    return scale * inv, bias * inv
+def ior_f0_ref(ior):
+    """MaterialUniforms::from_ior's _pad0: prakash 1.2.0's ior_to_f0, ((1 − n)/(1 + n))², exact and rounded once to
+    f64, then narrowed to f32. n = −1 gives 2/+0 squared, +∞; a non-finite n IEEE 754's f64 formula (NaN)."""
+    if not math.isfinite(ior) or ior == -1.0:
+        q = f64_div(1.0 - ior, 1.0 + ior)
+        return r32(q * q)
+    n = _Q(ior)
+    return r32(float(((1 - n) / (1 + n)) ** 2))
 
 
-def f64_max(a, b):
-    """ganita's f64_max: a when a > b, else b (so NaN and -0.0 give b)."""
-    return a if a > b else b
-
-
-def f64_clamp(x, lo, hi):
-    """ganita's f64_clamp: lo below it, hi above it, x otherwise (NaN passes through)."""
-    return lo if x < lo else hi if x > hi else x
-
-
-def ggx_g1_ibl(ndv, rough):
-    """Cyrius prakash 2.15.2's pbr_geometry_schlick_ggx_ibl: the image-based-lighting remap k = α/2, α = r²."""
-    a = rough * rough
-    k = a / 2.0
-    nd = f64_clamp(ndv, 0.0, 1.0)
-    return nd / ((nd * (1.0 - k) + k) + 1e-15)
-
-
-def brdf_integrate_ibl(ndv0, rough, n):
-    """Cyrius prakash 2.15.2's pbr_integrate_brdf_lut, in Python's (glibc's) f64, operation for operation: the GGX
-    half-vector from xi1 = i/n and the radical inverse of i, Smith with the image-based-lighting k for n·v and n·l
-    each sample, and (1 − v·h)⁵ as x·((x·x)·(x·x)). n <= 0 gives (0, 0) (2.15.2 reports instead of returning NaN)."""
-    if n <= 0:
-        return 0.0, 0.0
-    ndv = f64_clamp(ndv0, 1.0 / 1000.0, 1.0)
-    v = [math.sqrt(1.0 - ndv * ndv), 0.0, ndv]
-    scale = bias = 0.0
-    inv = 1.0 / float(n)
-    a = rough * rough
-    a2 = a * a
-    for i in range(n):
-        xi1 = float(i) * inv
-        xi2 = float(int(f"{i:032b}"[::-1], 2)) * 2.3283064365386963e-10
-        ct = math.sqrt((1.0 - xi1) / (1.0 + (a2 - 1.0) * xi1))
-        st2 = 1.0 - ct * ct
-        st = f64_max(math.sqrt(st2), 0.0) if st2 >= 0.0 else 0.0
-        phi = math.tau * xi2
-        h = [st * math.cos(phi), st * math.sin(phi), ct]
-        vdh = f64_max((v[0] * h[0] + v[1] * h[1]) + v[2] * h[2], 0.0)
-        ndl = f64_max((2.0 * vdh) * h[2] - v[2], 0.0)
-        ndh = f64_max(h[2], 0.0)
-        if ndl > 0.0:
-            g = ggx_g1_ibl(ndv, rough) * ggx_g1_ibl(ndl, rough)
-            gvis = (g * vdh) / (ndh * ndv + 1e-15)
-            x = 1.0 - vdh
-            fc = x * ((x * x) * (x * x))
-            scale = scale + gvis * (1.0 - fc)
-            bias = bias + gvis * fc
-    return scale * inv, bias * inv
-
-
-def lut_q8(v):
-    """`(v.clamp(0, 1) * 255.0).round() as u8` for an f64: halves away from zero, the fraction exact."""
-    if math.isnan(v):
+def _lut_q8(f):
+    """soorat's byte step on an f64 f: (f.clamp(0, 1)·255).round() exactly, halves away from zero (no f64 f lands on
+    one: (2k + 1)/510 is not dyadic). NaN gives 0."""
+    if math.isnan(f):
         return 0
-    v = min(max(v, 0.0), 1.0) * 255.0
-    r = math.floor(v)
-    return int(r) + (1 if v - r >= 0.5 else 0)
+    v = _Q(min(max(f, 0.0), 1.0)) * 255
+    k = math.floor(v)
+    return k + (1 if v - k >= _Q(1, 2) else 0)
+
+
+def _ivq(dn, up, q):
+    """The Fraction q as a Decimal interval at the contexts' precision."""
+    a, b = decimal.Decimal(q.numerator), decimal.Decimal(q.denominator)
+    return dn.divide(a, b), up.divide(a, b)
+
+
+_BRDF_ROW = {}
+_BRDF_COS = {}
+
+
+def _brdf_cos(i, P):
+    """cos φ for sample i, φ = 2π·ξ₂ (ξ₂ the radical inverse of i), as a Fraction interval (lo, hi); cached."""
+    key = (i, P)
+    if key not in _BRDF_COS:
+        _s, c, err = _sincos_2pi(_Q(int(f"{i:032b}"[::-1], 2), 2 ** 32), P + 5)
+        _BRDF_COS[key] = (c - err, c + err)
+    return _BRDF_COS[key]
+
+
+def _brdf_row(rough, n, P):
+    """The per-sample data of one roughness at P digits: for each i, the intervals of cos θ and h.x = sin θ·cos φ
+    (ξ₁ = i/n, ξ₂ the radical inverse of i, cos²θ = (1 − ξ₁)/(1 + (α² − 1)ξ₁) exactly, so sin θ = √(1 − cos²θ) takes
+    no cancellation), and k = α/2, 1 − k, the guard; cached."""
+    key = (rough, n, P)
+    if key in _BRDF_ROW:
+        return _BRDF_ROW[key]
+    if len(_BRDF_ROW) > 256:
+        _BRDF_ROW.clear()
+    dn = decimal.Context(prec=P, rounding=decimal.ROUND_FLOOR, Emin=-10 ** 6, Emax=10 ** 6)
+    up = decimal.Context(prec=P, rounding=decimal.ROUND_CEILING, Emin=-10 ** 6, Emax=10 ** 6)
+    r = _Q(rough)
+    a = r * r
+    a2 = a * a
+    samples = []
+    for i in range(n):
+        xi1 = _Q(i, n)
+        q = (1 - xi1) / (1 + (a2 - 1) * xi1)
+        ql, qh = _ivq(dn, up, q)
+        ct = (dn.sqrt(ql), up.sqrt(qh))
+        sl, sh = _ivq(dn, up, 1 - q)
+        st = (dn.sqrt(max(sl, 0)), up.sqrt(sh))
+        cq0, cq1 = _brdf_cos(i, P)
+        cl, ch = _ivq(dn, up, cq0)[0], _ivq(dn, up, cq1)[1]
+        if cl >= 0:
+            h0 = (dn.multiply(st[0], cl), up.multiply(st[1], ch))
+        elif ch <= 0:
+            h0 = (dn.multiply(st[1], cl), up.multiply(st[0], ch))
+        else:
+            h0 = (dn.multiply(st[1], cl), up.multiply(st[1], ch))
+        samples.append((ct, h0))
+    k = _ivq(dn, up, a / 2)
+    omk = _ivq(dn, up, 1 - a / 2)
+    eps = decimal.Decimal(_PBR_EPS15)
+    _BRDF_ROW[key] = (dn, up, samples, k, omk, eps)
+    return _BRDF_ROW[key]
+
+
+def _brdf_iv(ndv0, rough, n, P):
+    """prakash 2.15.2's pbr_integrate_brdf_lut(ndv0, rough, n) (f64 arguments) as intervals of (scale, bias) at P
+    digits, every operation rounded outward; None where a branch (n·l > 0) isn't decided at P."""
+    dn, up, samples, k, omk, eps = _brdf_row(rough, n, P)
+    nv = _PBR_NDV_MIN if ndv0 < _PBR_NDV_MIN else 1.0 if ndv0 > 1.0 else ndv0   # f64_clamp
+    ndv = decimal.Decimal(nv)
+    z = decimal.Decimal(0)
+    one = decimal.Decimal(1)
+    vl, vh = _ivq(dn, up, 1 - _Q(nv) * _Q(nv))
+    v0 = (dn.sqrt(max(vl, z)), up.sqrt(vh))
+
+    def g1(cl, ch):                               # G1 at the interval [cl, ch] of n·x in [0, 1]: increasing
+        dl = up.add(up.add(up.multiply(cl, omk[1]), k[1]), eps)
+        dh = dn.add(dn.add(dn.multiply(ch, omk[0]), k[0]), eps)
+        return dn.divide(cl, dl), up.divide(ch, dh)
+    gv = g1(ndv, ndv)
+    s0 = s1 = b0 = b1 = z
+    for (ct, h0) in samples:
+        if h0[0] >= 0:
+            p0, p1 = dn.multiply(v0[0], h0[0]), up.multiply(v0[1], h0[1])
+        elif h0[1] <= 0:
+            p0, p1 = dn.multiply(v0[1], h0[0]), up.multiply(v0[0], h0[1])
+        else:
+            p0, p1 = dn.multiply(v0[1], h0[0]), up.multiply(v0[1], h0[1])
+        d0 = dn.add(p0, dn.multiply(ndv, ct[0]))
+        d1 = up.add(p1, up.multiply(ndv, ct[1]))
+        vd0, vd1 = max(d0, z), max(d1, z)
+        l0 = dn.subtract(dn.multiply(dn.multiply(2, vd0), ct[0]), ndv)
+        l1 = up.subtract(up.multiply(up.multiply(2, vd1), ct[1]), ndv)
+        if l1 <= 0:
+            continue
+        if l0 <= 0:
+            return None
+        gl = g1(min(l0, one), min(l1, one))
+        g0, g1_ = dn.multiply(gv[0], gl[0]), up.multiply(gv[1], gl[1])
+        den0 = dn.add(dn.multiply(ct[0], ndv), eps)
+        den1 = up.add(up.multiply(ct[1], ndv), eps)
+        gs0 = dn.divide(dn.multiply(g0, vd0), den1)
+        gs1 = up.divide(up.multiply(g1_, vd1), den0)
+        x0, x1 = max(dn.subtract(one, vd1), z), up.subtract(one, vd0)
+        f0 = dn.multiply(x0, dn.multiply(dn.multiply(x0, x0), dn.multiply(x0, x0)))
+        f1 = up.multiply(x1, up.multiply(up.multiply(x1, x1), up.multiply(x1, x1)))
+        s0 = dn.add(s0, dn.multiply(gs0, max(dn.subtract(one, f1), z)))
+        s1 = up.add(s1, up.multiply(gs1, up.subtract(one, f0)))
+        b0 = dn.add(b0, dn.multiply(gs0, f0))
+        b1 = up.add(b1, up.multiply(gs1, f1))
+    nn = decimal.Decimal(n)
+    return (dn.divide(s0, nn), up.divide(s1, nn)), (dn.divide(b0, nn), up.divide(b1, nn))
+
+
+def brdf_lut_ref(size, n):
+    """generate_brdf_lut(size, n)'s bytes at their correct values: each texel's (scale, bias) from _brdf_iv at rising
+    precision until both ends of each interval, rounded to f64 (float() of a Decimal is correctly rounded), quantize
+    to one byte; blue 0, alpha 255. n = 0 gives (0, 0) (prakash 2.15.2 writes zeros)."""
+    out = []
+    for y in range(size):
+        rough = (y + 0.5) / size
+        for x in range(size):
+            ndv0 = (x + 0.5) / size
+            if n <= 0:
+                out += [0, 0, 0, 255]
+                continue
+            P = 30
+            while True:
+                iv = _brdf_iv(ndv0, rough, n, P)
+                if iv is not None:
+                    bs = [(_lut_q8(float(lo)), _lut_q8(float(hi))) for lo, hi in iv]
+                    if all(a == b for a, b in bs):
+                        out += [bs[0][0], bs[1][0], 0, 255]
+                        break
+                P *= 2
+                if P > 2000:
+                    raise ValueError("pbr_optics reference: a LUT byte undecided at 2000 digits")
+    return out
+
+
+def _po_ior_row(ior, what, c=(0.25, 0.5, 0.75, 1.0), rough=0.5):
+    toks = ["v:4"] + [_gt(x) for x in c] + [_f64t(ior), _gt(rough)]
+    return ("MaterialUniforms::from_ior", " ".join(toks), "v:4 " + " ".join(["g:00000000"] * 8), f"{EMITTED}{what}")
+
+
+def pbr_optics_extra():
+    """Emitted `pbr_optics` rows (ADR 0003): F0 where its f64 is an f32 midpoint (the composition rule: rounded once to
+    f64 it lands on the tie, so the narrowing goes to even, where rounding once to f32 would not), where the f64
+    formula's three roundings land on the wrong side, at its extremes (2^±108, 1 from both sides), exact values and
+    non-finite indices."""
+    h = float.fromhex
+    return [
+        _po_ior_row(h("0x1.33333050a8e6ap+0"), "F0's f64 is the f32 midpoint itself: narrowed to even (0x3c07679e), "
+                    "where rounding F0 once would go down"),
+        _po_ior_row(h("0x1.33333085e6596p+0"), "F0 just above a midpoint, where the f64 formula ((1 − n)/(1 + n))² "
+                    "rounds three times and lands below it"),
+        _po_ior_row(h("0x1.c35f37882587dp+1"), "F0 near a midpoint where the f64 formula's error passes 2^-52 of it, on "
+                    "the wrong side"),
+        _po_ior_row(-h("0x1.ffffff1000008p-27"), "n ≈ −2^-26: F0 just under 1 + 2^-24 + 2^-53 (the f64 midpoint above an "
+                    "f32 midpoint), so its f64 is the f32 midpoint, narrowed to even, 1"),
+        _po_ior_row(-h("0x1.ffffff1000009p-27"), "n ≈ −2^-26: F0 just over 1 + 2^-24 + 2^-53, so its f64 is past the f32 "
+                    "midpoint, 1 + 2^-23; 1 − n is inexact (its low part decides)"),
+        _po_ior_row(h("0x1.0000004800001p-27"), "n ≈ 2^-27: F0 just over 1 − 2^-25 − 2^-54, its f64 the f32 midpoint, "
+                    "to even 1; 1 + n's low part decides"),
+        _po_ior_row(h("0x1.0000004800002p-27"), "n ≈ 2^-27: F0 just under 1 − 2^-25 − 2^-54, so 1 − 2^-24"),
+        _po_ior_row(-1 + 2.0 ** -53, "1 + n = 2^-53: F0 = (2 − 2^-53)²·2^106, near 2^108"),
+        _po_ior_row(-1 - 2.0 ** -52, "1 + n = −2^-52: F0 near 2^106"),
+        _po_ior_row(1 + 2.0 ** -52, "1 − n = −2^-52: F0 near 2^-106"),
+        _po_ior_row(1 - 2.0 ** -53, "1 − n = 2^-53: F0 near 2^-108"),
+        _po_ior_row(5e-324, "n subnormal: F0 = 1 − 4·2^-1074 + …, 1"),
+        _po_ior_row(1e300, "n = 10^300: F0 = 1 − 4·10^-300 + …, 1"),
+        _po_ior_row(-1e300, "n = −10^300: F0 = (1 + 2·10^-300 …)², 1"),
+        _po_ior_row(-math.inf, "n = −∞: −∞/∞ squared, NaN"),
+        _po_ior_row(3.0, "n = 3: (−2/4)² = ¼ exactly"),
+        _po_ior_row(-0.5, "n = −½: (1.5/0.5)² = 9 exactly"),
+        _po_ior_row(-3.0, "n = −3: (4/−2)² = 4 exactly"),
+    ]
+
+
+def pbr_optics_reference(fn, ins, outs):
+    """The correct outputs of one `pbr_optics` row."""
+    rd = Rd(ins)
+    if fn == "MaterialUniforms::from_ior":
+        c = rd.gs()
+        ior = struct.unpack("<d", struct.pack("<Q", int(rd.tok("f"), 16)))[0]
+        rough = rd.g()
+        return g_tokens(outs, material_ref(c, rough, 0.0, ior_f0_ref(ior)))
+    if fn == "generate_brdf_lut":
+        size, n = rd.i(), rd.i()
+        b = brdf_lut_ref(size, n)
+        return " ".join([f"v:{len(b)}"] + [f"i:{v}" for v in b])
+    raise ValueError(f"pbr_optics: {fn}: no reference")
 
 
 # ── acoustic (M5 part a): the core rows exact (A); the renderers in f64 once (E) ─────────────────────────────────
@@ -8109,55 +8231,15 @@ def pbr_material_reference(fn, ins, outs):
 
 
 def check_pbr():
-    """tests/golden/pbr_material.tsv against pbr_material_reference (rederive_module), and every `pbr_optics` row
-    re-derived; returns (rows that differ, the pbr_optics.r.tsv rows: the LUT under Cyrius prakash 2.15.2, where its
-    bytes differ from Rust 1.2.0's)."""
+    """tests/golden/pbr_material.tsv against pbr_material_reference and pbr_optics.tsv against pbr_optics_reference
+    (rederive_module); returns the failure count."""
     bad = rederive_module("pbr_material", "each field a copy or a constant (scripts/oracle/validate.py's "
                           "pbr_material_reference)", pbr_material_reference)
-    r_rows = []
-    for name in ("pbr_optics",):
-        path = os.path.join(GOLDEN, name + ".tsv")
-        if not os.path.exists(path):
-            continue
-        _, body = rows(path)
-        for fn, _cls, ins, outs, note in body:
-            rd = Rd(ins)
-            if fn == "MaterialUniforms::default":
-                ok = same(g_values(outs), [1.0, 1.0, 1.0, 1.0, 0.0, 0.5, 0.0, 0.0])
-            elif fn in ("MaterialUniforms::dielectric", "MaterialUniforms::metal"):
-                c, rough = rd.gs(), rd.g()
-                ok = same(g_values(outs), material_ref(c, rough, 1.0 if fn.endswith("metal") else 0.0))
-            elif fn == "MaterialUniforms::from_ior":
-                c = rd.gs()
-                ior = struct.unpack("<d", struct.pack("<Q", int(rd.tok("f"), 16)))[0]
-                rough = rd.g()
-                q = f64_div(1.0 - ior, 1.0 + ior)
-                ok = same(g_values(outs), material_ref(c, rough, 0.0, r32(q * q)))
-            elif fn == "generate_brdf_lut":
-                size, n = rd.i(), rd.i()
-                want = []
-                for y in range(size):
-                    rough = (y + 0.5) / size
-                    for x in range(size):
-                        sc, bi = brdf_integrate((x + 0.5) / size, rough, n)
-                        want += [lut_q8(sc), lut_q8(bi), 0, 255]
-                ok = i_values(outs) == want
-                adopted = []
-                for y in range(size):
-                    rough = (y + 0.5) / size
-                    for x in range(size):
-                        sc, bi = brdf_integrate_ibl((x + 0.5) / size, rough, n)
-                        adopted += [lut_q8(sc), lut_q8(bi), 0, 255]
-                if adopted != want:
-                    toks = " ".join([f"v:{len(adopted)}"] + [f"i:{b}" for b in adopted])
-                    r_rows.append(f"{fn}\t{ins}\t{toks}\t{note}: prakash 2.15.2 (IBL k) vs 1.2.0 (direct k)")
-            else:
-                ok = False
-                print(f"{name}: {fn}: no re-derivation in validate.py")
-            if not ok:
-                bad += 1
-                print(f"{name}: {fn} {note}: re-derived outputs differ from the corpus")
-    return bad, r_rows
+    if os.path.exists(os.path.join(GOLDEN, "pbr_optics.tsv")):
+        bad += rederive_module("pbr_optics", "F0 and each LUT byte from prakash's formula evaluated exactly, rounded "
+                               "once to f64, then soorat's step (scripts/oracle/validate.py's pbr_optics_reference)",
+                               pbr_optics_reference, pbr_optics_extra())
+    return bad
 
 
 def cube_ref():
@@ -8200,8 +8282,7 @@ def main():
     failures += check_viz()
     failures += check_terrain()
     failures += check_env()
-    pbad, prrows = check_pbr()
-    failures += pbad
+    failures += check_pbr()
     failures += check_shadow()
     glbad, glcr, gltally = check_gltf()
     failures += glbad
@@ -8213,8 +8294,6 @@ def main():
     sides = sides_e + [
         ("gltf.cr.tsv", "correctly rounded rows (ADR 0002 #14): Rust 1.2.0's glTF animations with each JSON decimal read "
          "correctly rounded (the decimal's f64, narrowed), where serde_json misrounds", glcr),
-        ("pbr_optics.r.tsv", "adopted rows (ADR 0002 #27, class R): the BRDF LUT under Cyrius prakash 2.15.2's "
-         "integrate_brdf_lut (the image-based-lighting k = α/2), where its bytes differ from Rust 1.2.0's", prrows),
     ]
     for name, what, side_rows in sides:
         side_path = os.path.join(GOLDEN, name)

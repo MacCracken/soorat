@@ -1,7 +1,7 @@
 # parity_features.tcyr — replays the optional features' golden modules: `color_optics` (src/color_optics.cyr, the
 # `optics` feature, prakash; M1 part b2), `debug_collider` (src/debug_collider.cyr, `physics-debug`, impetus;
-# M2 part b) and `pbr_optics` (src/pbr_optics.cyr, `optics`; M4 part b). pbr_optics's LUTs are prakash 2.15.2's: the
-# rows whose bytes differ from Rust 1.2.0's are compared against tests/golden/pbr_optics.r.tsv (class R, ADR 0002 #27).
+# M2 part b) and `pbr_optics` (src/pbr_optics.cyr, `optics`; M4 part b). pbr_optics's rows hold the correct value
+# (ADR 0003): F0 and the LUT from prakash's formulas evaluated exactly, the LUT prakash 2.15.2's (ADR 0002 #27).
 # color_optics and debug_collider hold the correct value (ADR 0003, #36, #39). color_optics's
 # `Color::from_temperature_prakash` and `Color::from_wavelength_prakash` rows have no dispatcher, so they stay pending
 # until prakash changes (ledger L26, L27), as tests/parity.tcyr's json bayan rows do.

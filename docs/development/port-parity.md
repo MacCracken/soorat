@@ -2442,3 +2442,38 @@ call. Now a = b returns a at once, the floor's (a + b)/2 is f64's and fex 0 an e
 with a proven bound, `_sr_dc_kint` checks its identity in f64 where TwoSum and TwoProduct show every step exact (0.23
 µs), and the constants are computed once. The rest is the transcendental step's bounds: 377 ns a step around 178 ns of
 exp, exp and log10.
+
+### 6.19 Part 0c: the optics half of the PBR material against the correct value (2026-12-02)
+
+Both functions pass prakash's typed f64 results through soorat's own step, so ADR 0003's composition rule gives their
+correct values: prakash's formula evaluated exactly and rounded once to f64, then soorat's step exactly. For
+`MaterialUniforms::from_ior` that is ((1 − n)/(1 + n))² (prakash 1.2.0's `ior_to_f0`, kept for every n: #27) rounded to
+f64 and narrowed; for `generate_brdf_lut`, each texel's (scale, bias) from prakash 2.15.2's `pbr_integrate_brdf_lut`
+(#27's adopted image-based-lighting remap) rounded to f64, then the byte of the exact v·255. `validate.py`'s
+`pbr_optics_reference` evaluates F0 in Fractions (`float(Fraction)` rounds once) and the LUT as directed-rounding
+decimal intervals: τ exact (the constants rule), the declared f64 guards (1e-15, the n·v floor 1/1000) as they are,
+cos²θ exact so sin θ = √(1 − cos²θ) takes no cancellation, n·l > 0 taken only where its interval decides it, and each
+texel at rising precision until both ends of each interval, rounded to f64, give one byte (338,004 texel-samples in 4.5
+s). It agrees with the retired `pbr_optics.r.tsv` on all 49 of its rows. Rust 1.2.0 (ADR 0002 #60):
+
+| Function | Rows | Rust wrong | The previous port wrong |
+|---|---|---|---|
+| `MaterialUniforms::from_ior` | 68 | none of 50 recorded; 4 of 18 emitted | the same 4 |
+| `generate_brdf_lut` | 64 | 49 of 64 (14,496 bytes: #27's remap) | none |
+
+Rust's F0 is the f64 formula's three roundings narrowed, so within a few f64 ulps of an f32 midpoint it can land on
+the wrong side; and an F0 whose correctly rounded f64 *is* an f32 midpoint narrows to even, where rounding F0 once
+would not (the composition rule's case: such a row needs F0 within half an f64 ulp of the midpoint). The port's
+`_sr_ior_to_f0` returns F0 correctly rounded to f64: the formula within 2^-49 decides where every f64 in the bound
+narrows to one f32, else `_sr_f0_exact` steps the estimate by exact signs of 2N − (f + f')·D on big numbers (1 ± n as
+TwoSum pairs, which only that path computes). `_sr_lut_q8` takes the exact x·255: the f64 product meets k + ½ only from
+within half its ulp, and there its TwoProduct error decides. The LUT still calls prakash 2.15.2, whose f64 integration
+is not correctly rounded: a byte would differ only where that f64 lands across a byte boundary from the exact value
+(plan §5's gap); no texel of the 64 rows does.
+
+18 emitted rows pin F0 (ADR 0002 #60 lists them): its exact cases can't be midpoints (a dyadic ratio needs n + 1 a power
+of 2, and those squares never have 25 significant bits), so the rows are f64 neighbours tuned (bisection at exact
+precision) around an f32 midpoint or the f64 midpoint beside one. HEAD's port fails the three-roundings row. Mutation:
+11 mutants: 9 fail rows or tests, one marked code that could not change an output (removed), one equivalent (ADR 0002
+#60). Speed: `pbr/from_ior_256` (new: 256 materials, n from 1 to 4) 5.9 → 8.1 µs, 24 → 32 ns a material for the bound
+(the first cut computed the TwoSum pairs every call: 42 ns); `pbr/brdf_lut_32x32_256` unchanged, 67.4 ms.
