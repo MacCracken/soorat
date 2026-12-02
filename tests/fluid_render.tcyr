@@ -221,15 +221,28 @@ fn main() {
     var wx: f64 = (one - (f32_to(0x3F19999A) * hs)) - (f32_to(0x3DCCCCCD) * hs);
     assert_eq(load32(load64(M)), f32_from(wx), "x rounded once");
 
-    # Cyrius-only: a spacing that narrows to f32 infinity is rejected, as Rust's `dx as f32` is.
-    test_group("a_spacing_past_f32_is_rejected");
+    # Cyrius-only (ADR 0003): the guard takes pravash's exact dx (the cast is the function's own step), so a
+    # spacing past f32's range is finite and builds the mesh; its outer vertices round to ±∞, its middle to +0.
+    test_group("a_spacing_past_f32_builds_its_mesh");
     var wf = water(3, 3, fr(1, 1), fr(1, 1));
     var pf: *PvShallowWater = _sr_pv_water(wf);
     var huge = 0x7E37E43C8800759C;   # 1e300
     pf.dx = huge;
     reset_via(A);
     sr_shallow_water_to_mesh(wf, 0x3F800000, SR_COLOR_BLUE, A, M);
-    assert_eq(load64(M + 8), 0, "empty");
+    var vb0 = load64(M);
+    var nine = load64(M + 8) == 9;
+    var xs = load32(vb0) == 0xFF800000 && load32(vb0 + 48) == 0 && load32(vb0 + 96) == 0x7F800000;
+    assert(nine && xs, "9 vertices, x at -inf, +0 and +inf");
+
+    # Cyrius-only (ADR 0003): pravash's speed() at its correct value. |(p, q, 0)| = 2^53 + 2^27 + 25 exactly (Euclid's
+    # triple of m = 2^26 + 4, n = 2^26 − 3), an f64 midpoint: it ties to the even 2^53 + 2^27 + 24.
+    test_group("a_speed_on_an_f64_midpoint_ties_to_even");
+    var sp_p: f64 = 939524103.0;                     # m² − n² = 7·(2^27 + 1)
+    var sp_q: f64 = 0x4340000003FFFFF4;              # 2mn = 2^53 + 2^27 − 24
+    var sp_z: f64 = 0.0;
+    var sp_r: f64 = _sr_fl_speed(sp_p, sp_q, sp_z);
+    assert_eq(load64(&sp_r), 0x434000000400000C, "2^53 + 2^27 + 24");
 
     return assert_summary();
 }

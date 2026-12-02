@@ -7691,10 +7691,13 @@ fn sr_xz_heatmap_mesh(grid, color_fn, ctx, a, out) {
 # ── height fields: heightfield_mesh, and generate_terrain's mesh (src/terrain.cyr) ─────────────
 # A vertex is (x, y, z), its normal (s, 1, s')/√(1 + s² + s'²), its UV (ix/(cols − 1), iz/(rows − 1)) and its colour,
 # each output its exact value rounded once (ADR 0003, ADR 0002 #42).
-# - An axis's slope at sample i is neg_slope's, (h[lo] − h[hi])·c / (k·d) with k = hi − lo: the exact heights h (f64),
-#   the spacing d (an f32) and a count c ≥ 1, so the span is k·d / c. heightfield_mesh's c is 1 and d its dx;
-#   generate_terrain's c is the cell count and d the world size. The guard takes the exact span: a NaN d, a single
-#   sample, or |k·d| ≤ f32::EPSILON·c gives +0. An infinite d gives a zero of the difference's sign over d's.
+# - An axis's slope at sample i is neg_slope's, (h[lo] − h[hi])·g·c / (k·d) with k = hi − lo: the exact heights h·g
+#   (h an f64, g a common height scale), the spacing d (an f64) and a count c ≥ 1, so the span is k·d / c.
+#   heightfield_mesh's c and g are 1 and d its dx; generate_terrain's c is the cell count, d the world size and g 1;
+#   shallow_water_to_mesh's (src/fluid_render.cyr) c is 1, d pravash's dx and g the y scale. The guard takes the exact
+#   span: a NaN d, a single sample, or |k·d| ≤ f32::EPSILON·c gives +0. An infinite d (g 1 then) gives a zero of the
+#   difference's sign over d's. An exactly zero difference of the heights h·g takes IEEE 754's sign on those exact
+#   products (+0 for a cancellation; −0 only when h[lo]·g is −0 and h[hi]·g is +0).
 # - The normal is two-phase. Its f64 evaluation is within 10·2^-53 of each component, relatively; when the component
 #   ± 2^-48 of it narrow to one f32, that is the answer. Otherwise src/crsum.cyr's _sr_step32 decides each midpoint m
 #   by the exact sign of the component² − m², a polynomial in the heights, spacings and m (_sr_hf_cmp). No component
@@ -7704,11 +7707,11 @@ fn sr_xz_heatmap_mesh(grid, color_fn, ctx, a, out) {
 var _SR_HF_EPS32: f64 = 0x3E80000000000000;
 var _SR_HF_SLACK: f64 = 0x3CF0000000000000;
 
-# Fills the axis block ax (6 slots: zero flag, p1, p2, c, k, d) for sample i of an axis (n samples, stride apart in the
-# f64 heights at h; spacing d, count c), and returns the f64 slope: (p1 − p2)·c / (k·d), or a zero by the rules above
-# (flag 1).
+# Fills the axis block ax (6 slots: zero flag, p1, p2, c·g, k, d) for sample i of an axis (n samples, stride apart in
+# the f64 heights at h; spacing d, count c, height scale g), and returns the f64 slope: (p1 − p2)·c·g / (k·d), or a zero
+# by the rules above (flag 1).
 #must_use
-fn _sr_hf_axis(h, i, stride, n, d: f64, c: f64, ax): f64 {
+fn _sr_hf_axis(h, i, stride, n, d: f64, c: f64, g: f64, ax): f64 {
     var lo = i - 1;
     if (lo < 0) { lo = 0; }
     var hi = i + 1;
@@ -7718,10 +7721,11 @@ fn _sr_hf_axis(h, i, stride, n, d: f64, c: f64, ax): f64 {
     var k: f64 = f64_from(hi - lo);
     var dv: f64 = d;
     var zero: f64 = 0.0;
+    var cg: f64 = c * g;                           # exact: an integer below 2^29 times an f32
     store64(ax, 1);
     store64(ax + 8, p1);
     store64(ax + 16, p2);
-    store64(ax + 24, c);
+    store64(ax + 24, cg);
     store64(ax + 32, k);
     store64(ax + 40, dv);
     if (dv != dv || hi == lo) { return zero; }
@@ -7738,11 +7742,11 @@ fn _sr_hf_axis(h, i, stride, n, d: f64, c: f64, ax): f64 {
     var lim: f64 = c * _SR_HF_EPS32;
     if (akd <= lim) { return zero; }
     store64(ax, 0);
-    var s: f64 = (diff * c) / kd;
+    var s: f64 = (diff * cg) / kd;
     return s;
 }
 
-# The sign (−1, 0 or 1) of the slope of the axis block ax.
+# The sign (−1, 0 or 1) of the slope of the axis block ax: the difference's, over d's and c·g's.
 #must_use
 fn _sr_hf_sgn(ax): i64 {
     if (load64(ax) == 1) { return 0; }
@@ -7751,9 +7755,11 @@ fn _sr_hf_sgn(ax): i64 {
     var d: f64 = load64(ax + 40);
     var zero: f64 = 0.0;
     var s = 0;
+    var cg: f64 = load64(ax + 24);
     if (p1 > p2) { s = 1; }
     if (p1 < p2) { s = 0 - 1; }
     if (d < zero) { s = 0 - s; }
+    if (cg < zero) { s = 0 - s; }
     return s;
 }
 
@@ -7867,8 +7873,9 @@ fn _sr_hf_slow(q: f64, which, ctx, ix, iz): i64 {
     var cx: f64 = load64(sp + 8);
     var dz: f64 = load64(sp + 16);
     var cz: f64 = load64(sp + 24);
-    var sx: f64 = _sr_hf_axis(hs + iz * cols * 8, ix, 1, cols, dx, cx, ctx + 24);
-    var sz: f64 = _sr_hf_axis(hs + ix * 8, iz, cols, rows, dz, cz, ctx + 72);
+    var g: f64 = load64(sp + 32);
+    var sx: f64 = _sr_hf_axis(hs + iz * cols * 8, ix, 1, cols, dx, cx, g, ctx + 24);
+    var sz: f64 = _sr_hf_axis(hs + ix * 8, iz, cols, rows, dz, cz, g, ctx + 72);
     store64(ctx + 8, which);                       # sx and sz are the fast path's; the blocks are what the steps need
     return _sr_step32(r, &_sr_hf_cmp, ctx);
 }
@@ -7887,10 +7894,10 @@ fn _sr_hf_comp(q: f64, which, ctx, ix, iz): i64 {
     return _sr_hf_slow(qv, which, ctx, ix, iz);
 }
 
-# An axis's slope rule for a span of k samples: 0 when it is c / (k·d) times the difference (written at f), 1 when the
+# An axis's slope rule for a span of k samples: 0 when it is c·g / (k·d) times the difference (written at f), 1 when the
 # slope is +0 (a NaN d, or the guard |k·d| ≤ f32::EPSILON·c), 2 when d is infinite (a zero of the difference's sign over
 # d's).
-fn _sr_hf_rule(d: f64, c: f64, k: f64, f): i64 {
+fn _sr_hf_rule(d: f64, c: f64, g: f64, k: f64, f): i64 {
     var dv: f64 = d;
     var zero: f64 = 0.0;
     if (dv != dv) { return 1; }
@@ -7900,8 +7907,25 @@ fn _sr_hf_rule(d: f64, c: f64, k: f64, f): i64 {
     var akd: f64 = _sr_abs64(kd);
     var lim: f64 = c * _SR_HF_EPS32;
     if (akd <= lim) { return 1; }
-    var fk: f64 = c / kd;
+    var cg: f64 = c * g;
+    var fk: f64 = cg / kd;
     store64(f, fk);
+    return 0;
+}
+
+# The IEEE sign bit of the exactly zero difference p1·g − p2·g (p1 = p2, or g = 0): +0 for a cancellation of nonzero
+# products, else −0 only when p1·g is −0 and p2·g is +0.
+#must_use
+fn _sr_hf_zsign(p1: f64, p2: f64, g: f64): i64 {
+    var zero: f64 = 0.0;
+    var gv: f64 = g;
+    var sg = (load64(&gv) >> 63) & 1;
+    if (g != zero && p1 != zero) { return 0; }
+    var a1: f64 = p1;
+    var a2: f64 = p2;
+    var s1 = ((load64(&a1) >> 63) & 1) ^ sg;
+    var s2 = ((load64(&a2) >> 63) & 1) ^ sg;
+    if (s1 == 1 && s2 == 0) { return 1; }
     return 0;
 }
 
@@ -7925,8 +7949,9 @@ fn _sr_hf_apply(diff: f64, rule, d: f64): f64 {
 
 # Builds a height-field mesh into vb (cols × rows SrVertex3D) and ib ((cols − 1)·(rows − 1)·6 u32). colx holds each
 # column's x and u (f32 bits, 8 bytes a column), rowz each row's z and v, hs the exact heights (f64) and hy their y
-# (f32 bits, 4 bytes each); sp = (dx, cx, dz, cz) are the spacings and counts (f64). Colours come from
-# color_fn(cctx, ix, iz, y, out). Each axis's rule and factor for spans of 1 and 2 samples is computed once.
+# (f32 bits, 4 bytes each); sp = (dx, cx, dz, cz, g) are the spacings, counts and the common height scale (f64; g 1
+# for heights that are themselves exact). Colours come from color_fn(cctx, ix, iz, y, out). Each axis's rule and factor
+# for spans of 1 and 2 samples is computed once.
 fn _sr_hf_build(cols, rows, colx, rowz, hs, hy, sp, color_fn, cctx, vb, ib) {
     var acc[1072];
     var ctx[160];
@@ -7939,15 +7964,18 @@ fn _sr_hf_build(cols, rows, colx, rowz, hs, hy, sp, color_fn, cctx, vb, ib) {
     var cx: f64 = load64(sp + 8);
     var dz: f64 = load64(sp + 16);
     var cz: f64 = load64(sp + 24);
+    var g: f64 = load64(sp + 32);
     var one: f64 = 1.0;
     var two: f64 = 2.0;
     var zero: f64 = 0.0;
+    var gen = 0;                                   # a height scale other than 1: zero differences signed by hand
+    if (g != one) { gen = 1; }
     var fx[16];
     var fz[16];
-    var rx1 = _sr_hf_rule(dx, cx, one, &fx);
-    var rx2 = _sr_hf_rule(dx, cx, two, &fx + 8);
-    var rz1 = _sr_hf_rule(dz, cz, one, &fz);
-    var rz2 = _sr_hf_rule(dz, cz, two, &fz + 8);
+    var rx1 = _sr_hf_rule(dx, cx, g, one, &fx);
+    var rx2 = _sr_hf_rule(dx, cx, g, two, &fx + 8);
+    var rz1 = _sr_hf_rule(dz, cz, g, one, &fz);
+    var rz2 = _sr_hf_rule(dz, cz, g, two, &fz + 8);
     var iz = 0;
     while (iz < rows) {
         var row = hs + iz * cols * 8;
@@ -7979,11 +8007,19 @@ fn _sr_hf_build(cols, rows, colx, rowz, hs, hy, sp, color_fn, cctx, vb, ib) {
             var ax2: f64 = load64(row + xhi * 8);
             var dfx: f64 = ax1 - ax2;
             var sx: f64 = dfx * fxk;
+            if (gen == 1 && rx == 0 && (dfx == zero || g == zero)) {
+                sx = zero;
+                if ((_sr_hf_zsign(ax1, ax2, g) ^ ((load64(&dx) >> 63) & 1)) == 1) { sx = zero * (zero - one); }
+            }
             if (rx != 0) { sx = _sr_hf_apply(dfx, rx, dx); }
             var az1: f64 = load64(hs + (zlo * cols + ix) * 8);
             var az2: f64 = load64(hs + (zhi * cols + ix) * 8);
             var dfz: f64 = az1 - az2;
             var sz: f64 = dfz * fzk;
+            if (gen == 1 && rz == 0 && (dfz == zero || g == zero)) {
+                sz = zero;
+                if ((_sr_hf_zsign(az1, az2, g) ^ ((load64(&dz) >> 63) & 1)) == 1) { sz = zero * (zero - one); }
+            }
             if (rz != 0) { sz = _sr_hf_apply(dfz, rz, dz); }
             var w: f64 = ((sx * sx) + one) + (sz * sz);
             var len: f64 = f64_sqrt(w);
@@ -8116,11 +8152,12 @@ fn sr_heightfield_mesh(hf, height_fn, hctx, color_fn, cctx, a, out) {
         store32(rowz + r * 8 + 4, _sr_uv_div(r, cv));
         r = r + 1;
     }
-    var sp: f64[4];
+    var sp: f64[5];
     sp[0] = f32_to(dx);
     sp[1] = 1.0;
     sp[2] = f32_to(dz);
     sp[3] = 1.0;
+    sp[4] = 1.0;
     _sr_hf_build(cols, rows, colx, rowz, hs, hy, &sp, color_fn, cctx, load64(out), load64(out + 16));
     return out;
 }
@@ -8726,11 +8763,12 @@ fn sr_generate_terrain(config, heights, n, a, out) {
         store32(rowz + r * 8 + 4, _sr_uv_div(r, d));
         r = r + 1;
     }
-    var sp: f64[4];
+    var sp: f64[5];
     sp[0] = f32_to(ww);
     sp[1] = f64_from(w);
     sp[2] = f32_to(wd);
     sp[3] = f64_from(d);
+    sp[4] = 1.0;
     _sr_hf_build(cols, rows, colx, rowz, hs, hy, &sp, &_sr_terrain_white, 0, load64(mp), load64(mp + 16));
     return _sr_terrain_set(out, load64(mp), load64(mp + 8), load64(mp + 16), load64(mp + 24));
 }

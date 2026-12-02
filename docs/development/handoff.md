@@ -22,11 +22,11 @@ We are porting **away from Rust to Cyrius**.
 ## Where things stand
 
 - **Rust 1.2.0** (tag `1.2.0`) is frozen in `rust-old/` as the functionality reference.
-- **The Cyrius port (2.0.0) has M0–M5 ported: the whole CPU track** (last commit `3279b10`, "cascade splits").
+- **The Cyrius port (2.0.0) has M0–M5 ported: the whole CPU track** (last commit `6f35c72`, "acoustic").
   - **What "passing" means today is not yet correctness everywhere.** The corpus (29 golden modules) holds 26,975
-    rows recorded from Rust by a Rust generator, plus 430 that Part 0 emitted. After 0c's bites through M4 and M5's
-    producer-free modules, 2,131 of its 27,405 rows still expect **Rust's outputs**. The other 25,274 expect the
-    correct value or a side table's:
+    rows recorded from Rust by a Rust generator, plus 450 that Part 0 emitted. After 0c's bites through M4, M5's
+    producer-free modules and `fluid_render`, 2,105 of its 27,425 rows still expect **Rust's outputs**. The other
+    25,320 expect the correct value or a side table's:
     - the 1,436 `math` rows, re-derived (0b);
     - the 3,439 `color` rows, re-derived (0c), 42 of them emitted;
     - the 1,077 `lights` rows, re-derived (0c), 11 of them emitted;
@@ -42,7 +42,8 @@ We are porting **away from Rust to Cyrius**.
     - the 69 `pbr_material` and 214 `env` rows, re-derived (0c), 17 emitted;
     - the 7,027 `shadow` rows, re-derived (0c), 55 emitted;
     - the 82 `acoustic`, 24 `thermo` and 22 `fluid` rows, re-derived (0c), 27 emitted;
-    - 945 swapped in from side tables: 870 class E, 1 correctly rounded, 49 adopted (R) and 25 under ADR 0002 #14. (Class E is Rust's formula in f64 with Rust's f32 constants: not yet the correct value.)
+    - the 163 `fluid_render` rows, re-derived (0c), 20 emitted;
+    - 828 swapped in from side tables: 753 class E, 1 correctly rounded, 49 adopted (R) and 25 under ADR 0002 #14. (Class E is Rust's formula in f64 with Rust's f32 constants: not yet the correct value.)
     - So "all pass" means that the port reproduces Rust where no side table overrides it.
     - Probe P2 found Rust's f32 matrix math correctly rounded on only 37–78 % of its outputs.
     - Re-deriving the corpus from correctness is **Part 0** below, and it comes before M6.
@@ -67,10 +68,22 @@ We are porting **away from Rust to Cyrius**.
   bites (`2023aa4`: brackets, linear interpolation, local transforms; `f09dcbb`: world transforms, joint matrices;
   `d177fcf`: slerp, rotation tracks; `9b92f5f`: clip sampling's time wrap), and M4's first three bites
   (`87ecb2b`: `pbr_material`, `env`'s codecs and box filter; `4ae7c79`: `env`'s mip chain; `822a54f`: `shadow`'s
-  point lights, atlas UVs and defaults; `f1893b0`: `shadow`'s directional matrices; `3279b10`: its cascade splits).
-- **Uncommitted in this tree:** M5's first bite: `acoustic`, `thermo` and `fluid` re-derived (no source change;
-  Rust right on every row). `validate.py`'s `m5_core_reference`, `_lit32`, `_c4` and `m5_heat_extra`; the three
-  checks' core halves on `rederive_module`; the golden files; the docs.
+  point lights, atlas UVs and defaults; `f1893b0`: `shadow`'s directional matrices; `3279b10`: its cascade splits),
+  and M5's first bite (`6f35c72`: `acoustic`, `thermo` and `fluid`).
+- **Uncommitted in this tree:** M5's second bite (ADR 0002 #52): `fluid_render` exact.
+  - `src/fluid_render.cyr`: `_sr_fl_add2`, `_sr_fl_add3`, `_sr_fl_mul32`, `_sr_fl_safe`, `_sr_fl_spcmp`,
+    `_sr_fl_speed` (pravash's speed at its correct value), `_sr_fl_heat` (the heat map of an exact quotient),
+    `_sr_fl_heat_fast` (the velocity colour certified from pravash's estimate); the three renderers rewritten.
+  - `src/viz.cyr`: `_sr_hf_build` takes a common height scale (`sp[4]`, 1 for `heightfield_mesh` and
+    `src/terrain.cyr`), through `_sr_hf_rule`, `_sr_hf_axis`, `_sr_hf_sgn` and the new `_sr_hf_zsign`.
+  - `validate.py`: `_rn64_sqrt`, `fl_speed`, `heat_exact`, `fl_color`, `_fl_sum`, `quads_exact`, `boards_exact`,
+    `water_exact`, `fluid_render_reference`, `P27_*` and `fluid_render_extra_rows`; `check_fluid` on
+    `rederive_module` (the class-E models kept for probe P27); `fluid_render.e.tsv` retired.
+  - Probe P27 (`scripts/probes/math/p27_fluid.py`); `tests/fluid_render.tcyr` (the speed tie; the spacing past f32 now
+    builds its mesh); `tests/parity_fluids.tcyr`'s header; the golden files; the docs; a bench record (2026-12-02,
+    `6f35c72+wip`).
+- **Committed in `6f35c72`:** M5's first bite: `acoustic`, `thermo` and `fluid` re-derived (no source change; Rust
+  right on every row): `validate.py`'s `m5_core_reference`, `_lit32`, `_c4` and `m5_heat_extra`.
 - **Committed in `3279b10`:** M4's fifth bite (ADR 0002 #51): `shadow`'s cascade splits.
   - `src/shadow_math.cyr`: `sr_compute_practical_splits` exact (`_sr_sp_slack` = 2^-49; `_sr_sp_frexp`,
     `_sr_sp_pow`, `_sr_sp_root` certify `f64_pow`'s R), its comparator (`_sr_sp_cmp`, `_sr_sp_w`, `_sr_sp_term`,
@@ -439,12 +452,18 @@ This is large, so take small bites (CLAUDE.md, *Task Sizing*), each gated.
   - **M5, bite 1: done 2026-12-01** (`acoustic`, `thermo`, `fluid`). The heat map is exact (one exact operation per
     channel), the defaults are literals rounded once; Rust and the port were right on all 101 recorded rows. 27
     emitted edge rows. No ADR 0002 row, no source change.
-  - **Next: M5's renderers**, one bite each: the three renderers, whose class-E side tables (`acoustic_render.e.tsv` 564 rows, `thermo_render.e.tsv` 189,
-    `fluid_render.e.tsv` 117) retire as each is re-derived. Their inputs are goonj's, ushma's and pravash's f64
-    values: ADR 0003's composition rule narrows a dependency's correct value, and each renderer's own arithmetic
-    (the narrowing, its sin and cos, exp and log10) is then exact end to end. Each has its own replay harness
-    (`tests/parity_{acoustics,thermo,fluids}.tcyr`). `pbr_optics` (`from_ior` through prakash, the class-R LUT)
-    needs its own look: the composition rule. `gltf`, `json`, `lod` and `render_graph` belong to 0e.
+  - **M5, bite 2: done 2026-12-01** (`fluid_render`; ADR 0002 #52). Exact end to end: the casts, the heat map and
+    `heightfield_mesh` are the functions' own steps (so the colour is the heat map of the exact t, and the water's dx
+    and heights h·y_scale stay exact), pravash's `speed()` enters correctly rounded. Rust wrong on 120 of 143 recorded
+    rows, the f64-once port on 75. Behaviour change: a dx past f32's range builds its mesh (vertices at ±∞). No gap.
+  - **Next: `thermo_render`, then `acoustic_render`**, one bite each. Their class-E side tables
+    (`thermo_render.e.tsv` 189 rows, `acoustic_render.e.tsv` 564) retire as each is re-derived. Their inputs are
+    ushma's and goonj's f64 values: the casts and soorat's sub-calls are their own steps (as in `fluid_render`), and a
+    dependency's computed result enters at its correct value (ADR 0003's dependency rule). Their own sin and cos, exp
+    and log10 make some outputs transcendental: decide those by the exact-sign pattern of the slerp bite (f64 with a
+    bound, then arbitrary precision). Each has its own replay harness (`tests/parity_{thermo,acoustics}.tcyr`).
+    `pbr_optics` (`from_ior` through prakash, the class-R LUT) needs its own look: the composition rule. `gltf`,
+    `json`, `lod` and `render_graph` belong to 0e.
   - Class C rows (`.cr.tsv`) become ordinary rows whose value is correctly rounded.
   - Class R (`pbr_optics.r.tsv`, prakash 2.15.2's LUT) is checked against the LUT integral, not against either
     implementation.

@@ -521,6 +521,21 @@ share too small for f64 to keep.
 
 `validate.py`'s `P26_ROWS` keeps the 12 as emitted rows.
 
+### 1.21 P27: fluid renderers that f64 narrows wrong (`math/p27_fluid.py`, Part 0c)
+
+The f64 evaluation (the port before Part 0c) narrows t before the heat map and the water's dx and heights before the
+height field, and those account for most of its 75 wrong recorded rows. Beyond them the probe builds near-ties, where
+f64 drops a share that decides an f32 midpoint:
+- **A quad corner.** x = 1 + 3·2^-24, size 2^-59: x − 2^-60 lies just below a midpoint, f64 rounds onto it and then to
+  even (up).
+- **A billboard normal.** right = (0, 3, 2^-40), up = (0, 2^-40, 1 + 2^-23): n.x = 3·(1 + 2^-23) − 2^-80.
+- **pravash's speed.** Velocity (ε, 3m, 4m), m an f32 midpoint and |v| = 5m + δ with δ just under half an f64 ulp: the
+  correct speed is 5m, and with max_velocity 20 the green channel is m, a tie; pravash's √ of rounded squares lands an
+  ulp past 5m for about 1 in 6 random m, and its colour then differs for half of those.
+- **h·y_scale near a midpoint** (y_scale 3 and 5): f64 rounds the product onto it.
+
+`validate.py`'s `P27_*` constants keep them; `fluid_render_extra_rows` adds the hand-built rows.
+
 ### 1.5 P6, P7 and P8: the GPU path (`scripts/probes/gpu/`)
 
 **Setup.**
@@ -2056,3 +2071,32 @@ input rounds. Rust 1.2.0 and the port were right on all 101 recorded rows (no AD
 `acoustic` its subnormal: 82, 24 and 22 rows, class A. Pointing any wrapper at `signed_value_color` fails 16–75 rows;
 dropping the clamp fails 4 in each. The renderers (`acoustic_render`, `thermo_render`, `fluid_render`, with their
 `.e.tsv` side tables) are the next bites.
+
+### 6.11 Part 0c: the fluid renderers against the correct value (2026-12-01)
+
+`validate.py`'s `fluid_render_reference` evaluates each output exactly and rounds it once: pravash's values are
+inputs; the `as f32` casts and soorat's own sub-calls (the heat map, `heightfield_mesh`) are the functions' own steps;
+pravash's `speed()` enters at its correct value, |v| rounded once to f64 (ADR 0003's dependency rule). A colour is the
+heat map of the exact t (each channel 4t, 2 − 4t, 4t − 2 or 4 − 4t rounded once); the water keeps its dx and heights
+h·y_scale exact through `_hf_core`, and its guard takes the exact dx. Rust 1.2.0 (ADR 0002 #52):
+
+| Function | Rows | Rust wrong | The previous port wrong |
+|---|---|---|---|
+| `particles_to_quads` | 58 | 41 of 52 recorded (466 values) | 15 (112) |
+| `particles_to_billboards` | 51 | 46 of 49 recorded (1,489 values) | 27 (196) |
+| `shallow_water_to_mesh` | 54 | 33 of 42 recorded (1,430 values; 2 change length) | 33 (856) |
+
+On the 20 emitted rows Rust is wrong on 11 and the previous port on 12. The colour's cancellation is the largest
+effect: with density 998.2 over 1000 the green channel 4·(1 − t) is 0.0071999999 exactly, 6 ulp from what t narrowed
+first gives. **The guard changes behaviour**: a dx past f32's range (10^300) is finite, so the mesh is built with
+vertices at ±∞, and a dx below it (10^-50) builds one at ±0, where Rust (and the earlier port) returned no mesh.
+
+The port: corners and normals as exact sums (`_sr_fl_add2`, `_sr_fl_add3`) unless the f64 result is provably within
+one f32's reach (`_sr_fl_safe`, inline in the billboards' loop); `_sr_fl_heat` rounds each channel's exact terms through
+`_sr_rq32`; the velocity colour is certified from pravash's estimate (`_sr_fl_heat_fast`) and computed from the correct
+speed (`_sr_fl_speed`) only when undecided; the water's heights go to `src/viz.cyr`'s `_sr_hf_build` with the y scale
+as a common height scale (new: `sp[4]`, and the zero signs of exact differences, `_sr_hf_zsign`; 1 for `terrain` and
+`heightfield_mesh`, whose rows are unchanged). All 23 mutants fail rows or tests (three by hanging the replay: a
+comparator with the wrong sign never settles). Speed (recorded on core 10, 2026-12-02): `fluid/particles_quads_1000`
+280 → 319 µs, `fluid/particles_billboards_1000` 258 → 453 µs, `fluid/shallow_water_64x64` 451 → 488 µs; the exact speed
+alone, run for every particle, had cost 2.1 ms, and the corners' exact sums without the inline test 678 µs.

@@ -6173,6 +6173,237 @@ def water_ref(nx, ny, dx, hs, ys, color, f32):
     return hf_mesh(nx, ny, ox, oz, d32, d32, height, lambda ix, iz, y: list(color), f32)
 
 
+MAX_QUADS_N = (2 ** 32 - 1) // 4                         # viz::MAX_QUADS
+
+
+# ── fluid_render: the correctness reference (ADR 0003) ─────────────────────────────────────────────────────────
+# - pravash's FluidParticle fields and ShallowWater values are inputs (f64); `as f32` casts and soorat's sub-calls
+#   (the heat map, heightfield_mesh) are the functions' own steps, so each output is its exact value rounded once.
+# - speed() is pravash's typed result: its correct value |v| rounded once to f64 (ADR 0003's dependency rule).
+# - A particle's colour is the heat map of the exact t (speed / max(max_velocity, 0.001f32), density or pressure over
+#   max(max_*, 0.001)): each channel 4t, 2 − 4t, 4t − 2 or 4 − 4t rounded once (t exact, clamped to [0, 1] keeping a
+#   −0, NaN → 0).
+# - quads: x ± size/2, the f32 y, z ± size/2; billboards: pos ± right·size/2 ± up·size/2 in Rust's order (the zeros'
+#   signs) and the normal right × up, each rounded once. A non-finite input: Rust's operations in f64, exact there.
+# - shallow_water_to_mesh: the guard on the exact dx (finite and positive), the origin −(nx − 1)·dx·0.5, the heights
+#   h·y_scale exactly (a non-finite one +0) through _hf_core: positions, normals and UVs exact, rounded once.
+
+def _rn64_sqrt(q):
+    """√q (a Fraction ≥ 0) rounded once to f64 (ties to even; subnormals; ∞ past f64's range)."""
+    if q == 0:
+        return 0.0
+    n, d = q.numerator, q.denominator
+    et = n.bit_length() - d.bit_length()
+    if (n if et >= 0 else n << -et) < (d << et if et >= 0 else d):
+        et -= 1
+    qe = max(et >> 1, -1022) - 52
+    s = q / (_Q(4) ** qe)
+    k = math.isqrt(s.numerator // s.denominator)
+    lhs, rhs = 4 * s, (2 * k + 1) ** 2
+    if lhs > rhs or (lhs == rhs and k & 1):
+        k += 1
+    mag = _Q(k) * (_Q(2) ** qe)
+    if mag >= 2 ** 1024:
+        return math.inf
+    return float(mag)
+
+
+def fl_speed(vel):
+    """pravash's speed(): |v| rounded once to f64; Rust's operations in f64 for a non-finite component."""
+    if not _finite(*vel):
+        return math.sqrt((vel[0] * vel[0] + vel[1] * vel[1]) + vel[2] * vel[2])
+    return _rn64_sqrt(sum(_Q(c) ** 2 for c in vel))
+
+
+def _fl_t(a, b):
+    """t = a / b as a z-value (a, b finite, b > 0) or the IEEE quotient (a float) otherwise."""
+    if _finite(a, b):
+        return _zdiv(_z(a), _z(b))
+    return a / b
+
+
+def heat_exact(t):
+    """visualization_heat_map of the exact t (a z-value, or a non-finite float): each channel rounded once."""
+    if isinstance(t, float):
+        if math.isnan(t) or t < 0:
+            t = _Z0
+        elif t > 0:
+            t = _Z1
+        else:
+            t = _z(t)
+    elif t[0] < 0:
+        t = _Z0
+    elif t[0] > 1:
+        t = _Z1
+    q4 = (_Q(1, 4), 0)
+    if t[0] < _Q(1, 4):
+        return [0.0, _out(_zdiv(t, q4)), 1.0, 1.0]
+    if t[0] < _Q(1, 2):
+        return [0.0, 1.0, _out(_zsub(_Z1, _zdiv(_zsub(t, q4), q4))), 1.0]
+    if t[0] < _Q(3, 4):
+        return [_out(_zdiv(_zsub(t, (_Q(1, 2), 0)), q4)), 1.0, 0.0, 1.0]
+    return [1.0, _out(_zsub(_Z1, _zdiv(_zsub(t, (_Q(3, 4), 0)), q4))), 0.0, 1.0]
+
+
+_F64_0_001 = 0.001                                       # max_density.max(0.001): an f64 literal
+
+
+def fl_color(p, mode, base, mv, md, mp):
+    """particle_color at its exact value."""
+    _pos, vel, d, pr = p
+    if mode == 0:
+        return list(base)
+    if mode == 1:
+        return heat_exact(_fl_t(fl_speed(vel), fmax(mv, F32_0_001)))
+    if mode == 2:
+        return heat_exact(_fl_t(d, fmax(md, _F64_0_001)))
+    return heat_exact(_fl_t(pr, fmax(mp, _F64_0_001)))
+
+
+def _fl_sum(terms, signs):
+    """Σ signs[k]·terms[k] in Rust's left-to-right order, rounded once (terms floats; zeros signed by IEEE's rules on
+    the exact values); Rust's operations in f64 when one is not finite."""
+    if not _finite(*terms):
+        acc = terms[0]
+        for x, s in zip(terms[1:], signs[1:]):
+            acc = acc + x if s > 0 else acc - x
+        return r32(acc)
+    acc = _z(terms[0])
+    for x, s in zip(terms[1:], signs[1:]):
+        acc = _zadd(acc, _z(x)) if s > 0 else _zsub(acc, _z(x))
+    return _out(acc)
+
+
+def quads_exact(parts, size, mode, base, mv, md, mp):
+    hs = size * 0.5                                      # exact in f64
+    vs, idx = [], []
+    for k, p in enumerate(parts[:MAX_QUADS_N]):
+        x, y, z = p[0]
+        col = fl_color(p, mode, base, mv, md, mp)
+        yy = r32(y)
+        for (sx, sz), uv in (((-1, -1), (0.0, 0.0)), ((1, -1), (1.0, 0.0)), ((1, 1), (1.0, 1.0)), ((-1, 1), (0.0, 1.0))):
+            vs.append([_fl_sum([x, hs], [1, sx]), yy, _fl_sum([z, hs], [1, sz]), 0.0, 1.0, 0.0, uv[0], uv[1]] + col)
+        idx += [4 * k + i for i in (0, 3, 2, 0, 2, 1)]
+    return vs, idx
+
+
+def boards_exact(parts, size, rv, uv, mode, base, mv, md, mp):
+    hs = size * 0.5
+    rr = [c * hs for c in rv]                            # f32 × (f32/2): exact in f64
+    uu = [c * hs for c in uv]
+    if _finite(*rv, *uv):
+        n = [_out(v) for v in _zcross([_z(c) for c in rv], [_z(c) for c in uv])]
+    else:
+        n = [r32(rv[1] * uv[2] - rv[2] * uv[1]), r32(rv[2] * uv[0] - rv[0] * uv[2]), r32(rv[0] * uv[1] - rv[1] * uv[0])]
+    vs, idx = [], []
+    for k, p in enumerate(parts[:MAX_QUADS_N]):
+        pos = p[0]
+        col = fl_color(p, mode, base, mv, md, mp)
+        for (a, b), tc in (((-1, -1), (0.0, 0.0)), ((1, -1), (1.0, 0.0)), ((1, 1), (1.0, 1.0)), ((-1, 1), (0.0, 1.0))):
+            vs.append([_fl_sum([pos[i], rr[i], uu[i]], [1, a, b]) for i in range(3)] + n + list(tc) + col)
+        idx += [4 * k + i for i in (0, 1, 2, 2, 3, 0)]
+    return vs, idx
+
+
+def water_exact(nx, ny, dx, hs, ys, color):
+    if nx < 2 or ny < 2 or not (math.isfinite(dx) and dx > 0.0) or nx * ny > len(hs):
+        return [], []
+    dz = _z(dx)
+    ox = _zmul(_zmul(_zneg((_Q(nx - 1), 0)), dz), _ZHALF)
+    oz = _zmul(_zmul(_zneg((_Q(ny - 1), 0)), dz), _ZHALF)
+    xs = [_out(_zadd(ox, _zmul((_Q(ix), 0), dz))) for ix in range(nx)]
+    zs = [_out(_zadd(oz, _zmul((_Q(iz), 0), dz))) for iz in range(ny)]
+    hz = [_zmul(_z(h), _z(ys)) if _finite(h, ys) else _Z0 for h in hs[:nx * ny]]
+    return _hf_core(nx, ny, xs, zs, hz, [_out(h) for h in hz], dz, dz, lambda ix, iz, y: list(color))
+
+
+# Probe P27's inputs (scripts/probes/math/p27_fluid.py): a speed m·5 just short of an f64 midpoint (velocity (ε, 3m,
+# 4m)), and heights h whose product with y_scale lies within f64's reach of an f32 midpoint.
+P27_SPEED = (float.fromhex("0x1.926b6d0000000p-1"), float.fromhex("0x1.48be7f22d1caap-25"))
+P27_HEIGHTS = [(float.fromhex("0x1.5555595555555p-1"), 3.0), (float.fromhex("0x1.99999e6666666p-2"), 5.0)]
+
+
+def _fl_part_tok(pos, vel, d=1000.0, pr=0.0):
+    return " ".join(["v:3"] + [_f64t(x) for x in pos] + ["v:3"] + [_f64t(x) for x in vel] + [_f64t(d), _f64t(pr)])
+
+
+def _fl_quads_row(parts, size, mode, mv, md, what):
+    ins = " ".join([f"i:{len(parts)}"] + [_fl_part_tok(*p) for p in parts] + [_gt(size), f"i:{mode}", "v:4"]
+                   + [_gt(1.0)] * 4 + [_gt(mv), _f64t(md), _f64t(1000.0)])
+    return ("particles_to_quads", ins, "v:0 v:0", f"{EMITTED}probe P27: {what}")
+
+
+def _fl_boards_row(parts, size, rv, uv, mode, mv, what):
+    ins = " ".join([f"i:{len(parts)}"] + [_fl_part_tok(*p) for p in parts] + [_gt(size), "v:3"] + [_gt(x) for x in rv]
+                   + ["v:3"] + [_gt(x) for x in uv] + [f"i:{mode}", "v:4"] + [_gt(1.0)] * 4
+                   + [_gt(mv), _f64t(1000.0), _f64t(1000.0)])
+    return ("particles_to_billboards", ins, "v:0 v:0", f"{EMITTED}probe P27: {what}")
+
+
+def _fl_water_row(nx, ny, dx, heights, ys, what):
+    ins = " ".join([f"i:{nx}", f"i:{ny}", _f64t(dx), f"v:{len(heights)}"] + [_f64t(h) for h in heights]
+                   + [_gt(ys), "v:4"] + [_gt(x) for x in (0.2, 0.4, 0.8, 1.0)])
+    return ("shallow_water_to_mesh", ins, "v:0 v:0", f"{EMITTED}probe P27: {what}")
+
+
+def fluid_render_extra_rows():
+    """Emitted `fluid_render` rows (ADR 0003): probe P27's near-ties (a corner, a normal, pravash's speed, h·y_scale)
+    and hand-built cases for the heat map's exact branches, the scaled maxima, the corners' and the water's zero signs,
+    non-finite y scales, and probe P21's normal near-ties under a negative y scale."""
+    o, tiny = (0.0, 0.0, 0.0), 2.0 ** -59
+    m, eps = P27_SPEED
+    rows = [
+        _fl_quads_row([((1.0 + 3 * 2.0 ** -24, 0.0, 0.0), o)], tiny, 0, 10.0, 1000.0,
+                      "corner x − 2^-60 just below an f32 midpoint (f64 drops the 2^-60)"),
+        _fl_quads_row([(o, (eps, 3 * m, 4 * m))], 1.0, 1, 20.0, 1000.0,
+                      "speed 5m (|v| just short of an f64 midpoint), green m an f32 midpoint: a tie pravash's √ misses"),
+        _fl_quads_row([(o, o, 1.0 + 2.0 ** -24), (o, o, 4.0), (o, o, -0.0), (o, o, 8.0 - 2.0 ** -40),
+                       (o, o, 2.0 + 2.0 ** -50), (o, o, 1e-300)], 1.0, 2, 10.0, 8.0,
+                      "density over 8: a green tie, t = ½ (red +0), −0, the last band's cancellation, just past ¼, ~0"),
+        _fl_quads_row([(o, o, 6e307), (o, o, 1e300), (o, o, 9.9e307)], 1.0, 2, 10.0, 1e308,
+                      "max_density 1e308: the quotient's terms scaled into f64's range"),
+        _fl_quads_row([(o, (1.0, 0.0, 0.0)), (o, (math.inf, 0.0, 0.0))], 1.0, 1, math.inf, 1000.0,
+                      "max_velocity ∞: speed/∞ = +0, ∞/∞ NaN"),
+        _fl_boards_row([(o, o)], 1.0, [0.0, 3.0, 2.0 ** -40], [0.0, 2.0 ** -40, 1.0 + 2.0 ** -23], 0, 10.0,
+                       "normal x = 3·(1 + 2^-23) − 2^-80: a midpoint less a share f64 drops"),
+        _fl_boards_row([((1.0 + 3 * 2.0 ** -24, 0.0, -0.0), o)], tiny, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], 0, 10.0,
+                       "corners x ∓ 2^-60 around an f32 midpoint; z = (−0 ∓ 0) ∓ 0: −0 only for −0 − 0 − 0"),
+        _fl_quads_row([((-0.0, 1.0, -0.0), o), ((0.0, 1.0, 0.0), o)], 0.0, 0, 10.0, 1000.0,
+                      "size 0: x − 0 and x + 0 at ±0 (−0 − (+0) is −0)"),
+    ]
+    for h, ys in P27_HEIGHTS:
+        rows.append(_fl_water_row(3, 3, 1.0, [h, 0.5, h, 0.25, h, 0.75, h, 1.0, h], ys,
+                                  f"h·{ys} within f64's reach of an f32 midpoint"))
+    zeros = [0.0, -0.0, 1.5, 1.5, -0.0, 0.0, 2.0, 2.0, -0.0]
+    for ys in (-2.0, -0.0, 0.0):
+        rows.append(_fl_water_row(3, 3, 0.5, zeros, ys, f"±0 and equal heights under y_scale {ys!r}: the slopes' zero "
+                                                        "signs"))
+    rows.append(_fl_water_row(3, 3, 0.5, [math.nan, 0.0, -0.0, math.inf, 1.0, 1.0, -0.0, math.nan, 0.0], -2.0,
+                              "non-finite heights (+0 at any scale) beside ±0 under y_scale −2"))
+    for ys in (math.inf, math.nan):
+        rows.append(_fl_water_row(3, 3, 0.5, [1.0, -2.0, 0.0, 3.0, 1.0, 1.0, -0.0, 4.0, 0.5], ys,
+                                  f"y_scale {ys!r}: every h·y_scale non-finite, so every height +0"))
+    for which, h0, h1 in P21_NORMAL_TIES:
+        a, b = from_bits(h0), from_bits(h1)
+        rows.append(_fl_water_row(2, 2, 1.0, [a, b, a, b], -1.0,
+                                  f"probe P21's normal {which} near an f32 midpoint, under y_scale −1"))
+    return rows
+
+
+def fluid_render_reference(fn, ins, outs):
+    """The correct outputs of one `fluid_render` row (ADR 0003), as a fresh token list."""
+    rd = Rd(ins)
+    if fn == "particles_to_quads":
+        vs, idx = quads_exact(read_parts(rd), rd.g(), rd.i(), rd.gs(), rd.g(), rd.f(), rd.f())
+    elif fn == "particles_to_billboards":
+        vs, idx = boards_exact(read_parts(rd), rd.g(), rd.gs(), rd.gs(), rd.i(), rd.gs(), rd.g(), rd.f(), rd.f())
+    elif fn == "shallow_water_to_mesh":
+        vs, idx = water_exact(rd.i(), rd.i(), rd.f(), rd.fs(), rd.g(), rd.gs())
+    else:
+        raise KeyError(fn)
+    return seq_tokens(flat(vs), idx)
+
+
 def read_parts(rd):
     return [(rd.fs(), rd.fs(), rd.f(), rd.f()) for _ in range(rd.i())]
 
@@ -6184,36 +6415,10 @@ def check_fluid():
     bad += rederive_module("fluid", "each heat-map colour and default at its exact value "
                            "(scripts/oracle/validate.py's m5_core_reference)", m5_core_reference,
                            m5_heat_extra("fluid", "fluid_heat_map"))
-    path = os.path.join(GOLDEN, "fluid_render.tsv")
-    if not os.path.exists(path):
-        return bad, erows, gains
-    _, body = rows(path)
-    for fn, _cls, ins, outs, note in body:
-        rd, want = Rd(ins), g_values(outs)
-        if fn == "particles_to_quads":
-            a = (read_parts(rd), rd.g(), rd.i(), rd.gs(), rd.g(), rd.f(), rd.f())
-            ref = quads_ref
-        elif fn == "particles_to_billboards":
-            a = (read_parts(rd), rd.g(), rd.gs(), rd.gs(), rd.i(), rd.gs(), rd.g(), rd.f(), rd.f())
-            ref = boards_ref
-        elif fn == "shallow_water_to_mesh":
-            a = (rd.i(), rd.i(), rd.f(), rd.fs(), rd.g(), rd.gs())
-            ref = water_ref
-        else:
-            print(f"fluid_render: {fn}: no re-derivation in validate.py")
-            bad += 1
-            continue
-        vs, idx = ref(*a, True)
-        if not (same(flat(vs), want) and idx == i_values(outs)):
-            bad += 1
-            print(f"fluid_render: {fn} {note}: re-derived f32 outputs differ from the corpus")
-            continue
-        vs_e, idx_e = ref(*a, False)
-        n, d = gains.get(fn, (0, 0))
-        if not same(flat(vs_e), want) or idx_e != i_values(outs):
-            erows.append(f"{fn}\t{ins}\t{seq_tokens(flat(vs_e), idx_e)}\t{note}: f64 once vs Rust f32")
-            d += 1
-        gains[fn] = (n + 1, d)
+    bad += rederive_module("fluid_render", "each vertex, normal and colour at its exact value rounded once "
+                           "(scripts/oracle/validate.py's fluid_render_reference: pravash's values exact, its speed() "
+                           "correctly rounded, the casts, the heat map and heightfield_mesh the functions' own steps)",
+                           fluid_render_reference, fluid_render_extra_rows())
     return bad, erows, gains
 
 
@@ -6459,8 +6664,6 @@ def main():
     failures += thbad
     flbad, flerows, flgain = check_fluid()
     failures += flbad
-    sides_e.append(("fluid_render.e.tsv", "class-E rows (ADR 0002 #4, #31, D4 rule b): Rust's formula in f64 from "
-                    "pravash's f64 inputs, rounded once to f32, where that differs from Rust's f32 outputs", flerows))
     sides_e.append(("thermo_render.e.tsv", "class-E rows (ADR 0002 #4, #30, D4 rule b): Rust's formula in f64 from "
                     "ushma's f64 inputs (cos and sin correctly rounded), rounded once to f32, where that differs from "
                     "Rust's f32 outputs", therows))
@@ -6508,8 +6711,6 @@ def main():
                 print(f"constants: {name} = {outs[2:]} in the corpus, {val} in rust-old/src")
 
     print("gltf: " + ", ".join(f"{v} {k}" for k, v in sorted(gltally.items())) + " (refusals and panics are the oracle's)")
-    for fn, (n, d) in sorted(flgain.items()):
-        print(f"fluid_render {fn:<30} class E rows {n:4d}: f64-once differs from Rust's f32 on {d:4d} ({100 * d / n:5.1f} %)")
     for fn, (n, d) in sorted(thgain.items()):
         print(f"thermo_render {fn:<29} class E rows {n:4d}: f64-once differs from Rust's f32 on {d:4d} ({100 * d / n:5.1f} %)")
     for fn, (n, d) in sorted(acgain.items()):

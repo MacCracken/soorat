@@ -7,7 +7,8 @@
 # `cyrius deps --features optics,physics-debug,acoustics,thermo,fluids`. Format and rules: scripts/oracle/README.md;
 # the machinery: tests/parity_core.cyr.
 #
-# A row's pravash inputs are f64 (`f:`), as pravash's types are on both sides (plan §2.5, ADR 0002 #31).
+# A row's pravash inputs are f64 (`f:`), as pravash's types are on both sides (plan §2.5, ADR 0002 #31). Every row is
+# class A against the correct value since ADR 0003 (fluid_render.e.tsv is retired; ADR 0002 #52).
 
 include "tests/lib.cyr"
 include "src/fluid_render.cyr"

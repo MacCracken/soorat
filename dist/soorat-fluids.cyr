@@ -7689,10 +7689,13 @@ fn sr_xz_heatmap_mesh(grid, color_fn, ctx, a, out) {
 # ── height fields: heightfield_mesh, and generate_terrain's mesh (src/terrain.cyr) ─────────────
 # A vertex is (x, y, z), its normal (s, 1, s')/√(1 + s² + s'²), its UV (ix/(cols − 1), iz/(rows − 1)) and its colour,
 # each output its exact value rounded once (ADR 0003, ADR 0002 #42).
-# - An axis's slope at sample i is neg_slope's, (h[lo] − h[hi])·c / (k·d) with k = hi − lo: the exact heights h (f64),
-#   the spacing d (an f32) and a count c ≥ 1, so the span is k·d / c. heightfield_mesh's c is 1 and d its dx;
-#   generate_terrain's c is the cell count and d the world size. The guard takes the exact span: a NaN d, a single
-#   sample, or |k·d| ≤ f32::EPSILON·c gives +0. An infinite d gives a zero of the difference's sign over d's.
+# - An axis's slope at sample i is neg_slope's, (h[lo] − h[hi])·g·c / (k·d) with k = hi − lo: the exact heights h·g
+#   (h an f64, g a common height scale), the spacing d (an f64) and a count c ≥ 1, so the span is k·d / c.
+#   heightfield_mesh's c and g are 1 and d its dx; generate_terrain's c is the cell count, d the world size and g 1;
+#   shallow_water_to_mesh's (src/fluid_render.cyr) c is 1, d pravash's dx and g the y scale. The guard takes the exact
+#   span: a NaN d, a single sample, or |k·d| ≤ f32::EPSILON·c gives +0. An infinite d (g 1 then) gives a zero of the
+#   difference's sign over d's. An exactly zero difference of the heights h·g takes IEEE 754's sign on those exact
+#   products (+0 for a cancellation; −0 only when h[lo]·g is −0 and h[hi]·g is +0).
 # - The normal is two-phase. Its f64 evaluation is within 10·2^-53 of each component, relatively; when the component
 #   ± 2^-48 of it narrow to one f32, that is the answer. Otherwise src/crsum.cyr's _sr_step32 decides each midpoint m
 #   by the exact sign of the component² − m², a polynomial in the heights, spacings and m (_sr_hf_cmp). No component
@@ -7702,11 +7705,11 @@ fn sr_xz_heatmap_mesh(grid, color_fn, ctx, a, out) {
 var _SR_HF_EPS32: f64 = 0x3E80000000000000;
 var _SR_HF_SLACK: f64 = 0x3CF0000000000000;
 
-# Fills the axis block ax (6 slots: zero flag, p1, p2, c, k, d) for sample i of an axis (n samples, stride apart in the
-# f64 heights at h; spacing d, count c), and returns the f64 slope: (p1 − p2)·c / (k·d), or a zero by the rules above
-# (flag 1).
+# Fills the axis block ax (6 slots: zero flag, p1, p2, c·g, k, d) for sample i of an axis (n samples, stride apart in
+# the f64 heights at h; spacing d, count c, height scale g), and returns the f64 slope: (p1 − p2)·c·g / (k·d), or a zero
+# by the rules above (flag 1).
 #must_use
-fn _sr_hf_axis(h, i, stride, n, d: f64, c: f64, ax): f64 {
+fn _sr_hf_axis(h, i, stride, n, d: f64, c: f64, g: f64, ax): f64 {
     var lo = i - 1;
     if (lo < 0) { lo = 0; }
     var hi = i + 1;
@@ -7716,10 +7719,11 @@ fn _sr_hf_axis(h, i, stride, n, d: f64, c: f64, ax): f64 {
     var k: f64 = f64_from(hi - lo);
     var dv: f64 = d;
     var zero: f64 = 0.0;
+    var cg: f64 = c * g;                           # exact: an integer below 2^29 times an f32
     store64(ax, 1);
     store64(ax + 8, p1);
     store64(ax + 16, p2);
-    store64(ax + 24, c);
+    store64(ax + 24, cg);
     store64(ax + 32, k);
     store64(ax + 40, dv);
     if (dv != dv || hi == lo) { return zero; }
@@ -7736,11 +7740,11 @@ fn _sr_hf_axis(h, i, stride, n, d: f64, c: f64, ax): f64 {
     var lim: f64 = c * _SR_HF_EPS32;
     if (akd <= lim) { return zero; }
     store64(ax, 0);
-    var s: f64 = (diff * c) / kd;
+    var s: f64 = (diff * cg) / kd;
     return s;
 }
 
-# The sign (−1, 0 or 1) of the slope of the axis block ax.
+# The sign (−1, 0 or 1) of the slope of the axis block ax: the difference's, over d's and c·g's.
 #must_use
 fn _sr_hf_sgn(ax): i64 {
     if (load64(ax) == 1) { return 0; }
@@ -7749,9 +7753,11 @@ fn _sr_hf_sgn(ax): i64 {
     var d: f64 = load64(ax + 40);
     var zero: f64 = 0.0;
     var s = 0;
+    var cg: f64 = load64(ax + 24);
     if (p1 > p2) { s = 1; }
     if (p1 < p2) { s = 0 - 1; }
     if (d < zero) { s = 0 - s; }
+    if (cg < zero) { s = 0 - s; }
     return s;
 }
 
@@ -7865,8 +7871,9 @@ fn _sr_hf_slow(q: f64, which, ctx, ix, iz): i64 {
     var cx: f64 = load64(sp + 8);
     var dz: f64 = load64(sp + 16);
     var cz: f64 = load64(sp + 24);
-    var sx: f64 = _sr_hf_axis(hs + iz * cols * 8, ix, 1, cols, dx, cx, ctx + 24);
-    var sz: f64 = _sr_hf_axis(hs + ix * 8, iz, cols, rows, dz, cz, ctx + 72);
+    var g: f64 = load64(sp + 32);
+    var sx: f64 = _sr_hf_axis(hs + iz * cols * 8, ix, 1, cols, dx, cx, g, ctx + 24);
+    var sz: f64 = _sr_hf_axis(hs + ix * 8, iz, cols, rows, dz, cz, g, ctx + 72);
     store64(ctx + 8, which);                       # sx and sz are the fast path's; the blocks are what the steps need
     return _sr_step32(r, &_sr_hf_cmp, ctx);
 }
@@ -7885,10 +7892,10 @@ fn _sr_hf_comp(q: f64, which, ctx, ix, iz): i64 {
     return _sr_hf_slow(qv, which, ctx, ix, iz);
 }
 
-# An axis's slope rule for a span of k samples: 0 when it is c / (k·d) times the difference (written at f), 1 when the
+# An axis's slope rule for a span of k samples: 0 when it is c·g / (k·d) times the difference (written at f), 1 when the
 # slope is +0 (a NaN d, or the guard |k·d| ≤ f32::EPSILON·c), 2 when d is infinite (a zero of the difference's sign over
 # d's).
-fn _sr_hf_rule(d: f64, c: f64, k: f64, f): i64 {
+fn _sr_hf_rule(d: f64, c: f64, g: f64, k: f64, f): i64 {
     var dv: f64 = d;
     var zero: f64 = 0.0;
     if (dv != dv) { return 1; }
@@ -7898,8 +7905,25 @@ fn _sr_hf_rule(d: f64, c: f64, k: f64, f): i64 {
     var akd: f64 = _sr_abs64(kd);
     var lim: f64 = c * _SR_HF_EPS32;
     if (akd <= lim) { return 1; }
-    var fk: f64 = c / kd;
+    var cg: f64 = c * g;
+    var fk: f64 = cg / kd;
     store64(f, fk);
+    return 0;
+}
+
+# The IEEE sign bit of the exactly zero difference p1·g − p2·g (p1 = p2, or g = 0): +0 for a cancellation of nonzero
+# products, else −0 only when p1·g is −0 and p2·g is +0.
+#must_use
+fn _sr_hf_zsign(p1: f64, p2: f64, g: f64): i64 {
+    var zero: f64 = 0.0;
+    var gv: f64 = g;
+    var sg = (load64(&gv) >> 63) & 1;
+    if (g != zero && p1 != zero) { return 0; }
+    var a1: f64 = p1;
+    var a2: f64 = p2;
+    var s1 = ((load64(&a1) >> 63) & 1) ^ sg;
+    var s2 = ((load64(&a2) >> 63) & 1) ^ sg;
+    if (s1 == 1 && s2 == 0) { return 1; }
     return 0;
 }
 
@@ -7923,8 +7947,9 @@ fn _sr_hf_apply(diff: f64, rule, d: f64): f64 {
 
 # Builds a height-field mesh into vb (cols × rows SrVertex3D) and ib ((cols − 1)·(rows − 1)·6 u32). colx holds each
 # column's x and u (f32 bits, 8 bytes a column), rowz each row's z and v, hs the exact heights (f64) and hy their y
-# (f32 bits, 4 bytes each); sp = (dx, cx, dz, cz) are the spacings and counts (f64). Colours come from
-# color_fn(cctx, ix, iz, y, out). Each axis's rule and factor for spans of 1 and 2 samples is computed once.
+# (f32 bits, 4 bytes each); sp = (dx, cx, dz, cz, g) are the spacings, counts and the common height scale (f64; g 1
+# for heights that are themselves exact). Colours come from color_fn(cctx, ix, iz, y, out). Each axis's rule and factor
+# for spans of 1 and 2 samples is computed once.
 fn _sr_hf_build(cols, rows, colx, rowz, hs, hy, sp, color_fn, cctx, vb, ib) {
     var acc[1072];
     var ctx[160];
@@ -7937,15 +7962,18 @@ fn _sr_hf_build(cols, rows, colx, rowz, hs, hy, sp, color_fn, cctx, vb, ib) {
     var cx: f64 = load64(sp + 8);
     var dz: f64 = load64(sp + 16);
     var cz: f64 = load64(sp + 24);
+    var g: f64 = load64(sp + 32);
     var one: f64 = 1.0;
     var two: f64 = 2.0;
     var zero: f64 = 0.0;
+    var gen = 0;                                   # a height scale other than 1: zero differences signed by hand
+    if (g != one) { gen = 1; }
     var fx[16];
     var fz[16];
-    var rx1 = _sr_hf_rule(dx, cx, one, &fx);
-    var rx2 = _sr_hf_rule(dx, cx, two, &fx + 8);
-    var rz1 = _sr_hf_rule(dz, cz, one, &fz);
-    var rz2 = _sr_hf_rule(dz, cz, two, &fz + 8);
+    var rx1 = _sr_hf_rule(dx, cx, g, one, &fx);
+    var rx2 = _sr_hf_rule(dx, cx, g, two, &fx + 8);
+    var rz1 = _sr_hf_rule(dz, cz, g, one, &fz);
+    var rz2 = _sr_hf_rule(dz, cz, g, two, &fz + 8);
     var iz = 0;
     while (iz < rows) {
         var row = hs + iz * cols * 8;
@@ -7977,11 +8005,19 @@ fn _sr_hf_build(cols, rows, colx, rowz, hs, hy, sp, color_fn, cctx, vb, ib) {
             var ax2: f64 = load64(row + xhi * 8);
             var dfx: f64 = ax1 - ax2;
             var sx: f64 = dfx * fxk;
+            if (gen == 1 && rx == 0 && (dfx == zero || g == zero)) {
+                sx = zero;
+                if ((_sr_hf_zsign(ax1, ax2, g) ^ ((load64(&dx) >> 63) & 1)) == 1) { sx = zero * (zero - one); }
+            }
             if (rx != 0) { sx = _sr_hf_apply(dfx, rx, dx); }
             var az1: f64 = load64(hs + (zlo * cols + ix) * 8);
             var az2: f64 = load64(hs + (zhi * cols + ix) * 8);
             var dfz: f64 = az1 - az2;
             var sz: f64 = dfz * fzk;
+            if (gen == 1 && rz == 0 && (dfz == zero || g == zero)) {
+                sz = zero;
+                if ((_sr_hf_zsign(az1, az2, g) ^ ((load64(&dz) >> 63) & 1)) == 1) { sz = zero * (zero - one); }
+            }
             if (rz != 0) { sz = _sr_hf_apply(dfz, rz, dz); }
             var w: f64 = ((sx * sx) + one) + (sz * sz);
             var len: f64 = f64_sqrt(w);
@@ -8114,11 +8150,12 @@ fn sr_heightfield_mesh(hf, height_fn, hctx, color_fn, cctx, a, out) {
         store32(rowz + r * 8 + 4, _sr_uv_div(r, cv));
         r = r + 1;
     }
-    var sp: f64[4];
+    var sp: f64[5];
     sp[0] = f32_to(dx);
     sp[1] = 1.0;
     sp[2] = f32_to(dz);
     sp[3] = 1.0;
+    sp[4] = 1.0;
     _sr_hf_build(cols, rows, colx, rowz, hs, hy, &sp, color_fn, cctx, load64(out), load64(out + 16));
     return out;
 }
@@ -8724,11 +8761,12 @@ fn sr_generate_terrain(config, heights, n, a, out) {
         store32(rowz + r * 8 + 4, _sr_uv_div(r, d));
         r = r + 1;
     }
-    var sp: f64[4];
+    var sp: f64[5];
     sp[0] = f32_to(ww);
     sp[1] = f64_from(w);
     sp[2] = f32_to(wd);
     sp[3] = f64_from(d);
+    sp[4] = 1.0;
     _sr_hf_build(cols, rows, colx, rowz, hs, hy, &sp, &_sr_terrain_white, 0, load64(mp), load64(mp + 16));
     return _sr_terrain_set(out, load64(mp), load64(mp + 8), load64(mp + 16), load64(mp + 24));
 }
@@ -14737,23 +14775,283 @@ fn sr_fluid_heat_map(t, out) {
 # pointer (Rust's slice), each with an f64 position, velocity, density and pressure; a PvShallowWater holds nx, ny, dx
 # and its free-surface `height` column (f64). Rust pravash 1.3's types are f64 too.
 #
-# **Precision (D4 rule b, class E).** Rust narrowed pravash's positions to f32 and built the quads in f32. Here every
-# position and normal is computed in f64 from pravash's values and rounded once (a water surface's spacing and origin
-# are viz's f32 HeightField fields, as Rust's are). A particle's colour value (speed over max_velocity, density over
-# max_density, pressure over max_pressure) is computed in f64 and narrowed once, and the heat map is Rust's f32
-# sequence; f32 constants (0.001) are widened exactly. Each mesh is an SrMeshData from the caller's allocator.
+# **Precision (ADR 0003, ADR 0002 #52).** Each output is its exact value rounded once: pravash's values are inputs, the
+# `as f32` casts and soorat's own sub-calls (the heat map, heightfield_mesh) are the functions' own steps, and
+# pravash's speed() enters at its correct value, |v| rounded once to f64. A particle's corner is its position ± size/2
+# (± the camera vectors' halves) rounded once, its colour the heat map of the exact speed, density or pressure over its
+# floored maximum; a water surface keeps pravash's dx and its heights h·y_scale exact through the height field's
+# normals. Each mesh is an SrMeshData from the caller's allocator.
 
 include "lib/pravash.cyr"
 
 var _SR_FL_0_001: f64 = f32_to(0x3A83126F);   # 0.001f32
 var _SR_FL_0_001D = 0x3F50624DD2F1A9FC;       # 0.001 (f64)
+var _SR_FL_HUGE: f64 = 0x4C80000000000000;    # 2^201: past it a sum or product is ±∞ in f32
+var _SR_FL_TINY: f64 = 0x3370000000000000;    # 2^-200: below it a product is ±0 in f32
+var _SR_FL_BIG: f64 = 0x7830000000000000;     # 2^900: a TwoProduct factor rescaled past it
+var _SR_FL_SMALL: f64 = 0x07B0000000000000;   # 2^-900
+var _SR_FL_S300: f64 = 0x52B0000000000000;    # 2^300
+var _SR_FL_R300: f64 = 0x2D30000000000000;    # 2^-300
+var _SR_FL_SPLO: f64 = 0x07B0000000000000;    # 2^-900: a speed below it, or above 2^200, needs no correction
+var _SR_FL_SPHI: f64 = 0x4C70000000000000;    # 2^200
+var _SR_FL_D64: f64 = 0x2FF0000000000000;     # 2^-256: a maximum past 2^1000 is scaled by it
+var _SR_FL_U50: f64 = 0x3CD0000000000000;     # 2^-50: pravash's speed within it of the correct one
+var _SR_FL_U52: f64 = 0x3CB0000000000000;     # 2^-52
 
 # pravash's structs, as typed pointers (the casts).
 fn _sr_pv_water(p): *PvShallowWater { return p; }
 
+# a + b rounded once to f32 (bits) for f64 a and b: an exact sum's f32 (IEEE 754's zero sign), TwoSum's two parts
+# through src/crsum.cyr's _sr_cr_sum_f32 otherwise; Rust's operation in f64 (exact there) for a non-finite operand or
+# a sum past 2^201.
+#must_use
+fn _sr_fl_add2(a: f64, b: f64): i64 {
+    var s: f64 = a + b;
+    var as: f64 = _sr_abs64(s);
+    var fs: f64 = s - s;
+    var zero: f64 = 0.0;
+    if (fs != zero || as > _SR_FL_HUGE) { return f32_from(s); }
+    var bv: f64 = s - a;
+    var e: f64 = (a - (s - bv)) + (b - bv);
+    if (e == zero) { return f32_from(s); }
+    var t: f64[2];
+    t[0] = s;
+    t[1] = e;
+    var one: f64 = 1.0;
+    return _sr_cr_sum_f32(&t, 2, one, 0);
+}
+
+# (a + b) + c rounded once to f32 (bits), Rust's order: exactly (src/crsum.cyr's _sr_cr_sum3_f32), its zero the f64
+# result's when that is zero (the exact sum is then zero by IEEE 754's rules on exact operands, or a cancellation's +0);
+# Rust's operations in f64 for a non-finite operand or a sum past 2^201.
+#must_use
+fn _sr_fl_add3(a: f64, b: f64, c: f64): i64 {
+    var s: f64 = (a + b) + c;
+    var as: f64 = _sr_abs64(s);
+    var fs: f64 = s - s;
+    var zero: f64 = 0.0;
+    var aa: f64 = _sr_abs64(a);
+    if (fs != zero || as > _SR_FL_HUGE || aa > _SR_FL_HUGE) { return f32_from(s); }
+    var z0 = 0;
+    if (s == zero) { z0 = f32_from(s); }
+    var one: f64 = 1.0;
+    return _sr_cr_sum3_f32(a, b, c, one, z0);
+}
+
+# a·b rounded once to f32 (bits) for f64 a and b: past 2^201 or below 2^-200 the f64 product's f32 (±∞ or ±0, its
+# sign the exact one's); otherwise TwoProduct (its factors rescaled into range first) through _sr_cr_sum_f32.
+#must_use
+fn _sr_fl_mul32(a: f64, b: f64): i64 {
+    var p: f64 = a * b;
+    var ap: f64 = _sr_abs64(p);
+    var fp: f64 = p - p;
+    var zero: f64 = 0.0;
+    if (fp != zero || ap > _SR_FL_HUGE || ap < _SR_FL_TINY) { return f32_from(p); }
+    var x: f64 = a;
+    var y: f64 = b;
+    var ax: f64 = _sr_abs64(x);
+    var ay: f64 = _sr_abs64(y);
+    if (ax > _SR_FL_BIG || ay < _SR_FL_SMALL) {
+        x = x * _SR_FL_R300;
+        y = y * _SR_FL_S300;
+    } elif (ay > _SR_FL_BIG || ax < _SR_FL_SMALL) {
+        x = x * _SR_FL_S300;
+        y = y * _SR_FL_R300;
+    }
+    var h, l = _sr_km_two_prod(x, y);
+    if (l == zero) { return f32_from(h); }
+    var t: f64[2];
+    t[0] = h;
+    t[1] = l;
+    var one: f64 = 1.0;
+    return _sr_cr_sum_f32(&t, 2, one, 0);
+}
+
+# The sign of vx² + vy² + vz² − (r + h)² for f64 r and h (h = ± half an ulp of r), exactly: src/crsum.cyr's
+# accumulator (acc, 1072 bytes).
+#must_use
+fn _sr_fl_spcmp(acc, vx: f64, vy: f64, vz: f64, r: f64, h: f64): i64 {
+    _sr_xs_clear(acc);
+    _sr_xs_prod(acc, vx, vx, 0);
+    _sr_xs_prod(acc, vy, vy, 0);
+    _sr_xs_prod(acc, vz, vz, 0);
+    _sr_xs_prod(acc, r, r, 1);
+    var two: f64 = 2.0;
+    var h2: f64 = h * two;
+    _sr_xs_prod(acc, r, h2, 1);
+    _sr_xs_prod(acc, h, h, 1);
+    return _sr_xs_sign(acc);
+}
+
+# pravash's speed() at its correct value (ADR 0003's dependency rule): |v| rounded once to f64. The estimate is
+# pravash's own √((vx² + vy²) + vz²); between 2^-900 and 2^200 it is corrected to the f64 nearest |v| (ties to even)
+# by the exact sign of |v|² against each midpoint's square. Outside that range (or non-finite) the estimate stands: a
+# speed over a maximum ≥ 0.001 below 2^-900 colours as 0, and above 2^200 as 1, either way.
+#must_use
+fn _sr_fl_speed(vx: f64, vy: f64, vz: f64): f64 {
+    var s2: f64 = ((vx * vx) + (vy * vy)) + (vz * vz);
+    var r: f64 = f64_sqrt(s2);
+    if (r != r || r < _SR_FL_SPLO || r > _SR_FL_SPHI) { return r; }
+    var acc[1072];
+    var half: f64 = 0.5;
+    var it = 0;
+    while (it < 8) {
+        var rb = load64(&r);
+        var up: f64 = 0.0;
+        store64(&up, rb + 1);
+        var dn: f64 = 0.0;
+        store64(&dn, rb - 1);
+        var hu: f64 = (up - r) * half;
+        var su = _sr_fl_spcmp(&acc, vx, vy, vz, r, hu);
+        if (su > 0) {
+            r = up;
+        } elif (su == 0) {
+            if ((rb & 1) == 1) { return up; }
+            return r;
+        } else {
+            var hd: f64 = (dn - r) * half;
+            var sd = _sr_fl_spcmp(&acc, vx, vy, vz, r, hd);
+            if (sd < 0) {
+                r = dn;
+            } elif (sd == 0) {
+                if ((rb & 1) == 1) { return dn; }
+                return r;
+            } else {
+                return r;
+            }
+        }
+        it = it + 1;
+    }
+    return r;
+}
+
+# The heat map of t = a / b at its exact value into out (b > 0: a maximum floored at 0.001): visualization_heat_map's
+# channels 4t, 2 − 4t, 4t − 2 and 4 − 4t, each rounded once (src/animation.cyr's _sr_rq32 of exact terms over b/1, b/2
+# or b/4), t clamped to [0, 1] (a −0 kept, as Rust's clamp keeps it) and NaN read as 0. A non-finite a or b: the f64
+# quotient (±0, ±∞ or NaN), exact.
+fn _sr_fl_heat(a: f64, b: f64, out) {
+    var zero: f64 = 0.0;
+    var av: f64 = a;
+    var bv: f64 = b;
+    var fa: f64 = av - av;
+    var fb: f64 = bv - bv;
+    if (fa != zero || fb != zero) {
+        var tq: f64 = av / bv;
+        return sr_visualization_heat_map(f32_from(tq), out);
+    }
+    if (av == zero) { return sr_visualization_heat_map(f32_from(av), out); }
+    if (av < zero) { return sr_visualization_heat_map(0, out); }
+    if (av >= bv) { return sr_visualization_heat_map(0x3F800000, out); }
+    if (bv > _SR_FL_HUGE) {                        # keep 2a, b/2 and b/4 in range (a scaled below 2^-956 is ~0)
+        av = av * _SR_FL_D64;
+        bv = bv * _SR_FL_D64;
+    }
+    var two: f64 = 2.0;
+    var four: f64 = 4.0;
+    var half: f64 = 0.5;
+    var quarter: f64 = 0.25;
+    var a2: f64 = av * two;
+    var a4: f64 = av * four;
+    var b2: f64 = bv * half;
+    var b4: f64 = bv * quarter;
+    var tm: f64[2];
+    if (a4 < bv) {
+        store64(&tm, a4);
+        return _sr_color_set(out, 0, _sr_rq32(&tm, 1, bv, zero), 0x3F800000, 0x3F800000);
+    }
+    if (a2 < bv) {
+        tm[0] = bv;
+        tm[1] = zero - a2;
+        return _sr_color_set(out, 0, 0x3F800000, _sr_rq32(&tm, 2, b2, zero), 0x3F800000);
+    }
+    var d3: f64 = a2 - bv;                         # exact: 2a in [b, 2b)
+    if (d3 < b2) {
+        tm[0] = a2;
+        tm[1] = zero - bv;
+        return _sr_color_set(out, _sr_rq32(&tm, 2, b2, zero), 0x3F800000, 0, 0x3F800000);
+    }
+    tm[0] = bv;
+    tm[1] = zero - av;
+    return _sr_color_set(out, 0x3F800000, _sr_rq32(&tm, 2, b4, zero), 0, 0x3F800000);
+}
+
+# 1 when the f64 x, within 1.5 of its ulps of an exact value, narrows to that value's f32: x lies in f32's normal range
+# and its low 29 bits are more than 4 from an f32 midpoint's (0x10000000; a binade's ends are f32 values). Zero, a
+# subnormal or overflowing f32, or a value near a midpoint gives 0 (the exact helpers then decide).
+#must_use
+fn _sr_fl_safe(x: f64): i64 {
+    var xv: f64 = x;
+    var b = load64(&xv);
+    var ex = (b >> 52) & 0x7FF;
+    var gap = (b & 0x1FFFFFFF) - 0x10000000;
+    if (ex > 896 && ex < 1151 && (gap > 4 || gap < 0 - 4)) { return 1; }
+    return 0;
+}
+
+# The heat map of t = s/b into out when every s within 2^-50 of a (a ≥ 2^-900 finite, b ≥ 0.001 finite) gives one
+# colour: t lies in [tl, th] (the quotients inflated by 2^-52 for their rounding); inside one band each channel's ends
+# are exact (4t, and 2 − 4t, 4t − 2, 4 − 4t by Sterbenz), so when both narrow alike that is the colour. 1 when decided.
+#must_use
+fn _sr_fl_heat_fast(a: f64, b: f64, out): i64 {
+    var one: f64 = 1.0;
+    var ea: f64 = a * _SR_FL_U50;
+    var al: f64 = a - ea;
+    var ah: f64 = a + ea;
+    var tl: f64 = al / b;
+    var th: f64 = ah / b;
+    var dn: f64 = one - _SR_FL_U52;
+    var up: f64 = one + _SR_FL_U52;
+    tl = tl * dn;
+    th = th * up;
+    var q1: f64 = 0.25;
+    var q2: f64 = 0.5;
+    var q3: f64 = 0.75;
+    var two: f64 = 2.0;
+    var four: f64 = 4.0;
+    var l4: f64 = tl * four;
+    var h4: f64 = th * four;
+    if (tl >= one) {
+        sr_visualization_heat_map(0x3F800000, out);
+        return 1;
+    }
+    var c = 0 - 1;
+    if (th < q1) {
+        c = f32_from(l4);
+        if (f32_from(h4) != c) { return 0; }
+        _sr_color_set(out, 0, c, 0x3F800000, 0x3F800000);
+        return 1;
+    }
+    if (tl >= q1 && th < q2) {
+        var b1: f64 = two - h4;
+        var b2: f64 = two - l4;
+        c = f32_from(b1);
+        if (f32_from(b2) != c) { return 0; }
+        _sr_color_set(out, 0, 0x3F800000, c, 0x3F800000);
+        return 1;
+    }
+    if (tl >= q2 && th < q3) {
+        var r1: f64 = l4 - two;
+        var r2: f64 = h4 - two;
+        c = f32_from(r1);
+        if (f32_from(r2) != c || (c & 0x7FFFFFFF) == 0) { return 0; }
+        _sr_color_set(out, c, 0x3F800000, 0, 0x3F800000);
+        return 1;
+    }
+    if (tl >= q3 && th < one) {
+        var g1: f64 = four - h4;
+        var g2: f64 = four - l4;
+        c = f32_from(g1);
+        if (f32_from(g2) != c) { return 0; }
+        _sr_color_set(out, 0x3F800000, c, 0, 0x3F800000);
+        return 1;
+    }
+    return 0;
+}
+
 # The heat-map value of particle p under params (an SrParticleColorParams) into out: the base colour for Solid, or the
-# heat map of speed / max(max_velocity, 0.001), density / max(max_density, 0.001) or pressure / max(max_pressure,
-# 0.001), each in f64 and narrowed once. Mirrors `particle_color`.
+# heat map of the exact speed / max(max_velocity, 0.001f32), density / max(max_density, 0.001) or pressure /
+# max(max_pressure, 0.001) (the f64 maxima: f64::max ignores a NaN), speed pravash's at its correct value
+# (_sr_fl_speed). Mirrors `particle_color`.
 fn _sr_particle_color(p, params, out) {
     var mode = load64(params);
     if (mode == SR_FLUID_COLOR_MODE_SOLID) {
@@ -14761,28 +15059,41 @@ fn _sr_particle_color(p, params, out) {
         return out;
     }
     var q: *PvFluidParticle = _pv_as_particles(p);
-    var t: f64 = 0.0;
     if (mode == SR_FLUID_COLOR_MODE_VELOCITY) {
-        var sp: f64 = PvFluidParticle_speed(q);
+        var vx: f64 = q.velocity.x;
+        var vy: f64 = q.velocity.y;
+        var vz: f64 = q.velocity.z;
         var mv: f64 = _sr_max64(f32_to(load32(params + 24)), _SR_FL_0_001);
-        t = sp / mv;
-    } elif (mode == SR_FLUID_COLOR_MODE_DENSITY) {
+        # pravash's √((vx² + vy²) + vz²) is within 3·2^-53 of the correct speed (five roundings and the √'s): when
+        # every speed that near gives one colour, that is it; else the correct speed, exactly.
+        var s2: f64 = ((vx * vx) + (vy * vy)) + (vz * vz);
+        var r: f64 = f64_sqrt(s2);
+        var fm: f64 = mv - mv;
+        var zero: f64 = 0.0;
+        if (fm == zero && r >= _SR_FL_SPLO && r <= _SR_FL_SPHI) {
+            if (_sr_fl_heat_fast(r, mv, out) == 1) { return out; }
+        }
+        var sp: f64 = _sr_fl_speed(vx, vy, vz);
+        return _sr_fl_heat(sp, mv, out);
+    }
+    if (mode == SR_FLUID_COLOR_MODE_DENSITY) {
         var md: f64 = _sr_max64(load64(params + 32), _SR_FL_0_001D);
         var dn: f64 = q.density;
-        t = dn / md;
-    } else {
-        var mp: f64 = _sr_max64(load64(params + 40), _SR_FL_0_001D);
-        var pr: f64 = q.pressure;
-        t = pr / mp;
+        return _sr_fl_heat(dn, md, out);
     }
-    return sr_visualization_heat_map(f32_from(t), out);
+    var mp: f64 = _sr_max64(load64(params + 40), _SR_FL_0_001D);
+    var pr: f64 = q.pressure;
+    return _sr_fl_heat(pr, mp, out);
 }
 
-# Writes vertex v (an SrVertex3D): position (x, y, z) and normal (nx, ny, nz) in f64, rounded once, UV (u, w) (f32
-# bits) and the colour at col.
-fn _sr_fl_vertex(v, x: f64, y: f64, z: f64, nx: f64, ny: f64, nz: f64, u, w, col) {
-    _sr_put3(v, x, y, z);
-    _sr_put3(v + 12, nx, ny, nz);
+# Writes vertex v (an SrVertex3D): position and normal (f32 bits each), UV (u, w) (f32 bits) and the colour at col.
+fn _sr_fl_vertex(v, x, y, z, nx, ny, nz, u, w, col) {
+    store32(v, x);
+    store32(v + 4, y);
+    store32(v + 8, z);
+    store32(v + 12, nx);
+    store32(v + 16, ny);
+    store32(v + 20, nz);
     store32(v + 24, u);
     store32(v + 28, w);
     memcpy(v + 32, col, 16);
@@ -14791,8 +15102,9 @@ fn _sr_fl_vertex(v, x: f64, y: f64, z: f64, nx: f64, ny: f64, nz: f64, u, w, col
 
 # The quads of the n particles at particles into out (an SrMeshData) from the allocator a: a +Y quad particle_size
 # (f32 bits) across, centred on each particle on the XZ plane at its height, coloured by color_mode with base_color and
-# the three maxima (max_velocity f32 bits, max_density and max_pressure f64 bits). At most SR_MAX_QUADS particles. out,
-# or 0 when an allocation fails. Mirrors `particles_to_quads`.
+# the three maxima (max_velocity f32 bits, max_density and max_pressure f64 bits). Corners x ± size/2 and z ± size/2
+# exact, y the narrowed height, each rounded once. At most SR_MAX_QUADS particles. out, or 0 when an allocation fails.
+# Mirrors `particles_to_quads`.
 fn sr_particles_to_quads(particles, n, particle_size, color_mode, base_color, max_velocity, max_density,
     max_pressure, a, out) {
     var prm[48];
@@ -14810,9 +15122,11 @@ fn sr_particles_to_quads(particles, n, particle_size, color_mode, base_color, ma
     var vb = load64(out);
     var ib = load64(out + 16);
     var half: f64 = 0.5;
-    var hs: f64 = f32_to(particle_size) * half;
+    var hs: f64 = f32_to(particle_size) * half;    # exact
     var zero: f64 = 0.0;
-    var one: f64 = 1.0;
+    var m1: f64 = 0.0 - 1.0;
+    var mhs: f64 = hs * m1;                        # −hs, a zero's sign flipped too
+    var one = 0x3F800000;
     var col[16];
     var k = 0;
     while (k < count) {
@@ -14821,11 +15135,25 @@ fn sr_particles_to_quads(particles, n, particle_size, color_mode, base_color, ma
         var y: f64 = q.position.y;
         var z: f64 = q.position.z;
         _sr_particle_color(q, &prm, &col);
+        # Each corner coordinate: the f64 sum (one rounding) narrowed when _sr_fl_safe vouches for it, else exactly.
+        var sxl: f64 = x + mhs;
+        var sxh: f64 = x + hs;
+        var szl: f64 = z + mhs;
+        var szh: f64 = z + hs;
+        var xl = f32_from(sxl);
+        if (_sr_fl_safe(sxl) == 0) { xl = _sr_fl_add2(x, mhs); }
+        var xh = f32_from(sxh);
+        if (_sr_fl_safe(sxh) == 0) { xh = _sr_fl_add2(x, hs); }
+        var zl = f32_from(szl);
+        if (_sr_fl_safe(szl) == 0) { zl = _sr_fl_add2(z, mhs); }
+        var zh = f32_from(szh);
+        if (_sr_fl_safe(szh) == 0) { zh = _sr_fl_add2(z, hs); }
+        var yb = f32_from(y);
         var v = vb + k * 192;
-        _sr_fl_vertex(v, x - hs, y, z - hs, zero, one, zero, 0, 0, &col);
-        _sr_fl_vertex(v + 48, x + hs, y, z - hs, zero, one, zero, 0x3F800000, 0, &col);
-        _sr_fl_vertex(v + 96, x + hs, y, z + hs, zero, one, zero, 0x3F800000, 0x3F800000, &col);
-        _sr_fl_vertex(v + 144, x - hs, y, z + hs, zero, one, zero, 0, 0x3F800000, &col);
+        _sr_fl_vertex(v, xl, yb, zl, 0, one, 0, 0, 0, &col);
+        _sr_fl_vertex(v + 48, xh, yb, zl, 0, one, 0, one, 0, &col);
+        _sr_fl_vertex(v + 96, xh, yb, zh, 0, one, 0, one, one, &col);
+        _sr_fl_vertex(v + 144, xl, yb, zh, 0, one, 0, 0, one, &col);
         var m = 0;
         while (m < 6) {
             store32(ib + (k * 6 + m) * 4, k * 4 + load32(SR_XZ_QUAD_INDICES + m * 4));
@@ -14838,7 +15166,8 @@ fn sr_particles_to_quads(particles, n, particle_size, color_mode, base_color, ma
 
 # The camera-facing billboards of the n particles at particles into out from the allocator a: a quad particle_size
 # (f32 bits) across in the plane of camera_right and camera_up (3 f32 each), centred on each particle, its normal
-# right × up, coloured by params (an SrParticleColorParams). At most SR_MAX_QUADS particles. out, or 0 when an
+# right × up, coloured by params (an SrParticleColorParams). Each corner (pos ± right·size/2) ± up·size/2 in Rust's
+# order and each normal component rounded once from its exact value. At most SR_MAX_QUADS particles. out, or 0 when an
 # allocation fails. Mirrors `particles_to_billboards`.
 fn sr_particles_to_billboards(particles, n, particle_size, camera_right, camera_up, params, a, out) {
     var count = n;
@@ -14849,6 +15178,7 @@ fn sr_particles_to_billboards(particles, n, particle_size, camera_right, camera_
     var vb = load64(out);
     var ib = load64(out + 16);
     var half: f64 = 0.5;
+    var zero: f64 = 0.0;
     var hs: f64 = f32_to(particle_size) * half;
     var cr0: f64 = f32_to(load32(camera_right));
     var cr1: f64 = f32_to(load32(camera_right + 4));
@@ -14856,28 +15186,100 @@ fn sr_particles_to_billboards(particles, n, particle_size, camera_right, camera_
     var cu0: f64 = f32_to(load32(camera_up));
     var cu1: f64 = f32_to(load32(camera_up + 4));
     var cu2: f64 = f32_to(load32(camera_up + 8));
-    var r0: f64 = cr0 * hs;
-    var r1: f64 = cr1 * hs;
-    var r2: f64 = cr2 * hs;
-    var u0: f64 = cu0 * hs;
-    var u1: f64 = cu1 * hs;
-    var u2: f64 = cu2 * hs;
-    var n0: f64 = (cr1 * cu2) - (cr2 * cu1);
-    var n1: f64 = (cr2 * cu0) - (cr0 * cu2);
-    var n2: f64 = (cr0 * cu1) - (cr1 * cu0);
+    var rv: f64[3];                                # right·size/2 and up·size/2: exact in f64 (f32 × f32/2)
+    var uv: f64[3];
+    rv[0] = cr0 * hs;
+    rv[1] = cr1 * hs;
+    rv[2] = cr2 * hs;
+    uv[0] = cu0 * hs;
+    uv[1] = cu1 * hs;
+    uv[2] = cu2 * hs;
+    var p1: f64 = cr1 * cu2;                       # right × up: exact products, each component rounded once
+    var p2: f64 = cr2 * cu1;
+    var p3: f64 = cr2 * cu0;
+    var p4: f64 = cr0 * cu2;
+    var p5: f64 = cr0 * cu1;
+    var p6: f64 = cr1 * cu0;
+    var m1: f64 = 0.0 - 1.0;                       # negation by −1 keeps IEEE 754's zero signs (0 − x does not)
+    var q2: f64 = p2 * m1;
+    var q4: f64 = p4 * m1;
+    var q6: f64 = p6 * m1;
+    var n0 = _sr_fl_add2(p1, q2);
+    var n1 = _sr_fl_add2(p3, q4);
+    var n2 = _sr_fl_add2(p5, q6);
+    var one = 0x3F800000;
     var col[16];
+    var cb: i64[12];                               # the corners' coordinates (f32 bits): 4 corners × 3
     var k = 0;
     while (k < count) {
         var q: *PvFluidParticle = _pv_as_particles(particles + k * sizeof(PvFluidParticle));
-        var x: f64 = q.position.x;
-        var y: f64 = q.position.y;
-        var z: f64 = q.position.z;
+        var ps: f64[3];
+        ps[0] = q.position.x;
+        ps[1] = q.position.y;
+        ps[2] = q.position.z;
         _sr_particle_color(q, params, &col);
+        var i = 0;
+        while (i < 3) {
+            var pv: f64 = ps[i];
+            var r: f64 = rv[i];
+            var u: f64 = uv[i];
+            var mr: f64 = r * m1;
+            var mu: f64 = u * m1;
+            # (pos ± r) ± u in f64 is within 1.5 ulps of the exact corner when the second sum doesn't cancel (|s| at
+            # least half |s1|): then _sr_fl_safe's test (inline here: e, the exponent, and g, the low bits' distance
+            # from a midpoint's) vouches for it; otherwise, or near a midpoint, exactly. pos − r and pos + r are shared
+            # by two corners each.
+            var sa: f64 = pv + mr;
+            var sb: f64 = pv + r;
+            var aa: f64 = _sr_abs64(sa);
+            var ab: f64 = _sr_abs64(sb);
+            var c0: f64 = sa + mu;
+            var c1: f64 = sb + mu;
+            var c2: f64 = sb + u;
+            var c3: f64 = sa + u;
+            var d0: f64 = _sr_abs64(c0);
+            var d1: f64 = _sr_abs64(c1);
+            var d2: f64 = _sr_abs64(c2);
+            var d3: f64 = _sr_abs64(c3);
+            d0 = d0 + d0;
+            d1 = d1 + d1;
+            d2 = d2 + d2;
+            d3 = d3 + d3;
+            var e0 = (load64(&c0) >> 52) & 0x7FF;
+            var g0 = (load64(&c0) & 0x1FFFFFFF) - 0x10000000;
+            if (d0 >= aa && e0 > 896 && e0 < 1151 && (g0 > 4 || g0 < 0 - 4)) {
+                cb[i] = f32_from(c0);
+            } else {
+                cb[i] = _sr_fl_add3(pv, mr, mu);
+            }
+            var e1 = (load64(&c1) >> 52) & 0x7FF;
+            var g1 = (load64(&c1) & 0x1FFFFFFF) - 0x10000000;
+            if (d1 >= ab && e1 > 896 && e1 < 1151 && (g1 > 4 || g1 < 0 - 4)) {
+                cb[3 + i] = f32_from(c1);
+            } else {
+                cb[3 + i] = _sr_fl_add3(pv, r, mu);
+            }
+            var e2 = (load64(&c2) >> 52) & 0x7FF;
+            var g2 = (load64(&c2) & 0x1FFFFFFF) - 0x10000000;
+            if (d2 >= ab && e2 > 896 && e2 < 1151 && (g2 > 4 || g2 < 0 - 4)) {
+                cb[6 + i] = f32_from(c2);
+            } else {
+                cb[6 + i] = _sr_fl_add3(pv, r, u);
+            }
+            var e3 = (load64(&c3) >> 52) & 0x7FF;
+            var g3 = (load64(&c3) & 0x1FFFFFFF) - 0x10000000;
+            if (d3 >= aa && e3 > 896 && e3 < 1151 && (g3 > 4 || g3 < 0 - 4)) {
+                cb[9 + i] = f32_from(c3);
+            } else {
+                cb[9 + i] = _sr_fl_add3(pv, mr, u);
+            }
+            i = i + 1;
+        }
         var v = vb + k * 192;
-        _sr_fl_vertex(v, (x - r0) - u0, (y - r1) - u1, (z - r2) - u2, n0, n1, n2, 0, 0, &col);
-        _sr_fl_vertex(v + 48, (x + r0) - u0, (y + r1) - u1, (z + r2) - u2, n0, n1, n2, 0x3F800000, 0, &col);
-        _sr_fl_vertex(v + 96, (x + r0) + u0, (y + r1) + u1, (z + r2) + u2, n0, n1, n2, 0x3F800000, 0x3F800000, &col);
-        _sr_fl_vertex(v + 144, (x - r0) + u0, (y - r1) + u1, (z - r2) + u2, n0, n1, n2, 0, 0x3F800000, &col);
+        _sr_fl_vertex(v, cb[0], cb[1], cb[2], n0, n1, n2, 0, 0, &col);
+        _sr_fl_vertex(v + 48, cb[3], cb[4], cb[5], n0, n1, n2, one, 0, &col);
+        _sr_fl_vertex(v + 96, cb[6], cb[7], cb[8], n0, n1, n2, one, one, &col);
+        _sr_fl_vertex(v + 144, cb[9], cb[10], cb[11], n0, n1, n2, 0, one, &col);
         var base = k * 4;
         store32(ib + k * 24, base);
         store32(ib + k * 24 + 4, base + 1);
@@ -14890,55 +15292,97 @@ fn sr_particles_to_billboards(particles, n, particle_size, camera_right, camera_
     return out;
 }
 
-# A water surface's height (f32 bits) at (ix, iz): ctx holds the height column's data, cols and the y scale (f32
-# bits); the f64 height times the scale, rounded once.
-#must_use
-fn _sr_sw_height(ctx, ix, iz): i64 {
-    var h: f64 = load64(load64(ctx) + (iz * load64(ctx + 8) + ix) * 8);
-    var ys: f64 = f32_to(load32(ctx + 16));
-    return f32_from(h * ys);
-}
-
-# A water surface's colour: the constant at ctx + 24.
+# A water surface's colour: the constant at ctx.
 fn _sr_sw_color(ctx, ix, iz, y, out) {
-    memcpy(out, ctx + 24, 16);
+    memcpy(out, ctx, 16);
     return out;
 }
 
 # The surface of water (a pravash PvShallowWater) into out from the allocator a: a height-field mesh over its
-# nx × ny samples at spacing dx, centred on the origin, y = height · y_scale (f32 bits), in color. Empty when nx or ny
-# is below 2, dx (as f32) isn't positive and finite, or the heights don't cover nx · ny (warning). A non-finite height
-# renders as 0. out, or 0 when an allocation fails. Mirrors `shallow_water_to_mesh`.
+# nx × ny samples at spacing dx, centred on the origin, y = height · y_scale (f32 bits), in color. Exact end to end
+# (ADR 0003: the casts and heightfield_mesh are the function's own steps): vertex ix at dx·(ix − (nx − 1)/2), y the
+# exact h·y_scale rounded once, the normals from the exact heights through src/viz.cyr's _sr_hf_build (y_scale its
+# common height scale). Empty when nx or ny is below 2, dx (pravash's f64) isn't finite and positive, or the heights
+# don't cover nx · ny (warning). A non-finite height (or y scale) renders as +0. out, or 0 when an allocation fails.
+# Mirrors `shallow_water_to_mesh`.
 fn sr_shallow_water_to_mesh(water, y_scale, color, a, out) {
     var w: *PvShallowWater = _sr_pv_water(water);
     var cols = w.nx;
     var rows = w.ny;
-    var dxw: f64 = w.dx;
-    var dx = f32_from(dxw);
+    var dx: f64 = w.dx;
     var dims[16];
     store64(&dims, cols);
     store64(&dims + 8, rows);
     if (cols < 2 || rows < 2) { return _sr_mesh_empty(out); }
-    var dxf: f64 = f32_to(dx);
     var zero: f64 = 0.0;
-    if ((dx & 0x7F800000) == 0x7F800000 || dxf <= zero) { return _sr_mesh_empty(out); }
+    var fd: f64 = dx - dx;
+    if (fd != zero || dx <= zero) { return _sr_mesh_empty(out); }
     if (sr_grid_is_backed(&dims, 2, w.height.len, "shallow_water_to_mesh") == 0) { return _sr_mesh_empty(out); }
     _sr_debug("soorat::fluid_render: building shallow water mesh");
-    var mhalf: f64 = -0.5;
-    var fc: f64 = f64_from(cols - 1);
-    var fr: f64 = f64_from(rows - 1);
-    var hf: SrHeightField;
-    var hp = &hf;
-    store64(hp, cols);
-    store64(hp + 8, rows);
-    store32(hp + 16, f32_from((fc * dxf) * mhalf));
-    store32(hp + 20, f32_from((fr * dxf) * mhalf));
-    store32(hp + 24, dx);
-    store32(hp + 28, dx);
-    var ctx[48];
-    store64(&ctx, w.height.data);
-    store64(&ctx + 8, cols);
-    store64(&ctx + 16, y_scale & 0xFFFFFFFF);
-    memcpy(&ctx + 24, color, 16);
-    return sr_heightfield_mesh(hp, &_sr_sw_height, &ctx, &_sr_sw_color, &ctx, a, out);
+    var count = cols * rows;
+    if (count > 4294967295) {
+        _sr_warn("soorat::viz: height field exceeds u32 index range — skipping");
+        return _sr_mesh_empty(out);
+    }
+    var sc[32];
+    if (_sr_hf_scratch(a, cols, rows, &sc) == 0) { return 0; }
+    if (_sr_mesh_alloc(a, out, count, (cols - 1) * (rows - 1) * 6) == 0) { return 0; }
+    var hs = load64(&sc);
+    var hy = load64(&sc + 8);
+    var colx = load64(&sc + 16);
+    var rowz = load64(&sc + 24);
+    var one: f64 = 1.0;
+    var half: f64 = 0.5;
+    var yb = y_scale & 0xFFFFFFFF;
+    var g: f64 = f32_to(yb);
+    var gfin = 1;
+    if ((yb & 0x7F800000) == 0x7F800000) {
+        gfin = 0;                                  # every h·y_scale is non-finite: every height +0
+        g = one;
+    }
+    var gz: f64 = zero;                            # a non-finite sample's stored h: ±0 so that h·g is +0
+    if (((yb >> 31) & 1) == 1 && gfin == 1) { gz = zero * (zero - one); }
+    var hd = w.height.data;
+    var i = 0;
+    while (i < count) {
+        var h: f64 = load64(hd + i * 8);
+        var fh: f64 = h - h;
+        if (gfin == 0 || fh != zero) {
+            store64(hs + i * 8, gz);
+            store32(hy + i * 4, 0);
+        } else {
+            store64(hs + i * 8, h);
+            var hg: f64 = h * g;                   # one rounding: narrowed when _sr_fl_safe vouches for it
+            if (_sr_fl_safe(hg) == 1) {
+                store32(hy + i * 4, f32_from(hg));
+            } else {
+                store32(hy + i * 4, _sr_fl_mul32(h, g));
+            }
+        }
+        i = i + 1;
+    }
+    var c = 0;
+    while (c < cols) {
+        var kc: f64 = f64_from(2 * c - (cols - 1));
+        kc = kc * half;
+        store32(colx + c * 8, _sr_fl_mul32(dx, kc));
+        store32(colx + c * 8 + 4, _sr_uv_div(c, cols - 1));
+        c = c + 1;
+    }
+    var r = 0;
+    while (r < rows) {
+        var kr: f64 = f64_from(2 * r - (rows - 1));
+        kr = kr * half;
+        store32(rowz + r * 8, _sr_fl_mul32(dx, kr));
+        store32(rowz + r * 8 + 4, _sr_uv_div(r, rows - 1));
+        r = r + 1;
+    }
+    var sp: f64[5];
+    sp[0] = dx;
+    sp[1] = one;
+    sp[2] = dx;
+    sp[3] = one;
+    sp[4] = g;
+    _sr_hf_build(cols, rows, colx, rowz, hs, hy, &sp, &_sr_sw_color, color, load64(out), load64(out + 16));
+    return out;
 }

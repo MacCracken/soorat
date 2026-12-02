@@ -198,6 +198,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     1 + 2^-24), and `animation.e.tsv` is removed. Rust 1.2.0's f32 `rem_euclid` rounds the wrap, even to the duration
     itself; it is wrong on 23 recorded rows (ADR 0002 #46). `check_anim` and the Rust models only it used are removed;
     `animation_reference` derives the copies and constants itself.
+  - **`fluid_render` re-derived from correctness** (Part 0c, M5): `validate.py`'s `fluid_render_reference`, exact end
+    to end (pravash's values exact, the casts, the heat map and `heightfield_mesh` the functions' own steps, pravash's
+    `speed()` at its correctly rounded value). 20 emitted rows (probe P27). Rust 1.2.0 was wrong on 120 of 143 recorded
+    rows and the previous f64-once port on 75 (ADR 0002 #52); `fluid_render.e.tsv` is removed.
+  - **The port's fluid renderers are now correct** (`src/fluid_render.cyr`): exact corners, normals and heat-map
+    channels, the speed corrected only where the colour needs it, and the water's dx and heights exact through
+    `src/viz.cyr`'s height-field builder, which gains a common height scale. **Changed:** a shallow-water dx past f32's
+    range now builds its mesh (vertices at ±∞) where it returned none. `fluid/particles_quads_1000` 280 → 319 µs,
+    `fluid/particles_billboards_1000` 258 → 453 µs, `fluid/shallow_water_64x64` 451 → 488 µs.
   - **M5's `acoustic`, `thermo` and `fluid` re-derived from correctness** (Part 0c): `validate.py`'s
     `m5_core_reference` builds every token (the heat map exact, one exact operation per channel; the defaults Rust's
     decimal literals rounded once). Rust 1.2.0 and the port were right on all 101 recorded rows; 27 emitted rows add

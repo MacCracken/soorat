@@ -157,11 +157,12 @@ fn sr_generate_terrain(config, heights, n, a, out) {
         store32(rowz + r * 8 + 4, _sr_uv_div(r, d));
         r = r + 1;
     }
-    var sp: f64[4];
+    var sp: f64[5];
     sp[0] = f32_to(ww);
     sp[1] = f64_from(w);
     sp[2] = f32_to(wd);
     sp[3] = f64_from(d);
+    sp[4] = 1.0;
     _sr_hf_build(cols, rows, colx, rowz, hs, hy, &sp, &_sr_terrain_white, 0, load64(mp), load64(mp + 16));
     return _sr_terrain_set(out, load64(mp), load64(mp + 8), load64(mp + 16), load64(mp + 24));
 }
