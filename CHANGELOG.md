@@ -198,6 +198,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     1 + 2^-24), and `animation.e.tsv` is removed. Rust 1.2.0's f32 `rem_euclid` rounds the wrap, even to the duration
     itself; it is wrong on 23 recorded rows (ADR 0002 #46). `check_anim` and the Rust models only it used are removed;
     `animation_reference` derives the copies and constants itself.
+  - **M5's `acoustic`, `thermo` and `fluid` re-derived from correctness** (Part 0c): `validate.py`'s
+    `m5_core_reference` builds every token (the heat map exact, one exact operation per channel; the defaults Rust's
+    decimal literals rounded once). Rust 1.2.0 and the port were right on all 101 recorded rows; 27 emitted rows add
+    the heat map's band edges to `thermo` and `fluid`.
   - **`shadow`'s cascade splits re-derived from correctness** (Part 0c, M4): `validate.py`'s `splits_exact` rounds
     each split's exact value once (i/n exact), by an exact comparator. 12 emitted rows (probe P26: near-ties at
     λ = 2^-149, exact ties, counts 97, 100 and 300, extreme ranges). Rust 1.2.0 was wrong on 806 of 3,502 recorded

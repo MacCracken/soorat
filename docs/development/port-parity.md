@@ -2044,3 +2044,15 @@ every row has the same outcome on all three. No build or run warned.
 are its M7), so 2.0.0 goes without the `em` feature and `em_render` follows in 2.1.0. Its 37 Rust tests and 15
 public items (17 with their re-exports) are now deferred in the ledgers, with that reason.
 
+### 6.10 Part 0c: the producer-free modules against the correct value (2026-12-01)
+
+`acoustic`, `thermo` and `fluid` (`[lib]`) are re-derived by `validate.py`'s `m5_core_reference`, every token built
+there: each heat map is `visualization_heat_map` (`_ref_heat_map`), and the defaults are the code's constants, Rust's
+decimal literals each rounded once to f32 (0.392, 0.584, 0.929, 0.2, 10.0; ADR 0003's constants rule), its enums, the
+100 steps and the f64 1000s. Every heat-map channel is one exact operation: s = (t − stop)/0.25 is exact (Sterbenz),
+and 1 − s lies on f32's grid in each band (t's quantum there is 2^-25 or 2^-24, so s's is 2^-23 or 2^-22), so no
+input rounds. Rust 1.2.0 and the port were right on all 101 recorded rows (no ADR 0002 row). 27 emitted rows give
+`thermo` and `fluid` the edges `acoustic` had (±0, 2^-149, the smallest normal, each stop ± 1 ulp, the ends, ±∞) and
+`acoustic` its subnormal: 82, 24 and 22 rows, class A. Pointing any wrapper at `signed_value_color` fails 16–75 rows;
+dropping the clamp fails 4 in each. The renderers (`acoustic_render`, `thermo_render`, `fluid_render`, with their
+`.e.tsv` side tables) are the next bites.

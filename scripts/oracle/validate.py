@@ -5727,27 +5727,68 @@ def balloon_rust_ok(args, rust_f, rust_i):
     return explain_vertices(rust_f, flat(vs), alts)
 
 
+# ── M5's producer-free modules: acoustic, thermo, fluid (the correctness reference, ADR 0003) ─────────────────────
+# Each heat map is `visualization_heat_map` (_ref_heat_map: every channel one exact operation, so exact). The defaults
+# are the code's constants: Rust's decimal literals each rounded once to f32 (ADR 0003's constants rule), its enums and
+# integers as declared, max_density and max_pressure 1000 as f64.
+
+def _lit32(text):
+    """A decimal literal as Rust's f32: its exact value rounded once."""
+    return _rn32_q(_Q(text))
+
+
+def _c4(r, g, b, a):
+    return "v:4 " + " ".join(_gt(_lit32(x)) for x in (r, g, b, a))
+
+
+def m5_core_reference(fn, ins, outs):
+    """The correct outputs of one `acoustic`, `thermo` or `fluid` row (built here, tokens and all)."""
+    red, green, white = _c4("1", "0", "0", "1"), _c4("0", "1", "0", "1"), _c4("1", "1", "1", "1")
+    if fn in ("acoustic_heat_map", "thermal_heat_map", "fluid_heat_map"):
+        return "v:4 " + " ".join(_gt(x) for x in _ref_heat_map(g_values(ins)[0]))
+    if fn == "AcousticVisParams::default":
+        return f"e:AcousticColorMode.Pressure {_c4('0.392', '0.584', '0.929', '1.0')} {_gt(_lit32('1.0'))}"
+    if fn == "DecayCurveParams::default":
+        head = " ".join(_gt(_lit32(x)) for x in ("0", "0", "0", "3.0", "-60.0", "1.0", "1.0"))
+        return f"v:3 {head} i:100 {green} {red}"
+    if fn == "ThermalVisParams::default":
+        return f"e:ThermalColorMode.Temperature {red} {_gt(_lit32('1.0'))}"
+    if fn == "CycleDiagramParams::default":
+        head = " ".join(_gt(_lit32(x)) for x in ("0", "0", "0", "1.0", "1.0"))
+        return f"v:3 {head} {red} {_c4('0.2', '0.5', '1.0', '1.0')}"
+    if fn == "ParticleColorParams::default":
+        return f"e:FluidColorMode.Solid {white} {_gt(_lit32('10.0'))} {_f64t(1000.0)} {_f64t(1000.0)}"
+    raise KeyError(fn)
+
+
+def m5_heat_extra(module, fn):
+    """Emitted heat-map rows for `module`: the edges its recorded rows miss (±0, the smallest subnormal and normal,
+    each stop and an ulp either side, the ends, ±∞, NaN)."""
+    path = os.path.join(GOLDEN, f"{module}.tsv")
+    have = set()
+    if os.path.exists(path):
+        _, body = rows(path)
+        have = {ins for f, _c, ins, _o, note in body if f == fn and not note.startswith(EMITTED)}
+    edges = [0.0, -0.0, from_bits(1), from_bits(0x00800000), 0.25, 0.5, 0.75, 1.0, _next32(1.0, -1), -1.0, 2.0,
+             math.inf, -math.inf, math.nan]
+    for stop in (0.25, 0.5, 0.75):
+        edges += [_next32(stop, -1), _next32(stop, 1)]
+    out = []
+    for t in edges:
+        ins = _gt(t)
+        if ins not in have:
+            have.add(ins)
+            out.append((fn, ins, "v:4 g:0 g:0 g:0 g:0", f"{EMITTED}t {t!r}: an edge of the heat map's bands"))
+    return out
+
+
 def check_acoustic():
     """Re-derives every `acoustic` and `acoustic_render` row; returns (rows that differ, the acoustic_render.e.tsv
     rows, {fn: (rows, differing)})."""
     bad, erows, gains = 0, [], {}
-    path = os.path.join(GOLDEN, "acoustic.tsv")
-    if os.path.exists(path):
-        _, body = rows(path)
-        for fn, _cls, ins, outs, note in body:
-            want = g_values(outs)
-            if fn == "acoustic_heat_map":
-                ok = same(heat_map(g_values(ins)[0]), want)
-            elif fn == "AcousticVisParams::default":
-                ok = outs.startswith("e:AcousticColorMode.Pressure ") and same(want, F32_CORNFLOWER + [1.0])
-            elif fn == "DecayCurveParams::default":
-                ok = same(want, [0.0, 0.0, 0.0, 3.0, -60.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0]) \
-                    and i_values(outs) == [100]
-            else:
-                ok = False
-            if not ok:
-                bad += 1
-                print(f"acoustic: {fn} {note}: re-derived outputs differ from the corpus")
+    bad += rederive_module("acoustic", "each heat-map colour and default at its exact value "
+                           "(scripts/oracle/validate.py's m5_core_reference)", m5_core_reference,
+                           m5_heat_extra("acoustic", "acoustic_heat_map"))
     path = os.path.join(GOLDEN, "acoustic_render.tsv")
     if not os.path.exists(path):
         return bad, erows, gains
@@ -6011,23 +6052,9 @@ def check_thermo():
     """Re-derives every `thermo` and `thermo_render` row; returns (rows that differ, the thermo_render.e.tsv rows,
     {fn: (rows, differing)})."""
     bad, erows, gains = 0, [], {}
-    path = os.path.join(GOLDEN, "thermo.tsv")
-    if os.path.exists(path):
-        _, body = rows(path)
-        for fn, _cls, ins, outs, note in body:
-            want = g_values(outs)
-            if fn == "thermal_heat_map":
-                ok = same(heat_map(g_values(ins)[0]), want)
-            elif fn == "ThermalVisParams::default":
-                ok = outs.startswith("e:ThermalColorMode.Temperature ") and same(want, [1.0, 0.0, 0.0, 1.0, 1.0])
-            elif fn == "CycleDiagramParams::default":
-                ok = same(want, [0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0,
-                                 from_bits(0x3E4CCCCD), 0.5, 1.0, 1.0])
-            else:
-                ok = False
-            if not ok:
-                bad += 1
-                print(f"thermo: {fn} {note}: re-derived outputs differ from the corpus")
+    bad += rederive_module("thermo", "each heat-map colour and default at its exact value "
+                           "(scripts/oracle/validate.py's m5_core_reference)", m5_core_reference,
+                           m5_heat_extra("thermo", "thermal_heat_map"))
     path = os.path.join(GOLDEN, "thermo_render.tsv")
     if not os.path.exists(path):
         return bad, erows, gains
@@ -6154,21 +6181,9 @@ def check_fluid():
     """Re-derives every `fluid` and `fluid_render` row; returns (rows that differ, the fluid_render.e.tsv rows,
     {fn: (rows, differing)})."""
     bad, erows, gains = 0, [], {}
-    path = os.path.join(GOLDEN, "fluid.tsv")
-    if os.path.exists(path):
-        _, body = rows(path)
-        for fn, _cls, ins, outs, note in body:
-            want = g_values(outs)
-            if fn == "fluid_heat_map":
-                ok = same(heat_map(g_values(ins)[0]), want)
-            elif fn == "ParticleColorParams::default":
-                ok = (outs.startswith("e:FluidColorMode.Solid ") and same(want, [1.0, 1.0, 1.0, 1.0, 10.0])
-                      and outs.endswith("f:408f400000000000 f:408f400000000000"))
-            else:
-                ok = False
-            if not ok:
-                bad += 1
-                print(f"fluid: {fn} {note}: re-derived outputs differ from the corpus")
+    bad += rederive_module("fluid", "each heat-map colour and default at its exact value "
+                           "(scripts/oracle/validate.py's m5_core_reference)", m5_core_reference,
+                           m5_heat_extra("fluid", "fluid_heat_map"))
     path = os.path.join(GOLDEN, "fluid_render.tsv")
     if not os.path.exists(path):
         return bad, erows, gains

@@ -1,8 +1,8 @@
 # soorat golden corpus, format 1: acoustic
-# recorded: soorat 1.2.0 (rust-old/, oracle feature); libm: glibc 2.44 x86_64 fma
-# regenerate: cargo run --release --locked --manifest-path scripts/oracle/Cargo.toml (never patch a row)
+# expected: the correct value (ADR 0003): each heat-map colour and default at its exact value (scripts/oracle/validate.py's m5_core_reference)
+# regenerate: python3 -I -B scripts/oracle/validate.py . --write (never patch a row)
 # columns: fn<TAB>class<TAB>inputs<TAB>outputs<TAB>note (tokens: scripts/oracle/README.md)
-# rows: 81
+# rows: 82
 acoustic_heat_map	A	g:00000000	v:4 g:00000000 g:00000000 g:3f800000 g:3f800000	t 0
 acoustic_heat_map	A	g:80000000	v:4 g:00000000 g:80000000 g:3f800000 g:3f800000	t -0
 acoustic_heat_map	A	g:3f800000	v:4 g:3f800000 g:00000000 g:00000000 g:3f800000	t 1
@@ -84,3 +84,4 @@ acoustic_heat_map	A	g:3f56e03f	v:4 g:3f800000 g:3f247f04 g:00000000 g:3f800000	t
 acoustic_heat_map	A	g:3dc312f8	v:4 g:00000000 g:3ec312f8 g:3f800000 g:3f800000	t 0.095251024
 AcousticVisParams::default	A	-	e:AcousticColorMode.Pressure v:4 g:3ec8b439 g:3f158106 g:3f6dd2f2 g:3f800000 g:3f800000	AcousticVisParams::default()
 DecayCurveParams::default	A	-	v:3 g:00000000 g:00000000 g:00000000 g:40400000 g:c2700000 g:3f800000 g:3f800000 i:100 v:4 g:00000000 g:3f800000 g:00000000 g:3f800000 v:4 g:3f800000 g:00000000 g:00000000 g:3f800000	DecayCurveParams::default()
+acoustic_heat_map	A	g:00000001	v:4 g:00000000 g:00000004 g:3f800000 g:3f800000	ADR 0003: t 1.401298464324817e-45: an edge of the heat map's bands

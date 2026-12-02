@@ -1,8 +1,8 @@
 # soorat golden corpus, format 1: thermo
-# recorded: soorat 1.2.0 (rust-old/, oracle feature); libm: glibc 2.44 x86_64 fma
-# regenerate: cargo run --release --locked --manifest-path scripts/oracle/Cargo.toml (never patch a row)
+# expected: the correct value (ADR 0003): each heat-map colour and default at its exact value (scripts/oracle/validate.py's m5_core_reference)
+# regenerate: python3 -I -B scripts/oracle/validate.py . --write (never patch a row)
 # columns: fn<TAB>class<TAB>inputs<TAB>outputs<TAB>note (tokens: scripts/oracle/README.md)
-# rows: 12
+# rows: 24
 thermal_heat_map	A	g:00000000	v:4 g:00000000 g:00000000 g:3f800000 g:3f800000	t 0
 thermal_heat_map	A	g:3e800000	v:4 g:00000000 g:3f800000 g:3f800000 g:3f800000	t 0.25
 thermal_heat_map	A	g:3f000000	v:4 g:00000000 g:3f800000 g:00000000 g:3f800000	t 0.5
@@ -15,3 +15,15 @@ thermal_heat_map	A	g:3e99999a	v:4 g:00000000 g:3f800000 g:3f4ccccc g:3f800000	t 
 thermal_heat_map	A	g:3f19999a	v:4 g:3eccccd0 g:3f800000 g:00000000 g:3f800000	t 0.6
 ThermalVisParams::default	A	-	e:ThermalColorMode.Temperature v:4 g:3f800000 g:00000000 g:00000000 g:3f800000 g:3f800000	ThermalVisParams::default()
 CycleDiagramParams::default	A	-	v:3 g:00000000 g:00000000 g:00000000 g:3f800000 g:3f800000 v:4 g:3f800000 g:00000000 g:00000000 g:3f800000 v:4 g:3e4ccccd g:3f000000 g:3f800000 g:3f800000	CycleDiagramParams::default()
+thermal_heat_map	A	g:80000000	v:4 g:00000000 g:80000000 g:3f800000 g:3f800000	ADR 0003: t -0.0: an edge of the heat map's bands
+thermal_heat_map	A	g:00000001	v:4 g:00000000 g:00000004 g:3f800000 g:3f800000	ADR 0003: t 1.401298464324817e-45: an edge of the heat map's bands
+thermal_heat_map	A	g:00800000	v:4 g:00000000 g:01800000 g:3f800000 g:3f800000	ADR 0003: t 1.1754943508222875e-38: an edge of the heat map's bands
+thermal_heat_map	A	g:3f7fffff	v:4 g:3f800000 g:34800000 g:00000000 g:3f800000	ADR 0003: t 0.9999999403953552: an edge of the heat map's bands
+thermal_heat_map	A	g:7f800000	v:4 g:3f800000 g:00000000 g:00000000 g:3f800000	ADR 0003: t inf: an edge of the heat map's bands
+thermal_heat_map	A	g:ff800000	v:4 g:00000000 g:00000000 g:3f800000 g:3f800000	ADR 0003: t -inf: an edge of the heat map's bands
+thermal_heat_map	A	g:3e7fffff	v:4 g:00000000 g:3f7fffff g:3f800000 g:3f800000	ADR 0003: t 0.2499999850988388: an edge of the heat map's bands
+thermal_heat_map	A	g:3e800001	v:4 g:00000000 g:3f800000 g:3f7ffffe g:3f800000	ADR 0003: t 0.2500000298023224: an edge of the heat map's bands
+thermal_heat_map	A	g:3effffff	v:4 g:00000000 g:3f800000 g:34000000 g:3f800000	ADR 0003: t 0.4999999701976776: an edge of the heat map's bands
+thermal_heat_map	A	g:3f000001	v:4 g:34800000 g:3f800000 g:00000000 g:3f800000	ADR 0003: t 0.5000000596046448: an edge of the heat map's bands
+thermal_heat_map	A	g:3f3fffff	v:4 g:3f7ffffc g:3f800000 g:00000000 g:3f800000	ADR 0003: t 0.7499999403953552: an edge of the heat map's bands
+thermal_heat_map	A	g:3f400001	v:4 g:3f800000 g:3f7ffffc g:00000000 g:3f800000	ADR 0003: t 0.7500000596046448: an edge of the heat map's bands
