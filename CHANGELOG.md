@@ -207,6 +207,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `src/viz.cyr`'s height-field builder, which gains a common height scale. **Changed:** a shallow-water dx past f32's
     range now builds its mesh (vertices at ±∞) where it returned none. `fluid/particles_quads_1000` 280 → 319 µs,
     `fluid/particles_billboards_1000` 258 → 453 µs, `fluid/shallow_water_64x64` 451 → 488 µs.
+  - **`thermo_render`'s grids, profiles and cycle diagrams re-derived from correctness** (Part 0c, M5):
+    `validate.py`'s `thermo_render_reference`, exact end to end from ushma's f64 values (the casts, the f32 steps,
+    `unit_t`, the heat map, `with_alpha` and `xz_heatmap_mesh` the functions' own steps). 43 emitted rows (probe P28).
+    Rust 1.2.0 was wrong on 111 of 140 recorded rows and the previous f64-once port on 65 (ADR 0002 #53);
+    `thermo_render.e.tsv` keeps only the network's and the flux's 84 rows, which wait for their bite.
+  - **The port's thermal grids, profiles and cycle diagrams are now correct** (`src/thermo_render.cyr`): each edge,
+    sample, colour channel, alpha and diagram point in f64 with a bound, else bisected on the exact sign of a sum of
+    products against each midpoint (`_sr_th_round`, over f64's whole range). `src/viz.cyr`'s heat-map mesh takes its
+    edges from a function (`_sr_xz_mesh`), so ushma's f64 origin and spacing stay exact. **Changed:** where f64
+    overflowed into ∞ − ∞ or 0·∞ (an infinite origin beside a spacing past f64's largest, a zero direction times an
+    overflowing k·dx), the value is now ±∞ or finite, not NaN. `thermo/grid_32x32` 175 → 157 µs, `thermo/profile_100`
+    9.4 → 15.7 µs, and the new `thermo/cycle_2x100` 25.6 µs (18.6 µs for the previous port, measured side by side).
   - **M5's `acoustic`, `thermo` and `fluid` re-derived from correctness** (Part 0c): `validate.py`'s
     `m5_core_reference` builds every token (the heat map exact, one exact operation per channel; the defaults Rust's
     decimal literals rounded once). Rust 1.2.0 and the port were right on all 101 recorded rows; 27 emitted rows add

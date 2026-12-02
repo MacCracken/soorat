@@ -536,6 +536,26 @@ f64 drops a share that decides an f32 midpoint:
 
 `validate.py`'s `P27_*` constants keep them; `fluid_render_extra_rows` adds the hand-built rows.
 
+### 1.22 P28: thermal renderers that f64 narrows wrong (`math/p28_thermo.py`, Part 0c)
+
+The f64 evaluation (the port before Part 0c) narrows a grid's origin and spacing, unit_t's t and a profile's places to
+f32 before the f32 steps after them, and those account for its 65 wrong recorded rows. Beyond them the probe builds
+near-ties, where f64 drops a share that decides an f32 midpoint:
+- **A heat-map channel.** With min 0 and max 3, t = v/3; v rounded to f64 lies within 2^-53 of a midpoint's preimage,
+  and f64's v/3 lands on the midpoint, then rounds to even. Band 1's preimage 3m/4 is itself an f64 (its neighbours lie
+  too far), so its search takes max 0.7. One input per band.
+- **AlphaBlend.** t·0.1f32 the same way (t ≤ 1, so the midpoint lies below 0.1).
+- **A profile's mean place**, two equal samples: the grid's search again.
+
+`validate.py`'s `P28_*` constants keep them; `thermo_render_extra` adds the hand-built rows: edges, samples and diagram
+points 2^-60 or so inside a midpoint (and an origin.x + pv_offset of 1 + 2^-80, which f64 drops), exact ties in each
+band, t at ¼, ½ and ¾ and an ulp either side, cancellations (RN(−0.3) + 3·0.1 is a tiny nonzero; −2^900 + 2^450·2^450
+is an exact zero), zero signs (edges ∓10^-50 round to zeros of their own signs), ranges of exactly f64::EPSILON, a
+2^-1074 wider and past f64's largest, an infinite max, products past f64's largest (k·dx overflows while a tiny
+direction brings it back to 2·10^8, or cancels the origin exactly; 2^2000 overflows f32 outright), differences and
+sums f64 rounds onto a band's edge (½ + 2^-60 over 1 + 2^-60), and non-finite terms whose f64 evaluation overflows into
+∞ − ∞ or 0·∞.
+
 ### 1.5 P6, P7 and P8: the GPU path (`scripts/probes/gpu/`)
 
 **Setup.**
@@ -2090,6 +2110,8 @@ On the 20 emitted rows Rust is wrong on 11 and the previous port on 12. The colo
 effect: with density 998.2 over 1000 the green channel 4·(1 − t) is 0.0071999999 exactly, 6 ulp from what t narrowed
 first gives. **The guard changes behaviour**: a dx past f32's range (10^300) is finite, so the mesh is built with
 vertices at ±∞, and a dx below it (10^-50) builds one at ±0, where Rust (and the earlier port) returned no mesh.
+The maintainer confirmed this reading (2026-12-01): accuracy is the oracle, Rust only the functionality, so a guard
+tests the exact operand against its declared threshold.
 
 The port: corners and normals as exact sums (`_sr_fl_add2`, `_sr_fl_add3`) unless the f64 result is provably within
 one f32's reach (`_sr_fl_safe`, inline in the billboards' loop); `_sr_fl_heat` rounds each channel's exact terms through
@@ -2100,3 +2122,46 @@ as a common height scale (new: `sp[4]`, and the zero signs of exact differences,
 comparator with the wrong sign never settles). Speed (recorded on core 10, 2026-12-02): `fluid/particles_quads_1000`
 280 → 319 µs, `fluid/particles_billboards_1000` 258 → 453 µs, `fluid/shallow_water_64x64` 451 → 488 µs; the exact speed
 alone, run for every particle, had cost 2.1 ms, and the corners' exact sums without the inline test 678 µs.
+
+### 6.12 Part 0c: the thermal grids, profiles and cycle diagrams against the correct value (2026-12-01)
+
+`validate.py`'s `thermo_render_reference` evaluates each output exactly and rounds it once: ushma's values are inputs;
+the `as f32` casts, the f32 arithmetic on them and soorat's own sub-calls (`unit_t`, the heat map, `with_alpha`,
+`xz_heatmap_mesh`) are the functions' own steps. A grid's edge is origin + i·spacing from the f64 values, its colour the
+heat map of `unit_t`'s exact clamped quotient (each channel rounded once) or the base colour with alpha = t·alpha
+clamped; a profile's sample is origin + direction·(i·dx), its colour the heat map of the exact mean place
+((t0 − min) + (t1 − min))/(2·range); a diagram point is origin + ((p − min)/range)·scale, the P-v origin
+origin.x + pv_offset exactly. A range is max(max − min, f64::EPSILON) exactly. A non-finite term follows IEEE 754 on the
+exact terms, a finite one counting by its sign beside an infinity (`_th_proxy`). Rust 1.2.0 (ADR 0002 #53):
+
+| Function | Rows | Rust wrong | The previous port wrong |
+|---|---|---|---|
+| `thermal_grid_to_mesh` | 65 | 35 of 46 recorded (956 values: x and z edges, every channel) | 36 (852) |
+| `temperature_profile_to_lines` | 65 | 41 of 47 recorded (450 values: positions and colours) | 29 (120: colours) |
+| `cycle_diagram_to_lines` | 53 | 35 of 47 recorded (206 values) | 0 |
+
+On the 43 emitted rows Rust is wrong on 29 and the previous port on 27. Of Rust's 1,612 wrong recorded values 1,352 are
+one ulp off, 238 two to 16 and 22 more. The previous port narrowed the grid's origin and spacing and each normalized
+place to f32 first: its edges and the cancelling channels (2 − 4t, 4t − 2, 4 − 4t) carry that rounding.
+
+The port: every output takes its f64 evaluation where a bound (slack 2^-50, four times the error) proves it rounds to
+one f32; a zero product (o plus a signed zero) and a t every step of which is exact (TwoSum and TwoProduct say so: a
+band's edge t = ¼, ½, ¾, common in round data) decide at once; else `_sr_th_round` bisects between the bound's f32 ends
+on the exact sign of N − m·D, N and D sums of products of up to four f64 factors in `src/crsum.cyr`'s accumulator
+(`_sr_xs_prodn`), which spans f64's whole range. Without those two tiers the benches ran 6× (grid) and 30× (profile)
+slower: a profile's y and z are 0 at every sample, and a band's edge put a grid's cells on the exact path. Edges and
+samples are o + e·(k·d) (`_sr_th_lin`; |e·d| ≥ 2^1100 is ±∞ outright); the heat map of an exact A/B decides its sign,
+the clamp and the band by exact signs (`_sr_th_heat_x`) after the interval test (`_sr_th_heat_iv`); diagram points are
+((o1 + o2)·R + (v − min)·s)/R (`_sr_cd_coord`, its fast path inline in the diagram loop). `src/viz.cyr`'s
+`sr_xz_heatmap_mesh` becomes `_sr_xz_mesh` with an edge function, so the grid supplies its f64 edges (viz's own rows
+unchanged). `tests/thermo_render.tcyr` widens the slack to 2^-20, sending every value down the exact path, in 3,600
+seeded comparisons and 40 whole cycle diagrams (wide magnitudes, ±0, and inputs within 4 ulps of a channel's, a point's
+or an edge's midpoint) and requires the same bits. Mutation checks (51, in three passes): every exact path, zero sign,
+guard, bound, bracket, stand-in and exactness test fails rows or tests (the survivors brought the rows for tiny negative
+edges, a range of exactly EPSILON, huge cancellations, an overflowing k·dx, an infinite max and differences that round
+onto a band's edge, and found 0·∞ taken by the fast path, now refused); equivalent: a positive place's stand-in (NaN and
+−∞ colour alike). Three paths the first pass showed equivalent were simplified away: a zero red left to the exact path,
+the channel bracket's one-step widening, and |o| in the diagram bound. Speed (recorded on core 10, 2026-12-02):
+`thermo/grid_32x32` 175 → 157 µs (its colour now f64 with an interval test, where `unit_t` and the f32 heat map ran
+before), `thermo/profile_100` 9.4 → 15.7 µs, and the new `thermo/cycle_2x100` 25.6 µs (the previous port 18.6 µs, side
+by side on core 4).

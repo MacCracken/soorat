@@ -11,12 +11,19 @@
 # edge, conductances vec) and a UsHeatFluxField (fluxes vec, two words a vector, nx, ny, dx/dy, max_magnitude). Rust
 # ushma 1.4's types are f64 too: only the names and the flattening changed.
 #
-# **Precision (D4 rule b, class E).** Rust narrowed ushma's f64 values to f32 (`as f32`) and computed positions in
-# f32. Here every position is computed in f64 from ushma's values and rounded once (a grid's origin and spacing are
-# the f32 fields of viz's XzGrid, as Rust's are). A normalized value Rust narrows (a temperature's place in its range,
-# a flux's length over the longest) is narrowed once, as Rust does, and the colour math after it is Rust's f32
-# sequence (`(a + b) · 0.5`, `t · alpha`, the heat map). The network's angles take f32 π widened, and their cos and
-# sin correctly rounded (src/crmath.cyr); its f32 constants (0.1, 0.2, f32::EPSILON) are widened exactly.
+# **Precision, sections 1–3 (ADR 0003, ADR 0002 #53).** Each output is its exact value rounded once: ushma's values
+# are inputs, and the `as f32` casts, the f32 arithmetic on them and soorat's own sub-calls (unit_t, the heat map,
+# with_alpha, xz_heatmap_mesh) are the functions' own steps. A grid's edges are origin + i·spacing from ushma's f64
+# values, its colour the heat map of unit_t's exact quotient (or that times alpha); a profile's sample is
+# origin + direction·(i·dx), its colour the heat map of the exact mean place; a diagram point is
+# origin + ((p − min)/range)·scale. Each takes its f64 evaluation where a bound proves it rounds to one f32, else the
+# exact fallbacks below. A guard tests its exact operand (a range against f64::EPSILON).
+#
+# **Precision, sections 4–5 (D4 rule b, class E), until their bite.** Rust narrowed ushma's f64 values to f32 and
+# computed in f32. Here a position is computed in f64 and rounded once; a normalized value Rust narrows is narrowed
+# once, as Rust does, and the colour math after it is Rust's f32 sequence (`(a + b) · 0.5`, the heat map). The
+# network's angles take f32 π widened, and their cos and sin correctly rounded (src/crmath.cyr); its f32 constants
+# (0.1, 0.2, f32::EPSILON) are widened exactly.
 
 include "lib/hisab.cyr"
 include "lib/ushma.cyr"
@@ -24,7 +31,11 @@ include "lib/ushma.cyr"
 var _SR_TH_0_1: f64 = f32_to(0x3DCCCCCD);    # 0.1f32
 var _SR_TH_0_2: f64 = f32_to(0x3E4CCCCD);    # 0.2f32
 var _SR_TH_TAU32: f64 = f32_to(0x40C90FDB);  # 2 · std::f32::consts::PI
-var _SR_TH_HALF32 = 0x3F000000;               # 0.5f32, for the f32 colour math
+var _SR_TH_HALF32 = 0x3F000000;               # 0.5f32, for sections 4 and 5's f32 colour math
+var _sr_th_slack: f64 = 0x3CD0000000000000;  # 2^-50: the fast paths' relative bound (the tests widen it)
+var _SR_TH_TINY: f64 = 0x0170000000000000;   # 2^-1000: the fast paths' absolute bound (subnormal roundings)
+var _SR_TH_BIG: f64 = 0x7830000000000000;    # 2^900: TwoProduct's safe range
+var _SR_TH_SMALL: f64 = 0x07B0000000000000;  # 2^-900
 
 # ushma's structs, as typed pointers (the casts).
 fn _sr_us_grid(p): *UsGridVisualization { return p; }
@@ -33,20 +44,462 @@ fn _sr_us_cycle(p): *UsCycleDiagramData { return p; }
 fn _sr_us_network(p): *UsNetworkVisualization { return p; }
 fn _sr_us_flux(p): *UsHeatFluxField { return p; }
 
+# ── exact fallbacks (ADR 0003) ────────────────────────────────────────────────────────
+# A value N/D (D > 0), N and D sums of signed products of one to three f64 factors, rounded once to f32: _sr_dl_round
+# (src/shadow_math.cyr) bisects on the exact sign of N − m·D in src/crsum.cyr's accumulator, which spans f64's whole
+# range. A context (512 bytes) holds m at 0 (where _sr_dl_round stores it), the accumulator's address (1072 bytes) at
+# 8, the numerator's and the denominator's term counts at 16 and 24, and from 32 up to 10 terms, the numerator's
+# first, 48 bytes each: neg (1 subtracts), the factor count, the factors (f64) and a slot for m.
+
+# Clears ctx's terms and points it at the accumulator acc.
+fn _sr_th_init(ctx, acc) {
+    store64(ctx + 8, acc);
+    store64(ctx + 16, 0);
+    store64(ctx + 24, 0);
+    return ctx;
+}
+
+# Appends the term ±a·b·c (its first nf factors) to ctx's numerator (den 0) or denominator (den 1).
+fn _sr_th_term(ctx, den, neg, nf, a: f64, b: f64, c: f64) {
+    var t = ctx + 32 + (load64(ctx + 16) + load64(ctx + 24)) * 48;
+    store64(t, neg);
+    store64(t + 8, nf);
+    store64(t + 16, a);
+    store64(t + 24, b);
+    store64(t + 32, c);
+    store64(ctx + 16 + den * 8, load64(ctx + 16 + den * 8) + 1);
+    return ctx;
+}
+
+# The sign of N − m·D for the f64 m at ctx (_sr_dl_round's comparator). Every product's lowest bit is at least
+# 2^-2148 and its value below 2^2048 (src/crsum.cyr's _sr_xs_prodn): f64 factors with small integers, halves, f32
+# values or an f32 midpoint, or the callers' guards.
+#must_use
+fn _sr_th_cmp(ctx): i64 {
+    var acc = load64(ctx + 8);
+    _sr_xs_clear(acc);
+    var nn = load64(ctx + 16);
+    var n = nn + load64(ctx + 24);
+    var mb = load64(ctx);
+    var k = 0;
+    while (k < n) {
+        var t = ctx + 32 + k * 48;
+        var nf = load64(t + 8);
+        var neg = load64(t);
+        if (k >= nn) {
+            store64(t + 16 + nf * 8, mb);
+            nf = nf + 1;
+            neg = neg ^ 1;
+        }
+        _sr_xs_prodn(acc, t + 16, nf, neg);
+        k = k + 1;
+    }
+    return _sr_xs_sign(acc);
+}
+
+# The sign of N − m·D.
+#must_use
+fn _sr_th_sign(ctx, m: f64): i64 {
+    store64(ctx, m);
+    return _sr_th_cmp(ctx);
+}
+
+# N/D rounded once to f32 (bits), ties to even, where that lies between the f32 lo and hi (bits, lo ≤ hi). A zero
+# result takes N's sign, or z0 (the caller's, by IEEE 754's rules on its formula) when N is exactly 0.
+#must_use
+fn _sr_th_round(ctx, lo, hi, z0): i64 {
+    var r = _sr_dl_round(lo, hi, &_sr_th_cmp, ctx);
+    if ((r & 0x7FFFFFFF) != 0) { return r; }
+    var zero: f64 = 0.0;
+    var s = _sr_th_sign(ctx, zero);
+    if (s > 0) { return 0; }
+    if (s < 0) { return 0x80000000; }
+    return z0;
+}
+
+# Stores the f32 (bits) of x − e and x + e at out (two words): a bracket of RN(t) when e is at least twice |t − x|
+# (x ± e, rounded, still hold t); −∞ and +∞ when either is NaN.
+fn _sr_th_bracket(x: f64, e: f64, out) {
+    var xl: f64 = x - e;
+    var xh: f64 = x + e;
+    if (xl != xl || xh != xh) {
+        store64(out, 0xFF800000);
+        store64(out + 8, 0x7F800000);
+        return out;
+    }
+    store64(out, f32_from(xl));
+    store64(out + 8, f32_from(xh));
+    return out;
+}
+
+# 1 when hi − lo exceeds f64::EPSILON exactly (lo and hi finite): the f64 difference decides (rounding keeps its order
+# with EPSILON, an f64), except at EPSILON itself, where TwoSum's error does. A difference past f64's largest passes.
+#must_use
+fn _sr_th_wide(lo: f64, hi: f64): i64 {
+    var s: f64 = hi - lo;
+    if (s > _SR_VIZ_EPS64) { return 1; }
+    if (s < _SR_VIZ_EPS64) { return 0; }
+    var ts[16];
+    var zero: f64 = 0.0;
+    var nl: f64 = zero - lo;
+    _sr_two_sum(hi, nl, &ts);
+    var e: f64 = load64(&ts + 8);
+    if (e > zero) { return 1; }
+    return 0;
+}
+
+# o + e·(k·d) rounded once to f32 (bits), for finite f64 o, e and d and an integer 0 ≤ k < 2^53. A zero product (k, e
+# or d zero) gives o plus its signed zero (the sign of e·d), exact in f64: IEEE 754's sign on the formula. Else a finite
+# f64 evaluation x is within 2^-52·|e·k·d| + 2^-53·|x| (+ 2^-1074 for a subnormal product) of the exact value, a
+# quarter of the slack: when that interval narrows to one nonzero f32, it is x's. Else (k·d may overflow) the exact
+# terms through _sr_th_round, a zero there a cancellation's +0; except that with |e·d| ≥ 2^1100 the value is ±∞
+# (|o| < 2^1024 can't cancel it), of the product's sign.
+#must_use
+fn _sr_th_lin(o: f64, e: f64, k, d: f64): i64 {
+    var zero: f64 = 0.0;
+    var one: f64 = 1.0;
+    var ev: f64 = e;
+    var dv: f64 = d;
+    var be = load64(&ev);
+    var bd = load64(&dv);
+    if (k == 0 || e == zero || d == zero) {
+        var pz: f64 = zero;
+        if ((((be ^ bd) >> 63) & 1) == 1) { pz = zero * (zero - one); }
+        var oz: f64 = o + pz;
+        return f32_from(oz);
+    }
+    var fk: f64 = f64_from(k);
+    var q: f64 = fk * d;
+    var p: f64 = e * q;
+    var x: f64 = o + p;
+    var ap: f64 = p;
+    if (ap < zero) { ap = zero - ap; }
+    var ax: f64 = x;
+    if (ax < zero) { ax = zero - ax; }
+    var eb: f64 = ((ap + ax) * _sr_th_slack) + _SR_TH_TINY;
+    var r = f32_from(x);
+    var xl: f64 = x - eb;
+    var xh: f64 = x + eb;
+    var fx: f64 = x - x;
+    if (fx == zero && (r & 0x7FFFFFFF) != 0 && f32_from(xl) == r && f32_from(xh) == r) { return r; }
+    if (((be >> 52) & 0x7FF) + ((bd >> 52) & 0x7FF) >= 3146) {
+        if ((((be ^ bd) >> 63) & 1) == 1) { return 0xFF800000; }
+        return 0x7F800000;
+    }
+    var acc[1072];
+    var ctx[512];
+    _sr_th_init(&ctx, &acc);
+    _sr_th_term(&ctx, 0, 0, 1, o, zero, zero);
+    _sr_th_term(&ctx, 0, 0, 3, e, fk, d);
+    _sr_th_term(&ctx, 1, 0, 1, one, zero, zero);
+    var br[16];
+    _sr_th_bracket(x, eb, &br);
+    return _sr_th_round(&ctx, load64(&br), load64(&br + 8), 0);
+}
+
+# 1 when a − b is exact in f64 (finite, TwoSum's error zero).
+#must_use
+fn _sr_th_sub_ok(a: f64, b: f64): i64 {
+    var zero: f64 = 0.0;
+    var s: f64 = a - b;
+    var fs: f64 = s - s;
+    if (fs != zero) { return 0; }
+    var nb: f64 = zero - b;
+    var bv: f64 = s - a;
+    var e: f64 = (a - (s - bv)) + (nb - bv);
+    if (e == zero) { return 1; }
+    return 0;
+}
+
+# 1 when q, the f64 quotient a/b, is exact: TwoProduct(q, b) = (a, 0), where |a|, |b| and |q| lie in (2^-900, 2^900)
+# (Dekker's split can't overflow nor the low part underflow); 0 otherwise.
+#must_use
+fn _sr_th_quot_ok(a: f64, b: f64, q: f64): i64 {
+    var aa: f64 = _sr_abs64(a);
+    var ab: f64 = _sr_abs64(b);
+    var aq: f64 = _sr_abs64(q);
+    if (aa < _SR_TH_SMALL || ab < _SR_TH_SMALL || aq < _SR_TH_SMALL) { return 0; }
+    if (aa > _SR_TH_BIG || ab > _SR_TH_BIG || aq > _SR_TH_BIG) { return 0; }
+    var h, l = _sr_km_two_prod(q, b);
+    var zero: f64 = 0.0;
+    if (h == a && l == zero) { return 1; }
+    return 0;
+}
+
+# ── the heat map of an exact quotient ─────────────────────────────────────────────────
+
+# The heat map of t into out when every t in [tl, th] (0 ≤ tl ≤ th, the exact t > 0) gives one colour: inside one band
+# each channel's ends are exact (4t, and 2 − 4t, 4t − 2 and 4 − 4t by Sterbenz), so when both narrow alike that is the
+# colour (a channel that narrows to zero is +0: the exact one is ≥ 0). 1 when decided.
+#must_use
+fn _sr_th_heat_iv(tl: f64, th: f64, out): i64 {
+    var one: f64 = 1.0;
+    var q1: f64 = 0.25;
+    var q2: f64 = 0.5;
+    var q3: f64 = 0.75;
+    var two: f64 = 2.0;
+    var four: f64 = 4.0;
+    var l4: f64 = tl * four;
+    var h4: f64 = th * four;
+    if (tl >= one) {
+        sr_visualization_heat_map(0x3F800000, out);
+        return 1;
+    }
+    var c = 0 - 1;
+    if (th < q1) {
+        c = f32_from(l4);
+        if (f32_from(h4) != c) { return 0; }
+        _sr_color_set(out, 0, c, 0x3F800000, 0x3F800000);
+        return 1;
+    }
+    if (tl >= q1 && th < q2) {
+        var b1: f64 = two - h4;
+        var b2: f64 = two - l4;
+        c = f32_from(b1);
+        if (f32_from(b2) != c) { return 0; }
+        _sr_color_set(out, 0, 0x3F800000, c, 0x3F800000);
+        return 1;
+    }
+    if (tl >= q2 && th < q3) {
+        var r1: f64 = l4 - two;
+        var r2: f64 = h4 - two;
+        c = f32_from(r1);
+        if (f32_from(r2) != c) { return 0; }
+        _sr_color_set(out, c, 0x3F800000, 0, 0x3F800000);
+        return 1;
+    }
+    if (tl >= q3 && th < one) {
+        var g1: f64 = four - h4;
+        var g2: f64 = four - l4;
+        c = f32_from(g1);
+        if (f32_from(g2) != c) { return 0; }
+        _sr_color_set(out, 0x3F800000, c, 0, 0x3F800000);
+        return 1;
+    }
+    return 0;
+}
+
+# Fills ctx (over the accumulator acc) with N = p·A + q·B and D = B. hs holds t = A/B: A's term count at 0, B's at 8,
+# then A's (c, a) pairs and B's (d, b) pairs (f64; A = Σ c·a, B = Σ d·b > 0). q = 0 leaves B out of N.
+fn _sr_th_build(ctx, acc, hs, p: f64, q: f64) {
+    _sr_th_init(ctx, acc);
+    var na = load64(hs);
+    var nb = load64(hs + 8);
+    var pb = hs + 16 + na * 16;
+    var zero: f64 = 0.0;
+    var k = 0;
+    while (k < na) {
+        var c: f64 = load64(hs + 16 + k * 16);
+        var a: f64 = load64(hs + 24 + k * 16);
+        _sr_th_term(ctx, 0, 0, 3, p, c, a);
+        k = k + 1;
+    }
+    k = 0;
+    while (q != zero && k < nb) {
+        var d: f64 = load64(pb + k * 16);
+        var b: f64 = load64(pb + 8 + k * 16);
+        _sr_th_term(ctx, 0, 0, 3, q, d, b);
+        k = k + 1;
+    }
+    k = 0;
+    while (k < nb) {
+        var d2: f64 = load64(pb + k * 16);
+        var b2: f64 = load64(pb + 8 + k * 16);
+        _sr_th_term(ctx, 1, 0, 2, d2, b2, zero);
+        k = k + 1;
+    }
+    return ctx;
+}
+
+# Stores the pair (c, a) as hs's slot k.
+fn _sr_th_pair(hs, k, c: f64, a: f64) {
+    store64(hs + 16 + k * 16, c);
+    store64(hs + 24 + k * 16, a);
+    return hs;
+}
+
+# A heat-map channel (p·A + q·B)/B in [0, 1] rounded once (f32 bits): c = p·t + q over [tl, th] (have 1) brackets it,
+# clamped to 0 … 1 (where c lies in [0, 1] its band's t gives exact ends: p·t is exact, the sum by Sterbenz; the
+# channel lies in both, so the ends never cross); else 0 … 1.
+#must_use
+fn _sr_th_chan(ctx, acc, hs, p: f64, q: f64, tl: f64, th: f64, have): i64 {
+    _sr_th_build(ctx, acc, hs, p, q);
+    var lo = 0;
+    var hi = 0x3F800000;
+    if (have == 1) {
+        var c1: f64 = (p * tl) + q;
+        var c2: f64 = (p * th) + q;
+        var o1 = _sr_f32_ord(f32_from(c1));
+        var o2 = _sr_f32_ord(f32_from(c2));
+        if (o2 < o1) {
+            var sw = o1;
+            o1 = o2;
+            o2 = sw;
+        }
+        if (o1 > 0) { lo = o1; }
+        if (o2 < 0x3F800000) { hi = o2; }
+    }
+    return _sr_th_round(ctx, lo, hi, 0);
+}
+
+# The heat map of t = A/B (hs, _sr_th_build) at its exact value into out: t's sign and the clamp at 1, then the band
+# (4A against B, 2A against B, 4A against 3B) and its channel 4t, 2 − 4t, 4t − 2 or 4 − 4t by exact signs. [tl, th]
+# (have 1) holds t. z0 is t's zero (f32 bits) when A is exactly 0; every other zero channel is +0.
+fn _sr_th_heat_x(hs, tl: f64, th: f64, have, z0, out) {
+    var acc[1072];
+    var ctx[512];
+    var zero: f64 = 0.0;
+    var one: f64 = 1.0;
+    var two: f64 = 2.0;
+    var three: f64 = 3.0;
+    var four: f64 = 4.0;
+    var m2: f64 = zero - two;
+    var m4: f64 = zero - four;
+    _sr_th_build(&ctx, &acc, hs, one, zero);
+    var s = _sr_th_sign(&ctx, zero);
+    if (s < 0) { return sr_visualization_heat_map(0, out); }
+    if (s == 0) { return sr_visualization_heat_map(z0, out); }
+    if (_sr_th_sign(&ctx, one) >= 0) { return sr_visualization_heat_map(0x3F800000, out); }
+    _sr_th_build(&ctx, &acc, hs, four, zero);
+    if (_sr_th_sign(&ctx, one) < 0) {
+        var g = _sr_th_chan(&ctx, &acc, hs, four, zero, tl, th, have);
+        return _sr_color_set(out, 0, g, 0x3F800000, 0x3F800000);
+    }
+    if (_sr_th_sign(&ctx, two) < 0) {
+        var b = _sr_th_chan(&ctx, &acc, hs, m4, two, tl, th, have);
+        return _sr_color_set(out, 0, 0x3F800000, b, 0x3F800000);
+    }
+    if (_sr_th_sign(&ctx, three) < 0) {
+        var r = _sr_th_chan(&ctx, &acc, hs, four, m2, tl, th, have);
+        return _sr_color_set(out, r, 0x3F800000, 0, 0x3F800000);
+    }
+    var g4 = _sr_th_chan(&ctx, &acc, hs, m4, four, tl, th, have);
+    return _sr_color_set(out, 0x3F800000, g4, 0, 0x3F800000);
+}
+
 # ── 1. thermal grids ──────────────────────────────────────────────────────────────────
 
+# xz_heatmap_mesh's edge for a thermal grid (src/viz.cyr's _sr_xz_mesh): o + (i + far)·d from ushma's f64 origin and
+# spacing (ectx: origin x and y, then dx and dy) at its exact value rounded once (_sr_th_lin; its zero's sign is Rust's
+# x0 + d's too). A non-finite term: IEEE 754 on the exact terms (o's own beside a finite spacing, else Rust's two
+# operations in f64, exact there).
+#must_use
+fn _sr_tg_edge(ectx, axis, i, far): i64 {
+    var o: f64 = load64(ectx + axis * 8);
+    var d: f64 = load64(ectx + 16 + axis * 8);
+    var zero: f64 = 0.0;
+    var fo: f64 = o - o;
+    var fd: f64 = d - d;
+    if (fd == zero) {
+        if (fo == zero) {
+            var one: f64 = 1.0;
+            return _sr_th_lin(o, one, i + far, d);
+        }
+        return f32_from(o);
+    }
+    var fi: f64 = f64_from(i);
+    var x: f64 = o + (fi * d);
+    if (far == 1) { x = x + d; }
+    return f32_from(x);
+}
+
+# AlphaBlend's alpha (f32 bits) for t = (v − mn)/(mx − mn) strictly inside (0, 1): t·alpha at its exact value, clamped
+# to [0, 1]. A negative alpha gives +0, a zero one itself, a non-finite one itself (with_alpha reads it as 0). The f64
+# interval [tl, th] (have 1) decides unless an f32 boundary is inside; else the exact sign against 1 and the rounding.
+#must_use
+fn _sr_tg_alpha(v: f64, mn: f64, mx: f64, alpha, tl: f64, th: f64, have): i64 {
+    if ((alpha & 0x7F800000) == 0x7F800000 || (alpha & 0x7FFFFFFF) == 0) { return alpha; }
+    if ((alpha & 0x80000000) != 0) { return 0; }
+    var a: f64 = f32_to(alpha);
+    var one: f64 = 1.0;
+    var lo = 0;
+    var hi = 0x3F800000;
+    if (have == 1) {
+        var dn: f64 = one - _sr_th_slack;
+        var up: f64 = one + _sr_th_slack;
+        var al: f64 = (tl * a) * dn;
+        var ah: f64 = (th * a) * up;
+        if (al >= one) { return 0x3F800000; }
+        lo = f32_from(al);
+        if (ah < one) {
+            hi = f32_from(ah);
+            if (hi == lo) { return lo; }
+        }
+    }
+    var acc[1072];
+    var ctx[512];
+    var hs[96];
+    var zero: f64 = 0.0;
+    var m1: f64 = zero - one;
+    store64(&hs, 2);
+    store64(&hs + 8, 2);
+    _sr_th_pair(&hs, 0, one, v);
+    _sr_th_pair(&hs, 1, m1, mn);
+    _sr_th_pair(&hs, 2, one, mx);
+    _sr_th_pair(&hs, 3, m1, mn);
+    _sr_th_build(&ctx, &acc, &hs, a, zero);
+    if (_sr_th_sign(&ctx, one) >= 0) { return 0x3F800000; }
+    return _sr_th_round(&ctx, lo, hi, 0);
+}
+
 # A thermal grid's colour for cell (ix, iy) into out: ctx holds the values vec, nx, min_temp and max_temp (f64), the
-# colour mode, alpha (f32 bits) and the base colour (an SrColor pointer). Temperature heat-maps unit_t; AlphaBlend
-# gives the base colour with alpha unit_t · alpha.
+# colour mode, alpha (f32 bits) and the base colour (an SrColor pointer). t is unit_t's exact clamped quotient. Strictly
+# inside a range wider than f64::EPSILON (all finite) the colour is the heat map of the exact t (_sr_th_heat_iv on its
+# f64 interval; on t itself when every step is exact, as at a band's edge t = ¼; else _sr_th_heat_x), or AlphaBlend's
+# exact t·alpha (_sr_tg_alpha); otherwise t is exactly 0, ±0, 1 or NaN, and unit_t's f32 is it (sr_unit_t, exact).
 fn _sr_tg_color(ctx, ix, iy, out) {
     var v: f64 = vec_get(load64(ctx), iy * load64(ctx + 8) + ix);
     var mn: f64 = load64(ctx + 16);
     var mx: f64 = load64(ctx + 24);
-    var t = sr_unit_t(v, mn, mx);
-    if (load64(ctx + 32) == SR_THERMAL_COLOR_MODE_ALPHA_BLEND) {
-        return sr_with_alpha(load64(ctx + 48), _sr_f32_mul(t, load64(ctx + 40)), out);
+    var mode = load64(ctx + 32);
+    var alpha = load64(ctx + 40);
+    var zero: f64 = 0.0;
+    var fv: f64 = v - v;
+    var fn0: f64 = mn - mn;
+    var fx: f64 = mx - mx;
+    var inside = 0;
+    if (fv == zero && fn0 == zero && fx == zero && v > mn && v < mx) { inside = _sr_th_wide(mn, mx); }
+    if (inside == 0) {
+        var t = sr_unit_t(v, mn, mx);
+        if (mode == SR_THERMAL_COLOR_MODE_ALPHA_BLEND) {
+            return sr_with_alpha(load64(ctx + 48), _sr_f32_mul(t, alpha), out);
+        }
+        return sr_heat_rgba(t, alpha, out);
     }
-    return sr_heat_rgba(t, load64(ctx + 40), out);
+    var d: f64 = v - mn;
+    var s: f64 = mx - mn;
+    var tq: f64 = d / s;
+    var et: f64 = (tq * _sr_th_slack) + _SR_TH_TINY;
+    var tl: f64 = tq - et;
+    if (tl < zero) { tl = zero; }
+    var th: f64 = tq + et;
+    var have = 0;
+    var fs: f64 = s - s;
+    if (fs == zero) { have = 1; }
+    if (mode == SR_THERMAL_COLOR_MODE_ALPHA_BLEND) {
+        return sr_with_alpha(load64(ctx + 48), _sr_tg_alpha(v, mn, mx, alpha, tl, th, have), out);
+    }
+    var done = 0;
+    if (have == 1) {
+        done = _sr_th_heat_iv(tl, th, out);
+        if (done == 0 && _sr_th_sub_ok(v, mn) == 1 && _sr_th_sub_ok(mx, mn) == 1) {
+            if (_sr_th_quot_ok(d, s, tq) == 1) { done = _sr_th_heat_iv(tq, tq, out); }
+        }
+    }
+    if (done == 0) {
+        var hs[96];
+        var one: f64 = 1.0;
+        var m1: f64 = zero - one;
+        store64(&hs, 2);
+        store64(&hs + 8, 2);
+        _sr_th_pair(&hs, 0, one, v);
+        _sr_th_pair(&hs, 1, m1, mn);
+        _sr_th_pair(&hs, 2, one, mx);
+        _sr_th_pair(&hs, 3, m1, mn);
+        _sr_th_heat_x(&hs, tl, th, have, 0, out);
+    }
+    store32(out + 12, alpha);
+    return out;
 }
 
 # The heat-map mesh of grid (a ushma UsGridVisualization) into out (an SrMeshData) from the allocator a: a +Y quad
@@ -64,36 +517,192 @@ fn sr_thermal_grid_to_mesh(grid, y_pos, params, a, out) {
     store64(&dims + 8, g.ny);
     if (sr_grid_is_backed(&dims, 2, nv, "thermal_grid_to_mesh") == 0) { return _sr_mesh_empty(out); }
     _sr_debug("soorat::thermo_render: building thermal grid heatmap");
-    var ox: f64 = g.origin_x;
-    var oz: f64 = g.origin_y;
-    var dx: f64 = g.dx;
-    var dz: f64 = g.dy;
-    var plane: SrXzGrid;
-    var pp = &plane;
-    store64(pp, g.nx);
-    store64(pp + 8, g.ny);
-    store32(pp + 16, f32_from(ox));
-    store32(pp + 20, f32_from(oz));
-    store32(pp + 24, y_pos & 0xFFFFFFFF);
-    store32(pp + 28, f32_from(dx));
-    store32(pp + 32, f32_from(dz));
+    var ectx[32];
+    store64(&ectx, g.origin_x);
+    store64(&ectx + 8, g.origin_y);
+    store64(&ectx + 16, g.dx);
+    store64(&ectx + 24, g.dy);
     var ctx[56];
     store64(&ctx, vals);
     store64(&ctx + 8, g.nx);
     store64(&ctx + 16, g.min_temp);
     store64(&ctx + 24, g.max_temp);
     store64(&ctx + 32, load64(params));
-    store64(&ctx + 40, load32(params + 24));
+    store64(&ctx + 40, load32(params + 24) & 0xFFFFFFFF);
     store64(&ctx + 48, params + 8);
-    return sr_xz_heatmap_mesh(pp, &_sr_tg_color, &ctx, a, out);
+    return _sr_xz_mesh(g.nx, g.ny, y_pos & 0xFFFFFFFF, &_sr_tg_edge, &ectx, &_sr_tg_color, &ctx, a, out);
 }
 
 # ── 2. temperature profiles ───────────────────────────────────────────────────────────
 
+# Coordinate o + e·(k·dx) of a profile's sample k (f32 bits): exactly rounded once for finite terms (_sr_th_lin); else
+# IEEE 754 on the exact terms (o's own beside a finite product, else Rust's operations in f64: a finite factor that
+# rounds keeps its sign, and k·dx ≥ dx can't vanish).
+#must_use
+fn _sr_tp_coord(o: f64, e: f64, k, dx: f64): i64 {
+    var zero: f64 = 0.0;
+    var fe: f64 = e - e;
+    var fd: f64 = dx - dx;
+    if (fe == zero && fd == zero) {
+        var fo: f64 = o - o;
+        if (fo == zero) { return _sr_th_lin(o, e, k, dx); }
+        return f32_from(o);
+    }
+    var fk: f64 = f64_from(k);
+    var q: f64 = fk * dx;
+    var p: f64 = e * q;
+    var x: f64 = o + p;
+    return f32_from(x);
+}
+
+# Sample k's position (3 f32 at out) from ov (origin x, y, z and direction x, y, z: f64); fin 1 when all six and dx are
+# finite (then each coordinate is _sr_th_lin's).
+fn _sr_tp_point(out, ov, k, dx: f64, fin) {
+    var c = 0;
+    while (c < 3) {
+        var o: f64 = load64(ov + c * 8);
+        var e: f64 = load64(ov + 24 + c * 8);
+        if (fin == 1) {
+            store32(out + c * 4, _sr_th_lin(o, e, k, dx));
+        } else {
+            store32(out + c * 4, _sr_tp_coord(o, e, k, dx));
+        }
+        c = c + 1;
+    }
+    return out;
+}
+
+# t's place (t − lo)/rg beside a non-finite term (rg > 0 or +∞, never NaN): Rust's f64 quotient for a non-finite t or
+# lo (±∞ or NaN, exact there); else a finite place's stand-in, ±1 or its zero over rg (whose f64 quotient could
+# overflow), which a +∞ range turns into the exact place, a zero of t − lo's sign.
+#must_use
+fn _sr_tp_place(t: f64, lo: f64, rg: f64): f64 {
+    var zero: f64 = 0.0;
+    var ft: f64 = t - t;
+    var fl: f64 = lo - lo;
+    var d: f64 = t - lo;
+    if (ft != zero || fl != zero) {
+        var q: f64 = d / rg;
+        return q;
+    }
+    var one: f64 = 1.0;
+    if (t > lo) { d = one; }
+    if (t < lo) { d = zero - one; }
+    var s: f64 = d / rg;
+    return s;
+}
+
+# 1 when the profile's mean place t = ((t0 − lo) + (t1 − lo))/(2·range) is an f64 every step of which is exact (the
+# differences, their sum and the quotient), stored at out (a zero with IEEE 754's sign on the sum); 0 otherwise. All
+# terms finite; range = hi − lo (ex 1) or f64::EPSILON.
+#must_use
+fn _sr_tp_exact(t0: f64, t1: f64, lo: f64, hi: f64, ex, out): i64 {
+    var zero: f64 = 0.0;
+    if (_sr_th_sub_ok(t0, lo) == 0 || _sr_th_sub_ok(t1, lo) == 0) { return 0; }
+    var d0: f64 = t0 - lo;
+    var d1: f64 = t1 - lo;
+    var n1: f64 = zero - d1;
+    if (_sr_th_sub_ok(d0, n1) == 0) { return 0; }
+    var a: f64 = d0 + d1;
+    if (a == zero) {
+        store64(out, a);
+        return 1;
+    }
+    var b: f64 = _SR_VIZ_EPS64;
+    if (ex == 1) {
+        if (_sr_th_sub_ok(hi, lo) == 0) { return 0; }
+        b = hi - lo;
+    }
+    var two: f64 = 2.0;
+    var b2: f64 = b * two;
+    var q: f64 = a / b2;
+    if (_sr_th_quot_ok(a, b2, q) == 0) { return 0; }
+    store64(out, q);
+    return 1;
+}
+
+# A profile's range max(hi − lo, f64::EPSILON): ex 1 when it is the exact hi − lo (both finite, wider than EPSILON),
+# with rg its f64 (+∞ past f64's largest); else ex 0 and rg EPSILON, or Rust's f64 max beside a non-finite end (+∞ or
+# EPSILON: f64::max ignores a NaN). rg at out.
+fn _sr_tp_range(lo: f64, hi: f64, out): i64 {
+    var zero: f64 = 0.0;
+    var fl: f64 = lo - lo;
+    var fh: f64 = hi - hi;
+    var rg: f64 = _SR_VIZ_EPS64;
+    var ex = 0;
+    if (fl == zero && fh == zero) {
+        ex = _sr_th_wide(lo, hi);
+        if (ex == 1) { rg = hi - lo; }
+    } else {
+        var dr: f64 = hi - lo;
+        rg = _sr_max64(dr, _SR_VIZ_EPS64);
+    }
+    store64(out, rg);
+    return ex;
+}
+
+# The heat map into out of the mean of t0's and t1's places in lo … hi: t = ((t0 − lo) + (t1 − lo))/(2·range),
+# range = max(hi − lo, f64::EPSILON) exactly (_sr_tp_range's ex and rg), at its exact value (_sr_th_heat_iv on its f64
+# interval, or on t itself when every step is exact, _sr_tp_exact; else _sr_th_heat_x). With a non-finite term or range
+# the places are _sr_tp_place's, exact: ±0, ±∞ or NaN, beside which a finite place counts only by its sign.
+fn _sr_tp_color(t0: f64, t1: f64, lo: f64, hi: f64, ex, rg: f64, out) {
+    var zero: f64 = 0.0;
+    var one: f64 = 1.0;
+    var half: f64 = 0.5;
+    var f0: f64 = t0 - t0;
+    var f1: f64 = t1 - t1;
+    var fl: f64 = lo - lo;
+    var d0: f64 = t0 - lo;
+    var d1: f64 = t1 - lo;
+    var n0: f64 = d0 / rg;
+    var n1: f64 = d1 / rg;
+    var frg: f64 = rg - rg;
+    if (f0 != zero || f1 != zero || fl != zero || (ex == 0 && frg != zero)) {
+        var p0: f64 = _sr_tp_place(t0, lo, rg);
+        var p1: f64 = _sr_tp_place(t1, lo, rg);
+        var tn: f64 = (p0 + p1) * half;
+        return sr_visualization_heat_map(f32_from(tn), out);
+    }
+    var tq: f64 = (n0 + n1) * half;
+    var an: f64 = n0;
+    if (an < zero) { an = zero - an; }
+    var an1: f64 = n1;
+    if (an1 < zero) { an1 = zero - an1; }
+    var et: f64 = ((an + an1) * _sr_th_slack) + _SR_TH_TINY;
+    var tl: f64 = tq - et;
+    var th: f64 = tq + et;
+    var have = 0;
+    var fe: f64 = et - et;
+    if (frg == zero && fe == zero) { have = 1; }
+    if (have == 1 && tl > zero && _sr_th_heat_iv(tl, th, out) == 1) { return out; }
+    var tx: f64 = zero;
+    if (have == 1 && _sr_tp_exact(t0, t1, lo, hi, ex, &tx) == 1) {
+        if (tx < zero) { return sr_visualization_heat_map(0, out); }
+        if (tx == zero) { return sr_visualization_heat_map(f32_from(tq), out); }
+        if (_sr_th_heat_iv(tx, tx, out) == 1) { return out; }
+    }
+    if (tl < zero) { tl = zero; }
+    var hs[96];
+    var m1: f64 = zero - one;
+    store64(&hs, 3);
+    _sr_th_pair(&hs, 0, half, t0);
+    _sr_th_pair(&hs, 1, half, t1);
+    _sr_th_pair(&hs, 2, m1, lo);
+    if (ex == 1) {
+        store64(&hs + 8, 2);
+        _sr_th_pair(&hs, 3, one, hi);
+        _sr_th_pair(&hs, 4, m1, lo);
+    } else {
+        store64(&hs + 8, 1);
+        _sr_th_pair(&hs, 3, one, _SR_VIZ_EPS64);
+    }
+    return _sr_th_heat_x(&hs, tl, th, have, f32_from(tq), out);
+}
+
 # Draws profile (a ushma UsTemperatureProfile) into batch: a line from sample i to i + 1 for each pair, sample i at
 # origin + direction · (i · dx), coloured by the heat map of the mean of the two temperatures' places in
-# min_temp … max_temp (a range of at least f64::EPSILON). Nothing for fewer than 2 samples. 1, or 0 when an allocation
-# fails. Mirrors `temperature_profile_to_lines`.
+# min_temp … max_temp (a range of at least f64::EPSILON), each output its exact value rounded once. Nothing for fewer
+# than 2 samples. 1, or 0 when an allocation fails. Mirrors `temperature_profile_to_lines`.
 fn sr_temperature_profile_to_lines(profile, batch): i64 {
     var p: *UsTemperatureProfile = _sr_us_profile(profile);
     var temps = p.temperatures;
@@ -102,32 +711,40 @@ fn sr_temperature_profile_to_lines(profile, batch): i64 {
     if (n < 2) { return 1; }
     var mn: f64 = p.min_temp;
     var mx: f64 = p.max_temp;
-    var range: f64 = _sr_max64(mx - mn, _SR_VIZ_EPS64);
-    var ox: f64 = p.origin_x;
-    var oy: f64 = p.origin_y;
-    var oz: f64 = p.origin_z;
-    var ex: f64 = p.direction_x;
-    var ey: f64 = p.direction_y;
-    var ez: f64 = p.direction_z;
     var dx: f64 = p.dx;
+    var ov[48];
+    store64(&ov, p.origin_x);
+    store64(&ov + 8, p.origin_y);
+    store64(&ov + 16, p.origin_z);
+    store64(&ov + 24, p.direction_x);
+    store64(&ov + 32, p.direction_y);
+    store64(&ov + 40, p.direction_z);
     var p0[16];
     var p1[16];
     var col[16];
+    var rgb[8];
+    var ex = _sr_tp_range(mn, mx, &rgb);
+    var rg: f64 = load64(&rgb);
+    var zero: f64 = 0.0;
+    var fin: f64 = dx - dx;
+    var c = 0;
+    while (c < 6) {
+        var w: f64 = load64(&ov + c * 8);
+        fin = fin + (w - w);
+        c = c + 1;
+    }
+    var allf = 0;
+    if (fin == zero) { allf = 1; }
+    _sr_tp_point(&p0, &ov, 0, dx, allf);
     var ok = 1;
     var i = 0;
     while (i < n - 1) {
         var t0: f64 = vec_get(temps, i);
         var t1: f64 = vec_get(temps, i + 1);
-        var n0 = f32_from((t0 - mn) / range);
-        var n1 = f32_from((t1 - mn) / range);
-        var fi: f64 = f64_from(i);
-        var fi1: f64 = f64_from(i + 1);
-        var d0: f64 = fi * dx;
-        var d1: f64 = fi1 * dx;
-        _sr_put3(&p0, ox + (ex * d0), oy + (ey * d0), oz + (ez * d0));
-        _sr_put3(&p1, ox + (ex * d1), oy + (ey * d1), oz + (ez * d1));
-        sr_visualization_heat_map(_sr_f32_mul(_sr_f32_add(n0, n1), _SR_TH_HALF32), &col);
+        _sr_tp_point(&p1, &ov, i + 1, dx, allf);
+        _sr_tp_color(t0, t1, mn, mx, ex, rg, &col);
         if (SrLineBatch_line(batch, &p0, &p1, &col) == 0) { ok = 0; }
+        memcpy(&p0, &p1, 12);
         i = i + 1;
     }
     return ok;
@@ -161,11 +778,90 @@ fn _sr_coord_min_max(pts, n, k, out): i64 {
     return found;
 }
 
-# Draws the points of the vec pts (two f64 words each) into batch as connected segments in the XY plane at
-# (ox, oy, oz), each coordinate normalized over its finite range (at least f64::EPSILON) and scaled by xs and ys;
-# a segment with a non-finite end is skipped. Nothing for fewer than 2 points or no finite coordinate. 1, or 0
-# when an allocation fails. Mirrors `draw_diagram_lines`.
-fn _sr_diagram(pts, ox: f64, oy: f64, oz: f64, xs: f64, ys: f64, color, batch): i64 {
+# A diagram coordinate o1 + o2 + ((v − mn)/R)·s rounded once to f32 (bits), R = mx − mn (ex 1) or f64::EPSILON (ex 0),
+# mn ≤ v ≤ mx finite, o1, o2 and s f32 values (o2 −0 without an offset: IEEE 754's additive identity). A zero place
+# or scale gives o1 + o2 plus the product's signed zero: its f64 sum narrows as the exact one does (inexact only when
+# the smaller term lies below 2^-29 of the larger, an f32, far from any midpoint; a zero sum is exact). Otherwise the
+# f64 evaluation x is within 2^-53·(|x| + |o|) + 2^-51·|w| + 2^-1075·(1 + |s|) of the exact value (o the origin's f64
+# sum, w the scaled place; |o| ≤ |x| + |w|), under a third of the slack: when that interval narrows to one nonzero f32,
+# x's.
+# Else N = (o1 + o2)·R + (v − mn)·s over R through _sr_th_round. A non-finite origin or scale: IEEE 754 on the exact
+# terms, the place counting by its sign (±0, or positive).
+#must_use
+fn _sr_cd_coord(o1: f64, o2: f64, v: f64, mn: f64, mx: f64, ex, s: f64): i64 {
+    var zero: f64 = 0.0;
+    var one: f64 = 1.0;
+    var o: f64 = o1 + o2;
+    var dv: f64 = v - mn;
+    var fo: f64 = o - o;
+    var fs: f64 = s - s;
+    if (fo != zero || fs != zero) {
+        var u: f64 = dv;
+        if (dv != zero) { u = one; }
+        var y: f64 = o + (u * s);
+        return f32_from(y);
+    }
+    if (dv == zero || s == zero) {
+        var dz: f64 = dv;
+        var sz: f64 = s;
+        var pz: f64 = zero;
+        if ((((load64(&dz) ^ load64(&sz)) >> 63) & 1) == 1) { pz = zero * (zero - one); }
+        var oz: f64 = o + pz;
+        return f32_from(oz);
+    }
+    var r: f64 = _SR_VIZ_EPS64;
+    if (ex == 1) { r = mx - mn; }
+    var u2: f64 = dv / r;
+    var w: f64 = u2 * s;
+    var x: f64 = o + w;
+    var ax: f64 = x;
+    if (ax < zero) { ax = zero - ax; }
+    var aw: f64 = w;
+    if (aw < zero) { aw = zero - aw; }
+    var as: f64 = s;
+    if (as < zero) { as = zero - as; }
+    var eb: f64 = ((ax + aw) * _sr_th_slack) + ((as + one) * _SR_TH_TINY);
+    var fr: f64 = r - r;
+    var rb = f32_from(x);
+    var xl: f64 = x - eb;
+    var xh: f64 = x + eb;
+    if (fr == zero && (rb & 0x7FFFFFFF) != 0 && f32_from(xl) == rb && f32_from(xh) == rb) { return rb; }
+    var br[16];
+    store64(&br, 0xFF800000);
+    store64(&br + 8, 0x7F800000);
+    if (fr == zero) { _sr_th_bracket(x, eb, &br); }
+    var acc[1072];
+    var ctx[512];
+    _sr_th_init(&ctx, &acc);
+    if (ex == 1) {
+        _sr_th_term(&ctx, 0, 0, 2, o1, mx, zero);
+        _sr_th_term(&ctx, 0, 1, 2, o1, mn, zero);
+        _sr_th_term(&ctx, 0, 0, 2, o2, mx, zero);
+        _sr_th_term(&ctx, 0, 1, 2, o2, mn, zero);
+    } else {
+        _sr_th_term(&ctx, 0, 0, 2, o1, _SR_VIZ_EPS64, zero);
+        _sr_th_term(&ctx, 0, 0, 2, o2, _SR_VIZ_EPS64, zero);
+    }
+    _sr_th_term(&ctx, 0, 0, 2, s, v, zero);
+    _sr_th_term(&ctx, 0, 1, 2, s, mn, zero);
+    if (ex == 1) {
+        _sr_th_term(&ctx, 1, 0, 1, mx, zero, zero);
+        _sr_th_term(&ctx, 1, 1, 1, mn, zero, zero);
+    } else {
+        _sr_th_term(&ctx, 1, 0, 1, _SR_VIZ_EPS64, zero, zero);
+    }
+    var z0 = 0;
+    if (w == zero) { z0 = f32_from(x); }
+    return _sr_th_round(&ctx, load64(&br), load64(&br + 8), z0);
+}
+
+# Draws the points of the vec pts (two f64 words each) into batch as connected segments in the XY plane: x at
+# (o1 + o2) + place·xs, y at oy + place·ys, z the f32 oz (bits), each place a coordinate's in its finite range (at
+# least f64::EPSILON) and each output its exact value rounded once; a segment with a non-finite end is skipped. Each
+# coordinate tries _sr_cd_coord's fast path inline (its origin, scale and range finite, a nonzero place) and calls it
+# only when that can't decide. Nothing for fewer than 2 points or no finite coordinate. 1, or 0 when an allocation
+# fails. Mirrors `draw_diagram_lines`.
+fn _sr_diagram(pts, o1: f64, o2: f64, oy: f64, oz, xs: f64, ys: f64, color, batch): i64 {
     var n = 0;
     if (pts != 0) { n = vec_len(pts) / 2; }
     if (n < 2) { return 1; }
@@ -177,41 +873,96 @@ fn _sr_diagram(pts, ox: f64, oy: f64, oz: f64, xs: f64, ys: f64, color, batch): 
     var maxx: f64 = load64(&mmx + 8);
     var miny: f64 = load64(&mmy);
     var maxy: f64 = load64(&mmy + 8);
-    var rx: f64 = _sr_max64(maxx - minx, _SR_VIZ_EPS64);
-    var ry: f64 = _sr_max64(maxy - miny, _SR_VIZ_EPS64);
-    var p0[16];
-    var p1[16];
+    var exx = _sr_th_wide(minx, maxx);
+    var exy = _sr_th_wide(miny, maxy);
+    var zero: f64 = 0.0;
+    var one: f64 = 1.0;
+    var nz: f64 = zero * (zero - one);
+    var ox: f64 = o1 + o2;
+    var rx: f64 = _SR_VIZ_EPS64;
+    if (exx == 1) { rx = maxx - minx; }
+    var ry: f64 = _SR_VIZ_EPS64;
+    if (exy == 1) { ry = maxy - miny; }
+    var gx: f64 = ((ox - ox) + (xs - xs)) + (rx - rx);
+    var gy: f64 = ((oy - oy) + (ys - ys)) + (ry - ry);
+    var asx: f64 = xs;
+    if (asx < zero) { asx = zero - asx; }
+    var asy: f64 = ys;
+    if (asy < zero) { asy = zero - asy; }
+    var tx: f64 = (asx + one) * _SR_TH_TINY;
+    var ty: f64 = (asy + one) * _SR_TH_TINY;
+    var pa[16];
+    var pb[16];
+    var prev = 0;
     var ok = 1;
     var i = 0;
-    while (i < n - 1) {
-        var x0: f64 = vec_get(pts, i * 2);
-        var y0: f64 = vec_get(pts, i * 2 + 1);
-        var x1: f64 = vec_get(pts, i * 2 + 2);
-        var y1: f64 = vec_get(pts, i * 2 + 3);
-        var fin = _sr_f64_finite(x0) & _sr_f64_finite(y0) & _sr_f64_finite(x1) & _sr_f64_finite(y1);
-        if (fin == 1) {
-            _sr_put3(&p0, ox + (((x0 - minx) / rx) * xs), oy + (((y0 - miny) / ry) * ys), oz);
-            _sr_put3(&p1, ox + (((x1 - minx) / rx) * xs), oy + (((y1 - miny) / ry) * ys), oz);
-            if (SrLineBatch_line(batch, &p0, &p1, color) == 0) { ok = 0; }
+    while (i < n) {
+        var x: f64 = vec_get(pts, i * 2);
+        var y: f64 = vec_get(pts, i * 2 + 1);
+        var fp: f64 = (x - x) + (y - y);
+        var fin = 0;
+        if (fp == zero) {
+            fin = 1;
+            var cx = 0 - 1;
+            var dvx: f64 = x - minx;
+            if (gx == zero && dvx != zero) {
+                var wx: f64 = (dvx / rx) * xs;
+                var px: f64 = ox + wx;
+                var ax: f64 = px;
+                if (ax < zero) { ax = zero - ax; }
+                var awx: f64 = wx;
+                if (awx < zero) { awx = zero - awx; }
+                var ebx: f64 = ((ax + awx) * _sr_th_slack) + tx;
+                var bx = f32_from(px);
+                var lx: f64 = px - ebx;
+                var hx: f64 = px + ebx;
+                if ((bx & 0x7FFFFFFF) != 0 && f32_from(lx) == bx && f32_from(hx) == bx) { cx = bx; }
+            }
+            if (cx < 0) { cx = _sr_cd_coord(o1, o2, x, minx, maxx, exx, xs); }
+            var cy = 0 - 1;
+            var dvy: f64 = y - miny;
+            if (gy == zero && dvy != zero) {
+                var wy: f64 = (dvy / ry) * ys;
+                var py: f64 = oy + wy;
+                var ay: f64 = py;
+                if (ay < zero) { ay = zero - ay; }
+                var awy: f64 = wy;
+                if (awy < zero) { awy = zero - awy; }
+                var eby: f64 = ((ay + awy) * _sr_th_slack) + ty;
+                var by = f32_from(py);
+                var ly: f64 = py - eby;
+                var hy: f64 = py + eby;
+                if ((by & 0x7FFFFFFF) != 0 && f32_from(ly) == by && f32_from(hy) == by) { cy = by; }
+            }
+            if (cy < 0) { cy = _sr_cd_coord(oy, nz, y, miny, maxy, exy, ys); }
+            store32(&pb, cx);
+            store32(&pb + 4, cy);
+            store32(&pb + 8, oz);
+            if (prev == 1 && SrLineBatch_line(batch, &pa, &pb, color) == 0) { ok = 0; }
+            memcpy(&pa, &pb, 12);
         }
+        prev = fin;
         i = i + 1;
     }
     return ok;
 }
 
 # Draws cycle (a ushma UsCycleDiagramData) into batch: its T-s diagram at params' origin in ts_color, then its P-v
-# diagram pv_offset (f32 bits) along X in pv_color, both scaled by params' x_scale and y_scale (an
+# diagram at origin.x + pv_offset (f32 bits; the sum exact) in pv_color, both scaled by params' x_scale and y_scale (an
 # SrCycleDiagramParams). 1, or 0 when an allocation fails. Mirrors `cycle_diagram_to_lines`.
 fn sr_cycle_diagram_to_lines(cycle, params, pv_offset, batch): i64 {
     var c: *UsCycleDiagramData = _sr_us_cycle(cycle);
     var ox: f64 = f32_to(load32(params));
     var oy: f64 = f32_to(load32(params + 4));
-    var oz: f64 = f32_to(load32(params + 8));
+    var oz = load32(params + 8) & 0xFFFFFFFF;
     var xs: f64 = f32_to(load32(params + 12));
     var ys: f64 = f32_to(load32(params + 16));
     var off: f64 = f32_to(pv_offset);
-    var ok = _sr_diagram(c.ts_points, ox, oy, oz, xs, ys, params + 20, batch);
-    return ok & _sr_diagram(c.pv_points, ox + off, oy, oz, xs, ys, params + 36, batch);
+    var zero: f64 = 0.0;
+    var m1: f64 = zero - 1.0;
+    var nz: f64 = zero * m1;
+    var ok = _sr_diagram(c.ts_points, ox, nz, oy, oz, xs, ys, params + 20, batch);
+    return ok & _sr_diagram(c.pv_points, ox, off, oy, oz, xs, ys, params + 36, batch);
 }
 
 # ── 4. thermal networks ───────────────────────────────────────────────────────────────

@@ -126,6 +126,275 @@ fn batch_finite(b): i64 {
     return 1;
 }
 
+# ── soorat's own: the exact paths (ADR 0003) ──────────────────────────────────────────
+
+var th_seed = 28;
+
+# A seeded 53-bit integer.
+fn th_rnd(): i64 {
+    th_seed = (th_seed * 6364136223846793005 + 1442695040888963407) & 0x7FFFFFFFFFFFFFFF;
+    return th_seed >> 10;
+}
+
+# A seeded f64 (bits): a random sign and significand, a biased exponent in [lo, hi]; ±0 one time in 8.
+fn th_f64(lo, hi): i64 {
+    var r = th_rnd();
+    if (r % 8 == 0) { return ((r >> 3) & 1) << 63; }
+    var e = lo + ((r >> 4) % (hi - lo + 1));
+    return (((r >> 40) & 1) << 63) | (e << 52) | (th_rnd() & 0xFFFFFFFFFFFFF);
+}
+
+# A seeded positive f32 midpoint in (0, 1) as an f64 (bits): an odd multiple of 2^-25 above ½.
+fn th_mid(): i64 {
+    var m: f64 = f64_from(0x1000000 + 2 * (th_rnd() % 0x800000) + 1);
+    var s: f64 = 0x3E60000000000000;               # 2^-25
+    var r: f64 = m * s;
+    return r;
+}
+
+# x moved by k f64 ulps (bits; finite positive x).
+fn th_ulps(x, k): i64 { return x + k; }
+
+# A seeded f32 (bits): a random sign and significand, a biased exponent in [100, 154]; ±0 one time in 8.
+fn th_f32(): i64 {
+    var r = th_rnd();
+    if (r % 8 == 0) { return ((r >> 3) & 1) << 31; }
+    var e = 100 + ((r >> 4) % 55);
+    return (((r >> 40) & 1) << 31) | (e << 23) | ((r >> 12) & 0x7FFFFF);
+}
+
+var th_wide: f64 = 0x3EB0000000000000;             # 2^-20: every value down its exact path
+
+# 1 when _sr_th_lin gives the same bits at the fast path's slack and at 2^-20.
+fn th_lin_agree(o: f64, e: f64, k, d: f64): i64 {
+    var keep: f64 = _sr_th_slack;
+    var a = _sr_th_lin(o, e, k, d);
+    _sr_th_slack = th_wide;
+    var b = _sr_th_lin(o, e, k, d);
+    _sr_th_slack = keep;
+    if (a == b) { return 1; }
+    return 0;
+}
+
+# 1 when _sr_cd_coord gives the same bits at both slacks.
+fn th_cd_agree(o1: f64, o2: f64, v: f64, mn: f64, mx: f64, s: f64): i64 {
+    var ex = _sr_th_wide(mn, mx);
+    var keep: f64 = _sr_th_slack;
+    var a = _sr_cd_coord(o1, o2, v, mn, mx, ex, s);
+    _sr_th_slack = th_wide;
+    var b = _sr_cd_coord(o1, o2, v, mn, mx, ex, s);
+    _sr_th_slack = keep;
+    if (a == b) { return 1; }
+    return 0;
+}
+
+# 1 when the 16 bytes at a and b agree.
+fn th_same16(a, b): i64 {
+    if (load64(a) == load64(b) && load64(a + 8) == load64(b + 8)) { return 1; }
+    return 0;
+}
+
+# 1 when a grid cell's colour (value v over mn … mx; mode 0 temperature, 1 alpha blend with alpha bits al) agrees at
+# both slacks.
+fn th_tg_agree(v: f64, mn: f64, mx: f64, mode, al): i64 {
+    var vals = vec_new();
+    vec_push(vals, v);
+    var base[16];
+    _sr_color_set(&base, 0x3F800000, 0x3E800000, 0, 0x3F800000);
+    var ctx[56];
+    store64(&ctx, vals);
+    store64(&ctx + 8, 1);
+    store64(&ctx + 16, mn);
+    store64(&ctx + 24, mx);
+    store64(&ctx + 32, mode);
+    store64(&ctx + 40, al);
+    store64(&ctx + 48, &base);
+    var c1[16];
+    var c2[16];
+    var keep: f64 = _sr_th_slack;
+    _sr_tg_color(&ctx, 0, 0, &c1);
+    _sr_th_slack = th_wide;
+    _sr_tg_color(&ctx, 0, 0, &c2);
+    _sr_th_slack = keep;
+    return th_same16(&c1, &c2);
+}
+
+# 1 when a profile segment's colour agrees at both slacks.
+fn th_tp_agree(t0: f64, t1: f64, lo: f64, hi: f64): i64 {
+    var c1[16];
+    var c2[16];
+    var keep: f64 = _sr_th_slack;
+    var rgb[8];
+    var ex = _sr_tp_range(lo, hi, &rgb);
+    var rg: f64 = load64(&rgb);
+    _sr_tp_color(t0, t1, lo, hi, ex, rg, &c1);
+    _sr_th_slack = th_wide;
+    _sr_tp_color(t0, t1, lo, hi, ex, rg, &c2);
+    _sr_th_slack = keep;
+    return th_same16(&c1, &c2);
+}
+
+# Three seeded f64 (bits) with biased exponents in [lo, hi], sorted into out (ascending: a value and its bounds).
+fn th_sorted3(lo, hi, out) {
+    var a: f64 = th_f64(lo, hi);
+    var b: f64 = th_f64(lo, hi);
+    var c: f64 = th_f64(lo, hi);
+    var t: f64 = a;
+    if (b < a) {
+        a = b;
+        b = t;
+    }
+    if (c < b) {
+        t = b;
+        b = c;
+        c = t;
+    }
+    if (b < a) {
+        t = a;
+        a = b;
+        b = t;
+    }
+    store64(out, a);
+    store64(out + 8, b);
+    store64(out + 16, c);
+    return out;
+}
+
+# 1 when a cycle's whole diagram (sr_cycle_diagram_to_lines: the inline fast paths and _sr_cd_coord) gives the same
+# lines at both slacks.
+fn th_cycle_agree(cm, cp, off): i64 {
+    var l1 = SrLineBatch_new();
+    var l2 = SrLineBatch_new();
+    var keep: f64 = _sr_th_slack;
+    sr_cycle_diagram_to_lines(cm, cp, off, l1);
+    _sr_th_slack = th_wide;
+    sr_cycle_diagram_to_lines(cm, cp, off, l2);
+    _sr_th_slack = keep;
+    var n = SrLineBatch_line_count(l1);
+    var same = 1;
+    if (SrLineBatch_line_count(l2) != n) { same = 0; }
+    var k = 0;
+    while (same == 1 && k < n * 14) {
+        if (load32(load64(l1) + k * 4) != load32(load64(l2) + k * 4)) { same = 0; }
+        k = k + 1;
+    }
+    SrLineBatch_drop(l1);
+    SrLineBatch_drop(l2);
+    return same;
+}
+
+# soorat's own: each exact path (ADR 0003) against its fast path. Widening the slack to 2^-20 sends every edge, sample,
+# colour and diagram point through the exact comparisons; where the fast path decides at 2^-50, both must give the
+# same bits. Seeded inputs over moderate and wide magnitudes, ±0, and values within a few ulps of a channel's or a
+# point's midpoint preimage.
+fn test_th_exact() {
+    test_group("thermo_exact_paths_agree");
+    var bad = 0;
+    var tri[24];
+    var i = 0;
+    while (i < 400) {
+        var o: f64 = th_f64(1000, 1060);
+        var e: f64 = th_f64(980, 1060);
+        var d: f64 = th_f64(980, 1060);
+        if (i >= 300) {
+            o = th_f64(1, 2046);
+            e = th_f64(1, 2046);
+            d = th_f64(1, 2046);
+        }
+        bad = bad + 1 - th_lin_agree(o, e, th_rnd() % 1000, d);
+        i = i + 1;
+    }
+    var zero: f64 = 0.0;
+    var one: f64 = 1.0;
+    var three: f64 = 3.0;
+    var four: f64 = 4.0;
+    i = 0;
+    while (i < 400) {
+        th_sorted3(1000, 1050, &tri);
+        if (i >= 300) { th_sorted3(1, 2046, &tri); }
+        var mn: f64 = load64(&tri);
+        var v: f64 = load64(&tri + 8);
+        var mx: f64 = load64(&tri + 16);
+        var al = (th_rnd() & 0x7FFFFF) | ((0x7C + th_rnd() % 4) << 23);
+        bad = bad + 2 - th_tg_agree(v, mn, mx, 0, 0x3F800000) - th_tg_agree(v, mn, mx, 1, al);
+        var t1: f64 = th_f64(1000, 1050);
+        bad = bad + 1 - th_tp_agree(v, t1, mn, mx);
+        var o1: f64 = f32_to(th_f32());
+        var o2: f64 = f32_to(th_f32());
+        var s: f64 = f32_to(th_f32());
+        bad = bad + 1 - th_cd_agree(o1, o2, v, mn, mx, s);
+        i = i + 1;
+    }
+    # Near-ties: v within 4 ulps of the preimage 3·(m − q)/k of a midpoint m of channel k·t + q over 0 … 3, of a
+    # diagram point x = v/3 = m, and an edge m ± k·2^-60.
+    var two: f64 = 2.0;
+    var quarter: f64 = 0.25;
+    var nz: f64 = zero * (zero - one);
+    var e60: f64 = 0x3C30000000000000;             # 2^-60
+    i = 0;
+    while (i < 400) {
+        var m: f64 = th_mid();
+        var t: f64 = m * quarter;
+        var band = i % 4;
+        if (band == 1) { t = (two - m) * quarter; }
+        if (band == 2) { t = (m + two) * quarter; }
+        if (band == 3) { t = (four - m) * quarter; }
+        var v0: f64 = t * three;
+        var vn: f64 = th_ulps(v0, (i / 4) % 9 - 4);
+        bad = bad + 1 - th_tg_agree(vn, zero, three, 0, 0x3F800000);
+        bad = bad + 1 - th_tp_agree(vn, vn, zero, three);
+        var p0: f64 = m * three;
+        var pn: f64 = th_ulps(p0, (i / 4) % 9 - 4);
+        bad = bad + 1 - th_cd_agree(zero, nz, pn, zero, three, one);
+        var de: f64 = e60;
+        if (band >= 2) { de = zero - e60; }
+        bad = bad + 1 - th_lin_agree(m, one, 1 + i % 7, de);
+        i = i + 1;
+    }
+    # Whole diagrams: 40 seeded cycles of 30 points (moderate and wide magnitudes, near-tie places), f32 origins,
+    # scales and offsets.
+    var cm = alloc(sizeof(UsCycleDiagramData));
+    memset(cm, 0, sizeof(UsCycleDiagramData));
+    var cy: *UsCycleDiagramData = _sr_us_cycle(cm);
+    var cpar[56];
+    SrCycleDiagramParams_default(&cpar);
+    i = 0;
+    while (i < 40) {
+        var ts = vec_new();
+        var pv = vec_new();
+        var q = 0;
+        while (q < 30) {
+            if (i % 2 == 0) {
+                vec_push(ts, th_f64(1000, 1050));
+                vec_push(ts, th_f64(1000, 1050));
+                vec_push(pv, th_f64(1, 2046));
+                vec_push(pv, th_f64(1, 2046));
+            } else {
+                var mq: f64 = th_mid();
+                var pq: f64 = mq * three;
+                vec_push(ts, th_ulps(pq, q % 9 - 4));
+                vec_push(ts, th_ulps(pq, 4 - q % 9));
+                vec_push(pv, th_ulps(pq, q % 5 - 2));
+                vec_push(pv, th_f64(1000, 1050));
+            }
+            q = q + 1;
+        }
+        vec_push(ts, zero);
+        vec_push(ts, zero);
+        vec_push(ts, three);
+        vec_push(ts, three);
+        cy.ts_points = ts;
+        cy.pv_points = pv;
+        store32(&cpar, th_f32());
+        store32(&cpar + 4, th_f32());
+        store32(&cpar + 12, th_f32());
+        store32(&cpar + 16, th_f32());
+        bad = bad + 1 - th_cycle_agree(cm, &cpar, th_f32());
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "edges, samples, colours and diagram points: the same bits on both paths");
+}
+
 # Runs the ported thermo_render tests and the Cyrius-only ones.
 fn main() {
     alloc_init();
@@ -398,6 +667,7 @@ fn main() {
     assert(SrLineBatch_line_count(lb) == 3 && batch_finite(lb) == 1, "3 finite lines");
     SrLineBatch_drop(lb);
 
+    test_th_exact();
     return assert_summary();
 }
 

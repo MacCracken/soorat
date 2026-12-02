@@ -95,6 +95,7 @@ EXTRA = {
     "thermo/flux_32x32": "M5 (`thermo`): a 32 × 32 ushma heat-flux field as arrows (3 lines each); no Rust bench",
     "thermo/network_32": "M5 (`thermo`): a 32-node ring network (correctly rounded cos and sin); no Rust bench",
     "thermo/profile_100": "M5 (`thermo`): a 100-sample temperature profile as 99 lines; no Rust bench",
+    "thermo/cycle_2x100": "M5 (`thermo`): a cycle's T-s and P-v diagrams of 100 points each as lines; no Rust bench",
     # The fluid renderers (M5 part d, the `fluids` profile) have no Rust bench.
     "fluid/particles_quads_1000": "M5 (`fluids`): 1,000 pravash particles as velocity-coloured XZ quads; no Rust bench",
     "fluid/particles_billboards_1000": "M5 (`fluids`): 1,000 pravash particles as camera-facing billboards; no Rust bench",

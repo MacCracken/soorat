@@ -1,6 +1,6 @@
 # thermo.bcyr — the thermal renderers of M5 part c (the `thermo` profile, ushma). Rust 1.2.0 has no bench for them, so
 # these are extras: a 32 × 32 thermal grid's heat-map mesh, a 32 × 32 heat-flux field's arrows, a 32-node ring
-# network, and a 100-sample temperature profile.
+# network, a 100-sample temperature profile, and a cycle's T-s and P-v diagrams of 100 points each.
 
 include "tests/lib.cyr"
 include "src/thermo_render.cyr"
@@ -140,6 +140,34 @@ fn main(): i64 {
     }
     bench_batch_stop(b4, 5000);
     bench_report(b4);
+
+    var cm = alloc(sizeof(UsCycleDiagramData));
+    memset(cm, 0, sizeof(UsCycleDiagramData));
+    var cy: *UsCycleDiagramData = _sr_us_cycle(cm);
+    var tsv = vec_new();
+    var pvv = vec_new();
+    q = 0;
+    while (q < 100) {
+        vec_push(tsv, fr(1000 + (q * 37) % 101, 10));
+        vec_push(tsv, fr(300 + (q * 53) % 97, 7));
+        vec_push(pvv, fr(1 + (q * 29) % 89, 1000));
+        vec_push(pvv, fr(100000 + (q * 61) % 113 * 997, 3));
+        q = q + 1;
+    }
+    cy.ts_points = tsv;
+    cy.pv_points = pvv;
+    var cp[56];
+    SrCycleDiagramParams_default(&cp);
+    var b5 = bench_new("thermo/cycle_2x100");
+    bench_batch_start(b5);
+    i = 0;
+    while (i < 5000) {
+        SrLineBatch_clear(lb);
+        _sink = sr_cycle_diagram_to_lines(cm, &cp, 0x40A00000, lb);
+        i = i + 1;
+    }
+    bench_batch_stop(b5, 5000);
+    bench_report(b5);
     SrLineBatch_drop(lb);
     return 0;
 }

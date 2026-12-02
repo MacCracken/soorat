@@ -353,6 +353,12 @@ fn _sr_xz_edge(o, i, d, far): i64 {
     return _sr_text_pos(o, i + far, d);
 }
 
+# Edge far (0 or 1) of cell i along axis 0 (x) or 1 (z) of the SrXzGrid g: _sr_xz_edge on its f32 origin and spacing.
+#must_use
+fn _sr_xz_grid_edge(g, axis, i, far): i64 {
+    return _sr_xz_edge(load32(g + 16 + axis * 4) & 0xFFFFFFFF, i, load32(g + 28 + axis * 4) & 0xFFFFFFFF, far);
+}
+
 # A colour-per-cell heatmap on the XZ plane at height y: one quad of 4 vertices (normal +Y) per cell, (ix, iz) at
 # (origin + i·d … origin + (i + 1)·d), UVs i / n, coloured by color_fn(ctx, ix, iz, out). Each edge and UV is its exact
 # value rounded once (_sr_xz_edge, src/sprite.cyr's _sr_uv_div), so neighbouring cells share their edges bit for bit.
@@ -360,8 +366,14 @@ fn _sr_xz_edge(o, i, d, far): i64 {
 # Empty when the grid is empty or has more than SR_MAX_QUADS cells (warning). Into out (an SrMeshData) from the
 # allocator a: out, or 0. Mirrors `xz_heatmap_mesh`.
 fn sr_xz_heatmap_mesh(grid, color_fn, ctx, a, out) {
-    var nx = load64(grid);
-    var nz = load64(grid + 8);
+    var gy = load32(grid + 24) & 0xFFFFFFFF;
+    return _sr_xz_mesh(load64(grid), load64(grid + 8), gy, &_sr_xz_grid_edge, grid, color_fn, ctx, a, out);
+}
+
+# sr_xz_heatmap_mesh for nx × nz cells at height gy (f32 bits), each edge edge_fn(ectx, axis, i, far) (f32 bits: axis 0
+# is x, 1 is z; far 1 is cell i's far edge), so a caller with other origin and spacing types (ushma's f64, in
+# src/thermo_render.cyr) rounds its own exact edges.
+fn _sr_xz_mesh(nx, nz, gy, edge_fn, ectx, color_fn, ctx, a, out) {
     if (nx <= 0 || nz <= 0 || nx > 9223372036854775807 / nz) { return _sr_mesh_empty(out); }
     var cells = nx * nz;
     if (cells > SR_MAX_QUADS) {
@@ -373,16 +385,11 @@ fn sr_xz_heatmap_mesh(grid, color_fn, ctx, a, out) {
     if (_sr_mesh_alloc(a, out, cells * 4, cells * 6) == 0) { return 0; }
     var vb = load64(out);
     var ib = load64(out + 16);
-    var ox = load32(grid + 16) & 0xFFFFFFFF;
-    var oz = load32(grid + 20) & 0xFFFFFFFF;
-    var gy = load32(grid + 24) & 0xFFFFFFFF;
-    var dx = load32(grid + 28) & 0xFFFFFFFF;
-    var dz = load32(grid + 32) & 0xFFFFFFFF;
     var cx = 0;
     while (cx < nx) {
         var cp = colx + cx * 16;
-        store32(cp, _sr_xz_edge(ox, cx, dx, 0));
-        store32(cp + 4, _sr_xz_edge(ox, cx, dx, 1));
+        store32(cp, fncall4(edge_fn, ectx, 0, cx, 0));
+        store32(cp + 4, fncall4(edge_fn, ectx, 0, cx, 1));
         store32(cp + 8, _sr_uv_div(cx, nx));
         store32(cp + 12, _sr_uv_div(cx + 1, nx));
         cx = cx + 1;
@@ -391,8 +398,8 @@ fn sr_xz_heatmap_mesh(grid, color_fn, ctx, a, out) {
     var k = 0;
     var iz = 0;
     while (iz < nz) {
-        var z0 = _sr_xz_edge(oz, iz, dz, 0);
-        var z1 = _sr_xz_edge(oz, iz, dz, 1);
+        var z0 = fncall4(edge_fn, ectx, 1, iz, 0);
+        var z1 = fncall4(edge_fn, ectx, 1, iz, 1);
         var v0 = _sr_uv_div(iz, nz);
         var v1 = _sr_uv_div(iz + 1, nz);
         var ix = 0;

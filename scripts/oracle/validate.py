@@ -6048,9 +6048,318 @@ def flux_lines(dims, vecs, sp, mm, y, scale, f32):
     return out
 
 
+# ── thermo_render: the correctness reference (ADR 0003) ────────────────────────────────────────────────────────
+# - ushma's values are inputs (f64); the `as f32` casts, the f32 arithmetic on them and soorat's own sub-calls
+#   (unit_t, the heat map, with_alpha, xz_heatmap_mesh) are the functions' own steps, so each output is its exact
+#   value rounded once. A guard tests its exact operand against its threshold in its declared type (f64::EPSILON).
+# - thermal_grid_to_mesh: the cell edges origin + i·spacing and UVs i/n exact; a colour the heat map of the exact
+#   clamped t (unit_t's quotient), or alpha = clamp(t·alpha) exactly.
+# - temperature_profile_to_lines: sample i at origin + direction·(i·dx), its segment coloured by the heat map of the
+#   exact mean of the two normalized temperatures.
+# - cycle_diagram_to_lines: a point at origin + ((p − min)/r)·scale, r = max(max − min, f64::EPSILON) exactly; the P-v
+#   origin origin.x + pv_offset exactly.
+# - A non-finite input: Rust's operations in f64, exact there.
+# - thermal_network_to_lines and heat_flux_to_arrows wait for their bite (`keep`, thermo_render.e.tsv).
+
+THERMO_KEEP = ("thermal_network_to_lines", "heat_flux_to_arrows")
+
+
+def _th_z(x):
+    """A float as a z-value when finite, else the float itself (IEEE's arithmetic then applies)."""
+    return _z(x) if math.isfinite(x) else x
+
+
+def _th_proxy(z):
+    """A z-value's stand-in beside an infinity or NaN: ±1 when nonzero (IEEE 754's result there depends only on its
+    sign and that it is finite and nonzero, so an exact value past f64's range keeps it), else its signed zero."""
+    if z[0] == 0:
+        return -0.0 if z[1] else 0.0
+    return 1.0 if z[0] > 0 else -1.0
+
+
+def _th_op(op, a, b):
+    """op ('+', '-' or '*') on z-values, or IEEE 754's on floats when either is not finite (a z-value by _th_proxy)."""
+    if isinstance(a, float) or isinstance(b, float):
+        fa = a if isinstance(a, float) else _th_proxy(a)
+        fb = b if isinstance(b, float) else _th_proxy(b)
+        r = fa + fb if op == '+' else (fa - fb if op == '-' else fa * fb)
+        return r if not math.isfinite(r) else _z(r)
+    return {'+': _zadd, '-': _zsub, '*': _zmul}[op](a, b)
+
+
+def _th_out(v):
+    """A z-value rounded once to f32, or a float (non-finite) narrowed."""
+    return r32(v) if isinstance(v, float) else _out(v)
+
+
+def _th_range(lo, hi):
+    """(max − min).max(f64::EPSILON) exactly: a positive Fraction, or a float when an end is not finite."""
+    if _finite(lo, hi):
+        return max(_Q(hi) - _Q(lo), _EPS64_Q)
+    return fmax(hi - lo, EPS64)
+
+
+def _th_norm(t, lo, rng):
+    """(t − min)/range exactly (a z-value), or IEEE 754's quotient when a term is not finite. A range that fell back to
+    f64::EPSILON (max −∞ or NaN: f64::max ignores a NaN) is exact; an infinite one gives a finite t − min a zero of its
+    sign."""
+    if isinstance(rng, float) and math.isfinite(rng):
+        rng = _Q(rng)
+    if isinstance(rng, float) or not _finite(t, lo):
+        d = _th_op('-', _th_z(t), _th_z(lo))
+        r = rng if isinstance(rng, float) else 1.0
+        x = (d if isinstance(d, float) else _th_proxy(d)) / r
+        return x if not math.isfinite(x) else _z(x)
+    return _zdiv(_zsub(_z(t), _z(lo)), (rng, 0))
+
+
+def grid_t_exact(v, mn, mx):
+    """unit_t's exact quotient, clamped (a −0 kept, NaN kept as a float): its guards as unit_t_exact's."""
+    if not math.isfinite(v) or math.isnan(mn) or math.isnan(mx):
+        return _Z0
+    if math.isinf(mn) or math.isinf(mx):
+        u = unit_t_exact(v, mn, mx)                   # exact there: NaN, or a zero
+        return u if math.isnan(u) else _z(u)
+    r = _Q(mx) - _Q(mn)
+    if r <= _EPS64_Q:
+        return _Z0
+    t = _zdiv(_zsub(_z(v), _z(mn)), (r, 0))
+    if t[0] < 0:
+        return _Z0
+    if t[0] > 1:
+        return _Z1
+    return t
+
+
+def _th_edges(o, i, d):
+    """Cell i's two edges along one axis from ushma's f64 origin and spacing: origin + i·d and (that) + d, exactly,
+    each rounded once to f32 (an infinity or NaN by IEEE 754 on the exact terms)."""
+    x0 = _th_op('+', _th_z(o), _th_op('*', (_Q(i), 0), _th_z(d)))
+    return _th_out(x0), _th_out(_th_op('+', x0, _th_z(d)))
+
+
+def thermal_grid_exact(dims, vals, org, sp, lo, hi, y, mode, base, alpha):
+    nx, ny = dims
+    if nx * ny == 0 or nx * ny > len(vals) or nx * ny > MAX_QUADS_N:
+        return [], []
+
+    def color(ix, iy):
+        t = grid_t_exact(vals[iy * nx + ix], lo, hi)
+        if mode == 1:
+            if isinstance(t, float) or not math.isfinite(alpha):
+                return list(base[0:3]) + [0.0]          # with_alpha: a non-finite alpha is 0
+            a = _zmul(t, _z(alpha))
+            a = _Z0 if a[0] < 0 else (_Z1 if a[0] > 1 else a)
+            return list(base[0:3]) + [_out(a)]
+        return heat_exact(t)[0:3] + [alpha]
+    vs, idx = [], []
+    for iz in range(ny):
+        z0, z1 = _th_edges(org[1], iz, sp[1])
+        v0, v1 = _rn32_q(_Q(iz, ny)), _rn32_q(_Q(iz + 1, ny))
+        for ix in range(nx):
+            col = color(ix, iz)
+            x0, x1 = _th_edges(org[0], ix, sp[0])
+            u0, u1 = _rn32_q(_Q(ix, nx)), _rn32_q(_Q(ix + 1, nx))
+            b = len(vs)
+            for pos, uv in (((x0, y, z0), (u0, v0)), ((x1, y, z0), (u1, v0)), ((x1, y, z1), (u1, v1)),
+                            ((x0, y, z1), (u0, v1))):
+                vs.append(list(pos) + [0.0, 1.0, 0.0] + list(uv) + col)
+            idx += [b + i for i in (0, 3, 2, 0, 2, 1)]
+    return vs, idx
+
+
+def profile_exact(temps, dx, org, dirv, lo, hi):
+    if len(temps) < 2:
+        return []
+    rng = _th_range(lo, hi)
+    out = []
+    for i in range(len(temps) - 1):
+        n0, n1 = _th_norm(temps[i], lo, rng), _th_norm(temps[i + 1], lo, rng)
+        col = heat_exact(_th_op('*', _th_op('+', n0, n1), _ZHALF))
+        ends = []
+        for k in (i, i + 1):
+            d = _th_op('*', (_Q(k), 0), _th_z(dx))
+            ends.append([_th_out(_th_op('+', _th_z(org[c]), _th_op('*', _th_z(dirv[c]), d))) for c in range(3)])
+        out += ends[0] + col + ends[1] + col
+    return out
+
+
+def diagram_exact(pts, ox, oy, oz, xs, ys, color):
+    """draw_diagram_lines at its exact values: ox a z-value or float (origin.x, or origin.x + pv_offset exactly)."""
+    if len(pts) < 2:
+        return []
+    bx, by = finite_bounds([p[0] for p in pts]), finite_bounds([p[1] for p in pts])
+    if bx is None or by is None:
+        return []
+    rx = max(_Q(bx[1]) - _Q(bx[0]), _EPS64_Q)
+    ry = max(_Q(by[1]) - _Q(by[0]), _EPS64_Q)
+    out = []
+    for p, q2 in zip(pts, pts[1:]):
+        if not all(math.isfinite(c) for c in p + q2):
+            continue
+        ends = []
+        for e in (p, q2):
+            ux = _zdiv(_zsub(_z(e[0]), _z(bx[0])), (rx, 0))
+            uy = _zdiv(_zsub(_z(e[1]), _z(by[0])), (ry, 0))
+            ends.append([_th_out(_th_op('+', ox, _th_op('*', ux, _th_z(xs)))),
+                         _th_out(_th_op('+', _th_z(oy), _th_op('*', uy, _th_z(ys)))), oz])
+        out += ends[0] + list(color) + ends[1] + list(color)
+    return out
+
+
+def cycle_exact(ts, pv, origin, xs, ys, tsc, pvc, off):
+    pvx = _th_op('+', _th_z(origin[0]), _th_z(off))
+    return (diagram_exact(ts, _th_z(origin[0]), origin[1], origin[2], xs, ys, tsc)
+            + diagram_exact(pv, pvx, origin[1], origin[2], xs, ys, pvc))
+
+
+def thermo_render_reference(fn, ins, outs):
+    """The correct outputs of one `thermo_render` row (ADR 0003), as a fresh token list."""
+    rd = Rd(ins)
+    if fn == "thermal_grid_to_mesh":
+        dims = [rd.i(), rd.i()]
+        vs, idx = thermal_grid_exact(dims, rd.fs(), [rd.f(), rd.f()], [rd.f(), rd.f()], rd.f(), rd.f(), rd.g(), rd.i(),
+                                     rd.gs(), rd.g())
+        return seq_tokens(flat(vs), idx)
+    if fn == "temperature_profile_to_lines":
+        return seq_tokens(profile_exact(rd.fs(), rd.f(), rd.fs(), rd.fs(), rd.f(), rd.f()))
+    if fn == "cycle_diagram_to_lines":
+        tsf, pvf = rd.fs(), rd.fs()
+        ts = [tsf[k:k + 2] for k in range(0, len(tsf), 2)]
+        pv = [pvf[k:k + 2] for k in range(0, len(pvf), 2)]
+        return seq_tokens(cycle_exact(ts, pv, rd.gs(), rd.g(), rd.g(), rd.gs(), rd.gs(), rd.g()))
+    raise KeyError(fn)
+
+
+# Probe P28's inputs (scripts/probes/math/p28_thermo.py): values whose heat-map channel (bands 1–4, max 0.7 for band 1
+# and 3 otherwise), t·0.1f32, or a profile's mean place lies within f64's reach of an f32 midpoint.
+P28_BANDS = [float.fromhex(h) for h in ("0x1.66666a9999999p-4", "0x1.1ffffee000001p+0", "0x1.e000011ffffffp+0",
+                                         "0x1.4fffff6ffffffp+1")]
+P28_ALPHA = float.fromhex("0x1.e0000527fffeap+0")
+_F64_MAX = float.fromhex("0x1.fffffffffffffp+1023")
+V_ALPHA_01 = float.fromhex("0x1.99999a0000000p-4")  # 0.1f32
+
+
+def _th_grid_row(nx, ny, vals, org, sp, lo, hi, what, mode=0, alpha=1.0):
+    ins = " ".join([f"i:{nx}", f"i:{ny}", f"v:{len(vals)}"] + [_f64t(v) for v in vals]
+                   + [_f64t(x) for x in (org[0], org[1], sp[0], sp[1], lo, hi)] + [_gt(0.0), f"i:{mode}", "v:4"]
+                   + [_gt(c) for c in (1.0, 0.0, 0.0, 1.0)] + [_gt(alpha)])
+    return ("thermal_grid_to_mesh", ins, "v:0 v:0", f"{EMITTED}probe P28: {what}")
+
+
+def _th_profile_row(temps, dx, org, dirv, lo, hi, what):
+    ins = " ".join([f"v:{len(temps)}"] + [_f64t(t) for t in temps] + [_f64t(dx), "v:3"] + [_f64t(x) for x in org]
+                   + ["v:3"] + [_f64t(x) for x in dirv] + [_f64t(lo), _f64t(hi)])
+    return ("temperature_profile_to_lines", ins, "v:0", f"{EMITTED}probe P28: {what}")
+
+
+def _th_cycle_row(ts, pv, origin, xs, ys, off, what):
+    ins = " ".join([f"v:{2 * len(ts)}"] + [_f64t(c) for p in ts for c in p] + [f"v:{2 * len(pv)}"]
+                   + [_f64t(c) for p in pv for c in p] + ["v:3"] + [_gt(x) for x in origin] + [_gt(xs), _gt(ys), "v:4"]
+                   + [_gt(c) for c in (0.2, 0.5, 1.0, 1.0)] + ["v:4"] + [_gt(c) for c in (1.0, 0.5, 0.2, 1.0)]
+                   + [_gt(off)])
+    return ("cycle_diagram_to_lines", ins, "v:0", f"{EMITTED}probe P28: {what}")
+
+
+def thermo_render_extra():
+    """Emitted `thermo_render` rows (ADR 0003): probe P28's channel near-ties, and hand-built ties, band boundaries,
+    edges, samples and diagram points near a midpoint, cancellations and zero signs, ranges at f64::EPSILON and past
+    f64's largest, and non-finite terms whose f64 evaluation overflows into a NaN."""
+    mid = 1.0 + 3 * 2.0 ** -24                       # an f32 midpoint whose even neighbour lies above it
+    m = 0.5 + 3 * 2.0 ** -25                         # a midpoint in (½, 1)
+    ties = [3 * m / 4, 3 * (2 - m) / 4, 3 * (m + 2) / 4, 3 * (4 - m) / 4]
+    nb = lambda x, k: x + k * math.ulp(x)
+    o3 = -0.30000000000000004                        # −RN(3·0.1): o + 3·0.1 is a tiny nonzero exactly
+    inf, nan = math.inf, math.nan
+    rows = [
+        _th_grid_row(1, 1, [P28_BANDS[0]], (0.0, 0.0), (1.0, 1.0), 0.0, 0.7, "green 4t within f64's reach of a midpoint"),
+        _th_grid_row(3, 1, P28_BANDS[1:], (0.0, 0.0), (1.0, 1.0), 0.0, 3.0,
+                     "blue, red and the last band's green within f64's reach of a midpoint"),
+        _th_grid_row(4, 1, ties, (0.0, 0.0), (1.0, 1.0), 0.0, 3.0, "each band's channel exactly a midpoint: ties to even"),
+        _th_grid_row(9, 1, [nb(0.75, -1), 0.75, nb(0.75, 1), nb(1.5, -1), 1.5, nb(1.5, 1), nb(2.25, -1), 2.25,
+                            nb(2.25, 1)], (0.0, 0.0), (1.0, 1.0), 0.0, 3.0, "t at ¼, ½ and ¾ and an ulp either side"),
+        _th_grid_row(1, 1, [P28_ALPHA], (0.0, 0.0), (1.0, 1.0), 0.0, 3.0, "t·0.1f32 within f64's reach of a midpoint",
+                     1, V_ALPHA_01),
+        _th_grid_row(5, 1, [nb(1.0, -1), 1.0, nb(1.0, 1), 0.5, 2.9], (0.0, 0.0), (1.0, 1.0), 0.0, 3.0,
+                     "alpha 3: t·3 against 1 at t = ⅓ and an ulp either side", 1, 3.0),
+        _th_grid_row(1, 1, [1.5], (0.0, 0.0), (1.0, 1.0), 0.0, 3.0, "alpha −0: t·(−0) = −0", 1, -0.0),
+        _th_grid_row(1, 1, [1.5], (0.0, 0.0), (1.0, 1.0), 0.0, 3.0, "alpha −1: clamped to +0", 1, -1.0),
+        _th_grid_row(2, 2, [1.5] * 4, (mid, -mid), (-(2.0 ** -60), 2.0 ** -60), 0.0, 3.0,
+                     "edges at a midpoint (a tie) and 2^-60 inside it, which f64 drops"),
+        _th_grid_row(4, 1, [1.0] * 4, (o3, -0.0), (0.1, -0.0), 0.0, 3.0,
+                     "x = RN(−0.3) + 3·0.1, a tiny nonzero f64 cancels to +0; z = −0 + i·(−0)"),
+        _th_grid_row(3, 1, [1.0] * 3, (-_F64_MAX, 0.0), (0.6 * _F64_MAX, 1.0), 0.0, 3.0,
+                     "edges past f64's largest (i·dx overflows; the exact edge is ±∞ or finite)"),
+        _th_grid_row(3, 1, [1.0] * 3, (-inf, 0.0), (_F64_MAX, 1.0), 0.0, 3.0,
+                     "origin −∞ with a finite spacing: −∞ (f64's i·dx overflows into ∞ − ∞)"),
+        _th_grid_row(2, 1, [2.0 ** -53, 0.3 * 2.0 ** -52], (0.0, 0.0), (1.0, 1.0), -(2.0 ** -1074), 2.0 ** -52,
+                     "a range of f64::EPSILON + 2^-1074: wider, so t ≈ ½ and ≈ 0.3"),
+        _th_grid_row(1, 1, [0.5 + 2.0 ** -53], (0.0, 0.0), (1.0, 1.0), 0.5, 0.5 + 2.0 ** -52,
+                     "a range of exactly f64::EPSILON: not wider, so t = 0"),
+        _th_grid_row(2, 1, [1.0, 1.0], (-1e-50, 1e-50), (1.5e-50, -1.5e-50), 0.0, 3.0,
+                     "edges ∓10^-50 and ±5·10^-51: zeros of their exact values' signs"),
+        _th_grid_row(1, 1, [2.0 ** -53], (0.0, 0.0), (1.0, 1.0), 2.0 ** -1074, 2.0 ** -52,
+                     "a range of f64::EPSILON − 2^-1074: t = 0"),
+        _th_grid_row(5, 1, [-1e308, 0.0, 1e307, 1.5e308, 5e307], (0.0, 0.0), (1.0, 1.0), -_F64_MAX, _F64_MAX,
+                     "a range past f64's largest"),
+        _th_grid_row(2, 1, [2.0 ** -1074, -0.0], (0.0, 0.0), (1.0, 1.0), 0.0, 1.0, "t = 2^-1074 (green +0) and −0 at +0"),
+        _th_grid_row(1, 1, [0.5], (0.0, 0.0), (1.0, 1.0), -(2.0 ** -60), 1.0,
+                     "t = (½ + 2^-60)/(1 + 2^-60), just past ½ (red 2^-59), where f64's rounded terms give ½ exactly"),
+        _th_profile_row([P28_BANDS[0]] * 2, 1.0, (0.0, 0.0, 0.0), (1.0, 0.0, 0.0), 0.0, 0.7,
+                        "the mean place's green within f64's reach of a midpoint"),
+        _th_profile_row([P28_BANDS[1]] * 2, 1.0, (0.0, 0.0, 0.0), (1.0, 0.0, 0.0), 0.0, 3.0,
+                        "the mean place's blue within f64's reach of a midpoint"),
+        _th_profile_row([1.0, 2.0, 3.0], 2.0 ** -31, (mid, 0.0, -mid), (-(2.0 ** -30), 1.0, 2.0 ** -30), 0.0, 3.0,
+                        "samples 2^-61 and 2^-60 inside a midpoint, which f64 drops"),
+        _th_profile_row([0.0, 1.0, 2.0, 3.0], 0.1, (o3, -0.0, 0.0), (1.0, -0.0, -0.0), 0.0, 3.0,
+                        "x = RN(−0.3) + 3·0.1 exactly; zero products' signs"),
+        _th_profile_row([0.0, 1.0], -0.0, (-0.0, -0.0, 0.0), (-0.0, 1.0, -0.0), 0.0, 1.0, "dx −0: every product a zero"),
+        _th_profile_row([-0.0, -0.0, 0.0, 1.0, 0.5, -0.5, -1.0], 1.0, (0.0, 0.0, 0.0), (1.0, 0.0, 0.0), 0.0, 1.0,
+                        "mean places −0, +0, ½ (red +0), a cancellation to +0 and a negative one (clamped)"),
+        _th_profile_row([nb(1.0, 1), 1.0, 1.0 + 2.0 ** -51], 1.0, (0.0, 0.0, 0.0), (1.0, 0.0, 0.0), 1.0, 1.0,
+                        "a range at f64::EPSILON: places ½ and 1.5"),
+        _th_profile_row([2.0 ** -54, 2.0 ** -53], 1.0, (0.0, 0.0, 0.0), (1.0, 0.0, 0.0), 0.0, nan,
+                        "max NaN: the range f64::EPSILON (f64::max ignores the NaN), exactly"),
+        _th_profile_row([2.0 ** -54, 2.0 ** -53], 1.0, (0.0, 0.0, 0.0), (1.0, 0.0, 0.0), 0.0, -inf,
+                        "max −∞: the range f64::EPSILON, exactly"),
+        _th_profile_row([0.0, 0.0, 1e308], 1.0, (0.0, 0.0, 0.0), (1.0, 0.0, 0.0), -_F64_MAX, _F64_MAX,
+                        "a range past f64's largest"),
+        _th_profile_row([inf, -1e300], 1.0, (0.0, 0.0, 0.0), (1.0, 0.0, 0.0), 1e300, nan,
+                        "∞ beside a place f64 overflows to −∞: ∞, not NaN"),
+        _th_profile_row([0.0, 1.0], 1e300, (inf, 0.0, 0.0), (-1e300, 0.0, 0.0), 0.0, 1.0,
+                        "origin ∞ plus a product f64 overflows to −∞: ∞, not NaN"),
+        _th_profile_row([0.0, 1.0, 2.0], 1e308, (0.0, 0.0, 0.0), (1e-300, 0.0, 0.0), 0.0, 1.0,
+                        "k·dx past f64's largest times a tiny direction: 2·10^8, where f64 reaches ∞"),
+        _th_profile_row([0.0, 1.0, 2.0], 2.0 ** 450, (-(2.0 ** 900), 0.0, 0.0), (2.0 ** 450, 0.0, 0.0), 0.0, 1.0,
+                        "−2^900 + k·2^900: −∞, an exact +0, ∞"),
+        _th_profile_row([0.0, 1.0], 2.0 ** 1000, (0.0, 0.0, 0.0), (-(2.0 ** 1000), 2.0 ** 1000, 0.0), 0.0, 1.0,
+                        "direction·dx of 2^2000: ∓∞"),
+        _th_profile_row([0.0, 1.0, 2.0], 1.5 * 2.0 ** 1023, (1.5 * 2.0 ** 100, 0.0, 0.0), (-(2.0 ** -924), 0.0, 0.0),
+                        0.0, 1.0, "2·dx past f64's largest, cancelling the origin exactly: +0, where f64 reaches −∞"),
+        _th_profile_row([1.0, 2.0 ** -60], 1.0, (0.0, 0.0, 0.0), (1.0, 0.0, 0.0), 0.0, 1.0,
+                        "mean place (1 + 2^-60)/2, just past ½ (red 2^-59), where f64's rounded sum gives ½ exactly"),
+        _th_profile_row([-0.0, -0.0, 1.0, -3.0], 1.0, (0.0, 0.0, 0.0), (1.0, 0.0, 0.0), 0.0, inf,
+                        "max ∞: every place a zero of t − min's sign (−0 for −0 − 0)"),
+        _th_cycle_row([(0.0, 0.0), (1.5 + 2.0 ** -52, 1.0), (3.0, 2.0)], [(0.0, 0.0), (1.5, 1.0), (3.0, 2.0)],
+                      (1.0, 0.0, 0.0), 2.0 ** -23, 1.0, 2.0 ** -80,
+                      "x 2^-76.6 above a midpoint (T-s), and origin.x + pv_offset = 1 + 2^-80, which f64 drops (P-v)"),
+        _th_cycle_row([(0.0, 0.0), (1.0, 1.5 + 2.0 ** -52), (2.0, 3.0)], [(0.0, 0.0), (1.0, 1.0)],
+                      (0.0, 1.0, 0.0), 1.0, 2.0 ** -23, 0.0, "y just above a midpoint"),
+        _th_cycle_row([(-0.0, -0.0), (0.0, 0.0)], [(-0.0, -0.0), (0.0, 0.0)], (-0.0, -0.0, -0.0), -0.0, -0.0, 0.0,
+                      "zeros: −0 + place·(−0) is −0 (T-s), (−0 + 0) + … is +0 (P-v)"),
+        _th_cycle_row([(5.0, 1.0), (5.0, 2.0)], [(1.0, 1.0), (1.0, 1.0 + 2.0 ** -52)], (0.5, 0.5, 0.0), 3.0, 3.0, 1.0,
+                      "ranges of 0 and f64::EPSILON (exactly EPSILON)"),
+        _th_cycle_row([(-_F64_MAX, 0.0), (0.0, 1.0), (_F64_MAX, 2.0)], [(0.0, -_F64_MAX), (1.0, _F64_MAX)],
+                      (0.0, 0.0, 0.0), 1.0, 1.0, 0.0, "a range past f64's largest"),
+        _th_cycle_row([(0.0, 0.0), (2.0 ** -1074, 1.0), (2.0 ** 1000, 2.0)], [(0.0, 0.0), (1.0, 1.0)],
+                      (0.0, 0.0, 0.0), inf, 1.0, 0.0, "x_scale ∞: a place f64 underflows to 0 is ∞, not NaN; 0·∞ NaN"),
+    ]
+    return rows
+
+
 def check_thermo():
-    """Re-derives every `thermo` and `thermo_render` row; returns (rows that differ, the thermo_render.e.tsv rows,
-    {fn: (rows, differing)})."""
+    """Re-derives every `thermo` and `thermo_render` row; returns (rows that differ, the thermo_render.e.tsv rows of the
+    kept functions, {fn: (rows, differing)})."""
     bad, erows, gains = 0, [], {}
     bad += rederive_module("thermo", "each heat-map colour and default at its exact value "
                            "(scripts/oracle/validate.py's m5_core_reference)", m5_core_reference,
@@ -6058,52 +6367,36 @@ def check_thermo():
     path = os.path.join(GOLDEN, "thermo_render.tsv")
     if not os.path.exists(path):
         return bad, erows, gains
+    bad += rederive_module("thermo_render", "each output at its exact value rounded once (scripts/oracle/validate.py's "
+                           "thermo_render_reference); thermal_network_to_lines and heat_flux_to_arrows wait for their "
+                           "bite (Rust's outputs, thermo_render.e.tsv)", thermo_render_reference,
+                           thermo_render_extra(), keep=THERMO_KEEP)
     _, body = rows(path)
     for fn, _cls, ins, outs, note in body:
+        if fn not in THERMO_KEEP:
+            continue
         rd, want = Rd(ins), g_values(outs)
-        if fn == "thermal_grid_to_mesh":
-            dims = [rd.i(), rd.i()]
-            a = (dims, rd.fs(), [rd.f(), rd.f()], [rd.f(), rd.f()], rd.f(), rd.f(), rd.g(), rd.i(), rd.gs(), rd.g())
-            vs, idx = thermal_grid_ref(*a, True)
-            ok = same(flat(vs), want) and idx == i_values(outs)
-            vs_e, idx_e = thermal_grid_ref(*a, False)
-            once, once_idx = flat(vs_e), idx_e
-        elif fn == "temperature_profile_to_lines":
-            a = (rd.fs(), rd.f(), rd.fs(), rd.fs(), rd.f(), rd.f())
-            ok = same(profile_lines(*a, True), want)
-            once = profile_lines(*a, False)
-        elif fn == "cycle_diagram_to_lines":
-            tsf, pvf = rd.fs(), rd.fs()
-            ts = [tsf[k:k + 2] for k in range(0, len(tsf), 2)]
-            pv = [pvf[k:k + 2] for k in range(0, len(pvf), 2)]
-            a = (ts, pv, rd.gs(), rd.g(), rd.g(), rd.gs(), rd.gs(), rd.g())
-            ok = same(cycle_lines(*a, True), want)
-            once = cycle_lines(*a, False)
-        elif fn == "thermal_network_to_lines":
+        if fn == "thermal_network_to_lines":
             temps, ef, conds = rd.fs(), rd.ints(), rd.fs()
             edges = [ef[k:k + 2] for k in range(0, len(ef), 2)]
             center, radius, ns = rd.gs(), rd.g(), rd.g()
             ok = network_rust_ok(temps, edges, conds, center, radius, ns, want)
             once = network_lines(temps, edges, conds, center, radius, ns, False,
                                  network_positions(len(temps), center, radius, False))
-        elif fn == "heat_flux_to_arrows":
+        else:
             dims = [rd.i(), rd.i()]
             vf = rd.fs()
             vecs = [vf[k:k + 2] for k in range(0, len(vf), 2)]
             a = (dims, vecs, [rd.f(), rd.f()], rd.f(), rd.g(), rd.g())
             ok = same(flux_lines(*a, True), want)
             once = flux_lines(*a, False)
-        else:
-            ok, once = False, None
-            print(f"thermo_render: {fn}: no re-derivation in validate.py")
         if not ok:
             bad += 1
             print(f"thermo_render: {fn} {note}: re-derived f32 outputs differ from the corpus")
             continue
         n, d = gains.get(fn, (0, 0))
         if not same(once, want):
-            toks = seq_tokens(once, once_idx if fn == "thermal_grid_to_mesh" else None)
-            erows.append(f"{fn}\t{ins}\t{toks}\t{note}: f64 once vs Rust f32")
+            erows.append(f"{fn}\t{ins}\t{seq_tokens(once)}\t{note}: f64 once vs Rust f32")
             d += 1
         gains[fn] = (n + 1, d)
     return bad, erows, gains

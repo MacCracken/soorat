@@ -22,11 +22,11 @@ We are porting **away from Rust to Cyrius**.
 ## Where things stand
 
 - **Rust 1.2.0** (tag `1.2.0`) is frozen in `rust-old/` as the functionality reference.
-- **The Cyrius port (2.0.0) has M0–M5 ported: the whole CPU track** (last commit `6f35c72`, "acoustic").
+- **The Cyrius port (2.0.0) has M0–M5 ported: the whole CPU track** (last commit `4c4915e`, "fluid").
   - **What "passing" means today is not yet correctness everywhere.** The corpus (29 golden modules) holds 26,975
-    rows recorded from Rust by a Rust generator, plus 450 that Part 0 emitted. After 0c's bites through M4, M5's
-    producer-free modules and `fluid_render`, 2,105 of its 27,425 rows still expect **Rust's outputs**. The other
-    25,320 expect the correct value or a side table's:
+    rows recorded from Rust by a Rust generator, plus 493 that Part 0 emitted. After 0c's bites through M4, M5's
+    producer-free modules, `fluid_render` and `thermo_render`'s grids, profiles and cycle diagrams, 2,070 of its
+    27,468 rows still expect **Rust's outputs**. The other 25,398 expect the correct value or a side table's:
     - the 1,436 `math` rows, re-derived (0b);
     - the 3,439 `color` rows, re-derived (0c), 42 of them emitted;
     - the 1,077 `lights` rows, re-derived (0c), 11 of them emitted;
@@ -43,7 +43,8 @@ We are porting **away from Rust to Cyrius**.
     - the 7,027 `shadow` rows, re-derived (0c), 55 emitted;
     - the 82 `acoustic`, 24 `thermo` and 22 `fluid` rows, re-derived (0c), 27 emitted;
     - the 163 `fluid_render` rows, re-derived (0c), 20 emitted;
-    - 828 swapped in from side tables: 753 class E, 1 correctly rounded, 49 adopted (R) and 25 under ADR 0002 #14. (Class E is Rust's formula in f64 with Rust's f32 constants: not yet the correct value.)
+    - the 183 `thermo_render` grid, profile and cycle rows, re-derived (0c), 43 emitted;
+    - 723 swapped in from side tables: 648 class E, 1 correctly rounded, 49 adopted (R) and 25 under ADR 0002 #14. (Class E is Rust's formula in f64 with Rust's f32 constants: not yet the correct value.)
     - So "all pass" means that the port reproduces Rust where no side table overrides it.
     - Probe P2 found Rust's f32 matrix math correctly rounded on only 37–78 % of its outputs.
     - Re-deriving the corpus from correctness is **Part 0** below, and it comes before M6.
@@ -456,12 +457,24 @@ This is large, so take small bites (CLAUDE.md, *Task Sizing*), each gated.
     `heightfield_mesh` are the functions' own steps (so the colour is the heat map of the exact t, and the water's dx
     and heights h·y_scale stay exact), pravash's `speed()` enters correctly rounded. Rust wrong on 120 of 143 recorded
     rows, the f64-once port on 75. Behaviour change: a dx past f32's range builds its mesh (vertices at ±∞). No gap.
-  - **Next: `thermo_render`, then `acoustic_render`**, one bite each. Their class-E side tables
-    (`thermo_render.e.tsv` 189 rows, `acoustic_render.e.tsv` 564) retire as each is re-derived. Their inputs are
-    ushma's and goonj's f64 values: the casts and soorat's sub-calls are their own steps (as in `fluid_render`), and a
-    dependency's computed result enters at its correct value (ADR 0003's dependency rule). Their own sin and cos, exp
-    and log10 make some outputs transcendental: decide those by the exact-sign pattern of the slerp bite (f64 with a
-    bound, then arbitrary precision). Each has its own replay harness (`tests/parity_{thermo,acoustics}.tcyr`).
+    The maintainer confirmed it: a guard tests the exact operand (a cast inside it is the function's own step), as
+    `viz`'s range, `terrain`'s finite heights and the directional far − near guard already did. Apply it unasked.
+  - **M5, bite 3: done 2026-12-01** (`thermo_render`'s grids, profiles and cycle diagrams; ADR 0002 #53). Exact end
+    to end from ushma's f64 values: a grid's edges origin + i·spacing (`src/viz.cyr`'s mesh builder now takes an edge
+    function, `_sr_xz_mesh`), its colour the heat map of unit_t's exact quotient or that times alpha, a profile's
+    samples and mean place, a diagram's points (the P-v origin origin.x + pv_offset exact). Each in f64 with a bound,
+    else bisection on the exact sign of N − m·D for sums of products N and D (`_sr_th_round`). Rust wrong on 111 of
+    140 recorded rows, the f64-once port on 65. No gap. `thermo_render.e.tsv` keeps the network's and the flux's 84.
+    `thermo/grid_32x32` 175 → 157 µs, `thermo/profile_100` 9.4 → 15.7 µs, `thermo/cycle_2x100` (new) 25.6 µs.
+  - **Next: `thermo_render`'s network and flux arrows (bite 4), then `acoustic_render`**, one bite each. Their class-E
+    side tables (`thermo_render.e.tsv` 84 rows, `acoustic_render.e.tsv` 564) retire as each is re-derived. Their
+    inputs are ushma's and goonj's f64 values: the casts and soorat's sub-calls are their own steps (as in
+    `fluid_render`), and a dependency's computed result enters at its correct value (ADR 0003's dependency rule). The
+    network's cos and sin of 2πi/n (π exact: the f32 constant is the function's), the flux's √ magnitudes, and
+    acoustic's exp and log10 make some outputs transcendental: decide those by the exact-sign pattern of the slerp
+    bite (f64 with a bound, then arbitrary precision). The exact quotient machinery of `_sr_th_round` (and the heat
+    map of an exact quotient, now in `fluid_render` and `thermo_render`) is the third instance's to extract. Each has
+    its own replay harness (`tests/parity_{thermo,acoustics}.tcyr`).
     `pbr_optics` (`from_ior` through prakash, the class-R LUT) needs its own look: the composition rule. `gltf`,
     `json`, `lod` and `render_graph` belong to 0e.
   - Class C rows (`.cr.tsv`) become ordinary rows whose value is correctly rounded.
