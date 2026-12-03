@@ -655,6 +655,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     or soorat's leaves.
   - **Class G's correctness reference is decided** (ADR 0003 #7): analytic scenes bit for bit, and lit scenes at sample
     pixels against the shading formula evaluated exactly, within a tolerance derived from WGSL's accuracy rules.
+  - **M6 part a, first bite: the `[lib.gpu]` profile, compute and render targets** (port-parity §7.1).
+    `dist/soorat-gpu.cyr` is the core plus `src/compute.cyr`, which includes mabda after mmap, dynlib and sakshi.
+    `sr_create_storage_buffer(_empty)` keep Rust's usage (COPY_SRC only when not read-only) and `create_buffer_init`'s
+    padded size; the filled one takes the queue, since mabda's wgpu route has no writable mapped range at creation
+    (ADR 0002 #64). The re-exported mabda items (ComputePipeline, PingPongBuffer, the workgroup and dispatch helpers,
+    RenderTarget and its builder) are mabda's own in one namespace (ADR 0002 #3). tests/compute.tcyr: 9 of Rust's 11
+    tests and soorat's own, 29 assertions.
 
 ### Fixed (M5)
 - The water's normals (`sr_shallow_water_to_mesh`, through `src/viz.cyr`'s height-field builder) took pravash's f64

@@ -6,7 +6,7 @@
 > milestone (plan §3.1; done = ✅ in the plan's §14). The golden corpus checks every ported function on its
 > grid besides; this ledger is about the oracle's own assertions.
 
-**502 Rust tests** (460 unit, 12 integration, 9 GPU smoke, 18 oracle-hook, 2 shader-validation, 1 doc): 316 ported, 28 not applicable, 40 deferred, 118 pending, 0 unaccounted. Milestones done: M0, M1, M2, M3, M4, M5.
+**502 Rust tests** (460 unit, 12 integration, 9 GPU smoke, 18 oracle-hook, 2 shader-validation, 1 doc): 325 ported, 32 not applicable, 40 deferred, 105 pending, 0 unaccounted. Milestones done: M0, M1, M2, M3, M4, M5.
 
 | Rust file | Kind | Milestone | Cyrius tests | Rust tests | Ported | N/A | Deferred | Pending |
 |---|---|---|---|---:|---:|---:|---:|---:|
@@ -38,8 +38,8 @@
 | `src/fluid_render.rs` | unit | M5 | `tests/fluid_render.tcyr` | 15 | 15 | 0 | 0 | 0 |
 | `src/em_render.rs` | unit | — | — | 37 | 0 | 0 | 37 | 0 |
 | `src/texture.rs` | unit | M6 | `tests/texture.tcyr` | 5 | 0 | 0 | 0 | 5 |
-| `src/render_target.rs` | unit | M6 | `tests/render_target.tcyr` | 2 | 0 | 0 | 0 | 2 |
-| `src/compute.rs` | unit | M6 | `tests/compute.tcyr` | 11 | 0 | 0 | 0 | 11 |
+| `src/render_target.rs` | unit | M6 | `tests/render_target.tcyr` | 2 | 0 | 2 | 0 | 0 |
+| `src/compute.rs` | unit | M6 | `tests/compute.tcyr` | 11 | 9 | 2 | 0 | 0 |
 | `src/pipeline.rs` | unit | M2+M6 | `tests/batch.tcyr`<br>`tests/sprite_pipeline.tcyr` | 18 | 16 | 0 | 0 | 2 |
 | `src/mesh_pipeline.rs` | unit | M6 | `tests/mesh_pipeline.tcyr` | 15 | 0 | 0 | 0 | 15 |
 | `src/gpu.rs` | unit | M6 | — | 1 | 0 | 1 | 0 | 0 |
@@ -55,11 +55,11 @@
 | `tests/gpu_smoke.rs` | gpu smoke | M6+M7+M8 | `tests/gpu_smoke.tcyr` | 9 | 0 | 0 | 0 | 9 |
 | `tests/oracle.rs` | oracle hooks | — | — | 18 | 0 | 18 | 0 | 0 |
 | `tests/shaders.rs` | shader validation | — | — | 2 | 0 | 2 | 0 | 0 |
-| **Total** | | | | **502** | **316** | **28** | **40** | **118** |
+| **Total** | | | | **502** | **325** | **32** | **40** | **105** |
 
 ## Pending by milestone
 
-M6: 64, M7: 4, M8: 35, M9: 15
+M6: 51, M7: 4, M8: 35, M9: 15
 
 ## Rust's ignored tests
 
@@ -72,6 +72,10 @@ M6: 64, M7: 4, M8: 35, M9: 15
 | `src/error.rs` | `error_display` | n/a: thiserror's message text is not carried; errors are SR_ERR_* codes (§3.2, ADR 0002 #1) |
 | `src/error.rs` | `error_other_variant` | n/a: `Other` boxes a foreign error and shows its message; a 2.0 error is an SR_ERR_* code with no payload (§3.2, ADR 0002 #1) |
 | `src/error.rs` | `error_is_send_sync` | n/a: Rust's `Send + Sync` mechanics have no Cyrius counterpart (§3.2) |
+| `src/render_target.rs` | `render_target_size` | n/a: `size_of` of the re-exported mabda RenderTarget; one namespace (ADR 0002 #3) |
+| `src/render_target.rs` | `builder_type_exists` | n/a: `size_of` of the re-exported mabda RenderTargetBuilder; one namespace (ADR 0002 #3) |
+| `src/compute.rs` | `compute_pipeline_types` | n/a: `size_of` of soorat's re-export of mabda's ComputePipeline; Cyrius has one namespace, so soorat re-exports nothing (ADR 0002 #3) |
+| `src/compute.rs` | `ping_pong_types` | n/a: `size_of` of the re-exported mabda PingPongBuffer; one namespace (ADR 0002 #3) |
 | `src/gpu.rs` | `gpu_context_types` | n/a: checks soorat's re-export of mabda's GpuContext; 2.0 takes the application's mabda context and re-exports nothing (ADR 0002 #2, #3) |
 | `src/drm.rs` | `list_render_nodes_returns_vec` | deferred: agnodrm 1.8.1 has no render-node or connector query, so 2.0 carries the reduced drm subset (D8, ADR 0002 #11) until L10 lands |
 | `src/drm.rs` | `list_connectors_nonexistent_path` | deferred: agnodrm 1.8.1 has no render-node or connector query, so 2.0 carries the reduced drm subset (D8, ADR 0002 #11) until L10 lands |

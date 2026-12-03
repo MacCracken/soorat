@@ -1,0 +1,82 @@
+# compute.tcyr — the ported tests of Rust 1.2.0's src/compute.rs (M6 part a), 9 of its 11: the workgroup counts and
+# the dispatch limit, on mabda 4.5.0's own functions (Cyrius has one namespace; src/compute.cyr's header). The two
+# `size_of` checks of re-exported types have no port (scripts/rust_test_ledger.py). Each expected count is
+# ⌈n / size⌉. Then soorat's own: the storage buffers' usage and padded size, and mabda's answer to a workgroup size of
+# 0, where Rust's `div_ceil` panics.
+
+include "tests/lib.cyr"
+include "src/compute.cyr"
+include "tests/support.cyr"
+
+# 1 when mabda's 2D count for (w, h) in (gx, gy) groups is (x, y).
+fn wg2(w, h, gx, gy, x, y): i64 {
+    var d[16];
+    workgroups_2d(&d, w, h, gx, gy);
+    if (load64(&d) == x && load64(&d + 8) == y) { return 1; }
+    return 0;
+}
+
+# Runs the ported compute tests and soorat's own.
+fn main() {
+    alloc_init();
+
+    test_group("workgroups_1d_exact");
+    assert_eq(workgroups_1d(256, 256), 1, "256 / 256");
+    assert_eq(workgroups_1d(512, 256), 2, "512 / 256");
+
+    test_group("workgroups_1d_remainder");
+    assert_eq(workgroups_1d(257, 256), 2, "257 / 256 rounds up");
+    assert_eq(workgroups_1d(1, 256), 1, "1 / 256 rounds up");
+
+    test_group("workgroups_2d_exact");
+    assert(wg2(32, 32, 16, 16, 2, 2) == 1, "32 x 32 in 16 x 16");
+
+    test_group("workgroups_2d_remainder");
+    assert(wg2(33, 17, 16, 16, 3, 2) == 1, "33 x 17 in 16 x 16");
+
+    test_group("workgroups_1d_single");
+    assert_eq(workgroups_1d(1, 64), 1, "one invocation");
+    assert_eq(workgroups_1d(0, 64), 0, "none");
+
+    test_group("workgroups_2d_single");
+    assert(wg2(1, 1, 8, 8, 1, 1) == 1, "one invocation");
+    assert(wg2(0, 0, 8, 8, 0, 0) == 1, "none");
+
+    test_group("workgroups_1d_large");
+    assert_eq(workgroups_1d(1000000, 256), 3907, "1,000,000 / 256 = 3906.25");
+    assert_eq(workgroups_1d(4294967295, 256), 16777216, "u32::MAX / 256, rounded up");
+
+    test_group("validate_dispatch_within_limits");
+    assert_eq(validate_dispatch(100, 100, 1, 65535), 0, "well inside");
+    assert_eq(validate_dispatch(65535, 65535, 65535, 65535), 0, "at the limit on every axis");
+
+    test_group("validate_dispatch_exceeds_limits");
+    assert_eq(validate_dispatch(65536, 1, 1, 65535), GPU_ERR_WORKGROUP_LIMIT, "x over");
+    assert_eq(validate_dispatch(1, 65536, 1, 65535), GPU_ERR_WORKGROUP_LIMIT, "y over");
+    assert_eq(validate_dispatch(1, 1, 65536, 65535), GPU_ERR_WORKGROUP_LIMIT, "z over");
+
+    test_group("cyrius: a workgroup size of 0 gives 0 workgroups (Rust's div_ceil panics)");
+    assert_eq(workgroups_1d(256, 0), 0, "1D");
+    assert(wg2(32, 32, 0, 16, 0, 0) == 1, "2D, x size 0");
+    assert(wg2(32, 32, 16, 0, 0, 0) == 1, "2D, y size 0");
+
+    test_group("cyrius: storage buffer usage");
+    var rw = WGPU_BUFFER_USAGE_STORAGE | WGPU_BUFFER_USAGE_COPY_DST | WGPU_BUFFER_USAGE_COPY_SRC;
+    assert_eq(_sr_storage_usage(0), rw, "read-write: STORAGE | COPY_DST | COPY_SRC");
+    assert_eq(_sr_storage_usage(1), WGPU_BUFFER_USAGE_STORAGE | WGPU_BUFFER_USAGE_COPY_DST, "read-only: no COPY_SRC");
+    assert_eq(rw, 0x8C, "WebGPU's bits: STORAGE 0x80, COPY_DST 0x8, COPY_SRC 0x4");
+
+    test_group("cyrius: create_buffer_init's padded size");
+    assert_eq(_sr_storage_init_size(0), 4, "empty: at least 4");
+    assert_eq(_sr_storage_init_size(1), 4, "1 byte");
+    assert_eq(_sr_storage_init_size(4), 4, "a multiple of 4 stays");
+    assert_eq(_sr_storage_init_size(5), 8, "5 rounds up");
+    assert_eq(_sr_storage_init_size(1023), 1024, "1023 rounds up");
+    assert_eq(_sr_storage_init_size(4096), 4096, "4096 stays");
+
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

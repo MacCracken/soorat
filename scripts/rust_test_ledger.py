@@ -180,6 +180,14 @@ REASONS = {
     ("src/error.rs", "error_is_send_sync"): "n/a: Rust's `Send + Sync` mechanics have no Cyrius counterpart (§3.2)",
     ("src/gpu.rs", "gpu_context_types"): "n/a: checks soorat's re-export of mabda's GpuContext; 2.0 takes the "
                                          "application's mabda context and re-exports nothing (ADR 0002 #2, #3)",
+    ("src/compute.rs", "compute_pipeline_types"): "n/a: `size_of` of soorat's re-export of mabda's ComputePipeline; "
+                                                  "Cyrius has one namespace, so soorat re-exports nothing (ADR 0002 #3)",
+    ("src/compute.rs", "ping_pong_types"): "n/a: `size_of` of the re-exported mabda PingPongBuffer; one namespace "
+                                           "(ADR 0002 #3)",
+    ("src/render_target.rs", "render_target_size"): "n/a: `size_of` of the re-exported mabda RenderTarget; one "
+                                                    "namespace (ADR 0002 #3)",
+    ("src/render_target.rs", "builder_type_exists"): "n/a: `size_of` of the re-exported mabda RenderTargetBuilder; one "
+                                                     "namespace (ADR 0002 #3)",
     ("src/drm.rs", "list_render_nodes_returns_vec"): L10,
     ("src/drm.rs", "list_connectors_nonexistent_path"): L10,
     ("src/drm.rs", "connector_summary_debug"): L10,

@@ -516,7 +516,21 @@ This is large, so take small bites (CLAUDE.md, *Task Sizing*), each gated.
    Rust's). The uploads take the Part 0 reference, class A. `scenes.json` and `derive_camera.py` stay as the scene
    definitions.
 4. **Port M6** (plan §3.1, §7), each part in `[lib.gpu]` with its own test files:
-   - `texture.rs`, `render_target.rs`, `compute.rs`, then `material.rs`;
+   - `texture.rs`, `render_target.rs`, `compute.rs`, then `material.rs`.
+     - **Part a, first bite: done 2026-12-03** (port-parity §7.1): `[lib.gpu]` with `src/compute.cyr` (which includes
+       mabda), Rust's storage-buffer helpers (ADR 0002 #64: the filled one takes the queue), the re-exports and their
+       `size_of` tests recorded as mabda's own (one namespace), tests/compute.tcyr (9 of 11 Rust tests).
+     - **Next: `texture.rs`**, and with it **a GPU harness**: soorat's GPU code has run nowhere yet. GPU programs are
+       built outside `cyrius test` (object-mode cycc, linked with mabda's C launcher `deps/wgpu_main.c` and its static
+       wgpu-native; `scripts/probes/gpu/build.sh` is the working recipe), so the harness is a build-and-run script the
+       maintainer's gate runs on the dev box, logging first; CI skips it, as Rust's GPU smoke tests skip without an
+       adapter. Two points to put to the maintainer before porting `Texture`:
+       - `Texture::from_bytes` and `TextureCache::get_or_load` decode PNG and JPEG: chitra (probe P10, ADR 0002 #15)
+         would be the profile's second optional dependency; measure its static data and binary cost first (CLAUDE.md);
+       - `Texture::from_pixel_buffer` is behind Rust's `ranga` feature, which can't be combined with `acoustics` or
+         `thermo` until L18 lands.
+       `Texture`'s formats are Rust's: `Rgba8UnormSrgb` for `from_rgba(_with_sampler)` and `Rgba8Unorm` for
+       `from_rgba_linear` (mabda's `texture_from_rgba` makes linear RGBA8 only).
    - `pipeline.rs` (sprites), `debug_draw.rs` (lines) and `mesh_pipeline.rs`;
    - `gpu.rs`'s re-export (ADR 0002 #2, #3), and `profiler.rs` and `capabilities.rs` over mabda's `profiler_*` and
      `gpu_caps_*`;
@@ -551,7 +565,7 @@ Break none of them.
 ```bash
 cyrius deps --locked --features optics,physics-debug,acoustics,thermo,fluids,gpu
 cyrius build
-cyrius distlib --check                       # 8 bundles: the core and 7 profiles (9 once [lib.gpu] has a module)
+cyrius distlib --check                       # 9 bundles: the core and 8 profiles
 cyrius test --bounds                         # zero warnings, every file passed
 cyrius fmt --check src/*.cyr tests/*.cyr tests/*.tcyr tests/*.bcyr
 cyrius audit                                 # directly, not through a pipe

@@ -2881,3 +2881,31 @@ All five harnesses give the same outcome for every module as before (24,925 + 1,
 pending). A constants-only copy of the harness, run on mutated rows, fails each: a float 1 ulp off, an integer off by
 one, a list one short, a row of class E and of class B, and an empty `constants.e.tsv` (the module fails before its
 rows).
+
+## 7. M6: the GPU core (in progress)
+
+M6 began on 2026-12-03 with mabda 4.5.0 pinned behind the `gpu` feature (probe P12, §1.25; ADR 0002 #63) and class G's
+reference decided (ADR 0003 #7).
+
+### 7.1 Part a, first bite: the `gpu` profile, compute and render targets (2026-12-03)
+
+**The profile.** `[lib.gpu]` is the core modules plus `src/compute.cyr`, which includes `lib/mmap.cyr`,
+`lib/dynlib.cyr`, `lib/sakshi.cyr` and then `lib/mabda.cyr`. `cyrius distlib gpu` writes `dist/soorat-gpu.cyr`
+(652,625 B, 15,346 lines) and its sidecar: mmap, dynlib, sakshi, ganita, freelist and tagged, compile-verified. The
+GPU tests include `tests/lib.cyr` and then the profile's files, as the other profiles' tests do.
+
+**What soorat owns.** Rust's `compute.rs` and `render_target.rs` are almost all re-exports of mabda 1.0. Cyrius has one
+namespace, so the seven re-exported items are mabda 4.5.0's own (ADR 0002 #3, as `GpuContext`), and the four tests that
+only take their `size_of` have no port. soorat's own are Rust's two storage-buffer helpers:
+- the usage is Rust's: STORAGE | COPY_DST, plus COPY_SRC unless read-only (mabda 4.5.0's helpers add COPY_SRC always);
+- the filled buffer has `create_buffer_init`'s size, rounded up to a multiple of 4 and at least 4, the padding zero,
+  and is filled through the queue, the extra parameter (ADR 0002 #64): mabda's wgpu route has no writable mapped
+  range at creation.
+
+**Tests.** tests/compute.tcyr: Rust's nine arithmetic tests on mabda's `workgroups_1d`, `workgroups_2d` and
+`validate_dispatch`, each count ⌈n / size⌉ (u32::MAX / 256 gives 16,777,216); mabda's 0 for a workgroup size of 0,
+where Rust's `div_ceil` panics; and the helpers' usage bits (0x8C read-write, 0x88 read-only) and padded sizes. 29
+assertions. The helpers' GPU path is compile-checked; it runs on hardware with the GPU harness, the next bite.
+
+**Ledgers.** Rust tests 316 → 325 ported, 4 more n/a; surface 499 → 501 ported, the re-exports n/a.
+

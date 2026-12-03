@@ -1,0 +1,73 @@
+# compute.cyr — Rust 1.2.0's src/compute.rs (M6 part a): the storage-buffer helpers soorat adds to mabda's compute API.
+#
+# **OPTIONAL**: the GPU half is the `[lib.gpu]` profile (ADR 0002 #63), so this file includes mabda 4.5.0 itself, after
+# the three leaves mabda's README names, in its order. It is the profile's first GPU file; the later ones include the
+# same four, which compile once.
+#
+# **Re-exports.** Rust re-exports mabda 1.0's ComputePipeline, PingPongBuffer, validate_dispatch, workgroups_1d and
+# workgroups_2d. Cyrius has one namespace, so soorat re-exports nothing, as for GpuContext (ADR 0002 #3): a consumer
+# calls mabda 4.5.0's own (`compute_pipeline_new`, `ping_pong_new`, `validate_dispatch(x, y, z, max_per_dim)`,
+# `workgroups_1d`, `workgroups_2d(dst, w, h, wg_x, wg_y)`). Two differences are mabda's: a workgroup size of 0 gives 0
+# workgroups where Rust's `div_ceil` panics, and validate_dispatch takes the device's
+# max_compute_workgroups_per_dimension instead of its Limits (tests/compute.tcyr pins both).
+#
+# **The helpers.** Rust's wrap mabda 1.0's `create_storage_buffer(_empty)`: usage STORAGE | COPY_DST, plus COPY_SRC
+# unless the buffer is read-only. The filled one is wgpu's `create_buffer_init`, which maps the buffer at creation and
+# pads its size to a multiple of 4 (at least 4), the padding zero. mabda 4.5.0's wgpu route exposes only the read-only
+# mapped range, so here the buffer is created at the padded size and filled through the queue, which is the extra
+# parameter (ADR 0002 #64); mabda's own helpers add COPY_SRC to every buffer, so soorat keeps Rust's rule itself.
+
+include "lib/mmap.cyr"
+include "lib/dynlib.cyr"
+include "lib/sakshi.cyr"
+include "lib/mabda.cyr"
+
+# A storage buffer's usage: STORAGE | COPY_DST, and COPY_SRC (so it can be read back) unless read_only is 1.
+#must_use
+fn _sr_storage_usage(read_only): i64 {
+    var u = WGPU_BUFFER_USAGE_STORAGE | WGPU_BUFFER_USAGE_COPY_DST;
+    if (read_only != 1) { u = u | WGPU_BUFFER_USAGE_COPY_SRC; }
+    return u;
+}
+
+# The size of a buffer made to hold len bytes: len rounded up to a multiple of 4 (wgpu's COPY_BUFFER_ALIGNMENT), and
+# at least 4, as `create_buffer_init` pads it.
+#must_use
+fn _sr_storage_init_size(len): i64 {
+    var n = (len + 3) & (0 - 4);
+    if (n < 4) { n = 4; }
+    return n;
+}
+
+# A storage buffer holding the len bytes at data, labelled label (a C string): its size padded as
+# _sr_storage_init_size says, the padding zero, filled through queue. Returns the buffer, or 0 when wgpu refuses it or
+# the padded copy can't be allocated (the buffer is then released). Mirrors `create_storage_buffer`.
+fn sr_create_storage_buffer(device, queue, data, len, label, read_only): i64 {
+    _sr_debug("soorat::compute: creating storage buffer");
+    var size = _sr_storage_init_size(len);
+    var buf = wgpu_device_create_buffer(device, wgpu_buffer_descriptor(label, _sr_storage_usage(read_only), size, 0));
+    if (buf == 0) { return 0; }
+    if (len == 0) { return buf; }
+    if (len == size) {
+        wgpu_queue_write_buffer(queue, buf, 0, data, len);
+        return buf;
+    }
+    # A write is a multiple of 4 bytes: copy the contents into a zeroed buffer of the padded size.
+    var tmp = fl_alloc(size);
+    if (tmp == 0) {
+        wgpu_buffer_release(buf);
+        return 0;
+    }
+    memset(tmp, 0, size);
+    memcpy(tmp, data, len);
+    wgpu_queue_write_buffer(queue, buf, 0, tmp, size);
+    fl_free(tmp);
+    return buf;
+}
+
+# An empty storage buffer of size bytes, labelled label. Returns the buffer, or 0 when wgpu refuses it. Mirrors
+# `create_storage_buffer_empty`.
+fn sr_create_storage_buffer_empty(device, size, label, read_only): i64 {
+    _sr_debug("soorat::compute: creating empty storage buffer");
+    return wgpu_device_create_buffer(device, wgpu_buffer_descriptor(label, _sr_storage_usage(read_only), size, 0));
+}

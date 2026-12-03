@@ -139,6 +139,16 @@ EXCEPTIONS = {
     "gpu::GpuContextBuilder": "mabda's context builder: the application builds the context (ADR 0002 #2, #3, D5)",
     "capabilities::webgpu": "a re-exported mabda module, not an item: Cyrius has no module paths, and its functions "
                             "are mabda's own (ADR 0002 #3)",
+    # M6 part a: Rust's `pub use mabda::…` re-exports. Cyrius has one namespace, so a consumer calls mabda's own.
+    "compute::ComputePipeline": "mabda's ComputePipeline: `compute_pipeline_new` and its accessors; one namespace, so "
+                                "soorat re-exports nothing (ADR 0002 #3)",
+    "compute::PingPongBuffer": "mabda's PingPongBuffer: `ping_pong_new`, `_source`, `_dest`, `_swap`, `_release`; one "
+                               "namespace (ADR 0002 #3)",
+    "compute::validate_dispatch": "mabda's `validate_dispatch(x, y, z, max_per_dim)`; one namespace (ADR 0002 #3)",
+    "compute::workgroups_1d": "mabda's `workgroups_1d`; one namespace (ADR 0002 #3)",
+    "compute::workgroups_2d": "mabda's `workgroups_2d(dst, w, h, wg_x, wg_y)`; one namespace (ADR 0002 #3)",
+    "render_target::RenderTarget": "mabda's RenderTarget: `render_target_*`; one namespace (ADR 0002 #3)",
+    "render_target::RenderTargetBuilder": "mabda's RenderTargetBuilder: `rtb_*`; one namespace (ADR 0002 #3)",
     "window::Window::new": "winit window creation and its GPU context (§3.2, D5, ADR 0002 #2): the application owns "
                            "both and calls `new_with_gpu`'s counterpart",
     "window::Window::winit_window": "the winit window (§3.2, D5): the application owns the window",
