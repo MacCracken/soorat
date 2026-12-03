@@ -1,8 +1,8 @@
 # soorat golden corpus, format 1: json
-# recorded: soorat 1.2.0 (rust-old/, oracle feature); libm: glibc 2.44 x86_64 fma
-# regenerate: cargo run --release --locked --manifest-path scripts/oracle/Cargo.toml (never patch a row)
+# expected: the correct value (ADR 0003): each struct as serde's derive reads the RFC 8259 document, each number as bayan's typed result (an integer exact, a float the binary64 nearest it) then `as f32` (scripts/oracle/validate.py's json_reference); `_bayan_` rows wait on bayan
+# regenerate: python3 -I -B scripts/oracle/validate.py . --write (never patch a row)
 # columns: fn<TAB>class<TAB>inputs<TAB>outputs<TAB>note (tokens: scripts/oracle/README.md)
-# rows: 297
+# rows: 299
 Color::from_json	A	s:{"r":0.39648104,"g":0.9052608,"b":0.1918894,"a":0.96959686}	v:4 g:3ecaff90 g:3f67bf2c g:3e447ea8 g:3f783780	serde_json's document 0
 Color::from_json	A	s:{"r":0.6919687,"g":0.1633265,"b":0.7579311,"a":0.18694234}	v:4 g:3f3124dc g:3e273f10 g:3f4207c6 g:3e3f6dd0	serde_json's document 1
 Color::from_json	A	s:{"r":0.96636856,"g":0.9621308,"b":0.63557255,"a":0.088296056}	v:4 g:3f7763ee g:3f764e34 g:3f22b4e2 g:3db4d490	serde_json's document 2
@@ -300,3 +300,5 @@ Sprite::from_json_bayan_above_i64	A	s:{"x":1,"y":2,"width":3,"height":4,"rotatio
 Color::from_json_bayan_neg_zero	A	s:{"r":0,"g":0,"b":-0,"a":0}	v:4 g:00000000 g:00000000 g:80000000 g:00000000	the integer -0 (serde_json: -0.0)
 Color::from_json_bayan_above_i64	A	s:{"r":18446744073709551615,"g":0,"b":0,"a":0}	v:4 g:5f800000 g:00000000 g:00000000 g:00000000	an integer above i64::MAX
 Color::from_json_bayan_duplicate_unknown	A	s:{"r":0.1,"g":0.2,"b":0.3,"a":0.4,"x":1,"x":2}	v:4 g:3dcccccd g:3e4ccccd g:3e99999a g:3ecccccd	a duplicated unknown field
+Color::from_json	A	s:{"r":1.0000000596046447753906258,"g":0,"b":0,"a":1}	v:4 g:3f800000 g:00000000 g:00000000 g:3f800000	ADR 0003: a float 8e-25 above the f32 midpoint 1 + 2^-24: its binary64 is the midpoint, narrowed to even, 1
+Color::from_json	A	s:{"r":1152921573326323713,"g":0,"b":0,"a":1}	v:4 g:5d800001 g:00000000 g:00000000 g:3f800000	ADR 0003: the integer 2^60 + 2^36 + 1, read exactly and rounded once: up, 2^60 + 2^37

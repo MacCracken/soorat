@@ -84,6 +84,7 @@ EXTRA = {
     "env/face_mip_chain_128_srgb": "M4: a 128 × 128 sRGB face's CPU mip chain (decode, 7 box filters, encodes); no Rust bench",
     "pbr/brdf_lut_32x32_256": "M4 (`optics`): a 32 × 32 BRDF LUT at 256 samples a texel (prakash 2.15.2's integration); no Rust bench",
     "pbr/from_ior_256": "M4 (`optics`): 256 materials from an index of refraction, 1 to 4 (F0 at its correct f64, narrowed); no Rust bench",
+    "lod/select_from_positions_1000": "M1: a 4-level chain, 1,000 objects selected from their positions (the exact squared distance); no Rust bench",
     # The acoustic renderers (M5 part a, the `acoustics` profile) have no Rust bench.
     "acoustic/ray_paths_64x8": "M5 (`acoustics`): 64 goonj ray paths of 8 bounces each, drawn as 512 lines; no Rust bench",
     "acoustic/portal": "M5 (`acoustics`): one goonj portal drawn as 7 lines; no Rust bench",

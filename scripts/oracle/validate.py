@@ -933,44 +933,80 @@ def lod_select(sq, q):
     return len(sq) - 1 if sq else 0
 
 
-def check_lod():
-    path = os.path.join(GOLDEN, "lod.tsv")
-    if not os.path.exists(path):
-        return 0
-    _, body = rows(path)
-    bad = 0
-    for fn, _cls, ins, outs, note in body:
-        parts = seqs(ins)
-        if fn in ("LodChain::new", "LodChain::level_count"):
-            d = [tok_f32(t) for t in parts[0]]
+def _lod_exact_q(cam, obj):
+    """|cam − obj|² exactly (a Fraction) for finite f32 positions, else IEEE 754's f64 of Rust's formula (an infinity
+    or NaN, exact there)."""
+    if all(math.isfinite(v) for v in cam + obj):
+        return sum((_Q(a) - _Q(b)) ** 2 for a, b in zip(cam, obj))
+    d = [a - b for a, b in zip(cam, obj)]
+    return d[0] * d[0] + d[1] * d[1] + d[2] * d[2]
+
+
+def _lod_pos_row(d, cam, obj, what):
+    toks = [f"v:{len(d)}"] + [_gt(x) for x in d] + ["v:3"] + [_gt(x) for x in cam] + ["v:3"] + [_gt(x) for x in obj]
+    return ("LodChain::select_from_positions", " ".join(toks), "i:0", f"{EMITTED}{what}")
+
+
+def lod_extra():
+    """Emitted `lod` rows (ADR 0003): select_from_positions where Rust's f32 squared distance falls on the other side
+    of a threshold from the exact one (each way), a component whose f32 square underflows beside a threshold of 0, a
+    small one f32 absorbs, an exact tie, and a NaN position."""
+    h = float.fromhex
+    return [
+        _lod_pos_row([h("0x1.570f5ap+1"), 10.0], [h("0x1.997e54p+1"), -h("0x1.b46df2p-2"), h("0x1.606b2ep-1")],
+                     [h("0x1.53cd44p+1"), h("0x1.707bf6p+0"), h("0x1.44587ap+1")],
+                     "the exact squared distance 6.2e-8 past level 0's, where Rust's f32 sum lands within it: level 1"),
+        _lod_pos_row([h("0x1.609eccp+0"), 10.0], [h("0x1.800112p-1"), h("0x1.2849cep+0"), h("0x1.141748p+0")],
+                     [h("0x1.e66b84p+0"), h("0x1.c4ed22p-1"), h("0x1.c92748p+0")],
+                     "the exact squared distance 3.5e-8 within level 0's, where Rust's f32 sum lands past it: level 0"),
+        _lod_pos_row([0.0, 1.0], [2.0 ** -80, 0.0, 0.0], [0.0, 0.0, 0.0],
+                     "a threshold of 0 and a distance 2^-80, whose f32 square underflows to 0: past it, level 1"),
+        _lod_pos_row([1.0, 2.0], [1.0, 2.0 ** -30, 0.0], [0.0, 0.0, 0.0],
+                     "a threshold of 1 and a distance² of 1 + 2^-60, which f32 absorbs: past it, level 1"),
+        _lod_pos_row([5.0, 6.0], [4.0, 6.0, 1.0], [1.0, 2.0, 1.0],
+                     "a distance² of exactly 25 at threshold 5, the object off the origin: level 0"),
+        _lod_pos_row([1.0, 2.0], [math.nan, 0.0, 0.0], [0.0, 0.0, 0.0], "a NaN camera: no level matches, the last"),
+    ]
+
+
+def lod_reference(fn, ins, outs):
+    """The correct outputs of one `lod` row: LodChain::new stores each squared distance rounded once to f32, select
+    compares an f32 exactly, select_from_positions the exact squared distance (its differences and squares the
+    function's own steps), TerrainLod compares exactly."""
+    parts = seqs(ins)
+    if fn in ("LodChain::new", "LodChain::level_count"):
+        d = [tok_f32(t) for t in parts[0]]
+        if fn == "LodChain::new":
             sq = [r32(v * v) for v in d]
-            if fn == "LodChain::new":
-                ok = i_values(outs) == list(range(len(d))) and same(sq, g_values(outs))
-            else:
-                ok = i_values(outs) == [len(d)]
-        elif fn == "LodChain::select":
-            d = [tok_f32(t) for t in parts[0]]
-            ok = i_values(outs) == [lod_select([r32(v * v) for v in d], tok_f32(parts[1]))]
-        elif fn == "LodChain::select_from_positions":
-            d, cam, obj = ([tok_f32(t) for t in p] for p in parts[0:3])
-            dx, dy, dz = (r32(a - b) for a, b in zip(cam, obj))
-            q = r32(r32(r32(dx * dx) + r32(dy * dy)) + r32(dz * dz))
-            ok = i_values(outs) == [lod_select([r32(v * v) for v in d], q)]
-        elif fn == "TerrainLod::new":
-            ok = outs == ("i:1" if len(parts[0]) == len(parts[1]) else "E:Pipeline")
-        elif fn == "TerrainLod::select_resolution":
-            res = [int(t[2:]) for t in parts[0]]
-            d = [tok_f32(t) for t in parts[1]]
-            q = tok_f32(parts[2])
-            pick = next((res[i] for i, v in enumerate(d) if q <= v), res[-1] if res else 8)
-            ok = i_values(outs) == [pick]
-        else:
-            ok = False
-            print(f"lod: {fn}: no re-derivation in validate.py")
-        if not ok:
-            bad += 1
-            print(f"lod: {fn} {note}: re-derived outputs differ from the corpus")
-    return bad
+            it = iter(range(len(d)))
+            gt = iter(sq)
+            return " ".join("i:%d" % next(it) if t.startswith("i:") else "g:%08x" % bits(next(gt)) if t.startswith("g:")
+                            else t for t in outs.split(" "))
+        return f"i:{len(d)}"
+    if fn == "LodChain::select":
+        d = [tok_f32(t) for t in parts[0]]
+        return f"i:{lod_select([r32(v * v) for v in d], tok_f32(parts[1]))}"
+    if fn == "LodChain::select_from_positions":
+        d, cam, obj = ([tok_f32(t) for t in p] for p in parts[0:3])
+        q = _lod_exact_q(cam, obj)
+        return f"i:{lod_select([_Q(r32(v * v)) if math.isfinite(r32(v * v)) else r32(v * v) for v in d], q)}"
+    if fn == "TerrainLod::new":
+        return "i:1" if len(parts[0]) == len(parts[1]) else "E:Pipeline"
+    if fn == "TerrainLod::select_resolution":
+        res = [int(t[2:]) for t in parts[0]]
+        d = [tok_f32(t) for t in parts[1]]
+        q = tok_f32(parts[2])
+        return f"i:{next((res[i] for i, v in enumerate(d) if q <= v), res[-1] if res else 8)}"
+    raise ValueError(f"lod: {fn}: no reference")
+
+
+def check_lod():
+    """Re-derives every `lod` row (rederive_module) from lod_reference; returns the failure count."""
+    if not os.path.exists(os.path.join(GOLDEN, "lod.tsv")):
+        return 0
+    return rederive_module("lod", "each level, count and squared distance at its exact value (select_from_positions "
+                           "compares the exact squared distance: scripts/oracle/validate.py's lod_reference)",
+                           lod_reference, lod_extra())
 
 
 # ── tables: f16 (Python's IEEE half) and sRGB (powf correctly rounded, ADR 0002 #16) ──
@@ -1706,30 +1742,49 @@ def serde_sprite(doc):
     return head + color + uv, [tex, z]
 
 
+def json_extra():
+    """Emitted `json` rows (ADR 0003): the number reading. A float decimal just above the f32 midpoint 1 + 2^-24 whose
+    binary64 is that midpoint, so the f32 is even (1), where rounding the decimal once would give 1 + 2^-23; an integer,
+    2^60 + 2^36 + 1, read exactly and rounded once, up to 2^60 + 2^37, where its binary64 (the midpoint) would go down."""
+    big = 2 ** 60 + 2 ** 36 + 1
+    return [
+        ("Color::from_json", s_token(b'{"r":1.0000000596046447753906258,"g":0,"b":0,"a":1}'), "v:4",
+         f"{EMITTED}a float 8e-25 above the f32 midpoint 1 + 2^-24: its binary64 is the midpoint, narrowed to even, 1"),
+        ("Color::from_json", s_token(b'{"r":%d,"g":0,"b":0,"a":1}' % big), "v:4",
+         f"{EMITTED}the integer 2^60 + 2^36 + 1, read exactly and rounded once: up, 2^60 + 2^37"),
+    ]
+
+
+def json_reference(fn, ins, outs):
+    """The correct outputs of one `json` row (a `_bayan_…` row is its base function's, waiting on bayan): serde's derive
+    semantics on the RFC 8259 document (Color, UvRect: an object by field name, unknown fields ignored, a duplicated
+    field refused, or an array of exactly the fields; Sprite the same, with u64 and i32 integers), and each number as
+    the composition rule reads bayan's typed result: an integer exactly, then `as f32` once; a float as the binary64
+    nearest the decimal (RFC 8259 §6's interoperable reading; Python's float() rounds once), then narrowed, refused when
+    that f64 is infinite."""
+    base = fn.split("_bayan")[0]
+    doc = re.sub(r"%([0-9A-F]{2})", lambda m: chr(int(m.group(1), 16)), ins[2:]).encode("latin-1").decode("utf-8")
+    if base == "Sprite::from_json":
+        got = serde_sprite(doc)
+        if got is None:
+            return "E:Deserialize"
+        return " ".join(["v:13"] + ["g:%08x" % bits(v) for v in got[0]] + [f"i:{got[1][0]}", f"i:{got[1][1]}"])
+    if base in ("Color::from_json", "UvRect::from_json"):
+        got = serde_color(doc) if base == "Color::from_json" else serde_uv(doc)
+        if got is None:
+            return "E:Deserialize"
+        return " ".join(["v:4"] + ["g:%08x" % bits(v) for v in got])
+    raise ValueError(f"json: {fn}: no reference")
+
+
 def check_json():
-    path = os.path.join(GOLDEN, "json.tsv")
-    if not os.path.exists(path):
+    """Re-derives every `json` row (rederive_module) from json_reference; returns the failure count."""
+    if not os.path.exists(os.path.join(GOLDEN, "json.tsv")):
         return 0
-    _, body = rows(path)
-    bad = 0
-    for fn, _cls, ins, outs, note in body:
-        doc = re.sub(r"%([0-9A-F]{2})", lambda m: chr(int(m.group(1), 16)), ins[2:]).encode("latin-1").decode("utf-8")
-        if fn.startswith("Color::from_json"):
-            got = serde_color(doc)
-            ok = outs == "E:Deserialize" if got is None else same(got, g_values(outs))
-        elif fn.startswith("UvRect::from_json"):
-            got = serde_uv(doc)
-            ok = outs == "E:Deserialize" if got is None else same(got, g_values(outs))
-        elif fn.startswith("Sprite::from_json"):
-            got = serde_sprite(doc)
-            ok = outs == "E:Deserialize" if got is None else (same(got[0], g_values(outs)) and got[1] == i_values(outs))
-        else:
-            ok = False
-            print(f"json: {fn}: no re-derivation in validate.py")
-        if not ok:
-            bad += 1
-            print(f"json: {fn} {note}: re-derived outputs differ from the corpus")
-    return bad
+    return rederive_module("json", "each struct as serde's derive reads the RFC 8259 document, each number as bayan's "
+                           "typed result (an integer exact, a float the binary64 nearest it) then `as f32` "
+                           "(scripts/oracle/validate.py's json_reference); `_bayan_` rows wait on bayan", json_reference,
+                           json_extra())
 
 
 # ── sprite (ADR 0003): UvRect, Sprite, sort_by_z and the quads, each output its exact value rounded once ─────────
@@ -8177,48 +8232,107 @@ class RenderGraph:
         return g
 
 
-def check_render_graph():
-    """Re-derives every `render_graph` row with the independent model above; returns the rows that differ."""
-    bad = 0
-    path = os.path.join(GOLDEN, "render_graph.tsv")
-    if not os.path.exists(path):
+def _rg_contract(g, order):
+    """1 when order satisfies RenderGraph::execution_order's documented contract on g: every enabled pass once and no
+    other, and each dependency between enabled passes before its pass, except an edge that closes a cycle (the pass
+    reachable from its dependency), which the contract skips."""
+    on = [n["name"] for n in g.nodes if n["on"]]
+    if sorted(order) != sorted(on) or len(set(order)) != len(order):
         return 0
-    _, body = rows(path)
-    for fn, _cls, ins, outs, note in body:
-        g = RenderGraph.built(fn)
-        toks = [] if ins == "-" else ins.split(" ")
-        got, k = [], 0
-        while k < len(toks):
-            op = int(toks[k][2:])
-            if op == 0:
-                g.add_pass(s_bytes(toks[k + 1]), int(toks[k + 2][2:]))
-                k += 3
-            elif op == 1:
-                g.add_dependency(s_bytes(toks[k + 1]), s_bytes(toks[k + 2]))
-                k += 3
-            elif op == 2:
-                g.set_enabled(s_bytes(toks[k + 1]), toks[k + 2] == "i:1")
-                k += 3
-            elif op == 3:
-                order = g.execution_order()
-                got += [f"v:{len(order)}"] + [s_token(n) for n in order]
-                k += 1
-            elif op == 4:
-                got += [f"i:{len(g.nodes)}", f"i:{sum(1 for n in g.nodes if n['on'])}"]
-                k += 1
+    pos = {n: k for k, n in enumerate(order)}
+    edges = {n["name"]: [d for d in n["deps"] if d in g.index and g.nodes[g.index[d]]["on"]] for n in g.nodes if n["on"]}
+
+    def reaches(a, b):
+        seen, stack = set(), [a]
+        while stack:
+            x = stack.pop()
+            if x == b:
+                return True
+            if x in seen:
+                continue
+            seen.add(x)
+            stack += edges.get(x, [])
+        return False
+    for a, ds in edges.items():
+        for d in ds:
+            if pos[d] > pos[a] and not reaches(d, a):
+                return 0
+    return 1
+
+
+def render_graph_reference(fn, ins, outs):
+    """The correct outputs of one `render_graph` row: the script run on the model above (the documented contract,
+    ties by insertion and declaration order), each order checked against the contract (_rg_contract)."""
+    g = RenderGraph.built(fn)
+    toks = [] if ins == "-" else ins.split(" ")
+    got, k = [], 0
+    while k < len(toks):
+        op = int(toks[k][2:])
+        if op == 0:
+            g.add_pass(s_bytes(toks[k + 1]), int(toks[k + 2][2:]))
+            k += 3
+        elif op == 1:
+            g.add_dependency(s_bytes(toks[k + 1]), s_bytes(toks[k + 2]))
+            k += 3
+        elif op == 2:
+            g.set_enabled(s_bytes(toks[k + 1]), toks[k + 2] == "i:1")
+            k += 3
+        elif op == 3:
+            order = g.execution_order()
+            if not _rg_contract(g, order):
+                raise ValueError(f"render_graph: {fn} {ins}: the model's order breaks the contract")
+            got += [f"v:{len(order)}"] + [s_token(n) for n in order]
+            k += 1
+        elif op == 4:
+            got += [f"i:{len(g.nodes)}", f"i:{sum(1 for n in g.nodes if n['on'])}"]
+            k += 1
+        else:
+            name = s_bytes(toks[k + 1])
+            if name not in g.index:
+                got.append("n:")
             else:
-                name = s_bytes(toks[k + 1])
-                if name not in g.index:
-                    got.append("n:")
-                else:
-                    nd = g.nodes[g.index[name]]
-                    got += [s_token(nd["name"]), f"e:PassType.{RG_TYPES[nd['type']]}", f"i:{int(nd['on'])}",
-                            f"v:{len(nd['deps'])}"] + [s_token(d) for d in nd["deps"]]
-                k += 2
-        if " ".join(got) != (outs if outs != "-" else ""):
-            bad += 1
-            print(f"render_graph: {fn} {note}: re-derived outputs differ from the corpus")
+                nd = g.nodes[g.index[name]]
+                got += [s_token(nd["name"]), f"e:PassType.{RG_TYPES[nd['type']]}", f"i:{int(nd['on'])}",
+                        f"v:{len(nd['deps'])}"] + [s_token(d) for d in nd["deps"]]
+            k += 2
+    return " ".join(got) if got else "-"
+
+
+def _rg_contract_selftest():
+    """The contract check rejects what it must: a dependency after its pass (outside a cycle), a missing or a doubled
+    pass, a disabled pass; and takes any order of a cycle's passes, whose edges each close it. Returns the failures."""
+    g = RenderGraph()
+    for n in (b"a", b"b", b"c", b"d", b"off"):
+        g.add_pass(n, 8)
+    g.add_dependency(b"b", b"a")
+    g.add_dependency(b"c", b"b")
+    g.add_dependency(b"a", b"c")                  # a cycle a → c → b → a: each of its edges closes it
+    g.add_dependency(b"d", b"a")                  # d → a closes no cycle
+    g.set_enabled(b"off", False)
+    cases = [([b"d", b"a", b"b", b"c"], 0), ([b"c", b"b", b"a", b"d"], 1), ([b"a", b"b", b"c"], 0),
+             ([b"a", b"b", b"c", b"d", b"d"], 0), ([b"a", b"b", b"c", b"d", b"off"], 0)]
+    h = RenderGraph()
+    for n in (b"x", b"y"):
+        h.add_pass(n, 8)
+    h.add_dependency(b"y", b"x")
+    cases2 = [([b"x", b"y"], 1), ([b"y", b"x"], 0)]
+    bad = sum(1 for o, want in cases if _rg_contract(g, o) != want)
+    bad += sum(1 for o, want in cases2 if _rg_contract(h, o) != want)
+    if _rg_contract(g, g.execution_order()) != 1:   # in a cycle, the model's order skips one edge: accepted
+        bad += 1
+    if bad:
+        print(f"render_graph: the contract check misjudged {bad} crafted orders")
     return bad
+
+
+def check_render_graph():
+    """Re-derives every `render_graph` row (rederive_module) from render_graph_reference; returns the failure count."""
+    if not os.path.exists(os.path.join(GOLDEN, "render_graph.tsv")):
+        return 0
+    return _rg_contract_selftest() + rederive_module("render_graph", "each order, count and pass from RenderGraph's documented contract (a "
+                           "topological order of the enabled passes, a cycle's closing edge skipped, ties by insertion "
+                           "and declaration order: scripts/oracle/validate.py's render_graph_reference)",
+                           render_graph_reference)
 
 
 def pbr_material_reference(fn, ins, outs):

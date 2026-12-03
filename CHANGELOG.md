@@ -207,6 +207,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `src/viz.cyr`'s height-field builder, which gains a common height scale. **Changed:** a shallow-water dx past f32's
     range now builds its mesh (vertices at ±∞) where it returned none. `fluid/particles_quads_1000` 280 → 319 µs,
     `fluid/particles_billboards_1000` 258 → 453 µs, `fluid/shallow_water_64x64` 451 → 488 µs.
+  - **`json` re-derived from RFC 8259 and serde's derive** (Part 0e): `validate.py`'s `json_reference`, each number
+    through bayan's typed result (an integer exactly, a float the binary64 nearest it) then `as f32`. Rust 1.2.0 was
+    right on all 297 recorded rows; 2 emitted rows pin the number reading; no port change.
+  - **`render_graph` re-derived from its documented contract** (Part 0e): `validate.py`'s `render_graph_reference`,
+    each order checked as a topological order of the enabled passes (a cycle's closing edge skipped). Rust 1.2.0 was
+    right on all 435 rows; no port change.
+  - **`lod` re-derived from correctness** (Part 0e; ADR 0002 #61): `select_from_positions` compares the exact squared
+    distance with each threshold, where Rust's f32 sequence can land on the other side (6 emitted rows; Rust right on
+    all 300 recorded). The port sums in f64 within a bound and takes crsum's exact sign for a near-tie.
+    `lod/select_from_positions_1000` (new) 37.2 → 40.2 µs.
   - **The GPU layouts re-derived from WGSL's layout rules** (Part 0d): `gen_layout.py` checks `src/layout.cyr`'s table
     against an independent model, WGSL's memory layout of each type's shader struct (and the uniform address space's
     constraints) or its vertex attributes' formats, self-tested on the WGSL specification's example, and writes

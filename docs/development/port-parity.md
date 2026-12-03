@@ -2504,3 +2504,29 @@ check that can't fire (a WGSL struct's size is already a multiple of its alignme
 mabda 4.5.0's `src/vertex.cyr` header describes SkinnedVertex3D as joints f32x4 at +48, weights at +64 and tangent at
 +80, where its own pipeline preset (`gpu_pipeline_desc_vertex_preset`, `GPU_VERTEX_LAYOUT_SKINNED_3D`) and the shader
 use tangent f32x4 at +48, joints u32x4 at +64 and weights at +80; the preset is right, the comment stale.
+
+### 6.21 Part 0e: the render graph, LOD selection and JSON against their correct values (2026-12-02)
+
+**`render_graph`** is non-numeric, so its rows follow RenderGraph's documented contract: `execution_order` is a
+topological order of the enabled passes ("disabled passes are excluded"), an edge that closes a cycle is skipped
+("detected and skipped"), and ties fall to insertion and declaration order, which is the function's own choice.
+`validate.py`'s `render_graph_reference` runs each script on that model and checks every order against the contract's
+properties (`_rg_contract`: each enabled pass once, each dependency between enabled passes first unless its edge closes
+a cycle), itself self-tested on crafted orders. All 435 rows come out as Rust recorded them: Rust is right, and the port
+needed no change.
+
+**`lod`** is numeric only in `select_from_positions`: its squared distance is the function's own steps, so the
+correct selection compares the exact |camera − object|² with each stored f32 threshold (ADR 0002 #61). Rust's f32
+sequence is right on all 300 recorded rows; 6 emitted rows show it misjudging near a threshold (4 of them) and pin the
+tie, the cross term and NaN. The port sums the squared differences in f64 (within 2^-50) and takes crsum's exact sign
+for a near-tie. `lod/select_from_positions_1000` (new) 37.2 → 40.2 µs.
+
+**`json`** follows RFC 8259 for the document and serde's derive for the struct (a `Color` or `UvRect` from an object by
+field name, unknown fields ignored and a duplicated one refused, or from an array of exactly its fields; a `Sprite`
+likewise, its `texture_id` a u64 and `z_order` an i32). Each number is read through the composition rule on bayan's
+typed result: an integer exactly, then `as f32` once; a float as the binary64 nearest the decimal (RFC 8259 §6's
+interoperable reading), then narrowed, refused when that f64 is infinite. `validate.py`'s `json_reference` agrees with
+all 297 recorded rows (the four `_bayan_` rows keep waiting on bayan under their own names), and two emitted rows pin
+the reading: a 26-digit decimal 8·10^-25 above the f32 midpoint 1 + 2^-24, whose binary64 is that midpoint and narrows
+to even (1), and the integer 2^60 + 2^36 + 1, which rounds once, up (its binary64 would be the midpoint, down). The port
+passes both, and a port that took integers through f64 fails the second. No change.

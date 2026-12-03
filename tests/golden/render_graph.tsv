@@ -1,6 +1,6 @@
 # soorat golden corpus, format 1: render_graph
-# recorded: soorat 1.2.0 (rust-old/, oracle feature); libm: glibc 2.44 x86_64 fma
-# regenerate: cargo run --release --locked --manifest-path scripts/oracle/Cargo.toml (never patch a row)
+# expected: the correct value (ADR 0003): each order, count and pass from RenderGraph's documented contract (a topological order of the enabled passes, a cycle's closing edge skipped, ties by insertion and declaration order: scripts/oracle/validate.py's render_graph_reference)
+# regenerate: python3 -I -B scripts/oracle/validate.py . --write (never patch a row)
 # columns: fn<TAB>class<TAB>inputs<TAB>outputs<TAB>note (tokens: scripts/oracle/README.md)
 # rows: 435
 RenderGraph::new	A	i:3 i:4 i:5 s:shadow i:5 s:geometry i:5 s:ssao i:5 s:bloom i:5 s:debug i:5 s:ui i:5 s:post_process i:5 s:missing	v:0 i:0 i:0 n: n: n: n: n: n: n: n:	the graph as built, then queried

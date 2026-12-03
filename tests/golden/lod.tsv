@@ -1,8 +1,8 @@
 # soorat golden corpus, format 1: lod
-# recorded: soorat 1.2.0 (rust-old/, oracle feature); libm: glibc 2.44 x86_64 fma
-# regenerate: cargo run --release --locked --manifest-path scripts/oracle/Cargo.toml (never patch a row)
+# expected: the correct value (ADR 0003): each level, count and squared distance at its exact value (select_from_positions compares the exact squared distance: scripts/oracle/validate.py's lod_reference)
+# regenerate: python3 -I -B scripts/oracle/validate.py . --write (never patch a row)
 # columns: fn<TAB>class<TAB>inputs<TAB>outputs<TAB>note (tokens: scripts/oracle/README.md)
-# rows: 770
+# rows: 776
 LodChain::new	A	v:0	v:0 v:0	chain 0
 LodChain::level_count	A	v:0	i:0	chain 0
 LodChain::new	A	v:1 g:42c80000	v:1 i:0 v:1 g:461c4000	chain 1
@@ -773,3 +773,9 @@ TerrainLod::select_resolution	A	v:1 i:7 v:1 g:7fc00000 g:41f00000	i:7	terrain 5 
 TerrainLod::select_resolution	A	v:1 i:7 v:1 g:7fc00000 g:42960000	i:7	terrain 5 at 75.0
 TerrainLod::select_resolution	A	v:1 i:7 v:1 g:7fc00000 g:43160000	i:7	terrain 5 at 150.0
 TerrainLod::select_resolution	A	v:1 i:7 v:1 g:7fc00000 g:43960000	i:7	terrain 5 at 300.0
+LodChain::select_from_positions	A	v:2 g:402b87ad g:41200000 v:3 g:404cbf2a g:beda36f9 g:3f303597 v:3 g:4029e6a2 g:3fb83dfb g:40222c3d	i:1	ADR 0003: the exact squared distance 6.2e-8 past level 0's, where Rust's f32 sum lands within it: level 1
+LodChain::select_from_positions	A	v:2 g:3fb04f66 g:41200000 v:3 g:3f400089 g:3f9424e7 g:3f8a0ba4 v:3 g:3ff335c2 g:3f627691 g:3fe493a4	i:0	ADR 0003: the exact squared distance 3.5e-8 within level 0's, where Rust's f32 sum lands past it: level 0
+LodChain::select_from_positions	A	v:2 g:00000000 g:3f800000 v:3 g:17800000 g:00000000 g:00000000 v:3 g:00000000 g:00000000 g:00000000	i:1	ADR 0003: a threshold of 0 and a distance 2^-80, whose f32 square underflows to 0: past it, level 1
+LodChain::select_from_positions	A	v:2 g:3f800000 g:40000000 v:3 g:3f800000 g:30800000 g:00000000 v:3 g:00000000 g:00000000 g:00000000	i:1	ADR 0003: a threshold of 1 and a distance² of 1 + 2^-60, which f32 absorbs: past it, level 1
+LodChain::select_from_positions	A	v:2 g:40a00000 g:40c00000 v:3 g:40800000 g:40c00000 g:3f800000 v:3 g:3f800000 g:40000000 g:3f800000	i:0	ADR 0003: a distance² of exactly 25 at threshold 5, the object off the origin: level 0
+LodChain::select_from_positions	A	v:2 g:3f800000 g:40000000 v:3 g:7fc00000 g:00000000 g:00000000 v:3 g:00000000 g:00000000 g:00000000	i:1	ADR 0003: a NaN camera: no level matches, the last

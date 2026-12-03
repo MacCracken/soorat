@@ -1,0 +1,48 @@
+# lod.bcyr — level-of-detail selection (M1 part c). Rust 1.2.0 has no bench for it, so this is an extra: a 4-level
+# chain and 1,000 objects selected from their positions (the exact squared distance, ADR 0003).
+
+include "tests/lib.cyr"
+include "src/lod.cyr"
+
+var _sink = 0;
+
+# Runs the LOD bench.
+fn main(): i64 {
+    alloc_init();
+    var d[16];
+    store32(&d, 0x41200000);                      # 10
+    store32(&d + 4, 0x41C80000);                  # 25
+    store32(&d + 8, 0x42480000);                  # 50
+    store32(&d + 12, 0x42C80000);                 # 100
+    var chain = SrLodChain_new(&d, 4);
+    var pos = alloc(1000 * 12);
+    var j = 0;
+    while (j < 1000) {                            # objects spread over 0 … 120 along a skewed line
+        var t: f64 = f64_from(j) * 0.12;
+        store32(pos + j * 12, f32_from(t));
+        store32(pos + j * 12 + 4, f32_from(t * 0.5));
+        store32(pos + j * 12 + 8, f32_from(0.0 - (t * 0.25)));
+        j = j + 1;
+    }
+    var cam[16];
+    store32(&cam, 0);
+    store32(&cam + 4, 0x3F800000);
+    store32(&cam + 8, 0);
+    var b = bench_new("lod/select_from_positions_1000");
+    bench_batch_start(b);
+    var i = 0;
+    while (i < 200) {
+        j = 0;
+        while (j < 1000) {
+            _sink = _sink + SrLodChain_select_from_positions(chain, &cam, pos + j * 12);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    bench_batch_stop(b, 200);
+    bench_report(b);
+    return 0;
+}
+
+var exit_code = main();
+sys_exit_group(exit_code);
