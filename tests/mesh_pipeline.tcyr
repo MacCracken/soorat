@@ -1,0 +1,33 @@
+# mesh_pipeline.tcyr — the ported tests of Rust 1.2.0's src/mesh_pipeline.rs (M6 part b): so far `depth_buffer_format`,
+# with DepthBuffer (src/mesh_pipeline.cyr); the mesh pipeline's tests follow it. tests/gpu_line.cyr creates, resizes
+# and reads depth buffers on a device.
+
+include "tests/lib.cyr"
+include "src/compute.cyr"
+include "src/texture.cyr"
+include "src/sprite_pipeline.cyr"
+include "src/mesh_pipeline.cyr"
+include "tests/support.cyr"
+
+# Runs the ported tests and soorat's own.
+fn main() {
+    alloc_init();
+
+    test_group("depth_buffer_format");
+    assert_eq(SR_DEPTH_BUFFER_FORMAT, MABDA_TEXFMT_DEPTH32F, "FORMAT is Depth32Float");
+    assert_eq(mabda_texfmt_is_depth(SR_DEPTH_BUFFER_FORMAT), 1, "a depth format to mabda");
+
+    test_group("cyrius: a side below 1 is 1, as Rust's max(1)");
+    assert_eq(_sr_depth_side(0), 1, "0 -> 1");
+    assert_eq(_sr_depth_side(0 - 5), 1, "a negative side -> 1");
+    assert_eq(_sr_depth_side(1), 1, "1");
+    assert_eq(_sr_depth_side(8192), 8192, "8192");
+    assert_eq(sizeof(SrDepthBuffer), 8, "SrDepthBuffer: its target");
+    assert_eq(SrDepthBuffer_new(0, 4, 4), 0, "no context: 0, its record freed");
+    assert_eq(SrDepthBuffer_drop(0, 0), 0, "dropping 0 is a no-op");
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

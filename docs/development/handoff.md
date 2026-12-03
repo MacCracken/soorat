@@ -546,8 +546,16 @@ This is large, so take small bites (CLAUDE.md, *Task Sizing*), each gated.
        cross-check reads `shaders/` first. Class G's first analytic scenes are in tests/gpu_sprite.cyr: every pixel
        against `gs_model`, an integer model whose premises (pixel-aligned sprites, channels 0 and 1, alpha 0 or 1,
        nearest sampling at centres) make every byte mandated. Reuse it for the line pipeline's flat lines.
-     - **Next: part b's line pipeline** (`debug_draw.rs`'s `LinePipeline`, with depth), then `mesh_pipeline.rs`. Copy
-       each shader verbatim into `shaders/` with its `[embed]` entry and the profiles' `embed` lists.
+     - **Part b, second bite: the line pipeline and the depth buffer, done 2026-12-03** (port-parity §7.7, ADR 0002
+       #70): `src/line_pipeline.cyr` and `src/mesh_pipeline.cyr` (so far `SrDepthBuffer` only), `shaders/line.wgsl`
+       (`SR_WGSL_LINE`). tests/gpu_line.cyr's `gl_model`: axis-aligned lines through pixel centres, ends past the edges,
+       depths at least ⅛ from the cleared ½.
+     - **Next: part b's mesh pipeline** (the rest of `mesh_pipeline.rs`: `Mesh`, `MeshPipeline`, the uniforms'
+       `Default`s and `set_model`, `MeshDrawParams`) into `src/mesh_pipeline.cyr`, with `pbr.wgsl` (and whatever else it
+       binds) verbatim in `shaders/` and its `[embed]` entry and the profiles' `embed` lists. Its lit scenes are class
+       G's sampled half: derive the tolerance from WGSL's accuracy rules first (ADR 0003 #7). It is the third pipeline:
+       the sprite and line pipelines' shared steps (`_sr_spp_*`, `_sr_lp_*`: the identity uniform and its bind group,
+       the free-what-is-set drop) are worth extracting then, not before.
      - **Waiting on the sampled half:** Rust's `sprite_grid` scene (scenes.json) isn't analytic (an sRGB atlas,
        translucent tints, a rotated sprite); it needs the tolerance derived from the sRGB conversion and blending
        rules, which the lit scenes derive anyway.

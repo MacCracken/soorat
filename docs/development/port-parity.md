@@ -3112,3 +3112,48 @@ sampled half's tolerance derivation.
 **Ledgers.** Rust tests 331 → 336 (pipeline.rs's 2, gpu_smoke.rs's 3: `rust_test_ledger.py` maps gpu_smoke.rs to the
 GPU programs, one per pipeline). Surface 534 → 559 ported (pipeline.rs's 22 and lib.rs's 3 re-exports). No bench: the
 draws' CPU work is the batch's, benched since M2 (`pipeline/batch_to_vertices_*`), and the rest is the GPU's.
+
+### 7.7 Part b, second bite: the line pipeline and the depth buffer (2026-12-03)
+
+**What.** `src/line_pipeline.cyr` (Rust's `LinePipeline` and `LineVertex::layout`, from `debug_draw.rs`) and
+`src/mesh_pipeline.cyr`, so far holding only Rust's `DepthBuffer` (the mesh pipeline follows in part b's third bite),
+both in `[lib.gpu]` and `[lib.ranga]` (ADR 0002 #70). Rust's `line.wgsl` is in `shaders/`, verbatim, embedded as
+`SR_WGSL_LINE`. The pipeline is Rust's: the view-projection in group 0 (the identity until `update_view_proj`), mabda's
+line vertex preset, a line list, alpha blending, and a Depth32Float depth test, LessEqual, with depth writes off. `draw`
+loads and stores both the colour target and the depth buffer, as Rust's does. The vertices upload straight from the
+batch's array, since SrLineVertex is the GPU's layout, so a line draw has no staging. `SrLineVertex_layout` is mabda's
+`GPU_VERTEX_LAYOUT_LINE` preset. `SrDepthBuffer` holds a mabda depth render target, which has Rust's usage plus COPY_SRC,
+so its depths read back.
+
+**Class G, analytic.** tests/gpu_line.cyr compares every pixel with `gl_model`, an integer model:
+- **coverage**: lines are horizontal or vertical through pixel centres, with both ends past the target's edges. The
+  rasterization rules a device may use for a 1-pixel line (a parallelogram one pixel wide, Bresenham, the diamond-exit
+  rule) disagree only at endpoints and on diagonals, so every one of them covers exactly the line's row or column;
+- **depth**: the buffer is cleared to ½ and never written, so z ≤ ½ draws and z > ½ doesn't. Every z is at least ⅛ from
+  ½, because an interpolated depth exactly equal to the buffer's isn't mandated bit for bit. The depth buffer reads back
+  ½ at every pixel;
+- **values**: channels and alphas of 0 or 1, as the sprites' (§7.6); later lines in a batch draw over earlier ones
+  (WebGPU's primitive order).
+
+The scenes:
+- a new pipeline drawing with its identity view-projection (clip y = 1/16 is row 7's centre);
+- with the pixel projection (x/16 − 1, 1 − y/8, z; every entry and product exact), five lines: a drawn line under a
+  later one, which wins at the crossing because depth isn't written; a line behind the buffer's ½; one at alpha 0; and
+  a later line over an earlier one;
+- `draw_into_pass` in the caller's pass with the depth attachment;
+- the depth buffer: new(0, 0) pairs with a 1 × 1 colour target, so it is 1 × 1; resize to 32 × 16 gives a new target
+  that clears to ½; a resize to 9000 is refused and the old target kept; new past 8192 is 0.
+
+**Tests.** tests/line_pipeline.tcyr ports Rust's `line_vertex_layout`, reading the preset back from mabda's documented
+pipeline descriptor: stride 28, per vertex, float32x3 at 0 location 0, float32x4 at 12 location 1. It adds the embedded
+shader and the early returns (16 assertions). tests/mesh_pipeline.tcyr ports Rust's `depth_buffer_format` and adds the
+side clamp (9). tests/gpu_line.cyr has 28 assertions on the Radeon. **15 mutations each fail it:**
+- the pipeline: depth writes on (3), compare Always (2) or Greater (3), a line strip (2), blending off (2);
+- the uniforms: no view-projection write (2), no initial identity (1);
+- the draw: 2 vertices short (3), half the upload (3), the depth cleared (4), the colour cleared (3), no pipeline set (9);
+- the depth buffer: a zero side made 2 (3), a refused resize releasing the old target (1), a resize keeping the old one
+  (4).
+
+**Ledgers.** Rust tests 336 → 338 (`line_vertex_layout`, `depth_buffer_format`). Surface 559 → 572 ported and 98 → 99
+n/a, the new n/a being `DepthBuffer::view`, which mabda's record holds (`surface_parity.py`'s EXCEPTIONS). No bench: a
+line draw's CPU work is the batch's shapes, benched since M2.

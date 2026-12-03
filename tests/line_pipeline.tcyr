@@ -1,0 +1,55 @@
+# line_pipeline.tcyr — the ported test of Rust 1.2.0's src/debug_draw.rs that M6 owns, `line_vertex_layout` (the other
+# 15 are tests/debug_geom.tcyr's, M2), and soorat's own checks that need no device. tests/gpu_line.cyr draws on one
+# (scripts/gpu_test.sh line).
+#
+# `SrLineVertex_layout` is mabda's GPU_VERTEX_LAYOUT_LINE preset (ADR 0002 #70); the test applies it to a mabda pipeline
+# descriptor and reads the vertex buffer back from the descriptor's documented layout (mabda's src/gpu_types.cyr
+# header: vertex buffers at +176, each stride +0, step mode +8, attribute count +16, then 24-byte attributes: format,
+# offset, location). The expected values are WebGPU's for LineVertex: stride 28; float32x3 at 0, location 0;
+# float32x4 at 12, location 1 (scripts/oracle/gen_layout.py's VERTEX_FORMATS, checked against shaders/line.wgsl).
+
+include "tests/lib.cyr"
+include "src/compute.cyr"
+include "src/texture.cyr"
+include "src/sprite_pipeline.cyr"
+include "src/mesh_pipeline.cyr"
+include "src/line_pipeline.cyr"
+include "tests/support.cyr"
+
+# Runs the ported test and soorat's own.
+fn main() {
+    alloc_init();
+
+    test_group("line_vertex_layout");
+    var d = gpu_pipeline_desc_new(0, "vs_main");
+    assert(d != 0, "a pipeline descriptor");
+    assert_eq(gpu_pipeline_desc_vertex_preset(d, SrLineVertex_layout()), 0, "the preset applies");
+    assert_eq(load64(d + 64), 1, "one vertex buffer");
+    var vb = d + 176;
+    assert_eq(load64(vb), 28, "array_stride 28");
+    assert_eq(load64(vb + 8), GPU_STEP_VERTEX, "stepped per vertex");
+    assert_eq(load64(vb + 16), 2, "2 attributes");
+    assert(load64(vb + 24) == GPU_VERTEX_FLOAT32X3 && load64(vb + 32) == 0 && load64(vb + 40) == 0,
+      "position: float32x3 at 0, location 0");
+    assert(load64(vb + 48) == GPU_VERTEX_FLOAT32X4 && load64(vb + 56) == 12 && load64(vb + 64) == 1,
+      "colour: float32x4 at 12, location 1");
+    assert_eq(sizeof(SrLineVertex), 28, "the stride is SrLineVertex's size");
+
+    test_group("cyrius: the embedded shader is shaders/line.wgsl");
+    assert_eq(SR_WGSL_LINE_len(), 642, "642 bytes");
+    assert_eq(memeq(SR_WGSL_LINE(), "// Debug line vertex + fragment shader.", 39), 1, "its first line");
+    assert_eq(load8(SR_WGSL_LINE() + 642), 0, "NUL-terminated");
+
+    test_group("cyrius: an empty batch draws nothing and touches no GPU object");
+    var b = SrLineBatch_new();
+    assert_eq(SrLinePipeline_draw(0, 0, 0, 0, b), 0, "draw: 0");
+    assert_eq(SrLinePipeline_draw_into_pass(0, 0, 0, b), 0, "draw_into_pass: 0");
+    SrLineBatch_drop(b);
+    assert_eq(sizeof(SrLinePipeline), 40, "SrLinePipeline: five words");
+    assert_eq(SrLinePipeline_drop(0, 0), 0, "dropping 0 is a no-op");
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

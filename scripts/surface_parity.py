@@ -154,6 +154,8 @@ EXCEPTIONS = {
                                         "API; one namespace (ADR 0002 #3, #65)",
     "texture::Texture::view": "mabda's texture record carries its view, which `gpu_bg_texture` binds: SrTexture holds the "
                               "record and the sampler (ADR 0002 #65)",
+    "mesh_pipeline::DepthBuffer::view": "mabda's render target record carries its view, which `gpu_pass_desc_depth` "
+                                        "attaches: SrDepthBuffer holds the record (ADR 0002 #70)",
     "texture::CubemapTexture": "mabda's cube texture: `gpu_texture_create_cube(ctx, size, fmt, mip_count)` (6 layers, a "
                                "cube view) and `gpu_texture_write_layer_level` per face (each face's exact size "
                                "checked), with `sr_create_default_sampler` for 1.0's sampler; one namespace (ADR 0002 #3)",

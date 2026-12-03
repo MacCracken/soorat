@@ -1,0 +1,55 @@
+# mesh_pipeline.cyr — Rust 1.2.0's src/mesh_pipeline.rs (M6 part b): so far its DepthBuffer, which the line pipeline
+# (src/line_pipeline.cyr) draws against; the mesh pipeline itself follows in part b's third bite. Its uniform structs
+# (CameraUniforms, LightUniforms, ShadowPassUniforms) are src/layout.cyr's (M1).
+#
+# **OPTIONAL**: the `[lib.gpu]` profile (ADR 0002 #63), on mabda's @public API (#65). A DepthBuffer is a mabda depth
+# render target (`gpu_render_target_create` with MABDA_TEXFMT_DEPTH32F, Rust's Depth32Float), whose record carries
+# its view, so SrDepthBuffer has no `view` field (as SrTexture, #65). mabda gives a depth target Rust's usage,
+# RENDER_ATTACHMENT | TEXTURE_BINDING (sampled later as SSAO's depth input), plus COPY_SRC, so its depths read back
+# (`gpu_render_target_read`). Rust clamps a zero size to 1 so the call never trips validation; so does this.
+
+# A depth buffer: its mabda depth render target. Mirrors `DepthBuffer`.
+struct SrDepthBuffer { texture; }
+
+# The depth buffer's format: MABDA_TEXFMT_DEPTH32F. Mirrors `DepthBuffer::FORMAT` (Depth32Float).
+const SR_DEPTH_BUFFER_FORMAT = MABDA_TEXFMT_DEPTH32F;
+
+# A side of at least 1: Rust's `max(1)` on a u32 (a side below 1 is 1 here, a negative one too).
+#must_use
+fn _sr_depth_side(n): i64 {
+    if (n < 1) { return 1; }
+    return n;
+}
+
+# A width × height depth buffer (each side at least 1): the SrDepthBuffer, freed with SrDepthBuffer_drop, or 0 when
+# mabda refuses the target (a side past the device's 8192: Rust's call would fail wgpu's validation there) or memory
+# runs out. Mirrors `DepthBuffer::new`.
+fn SrDepthBuffer_new(ctx, width, height): i64 {
+    var d = fl_alloc(sizeof(SrDepthBuffer));
+    if (d == 0) { return 0; }
+    var t = gpu_render_target_create(ctx, _sr_depth_side(width), _sr_depth_side(height), SR_DEPTH_BUFFER_FORMAT, 1);
+    if (t == 0) {
+        fl_free(d);
+        return 0;
+    }
+    store64(d, t);
+    return d;
+}
+
+# Replaces d's target by a width × height one (each side at least 1): 0, or SR_ERR_TEXTURE when mabda refuses it (d
+# then keeps its old target). Mirrors `DepthBuffer::resize`.
+fn SrDepthBuffer_resize(d, ctx, width, height): i64 {
+    var t = gpu_render_target_create(ctx, _sr_depth_side(width), _sr_depth_side(height), SR_DEPTH_BUFFER_FORMAT, 1);
+    if (t == 0) { return SR_ERR_TEXTURE; }
+    gpu_render_target_release(ctx, load64(d));
+    store64(d, t);
+    return 0;
+}
+
+# Releases the depth buffer d and its target (d may be 0). Rust's Drop.
+fn SrDepthBuffer_drop(ctx, d) {
+    if (d == 0) { return 0; }
+    gpu_render_target_release(ctx, load64(d));
+    fl_free(d);
+    return 0;
+}

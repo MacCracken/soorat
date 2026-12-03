@@ -22,6 +22,7 @@ dce = true
 # 128 KiB advisory doesn't count them. scripts/gpu_test.sh generates the same functions for the GPU programs.
 [embed]
 SR_WGSL_SPRITE = "shaders/sprite.wgsl"
+SR_WGSL_LINE = "shaders/line.wgsl"
 
 # stdlib leaves, vendored into lib/ by `cyrius deps` and prepended to every compile:
 #   math / ganita — f64_sqrt and the f32 tier (f32_to / f32_from, ganita_f32_*), port plan §9.1
@@ -463,8 +464,10 @@ modules = [
     "src/texture.cyr",
     "src/material.cyr",
     "src/sprite_pipeline.cyr",
+    "src/mesh_pipeline.cyr",
+    "src/line_pipeline.cyr",
 ]
-embed = ["SR_WGSL_SPRITE"]
+embed = ["SR_WGSL_SPRITE", "SR_WGSL_LINE"]
 
 # `ranga` (ADR 0002 #66): the gpu profile plus Texture::from_pixel_buffer, which src/texture_ranga.cyr includes ranga for.
 [lib.ranga]
@@ -503,5 +506,7 @@ modules = [
     "src/material.cyr",
     "src/texture_ranga.cyr",
     "src/sprite_pipeline.cyr",
+    "src/mesh_pipeline.cyr",
+    "src/line_pipeline.cyr",
 ]
-embed = ["SR_WGSL_SPRITE"]
+embed = ["SR_WGSL_SPRITE", "SR_WGSL_LINE"]

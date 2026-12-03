@@ -712,6 +712,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     - **Tests:** tests/sprite_pipeline.tcyr (Rust's 2 tests and soorat's own, 45 assertions: every projection entry
       exact over 14 sizes, 8 refusals), tests/gpu_sprite.cyr on the Radeon (Rust's 3 smoke tests and the scenes, 76
       assertions). 17 mutations each fail it.
+  - **M6 part b, second bite: the line pipeline and the depth buffer** (port-parity §7.7; ADR 0002 #70).
+    `src/line_pipeline.cyr` (`SrLinePipeline`: `new`, `update_view_proj`, `draw`, `draw_into_pass`; `SrLineVertex_layout`,
+    mabda's line preset) and `src/mesh_pipeline.cyr`'s `SrDepthBuffer` (a mabda Depth32Float target; `new` clamps a
+    zero side to 1, `resize` keeps the old target when refused), in both GPU profiles; Rust's `line.wgsl` verbatim in
+    `shaders/` (`SR_WGSL_LINE`). Line draws upload straight from the batch's array.
+    - **Class G:** every pixel of the line scenes against an integer model: axis-aligned lines through pixel centres
+      with their ends past the edges (every line rasterization rule covers the same pixels there), the depth test with
+      writes off (a line behind the cleared ½, a later line winning at a crossing, the buffer reading back ½), alpha 0,
+      `draw_into_pass`, and the identity view-projection of a new pipeline.
+    - **Tests:** tests/line_pipeline.tcyr (Rust's `line_vertex_layout`, read back from mabda's pipeline descriptor; 16
+      assertions), tests/mesh_pipeline.tcyr (Rust's `depth_buffer_format`; 9), tests/gpu_line.cyr on the Radeon (28).
+      15 mutations each fail it.
 
 ### Fixed (M5)
 - The water's normals (`sr_shallow_water_to_mesh`, through `src/viz.cyr`'s height-field builder) took pravash's f64

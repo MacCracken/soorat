@@ -1,0 +1,312 @@
+# gpu_line.cyr — the line pipeline and the depth buffer on a real device (scripts/gpu_test.sh line; M6 part b), on
+# mabda's @public API, with mabda's error channel clear after each check. Rust 1.2.0 has no smoke test of its own for
+# them before M8's post-processing one.
+#
+# **Class G, analytic (ADR 0003 #7).** Each image is compared whole, bit for bit, with the one `gl_model` computes in
+# integers from the definitions, apart from the pipeline:
+# - **coverage**: every line is horizontal or vertical, through pixel centres (y = r + ½ or x = c + ½), with both ends
+#   past the target's edges. The rasterization rules a device may use for a 1-pixel line (a parallelogram one pixel
+#   wide, Bresenham, the diamond-exit rule) differ only at a line's endpoints and on diagonals; on such a line every one
+#   of them covers exactly the pixels of its row or column, and none of the next row's, whose centres lie a whole pixel
+#   away;
+# - **depth**: the buffer is cleared to ½ and the pipeline doesn't write it, so a line at z ≤ ½ draws and one at z > ½
+#   doesn't. Every z is ½ ± ⅛ or more, far from the comparison's edge, since an interpolated depth equal to the
+#   buffer's isn't mandated bit for bit; the depth buffer reads back ½ everywhere;
+# - **values**: every channel 0 or 1 and every alpha 0 or 1, so the blend keeps or replaces (as tests/gpu_sprite.cyr);
+#   lines later in a batch draw over earlier ones (WebGPU keeps primitive order).
+# The view-projection maps the pixel rectangle onto clip space with z through unchanged: x/16 − 1, 1 − y/8, z for a
+# 32 × 16 target, every entry and product exact.
+
+include "tests/lib.cyr"
+include "src/compute.cyr"
+include "src/texture.cyr"
+include "src/sprite_pipeline.cyr"
+include "src/mesh_pipeline.cyr"
+include "src/line_pipeline.cyr"
+
+var _gl_ctx = 0;
+var _GL_HALF = 0x3F000000;           # 0.5f32
+var _GL_W = 32;
+var _GL_H = 16;
+
+# 1 when mabda's error channel is clear, else 0 (its message printed); then clears it.
+fn gl_clean(): i64 {
+    if (gpu_last_error() == GPU_ERR_NONE) { return 1; }
+    print("    mabda: ", 11);
+    println(gpu_last_error_message());
+    gpu_error_clear();
+    return 0;
+}
+
+# n/2 as f32 bits (n a small integer, so exact).
+fn gl_half(n): i64 {
+    return _sr_f32_mul(_sr_i64_to_f32(n), _GL_HALF);
+}
+
+# ── The model ────────────────────────────────────────────────────────────────────────
+
+# The model's lines, at most 16, 5 words each at _gl_rows + i·40: vertical (0 or 1), the row or column, 8·z (an
+# integer), the colour's RGBA8 bytes as a u32, and alpha (0 or 1).
+var _gl_rows: u8[640];
+var _gl_nrows = 0;
+
+# Adds a line to the model and to the batch b: horizontal through row idx's centres, or vertical through column idx's,
+# from −8 to 8 past the far edge, at depth z8/8, in the colour (r, g, bl, a), each 0 or 1.
+fn gl_line(b, vertical, idx, z8, r, g, bl, a) {
+    var row = &_gl_rows + _gl_nrows * 40;
+    store64(row, vertical);
+    store64(row + 8, idx);
+    store64(row + 16, z8);
+    store64(row + 24, r * 0xFF + g * 0xFF00 + bl * 0xFF0000 + a * 0xFF000000);
+    store64(row + 32, a);
+    _gl_nrows = _gl_nrows + 1;
+    var pa: u8[12];
+    var pb: u8[12];
+    var z = _sr_f32_div(_sr_i64_to_f32(z8), _sr_i64_to_f32(8));
+    if (vertical == 1) {
+        store32(&pa, gl_half(2 * idx + 1));
+        store32(&pa + 4, _sr_i64_to_f32(0 - 8));
+        store32(&pb, gl_half(2 * idx + 1));
+        store32(&pb + 4, _sr_i64_to_f32(_GL_H + 8));
+    } else {
+        store32(&pa, _sr_i64_to_f32(0 - 8));
+        store32(&pa + 4, gl_half(2 * idx + 1));
+        store32(&pb, _sr_i64_to_f32(_GL_W + 8));
+        store32(&pb + 4, gl_half(2 * idx + 1));
+    }
+    store32(&pa + 8, z);
+    store32(&pb + 8, z);
+    var c: u8[16];
+    SrColor_new(r * 0x3F800000, g * 0x3F800000, bl * 0x3F800000, a * 0x3F800000, &c);
+    SrLineBatch_line(b, &pa, &pb, &c);
+    return 0;
+}
+
+# The model's image: w × h RGBA8 at img, opaque black, then each line in order where it covers a pixel, passes the depth
+# test (z ≤ ½, the cleared depth, never written) and has alpha 1.
+fn gl_model(img, w, h) {
+    var py = 0;
+    while (py < h) {
+        var px = 0;
+        while (px < w) {
+            var c = 0xFF000000;
+            var k = 0;
+            while (k < _gl_nrows) {
+                var row = &_gl_rows + k * 40;
+                var at = py;
+                if (load64(row) == 1) { at = px; }
+                if (at == load64(row + 8) && load64(row + 16) <= 4 && load64(row + 32) == 1) { c = load64(row + 24); }
+                k = k + 1;
+            }
+            store32(img + (py * w + px) * 4, c);
+            px = px + 1;
+        }
+        py = py + 1;
+    }
+    return 0;
+}
+
+# 1 when the n u32 at got equal those at want; else 0, the first differing ones printed (as pixels of a row of w).
+fn gl_same(got, want, n, w): i64 {
+    var bad = 0;
+    var i = 0;
+    while (i < n) {
+        if (load32(got + i * 4) != load32(want + i * 4)) {
+            if (bad < 4) {
+                print("    (", 5);
+                print_num(i % w);
+                print(", ", 2);
+                print_num(i / w);
+                print("): got ", 7);
+                fmt_hex(load32(got + i * 4));
+                print(" want ", 6);
+                fmt_hex(load32(want + i * 4));
+                println("");
+            }
+            bad = bad + 1;
+        }
+        i = i + 1;
+    }
+    if (bad == 0) { return 1; }
+    return 0;
+}
+
+# 1 when the colour target rt reads back as the model's image.
+fn gl_image_ok(rt): i64 {
+    var got: u8[2048];
+    var want: u8[2048];
+    memset(&got, 0x55, 2048);
+    if (gpu_render_target_read(_gl_ctx, rt, &got, 2048) != 0) { return 0; }
+    gl_model(&want, _GL_W, _GL_H);
+    return gl_same(&got, &want, _GL_W * _GL_H, _GL_W);
+}
+
+# 1 when the depth buffer d reads back ½ (f32 bits 0x3F000000) at every pixel.
+fn gl_depth_half(d): i64 {
+    var got: u8[2048];
+    var want: u8[2048];
+    memset(&got, 0x55, 2048);
+    if (gpu_render_target_read(_gl_ctx, load64(d), &got, 2048) != 0) { return 0; }
+    var i = 0;
+    while (i < 512) {
+        store32(&want + i * 4, 0x3F000000);
+        i = i + 1;
+    }
+    return gl_same(&got, &want, 512, _GL_W);
+}
+
+# Clears the colour target rt to opaque black and the depth buffer d to ½, in a pass of its own: 0, or 1.
+fn gl_clear(rt, d): i64 {
+    var pd = gpu_pass_desc_new();
+    var black: u8[32];
+    memset(&black, 0, 32);
+    store64(&black + 24, 0x3FF0000000000000);    # alpha 1.0 (f64)
+    if (gpu_pass_desc_color(pd, rt, GPU_LOAD_CLEAR, &black) != 0) { return 1; }
+    if (gpu_pass_desc_depth(pd, load64(d), GPU_LOAD_CLEAR, 0x3FE0000000000000) != 0) { return 1; }   # 0.5 (f64)
+    var pass = gpu_render_pass_begin_desc(_gl_ctx, pd);
+    if (pass == 0) { return 1; }
+    return gpu_render_pass_end(_gl_ctx, pass);
+}
+
+# The view-projection: (x, y, z) ↦ (x/16 − 1, 1 − y/8, z), column-major, into m (64 bytes).
+fn gl_pixel_proj(m) {
+    memset(m, 0, 64);
+    store32(m, 0x3D800000);          # 2/32
+    store32(m + 20, 0xBE000000);     # −2/16
+    store32(m + 40, 0x3F800000);     # z kept
+    store32(m + 48, 0xBF800000);     # −1
+    store32(m + 52, 0x3F800000);     # 1
+    store32(m + 60, 0x3F800000);     # w = 1
+    return m;
+}
+
+# ── The checks ───────────────────────────────────────────────────────────────────────
+
+# The scenes on one target: the identity at first, then the pixel projection, the depth test, alpha 0, the order of
+# lines, draw_into_pass.
+fn gl_scenes() {
+    var ctx = _gl_ctx;
+    test_group("cyrius: class G, a new pipeline draws with the identity view-projection");
+    gpu_error_clear();
+    var rt = gpu_render_target_create(ctx, _GL_W, _GL_H, MABDA_TEXFMT_RGBA8, 1);
+    var depth = SrDepthBuffer_new(ctx, _GL_W, _GL_H);
+    var pt, p = SrLinePipeline_new(ctx, MABDA_TEXFMT_RGBA8);
+    if (rt == 0 || depth == 0 || is_ok(pt) != 1) {
+        assert(0 == 1, "a target, a depth buffer and a pipeline");
+        return 0;
+    }
+    assert_eq(gl_clear(rt, depth), 0, "cleared: black, depth 1/2");
+    var b0 = SrLineBatch_new();
+    var pa: u8[12];
+    var pb: u8[12];
+    store32(&pa, 0xC0000000);                    # x −2 (clip space)
+    store32(&pa + 4, 0x3D800000);                # y 1/16: 1 − 1/16 = 15/16 of the half-height down, row 7's centre
+    store32(&pa + 8, 0x3E800000);                # z 1/4
+    store32(&pb, 0x40000000);                    # x 2
+    store32(&pb + 4, 0x3D800000);
+    store32(&pb + 8, 0x3E800000);
+    var white: u8[16];
+    SrColor_new(0x3F800000, 0x3F800000, 0x3F800000, 0x3F800000, &white);
+    SrLineBatch_line(b0, &pa, &pb, &white);
+    assert_eq(SrLinePipeline_draw(p, ctx, rt, depth, b0), 0, "draw");
+    _gl_nrows = 0;
+    var scratch = SrLineBatch_new();
+    gl_line(scratch, 0, 7, 2, 1, 1, 1, 1);       # the model's row for it
+    assert_eq(gl_image_ok(rt), 1, "row 7 white, the rest black");
+    assert(gl_clean() == 1, "no error");
+
+    test_group("cyrius: class G, depth LessEqual without writes, alpha 0 and line order, every pixel");
+    var m: u8[64];
+    assert_eq(SrLinePipeline_update_view_proj(p, ctx, gl_pixel_proj(&m)), 0, "update_view_proj");
+    assert_eq(gl_clear(rt, depth), 0, "cleared");
+    var b = SrLineBatch_new();
+    _gl_nrows = 0;
+    gl_line(b, 0, 4, 2, 1, 0, 0, 1);             # row 4 red, z 1/4
+    gl_line(b, 1, 20, 3, 0, 1, 0, 1);            # column 20 green, z 3/8: over the red at (20, 4), depth unwritten
+    gl_line(b, 0, 10, 6, 1, 1, 1, 1);            # row 10 white, z 3/4: behind the buffer's 1/2, not drawn
+    gl_line(b, 1, 6, 2, 1, 1, 1, 0);             # column 6 white at alpha 0: leaves what is there
+    gl_line(b, 0, 13, 1, 0, 0, 1, 1);            # row 13 blue, z 1/8: over the green at (20, 13)
+    assert_eq(SrLinePipeline_draw(p, ctx, rt, depth, b), 0, "draw");
+    assert_eq(gl_image_ok(rt), 1, "every pixel the model's");
+    assert_eq(gl_depth_half(depth), 1, "the depth buffer still 1/2 everywhere: never written");
+    assert(gl_clean() == 1, "no error");
+
+    test_group("cyrius: class G, draw_into_pass records into the caller's pass");
+    var b2 = SrLineBatch_new();
+    gl_line(b2, 0, 7, 2, 0, 1, 1, 1);            # row 7 cyan, over the green at (20, 7)
+    var pd = gpu_pass_desc_new();
+    gpu_pass_desc_color(pd, rt, GPU_LOAD_LOAD, 0);
+    gpu_pass_desc_depth(pd, load64(depth), GPU_LOAD_LOAD, 0);
+    var pass = gpu_render_pass_begin_desc(ctx, pd);
+    assert(pass != 0, "the caller's pass, with the depth buffer");
+    assert_eq(SrLinePipeline_draw_into_pass(p, ctx, pass, b2), 0, "draw_into_pass");
+    assert_eq(gpu_render_pass_end(ctx, pass), 0, "the caller ends it, the vertex buffer already released");
+    assert_eq(gl_image_ok(rt), 1, "the first draw's lines and row 7");
+    assert(gl_clean() == 1, "no error");
+
+    SrLineBatch_drop(b0);
+    SrLineBatch_drop(scratch);
+    SrLineBatch_drop(b);
+    SrLineBatch_drop(b2);
+    SrLinePipeline_drop(ctx, p);
+    SrDepthBuffer_drop(ctx, depth);
+    gpu_render_target_release(ctx, rt);
+    return 0;
+}
+
+# DepthBuffer's sizes: a zero size is 1 × 1; resize replaces the target, and a refused one keeps it.
+fn gl_depth_buffers() {
+    var ctx = _gl_ctx;
+    test_group("cyrius: DepthBuffer clamps 0 to 1, resizes, and keeps its target when a resize is refused");
+    gpu_error_clear();
+    var d = SrDepthBuffer_new(ctx, 0, 0);
+    assert(d != 0 && load64(d) != 0, "new(0, 0): a target");
+    var one = gpu_render_target_create(ctx, 1, 1, MABDA_TEXFMT_RGBA8, 1);
+    var big = gpu_render_target_create(ctx, _GL_W, _GL_H, MABDA_TEXFMT_RGBA8, 1);
+    var px: u8[4];
+    assert_eq(gpu_render_target_read(ctx, load64(d), &px, 4), 0, "one depth texel reads back");
+    var c32: u8[32];
+    memset(&c32, 0, 32);
+    var pd = gpu_pass_desc_new();
+    gpu_pass_desc_color(pd, one, GPU_LOAD_CLEAR, &c32);
+    assert_eq(gpu_pass_desc_depth(pd, load64(d), GPU_LOAD_CLEAR, 0x3FE0000000000000), 0, "attached");
+    var pass = gpu_render_pass_begin_desc(ctx, pd);
+    assert(pass != 0 && gpu_render_pass_end(ctx, pass) == 0, "it pairs with a 1 x 1 colour target: it is 1 x 1");
+    assert(gl_clean() == 1, "no error");
+    var first = load64(d);
+    assert_eq(SrDepthBuffer_resize(d, ctx, _GL_W, _GL_H), 0, "resize to 32 x 16");
+    assert(load64(d) != 0 && load64(d) != first, "a new target");
+    assert_eq(gl_clear(big, d), 0, "it pairs with a 32 x 16 colour target");
+    assert_eq(gl_depth_half(d), 1, "and clears to 1/2 throughout");
+    var kept = load64(d);
+    assert_eq(SrDepthBuffer_resize(d, ctx, 9000, 4), SR_ERR_TEXTURE, "9000 wide: refused (the limit is 8192)");
+    assert_eq(load64(d), kept, "the old target kept");
+    gpu_error_clear();
+    assert_eq(gl_depth_half(d), 1, "still readable");
+    assert_eq(SrDepthBuffer_new(ctx, 8193, 1), 0, "new past the limit: 0");
+    gpu_error_clear();
+    SrDepthBuffer_drop(ctx, d);
+    gpu_render_target_release(ctx, one);
+    gpu_render_target_release(ctx, big);
+    return 0;
+}
+
+# The launcher's entry: the context from its pre-init, then every check. Exit code: failed assertions, or 77 without
+# an adapter.
+fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
+    wgpu_ffi_init_table(fn_table_ptr);
+    if (preinit_ptr == 0) {
+        println("gpu_line: no adapter");
+        return 77;
+    }
+    var rt, ctx = gpu_context_from_preinit(preinit_ptr);
+    if (ctx == 0) {
+        println("gpu_line: no context");
+        return 77;
+    }
+    _gl_ctx = ctx;
+    gl_scenes();
+    gl_depth_buffers();
+    gpu_context_release(ctx);
+    return assert_summary();
+}
