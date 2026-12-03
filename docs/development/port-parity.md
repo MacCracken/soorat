@@ -671,6 +671,23 @@ own stdlib leaves; the static data against the same leaves without ranga; produc
 `srgb_to_linear`, `linear_to_srgb`: L18, as P11 found) and nothing shared with mabda, chitra, sankoch-zlib or `src/`.
 **Decision** (the maintainer chose the timing, 2026-12-03): the `ranga` profile over `gpu`, its tests their own files.
 
+### 1.28 P34: selah's vendored encoders in the gpu profile (M8 part d, 2026-12-03)
+
+**Question.** What do selah 1.0.1's PNG, BMP and JPEG encoders, vendored as D8's stand-in (`src/selah_enc.cyr`, 940
+lines), and `src/screenshot.cyr` cost a GPU compile? **Method.** The particle program's unit (scripts/gpu_test.sh's
+build/gpu/particles.unit.cyr) compiled by cycc with and without the two files; `size -A` of each object.
+
+| | without | with | difference |
+|---|---:|---:|---:|
+| `.text` | 2,803,496 B | 2,827,960 B | +24,464 B |
+| `.data` (static data) | 64,784 B | 82,128 B | +17,344 B |
+| `.rodata` | 423,656 B | 423,759 B | +103 B |
+
+The static data is mostly the JPEG encoder's two Huffman tables (`i64[1024]` each, 16 KB). A GPU compile then holds
+about 80 KB of the compiler's 128 KiB advisory. Their externals (sankoch's `zlib_compress` and `crc32`, the stdlib's
+allocator) were already in the gpu profile for chitra. No name is shared: the copy is renamed `_sl_` → `_sr_sl_`.
+**Outcome:** kept in the gpu profile, as decided (the screenshot core is the gpu profile's).
+
 ### 1.5 P6, P7 and P8: the GPU path (`scripts/probes/gpu/`)
 
 **Setup.**
@@ -3763,3 +3780,42 @@ All of gpu_smoke's 9 tests are now ported.
 - the alive filter taking life 0;
 - the size missing from the diagonal (the CPU test);
 - in the reference, applied to both the derivation and the exact value: damping per dt·30, and gravity on x.
+
+### 9.4 Part d: the screenshot core (2026-12-03)
+
+**The port** (ADR 0002 #82; in the gpu profile, as decided):
+- **`src/screenshot.cyr`** (new) holds ScreenshotFormat, `sr_encode_pixels`, `sr_capture_render_target` and
+  `sr_save_to_file`.
+- **The encoders** are selah 1.0.1's PNG, BMP and JPEG, vendored by the new `scripts/vendor_selah_enc.py` into
+  `src/selah_enc.cyr` (D8's stand-in for L9; renamed, so the `screenshot` profile's selah won't collide). Their cost is
+  probe P34 (§1.28): +17 KB of static data a GPU compile.
+- **L31 filed:** mabda's public API reads no texture's or render target's size back, so `sr_capture_render_target`
+  takes the size from its caller. The request is
+  `mabda/docs/development/issues/2026-12-03-texture-size-and-format-accessors.md`.
+
+**The oracle** (ADR 0003 #7's M8 decision):
+- **The fixtures.** Eight patterns are encoded in each format and must equal their fixtures in
+  `tests/golden/screenshot/` byte for byte.
+- **The checker.** The new `scripts/oracle/check_screenshots.py` (in CI and the gate) validates those fixtures with
+  stdlib decoders written from the specifications, independently of the encoders:
+  - **PNG:** the signature, every chunk's CRC, IHDR, IDAT inflated and unfiltered. Every filter type is exercised, one
+    pattern built so that Average wins.
+  - **BMP:** the file header, the V4 header and its fields, each channel through its mask, rows bottom-up.
+  - **JPEG:** the markers, a baseline 8-bit three-component SOF0 at the pattern's size, stuffed entropy data and EOI.
+- **The results.** PNG and BMP decode back to the pattern exactly. JPEG has no single correct output, so its bytes are
+  checked as the vendored encoder's own output at quality 75.
+- **A second decoder.** chitra decodes each encoding again: PNG and BMP to the pattern exactly, JPEG to its size.
+- **Regenerating.** Each test run writes its encodings to `build/screenshot/`; after an encoder changes,
+  `check_screenshots.py . --write` validates them and makes them the fixtures.
+
+**The device** (tests/gpu_screenshot.cyr, 7 assertions; Rust has no device test of capture): captures of an Rgba8 target
+and an Rgba8 sRGB one (a copy reads the stored bytes as they are) equal the encodings of their pixels in all three
+formats; a zero size and a size other than the target's are refused.
+
+**Rust's tests:** the 7 core tests are in tests/screenshot.tcyr; the 3 selah-typed ones are part e's.
+
+**Mutation:**
+- Seven damaged fixtures are each refused by the checker: a stale CRC, a pixel changed with the CRCs fixed, a BMP pixel,
+  a top-down BMP, a JPEG's width, a missing EOI, and an Average row relabelled Sub.
+- 5 of 6 port mutants fail the test. Removing the overflow check is equivalent: only a side of 2^31 or more lets
+  w·h·4 wrap, and selah's encoders refuse those sides.

@@ -1,0 +1,103 @@
+# gpu_screenshot.cyr — screenshot.rs's capture_render_target on a real device (scripts/gpu_test.sh screenshot; M8 part
+# d), on mabda's @public API, with mabda's error channel clear after each check. Rust has no device test of it: here
+# an 8 × 4 Rgba8 target (and an Rgba8 sRGB one: a copy reads the stored bytes as they are) is written with a pattern,
+# and each capture must equal sr_encode_pixels of the same pixels, byte for byte, in all three formats; a zero size and
+# a size that isn't the target's are refused.
+
+include "tests/lib.cyr"
+include "src/compute.cyr"
+include "src/texture.cyr"
+include "src/sprite_pipeline.cyr"
+include "src/mesh_pipeline.cyr"
+include "src/shadow.cyr"
+include "src/environment.cyr"
+include "src/hdr.cyr"
+include "src/postprocess.cyr"
+include "src/ssao.cyr"
+include "src/gpu_particles.cyr"
+include "src/selah_enc.cyr"
+include "src/screenshot.cyr"
+
+var _gss_ctx = 0;
+
+# 1 when mabda's error channel is clear, else 0 (its message printed); then clears it.
+fn gss_clean(): i64 {
+    if (gpu_last_error() == GPU_ERR_NONE) { return 1; }
+    print("    mabda: ", 11);
+    println(gpu_last_error_message());
+    gpu_error_clear();
+    return 0;
+}
+
+# The 8 × 4 pattern (tests/screenshot.tcyr's gradient formula) into out.
+fn gss_pattern(out) {
+    var i = 0;
+    while (i < 128) {
+        var x = (i / 4) % 8;
+        var y = (i / 4) / 8;
+        var c = i % 4;
+        store8(out + i, (x * 13 + y * 29 + c * 71 + (x * y) % 17) & 0xFF);
+        i = i + 1;
+    }
+    return out;
+}
+
+# Captures and checks the 8 × 4 target t (holding the pattern) in the three formats.
+fn gss_captures(t, what) {
+    var ctx = _gss_ctx;
+    var a = arena_allocator_growable(1 << 12);
+    var px: u8[128];
+    gss_pattern(&px);
+    var same = 1;
+    var f = 0;
+    while (f < 3) {
+        var cl = 0;
+        var el = 0;
+        var ct, cb = sr_capture_render_target(ctx, t, 8, 4, f, a, &cl);
+        var et, eb = sr_encode_pixels(8, 4, &px, 128, f, &el);
+        if (is_ok(ct) != 1 || is_ok(et) != 1 || cl != el || memeq(cb, eb, cl) != 1) { same = 0; }
+        f = f + 1;
+    }
+    assert_eq(same, 1, what);
+    return 0;
+}
+
+# The launcher's entry. Exit code: failed assertions, or 77 without an adapter.
+fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
+    wgpu_ffi_init_table(fn_table_ptr);
+    if (preinit_ptr == 0) {
+        println("gpu_screenshot: no adapter");
+        return 77;
+    }
+    var rt0, ctx = gpu_context_from_preinit(preinit_ptr);
+    if (ctx == 0) {
+        println("gpu_screenshot: no context");
+        return 77;
+    }
+    _gss_ctx = ctx;
+    gpu_error_clear();
+    var px: u8[128];
+    gss_pattern(&px);
+
+    test_group("cyrius: capture_render_target reads the target back and encodes it as encode_pixels does");
+    var t = gpu_render_target_create(ctx, 8, 4, MABDA_TEXFMT_RGBA8, 1);
+    assert(t != 0 && gpu_texture_write(ctx, t, &px, 128) == 0, "an 8 × 4 Rgba8 target holding the pattern");
+    gss_captures(t, "PNG, JPEG and BMP each the encoding of the pixels, byte for byte");
+    var s = gpu_render_target_create(ctx, 8, 4, MABDA_TEXFMT_RGBA8_SRGB, 1);
+    assert(s != 0 && gpu_texture_write(ctx, s, &px, 128) == 0, "an 8 × 4 Rgba8 sRGB target holding the pattern");
+    gss_captures(s, "the sRGB target's stored bytes, read back as they are");
+    assert(gss_clean() == 1, "no error");
+
+    test_group("cyrius: capture_render_target refuses a zero size and a size that isn't the target's");
+    var a = arena_allocator_growable(1 << 12);
+    var len = 0;
+    var z0, z1 = sr_capture_render_target(ctx, t, 0, 4, SR_SCREENSHOT_FORMAT_PNG, a, &len);
+    assert(is_ok(z0) == 0 && z1 == SR_ERR_SCREENSHOT, "width 0");
+    var w0, w1 = sr_capture_render_target(ctx, t, 16, 4, SR_SCREENSHOT_FORMAT_PNG, a, &len);
+    assert(is_ok(w0) == 0 && w1 == SR_ERR_SCREENSHOT && len == 0, "16 × 4 for an 8 × 4 target: the readback refused");
+    gpu_error_clear();
+    gpu_render_target_release(ctx, t);
+    gpu_render_target_release(ctx, s);
+    gpu_context_release(ctx);
+    return assert_summary();
+}

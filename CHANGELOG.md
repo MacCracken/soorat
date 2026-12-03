@@ -830,6 +830,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     pending since M0, now replays. tests/gpu_particles.cyr checks six particles after five steps against ranges
     `gen_post.py` derives, and Rust's two particle smoke tests (38 assertions); tests/gpu_particles.tcyr holds Rust's 5
     tests. 8 of 8 mutations fail it.
+  - **M8 part d: the screenshot core** (port-parity §9.4; ADR 0002 #82). **`src/screenshot.cyr`** (new, every GPU
+    profile): ScreenshotFormat, `sr_encode_pixels`, `sr_capture_render_target`, `sr_save_to_file`, encoding through
+    selah 1.0.1's encoders vendored as **`src/selah_enc.cyr`** by the new **`scripts/vendor_selah_enc.py`** (D8's
+    stand-in for L9; probe P34: +17 KB of static data). mabda reads no texture's size back, so the capture takes it
+    from its caller (L31, filed in mabda).
+    - **`scripts/oracle/check_screenshots.py`** (new; CI and the gate): stdlib PNG and BMP decoders and a JPEG structure
+      check validate the 24 fixtures in `tests/golden/screenshot/`, which tests/screenshot.tcyr's encodings must equal
+      (Rust's 7 core tests with them). tests/gpu_screenshot.cyr checks captures on the Radeon.
 
 ### Fixed (M6)
 - **`face_mip_chain`'s NaN sign depended on the CPU** (ADR 0002 #48). An f16 level whose taps include a NaN, or both

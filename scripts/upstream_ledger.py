@@ -49,6 +49,7 @@ STANDINS = {
     "L10": ("M9", "the reduced drm subset (D8, ADR 0002 #11): where connector, mode and render-node queries are missing"),
     "L28": ("M6", "the device's max_texture_dimension_2d read as MABDA_MAX_TEXTURE_DIM_2D (8192): src/texture.cyr"),
     "L30": ("M8", "SSAO's occlusion rendered into Rgba8 or Rgba16Float: src/ssao.cyr"),
+    "L31": ("M8", "capture_render_target takes the target's size from its caller: src/screenshot.cyr"),
 }
 # Row -> why no marker is due.
 NO_STANDIN = {

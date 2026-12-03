@@ -1,0 +1,95 @@
+# screenshot.cyr — Rust 1.2.0's src/screenshot.rs, its core (M8 part d): ScreenshotFormat, encode_pixels,
+# capture_render_target and save_to_file. The six selah-typed functions (Rust's `screenshot` feature) are the
+# `[lib.screenshot]` profile's (M8 part e).
+#
+# **OPTIONAL**: the `[lib.gpu]` profile (ADR 0002 #63; the maintainer's M8 decision), after src/selah_enc.cyr, on
+# mabda's @public API (#65, #69; ADR 0002 #82).
+#
+# **Encoding.** Rust encodes through the `image` crate; here through selah 1.0.1's PNG, BMP and JPEG encoders, vendored
+# in src/selah_enc.cyr as D8's stand-in for L9 (selah's public raw-RGBA encoder):
+# - PNG: 8-bit RGBA, each row's filter the least sum of absolute values, one zlib stream (sankoch, level 6);
+# - BMP: a BITMAPV4HEADER, BI_BITFIELDS with the alpha declared, bottom-up rows of B, G, R, A;
+# - JPEG: baseline, JFIF YCbCr 4:4:4, the quality `image` defaults to (75); the alpha ignored, as Rust strips it.
+# The bytes are the encoders', not Rust's (ADR 0003 #7's M8 decision): PNG and BMP must decode back to the pixels
+# exactly, and JPEG must be the vendored encoder's own output.
+#
+# The buffers are the encoders' freelist buffers: free a result with fl_free. Rust's Err(RenderError::Screenshot(..))
+# is Err(SR_ERR_SCREENSHOT); its message isn't carried (ADR 0002 #1). Rust's tracing events are sakshi events
+# (src/log.cyr), without their fields (ADR 0002 #17).
+
+# A screenshot's encoding. Mirrors `ScreenshotFormat`.
+enum SrScreenshotFormat {
+    SR_SCREENSHOT_FORMAT_PNG = 0;
+    SR_SCREENSHOT_FORMAT_JPEG = 1;
+    SR_SCREENSHOT_FORMAT_BMP = 2;
+}
+
+# The default format, PNG. Mirrors `impl Default for ScreenshotFormat`.
+#must_use
+fn SrScreenshotFormat_default(): i64 {
+    return SR_SCREENSHOT_FORMAT_PNG;
+}
+
+# The file extension of format: "png", "jpg" or "bmp" (a NUL-terminated string), or 0 for an unknown format. Mirrors
+# `ScreenshotFormat::extension`.
+#must_use
+fn SrScreenshotFormat_extension(format): i64 {
+    if (format == SR_SCREENSHOT_FORMAT_PNG) { return "png"; }
+    if (format == SR_SCREENSHOT_FORMAT_JPEG) { return "jpg"; }
+    if (format == SR_SCREENSHOT_FORMAT_BMP) { return "bmp"; }
+    return 0;
+}
+
+# The width × height RGBA8 pixels (len bytes at rgba) encoded as format: Ok(the bytes, a freelist buffer: free it with
+# fl_free), their length stored at len_out; Err(SR_ERR_SCREENSHOT) when width·height·4 overflows, len is not
+# width·height·4, the format is unknown, or the encoder refuses (a zero side, a buffer it can't allocate). width and
+# height are u32. Mirrors `encode_pixels`.
+fn sr_encode_pixels(width, height, rgba, len, format, len_out): Result {
+    _sr_debug("soorat::screenshot: encoding pixels");
+    store64(len_out, 0);
+    var w = width & 0xFFFFFFFF;
+    var h = height & 0xFFFFFFFF;
+    if (h != 0 && w > 0x3FFFFFFFFFFFFFFF / 4 / h) { return Err(SR_ERR_SCREENSHOT); }
+    if (len != w * h * 4) { return Err(SR_ERR_SCREENSHOT); }
+    var out = 0;
+    if (format == SR_SCREENSHOT_FORMAT_PNG) {
+        out = _sr_sl_png_encode(rgba, w, h, len_out);
+    } elif (format == SR_SCREENSHOT_FORMAT_JPEG) {
+        out = _sr_sl_jpeg_encode(rgba, w, h, SR_SL_JPEG_QUALITY, len_out);
+    } elif (format == SR_SCREENSHOT_FORMAT_BMP) {
+        out = _sr_sl_bmp_encode(rgba, w, h, len_out);
+    }
+    if (out == 0) {
+        store64(len_out, 0);
+        return Err(SR_ERR_SCREENSHOT);
+    }
+    return Ok(out);
+}
+
+# The width × height RGBA8 render target target (a mabda colour target) read back and encoded as format, as
+# sr_encode_pixels: Ok(the bytes), their length at len_out, or Err(SR_ERR_SCREENSHOT) when the readback or the encoding
+# fails. Rust reads the size from its RenderTarget; mabda's public API has no accessor for a target's size, so the
+# caller passes it (L31). The pixels are read into a buffer from the allocator a (the caller's frame arena; ADR 0002
+# #74). Mirrors `capture_render_target`.
+# UPSTREAM(L31): mabda:docs/development/issues/2026-12-03-texture-size-and-format-accessors.md
+fn sr_capture_render_target(ctx, target, width, height, format, a, len_out): Result {
+    _sr_debug("soorat::screenshot: capturing render target");
+    store64(len_out, 0);
+    var w = width & 0xFFFFFFFF;
+    var h = height & 0xFFFFFFFF;
+    if (w == 0 || h == 0 || w > MABDA_MAX_TEXTURE_DIM_2D || h > MABDA_MAX_TEXTURE_DIM_2D) {
+        return Err(SR_ERR_SCREENSHOT);
+    }
+    var n = w * h * 4;
+    var px = alloc_via(a, n);
+    if (px == 0) { return Err(SR_ERR_SCREENSHOT); }
+    if (gpu_render_target_read(ctx, target, px, n) != 0) { return Err(SR_ERR_SCREENSHOT); }
+    return sr_encode_pixels(w, h, px, n, format, len_out);
+}
+
+# Writes the len encoded bytes at encoded to the file at path (a NUL-terminated string), creating or truncating it: 0,
+# or SR_ERR_SCREENSHOT when the file can't be written in full. Rust returns Result<()>. Mirrors `save_to_file`.
+fn sr_save_to_file(encoded, len, path): i64 {
+    if (file_write_all(path, encoded, len) != len) { return SR_ERR_SCREENSHOT; }
+    return 0;
+}

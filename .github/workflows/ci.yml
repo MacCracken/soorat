@@ -64,6 +64,9 @@ jobs:
       - name: Post-chain class G ranges current (tests/post_cases.cyr, from scripts/oracle/gen_post.py)
         run: python3 -I -B scripts/oracle/gen_post.py . --check
 
+      - name: Screenshot fixtures decode back exactly (tests/golden/screenshot, scripts/oracle/check_screenshots.py)
+        run: python3 -I -B scripts/oracle/check_screenshots.py . --check
+
       - name: glTF fixtures current (tests/golden/gltf/spec_*, from scripts/oracle/gen_gltf.py)
         run: python3 -I -B scripts/oracle/gen_gltf.py . --check
 
@@ -85,3 +88,4 @@ jobs:
       # job after Build, preceded by `cyrius distlib`.
       - run: python3 -I -B scripts/doc_examples.py . --check
       - run: python3 -I -B scripts/vendor_crmath.py . --check   # ../kimiya isn't checked out on CI: reports "unverified"
+      - run: python3 -I -B scripts/vendor_selah_enc.py . --check   # ../selah isn't checked out on CI: reports "unverified"

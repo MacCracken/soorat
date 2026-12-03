@@ -24,6 +24,7 @@ python3 -I -B scripts/oracle/gen_tables.py . [--check]    # src/tables_data.cyr
 python3 -I -B scripts/oracle/gen_gltf.py . [--check]      # tests/golden/gltf/spec_*
 python3 -I -B scripts/oracle/gen_lit.py . [--check]       # tests/lit_cases.cyr: class G's lit ranges (M6, M7)
 python3 -I -B scripts/oracle/gen_post.py . [--check]      # tests/post_cases.cyr: class G's post-chain ranges (M8)
+python3 -I -B scripts/oracle/check_screenshots.py . --check # tests/golden/screenshot/: the encodings decoded back (M8)
 cyrius test --bounds tests/parity.tcyr                    # replay the corpus against the port
 ```
 

@@ -653,13 +653,14 @@ d, the screenshot core; e, the `screenshot` profile.
 - **Part c: done 2026-12-03** (port-parity §9.3, ADR 0002 #81): `src/particle_params.cyr` (core),
   `src/gpu_particles.cyr` on mabda's compute tier, tests/gpu_particles.tcyr and tests/gpu_particles.cyr; the
   `MAX_PARTICLES` row replays; gpu_smoke's 9 tests all ported.
-- **Next: part d, the screenshot core.** `ScreenshotFormat` (`extension`), `encode_pixels` (PNG, JPEG, BMP through
-  selah 1.0.1's private encoders, vendored as D8's stand-in for L9: `_sl_png_encode`, `_sl_jpeg_encode`,
-  `_sl_bmp_encode`, with an `UPSTREAM(L9)` marker), `capture_render_target` (a render target's readback), `save_to_file`;
-  Rust's 10 screenshot.rs tests (some may be the `screenshot` feature's: part e). The oracle (ADR 0003 #7's M8
-  decision): PNG and BMP decoded back exactly by an independent stdlib decoder in `scripts/oracle` (zlib and the PNG and
-  BMP specifications), JPEG equal to the vendored encoder's own output, valid, and decoding (chitra) to its size.
-  Measure the vendored encoders' binary cost first.
+- **Part d: done 2026-12-03** (port-parity §9.4, ADR 0002 #82): `src/screenshot.cyr`, `src/selah_enc.cyr` (vendored by
+  `scripts/vendor_selah_enc.py`, renamed `_sr_sl_`; probe P34), `scripts/oracle/check_screenshots.py` and the fixtures in
+  `tests/golden/screenshot/` (after an encoder change: run tests/screenshot.tcyr, then `check_screenshots.py . --write`),
+  tests/screenshot.tcyr, tests/gpu_screenshot.cyr; L31 (texture size accessors) filed in mabda.
+- **Next: part e, the `screenshot` profile.** Probe P33 first (selah 1.0.1 as a dependency: its size and static data,
+  name clashes; P31's method); then `[lib.screenshot]` = `gpu` + selah + a bridge file with `to_selah_format`,
+  `capture_screenshot`, `capture_screenshot_region`, `annotate_capture`, `redact_capture`, `copy_to_clipboard` and
+  Rust's 3 selah-typed tests. Then M8's close (three targets).
 
 ## The maintainer's standing rules
 

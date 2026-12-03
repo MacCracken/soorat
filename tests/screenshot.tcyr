@@ -1,0 +1,219 @@
+# screenshot.tcyr — Rust 1.2.0's seven core src/screenshot.rs tests (M8 part d; its three selah-typed tests are the
+# `screenshot` profile's, part e), and soorat's own checks of the encoders, which need no device.
+#
+# **The oracle** (ADR 0003 #7's M8 decision). Eight test patterns (`ss_pattern`; scripts/oracle/check_screenshots.py
+# builds the same) are encoded as PNG, BMP and JPEG, and each encoding must equal its fixture in
+# tests/golden/screenshot/ byte for byte. The fixtures are the vendored encoders' own output, validated by that script's
+# stdlib decoders: a PNG or BMP must decode back to the pattern exactly, a JPEG must be well formed at the pattern's
+# size. Each run writes its encodings to build/screenshot/; after an encoder changes, `check_screenshots.py . --write`
+# validates them and makes them the fixtures. Here chitra (an independent decoder) decodes each again: PNG and BMP to
+# the pattern exactly, JPEG to its size.
+
+include "tests/lib.cyr"
+include "src/compute.cyr"
+include "src/texture.cyr"
+include "src/sprite_pipeline.cyr"
+include "src/mesh_pipeline.cyr"
+include "src/shadow.cyr"
+include "src/environment.cyr"
+include "src/hdr.cyr"
+include "src/postprocess.cyr"
+include "src/ssao.cyr"
+include "src/gpu_particles.cyr"
+include "src/selah_enc.cyr"
+include "src/screenshot.cyr"
+include "tests/support.cyr"
+
+# The patterns: name, width, height, formula (0: Rust's (i·7) mod 251 over the bytes; 1: one colour; 2: a gradient
+# with varying alpha; 3: row 0 a gradient, every later byte ⌊(left + up)/2⌋, so PNG's Average filter wins each later
+# row and is exercised). Mirrored in scripts/oracle/check_screenshots.py's PATTERNS.
+var _SS_COUNT = 8;
+
+# Pattern k's (name, width, height, formula, colour): the colour packs RGBA for formula 1.
+fn ss_meta(k): (i64, i64) {
+    if (k == 0) { return ("rust5x3", 5 * 65536 + 3 * 256 + 0); }
+    if (k == 1) { return ("red2x2", 2 * 65536 + 2 * 256 + 1); }
+    if (k == 2) { return ("black4x4", 4 * 65536 + 4 * 256 + 1); }
+    if (k == 3) { return ("grad17x9", 17 * 65536 + 9 * 256 + 2); }
+    if (k == 4) { return ("one1x1", 1 * 65536 + 1 * 256 + 1); }
+    if (k == 5) { return ("wide64x1", 64 * 65536 + 1 * 256 + 2); }
+    if (k == 6) { return ("tall1x64", 1 * 65536 + 64 * 256 + 2); }
+    return ("avg12x6", 12 * 65536 + 6 * 256 + 3);
+}
+
+# Formula 1's colour for pattern k (RGBA bytes packed little-endian).
+fn ss_colour(k): i64 {
+    if (k == 1) { return 0xFF0000FF; }
+    if (k == 2) { return 0; }
+    return 0x4E382210;
+}
+
+# Writes pattern k's pixels at out (w·h·4 bytes) and returns their length.
+fn ss_pattern(k, out): i64 {
+    var nm, m = ss_meta(k);
+    var w = m >> 16;
+    var h = (m >> 8) & 0xFF;
+    var f = m & 0xFF;
+    var n = w * h * 4;
+    var i = 0;
+    while (i < n) {
+        var px = i / 4;
+        var x = px % w;
+        var y = px / w;
+        var c = i % 4;
+        var v = 0;
+        if (f == 0) { v = (i * 7) % 251; }
+        if (f == 1) { v = (ss_colour(k) >> (c * 8)) & 0xFF; }
+        if (f == 2) { v = (x * 13 + y * 29 + c * 71 + (x * y) % 17) & 0xFF; }
+        if (f == 3) {
+            if (y == 0) {
+                v = (x * 37 + c * 11 + 5) & 0xFF;
+            } else {
+                var left = 0;
+                if (x > 0) { left = load8(out + i - 4); }
+                v = (left + load8(out + i - w * 4)) / 2;
+            }
+        }
+        store8(out + i, v);
+        i = i + 1;
+    }
+    return n;
+}
+
+# "build/screenshot/<name>.<ext>" or "tests/golden/screenshot/<name>.<ext>" (fixture 1) into out, NUL-terminated.
+fn ss_path(out, fixture, name, ext): i64 {
+    var p = out;
+    var dir = "build/screenshot/";
+    if (fixture == 1) { dir = "tests/golden/screenshot/"; }
+    var n = strlen(dir);
+    memcpy(p, dir, n);
+    p = p + n;
+    n = strlen(name);
+    memcpy(p, name, n);
+    p = p + n;
+    store8(p, 46);
+    p = p + 1;
+    n = strlen(ext);
+    memcpy(p, ext, n);
+    store8(p + n, 0);
+    return out;
+}
+
+# 1 when the n bytes at b equal the file at path, else 0.
+fn ss_same_file(path, b, n): i64 {
+    var len = 0;
+    var f = file_read_whole(path, &len);
+    if (f == 0 || len != n) { return 0; }
+    return memeq(f, b, n);
+}
+
+# Runs the ported tests and soorat's own.
+fn main() {
+    alloc_init();
+    sys_mkdir("build", 0x1ED);
+    sys_mkdir("build/screenshot", 0x1ED);
+    var px: u8[1088];
+    var len = 0;
+
+    test_group("encode_every_format_roundtrips_dimensions");
+    var n = ss_pattern(0, &px);
+    var f = 0;
+    var dims = 1;
+    while (f < 3) {
+        var t, b = sr_encode_pixels(5, 3, &px, n, f, &len);
+        var err: u8[8];
+        var img = 0;
+        if (is_ok(t) == 1) { img = chitra_image_decode(b, len, &err); }
+        if (img == 0 || chitra_image_width(img) != 5 || chitra_image_height(img) != 3) { dims = 0; }
+        if (f == SR_SCREENSHOT_FORMAT_PNG && img != 0) {
+            assert_eq(memeq(chitra_image_pixels(img), &px, n), 1, "PNG is lossless: decoded back exactly");
+        }
+        f = f + 1;
+    }
+    assert_eq(dims, 1, "PNG, JPEG and BMP each decode to 5 × 3");
+
+    test_group("encode_pixels_roundtrip_png");
+    n = ss_pattern(1, &px);
+    var pt, png = sr_encode_pixels(2, 2, &px, n, SR_SCREENSHOT_FORMAT_PNG, &len);
+    assert(is_ok(pt) == 1 && load32(png) == 0x474E5089, "the PNG magic bytes");
+
+    test_group("encode_pixels_jpeg");
+    n = ss_pattern(2, &px);
+    var jt, jpg = sr_encode_pixels(4, 4, &px, n, SR_SCREENSHOT_FORMAT_JPEG, &len);
+    assert(is_ok(jt) == 1 && load16(jpg) == 0xD8FF, "the JPEG magic bytes");
+
+    test_group("encode_pixels_size_mismatch");
+    var mt, mv = sr_encode_pixels(2, 2, &px, 10, SR_SCREENSHOT_FORMAT_PNG, &len);
+    assert(is_ok(mt) == 0 && mv == SR_ERR_SCREENSHOT, "10 bytes for 2 × 2: Err(Screenshot)");
+
+    test_group("screenshot_format_extension");
+    assert_eq(memeq(SrScreenshotFormat_extension(SR_SCREENSHOT_FORMAT_PNG), "png", 4), 1, "png");
+    assert_eq(memeq(SrScreenshotFormat_extension(SR_SCREENSHOT_FORMAT_JPEG), "jpg", 4), 1, "jpg");
+    assert_eq(memeq(SrScreenshotFormat_extension(SR_SCREENSHOT_FORMAT_BMP), "bmp", 4), 1, "bmp");
+
+    test_group("screenshot_format_default_is_png");
+    assert_eq(SrScreenshotFormat_default(), SR_SCREENSHOT_FORMAT_PNG, "PNG");
+
+    test_group("save_to_file_roundtrip");
+    var magic: u8[4];
+    store32(&magic, 0x474E5089);
+    assert_eq(sr_save_to_file(&magic, 4, "build/screenshot/soorat_screenshot_test.png"), 0, "saved");
+    assert_eq(ss_same_file("build/screenshot/soorat_screenshot_test.png", &magic, 4), 1, "read back the same 4 bytes");
+
+    test_group("cyrius: every pattern and format equals its validated fixture; chitra decodes each again");
+    var path: u8[96];
+    var fixtures = 1;
+    var decoded = 1;
+    var k = 0;
+    while (k < _SS_COUNT) {
+        var name, m = ss_meta(k);
+        var w = m >> 16;
+        var h = (m >> 8) & 0xFF;
+        n = ss_pattern(k, &px);
+        f = 0;
+        while (f < 3) {
+            var et, e = sr_encode_pixels(w, h, &px, n, f, &len);
+            if (is_ok(et) != 1) {
+                fixtures = 0;
+            } else {
+                var ext = SrScreenshotFormat_extension(f);
+                file_write_all(ss_path(&path, 0, name, ext), e, len);
+                if (ss_same_file(ss_path(&path, 1, name, ext), e, len) != 1) {
+                    print("    differs from its fixture: ", 30);
+                    println(&path);
+                    fixtures = 0;
+                }
+                var er: u8[8];
+                var img = chitra_image_decode(e, len, &er);
+                if (img == 0 || chitra_image_width(img) != w || chitra_image_height(img) != h) { decoded = 0; }
+                if (img != 0 && f != SR_SCREENSHOT_FORMAT_JPEG && memeq(chitra_image_pixels(img), &px, n) != 1) {
+                    decoded = 0;
+                }
+                if (f == SR_SCREENSHOT_FORMAT_JPEG) {
+                    var jl = 0;
+                    var own = _sr_sl_jpeg_encode(&px, w, h, 75, &jl);
+                    if (own == 0 || jl != len || memeq(own, e, len) != 1) { fixtures = 0; }
+                }
+            }
+            f = f + 1;
+        }
+        k = k + 1;
+    }
+    assert_eq(fixtures, 1, "8 patterns × 3 formats byte for byte; JPEG the encoder's own output at quality 75");
+    assert_eq(decoded, 1, "chitra: PNG and BMP back to the pattern exactly, JPEG to its size");
+
+    test_group("cyrius: the refusals");
+    var o0, o1 = sr_encode_pixels(0xFFFFFFFF, 0xFFFFFFFF, &px, 0, SR_SCREENSHOT_FORMAT_PNG, &len);
+    assert(is_ok(o0) == 0 && o1 == SR_ERR_SCREENSHOT, "w·h·4 overflows: Err(Screenshot)");
+    var z0, z1 = sr_encode_pixels(0, 4, &px, 0, SR_SCREENSHOT_FORMAT_BMP, &len);
+    assert(is_ok(z0) == 0 && z1 == SR_ERR_SCREENSHOT && len == 0, "a zero side: the encoder refuses");
+    var u0, u1 = sr_encode_pixels(1, 1, &px, 4, 7, &len);
+    assert(is_ok(u0) == 0 && u1 == SR_ERR_SCREENSHOT, "an unknown format");
+    assert_eq(SrScreenshotFormat_extension(7), 0, "an unknown format has no extension");
+    assert_eq(sr_save_to_file(&magic, 4, "build/no/such/dir/x.png"), SR_ERR_SCREENSHOT, "an unwritable path");
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);
