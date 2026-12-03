@@ -24,7 +24,7 @@ We are porting **away from Rust to Cyrius**.
 
 - **Rust 1.2.0** (tag `1.2.0`) is frozen in `rust-old/` as the functionality reference.
 - **The Cyrius port (2.0.0) has M0–M5 ported, the whole CPU track, and Part 0 is complete** (2026-12-03). The
-  maintainer's last commit is `cc93397` ("matrix", the exact decomposition); Part 0f is uncommitted in this tree.
+  maintainer's last commit is `50233d4` ("0f"); the removal of Part 0's leftovers is uncommitted in this tree.
   - **Every golden row expects the correct value** (ADR 0003): 28,249 rows in 29 modules, all class A, compared bit
     for bit. 26,975 sit on the inputs the deleted Rust generator chose, and 1,274 were emitted for edges and
     near-ties. Each header names its reference: `validate.py`, or `gen_layout.py` for `layout`. No side table is left.
@@ -49,7 +49,7 @@ We are porting **away from Rust to Cyrius**.
   dependency). It has its consumer, `tests/p12_mabda.tcyr`, committed in `c137b6f`. Its binary and static-data cost
   is not recorded yet. That measurement is step 2 of M6.
 - **Each Part 0 bite is committed by the maintainer** (`git log`; the CHANGELOG and port-parity §6 say what each
-  changed). **Uncommitted in this tree: Part 0f** (below).
+  changed). **Uncommitted in this tree: Part 0's leftovers removed** (0f, below).
 
 ## Part 0: correctness becomes the oracle (complete 2026-12-03)
 
@@ -491,9 +491,10 @@ This is large, so take small bites (CLAUDE.md, *Task Sizing*), each gated.
     one class, the `validate.py` and `gen_tables.py` sections) and plan §5 (class A for the corpus; B, C, E, R and
     B-img retired; G at M6). The plan's, state's and port-parity's generator-era passages carry their supersession
     inline; the CHANGELOG has the entry.
-  - **Left, for a bite of its own:** `validate.py`'s 18 uncalled functions (279 lines, chiefly the class-E era's
-    emulations of Rust's f32 sequence), and tests/parity_core.cyr's classes B–E and R and side-table loading, which
-    no row reaches.
+  - **The leftovers removed (2026-12-03, port-parity §6.27):** `validate.py`'s 12 dead items (the rest of what
+    looked unused feeds the probes in `scripts/probes/math/`) and `rederive_module`'s `keep`; tests/parity_core.cyr
+    keeps class A alone (1,240 → 696 lines), refuses another class and fails a module whose side table reappears,
+    and the replay files lose their four stub class hooks.
 
 ## Then M6, the GPU core
 
@@ -592,8 +593,9 @@ python3 -I -B scripts/vendor_crmath.py --check
   - An integer literal passed to an `f32` parameter goes through a variable first.
   - Assign an untyped-return call to an `f64` local before doing arithmetic with it.
   - Typed-pointer casts are helpers that return `*T`.
-- **The side tables are retired** (Part 0). `validate.py --write` fails if one reappears, and every row is class A;
-  tests/parity_core.cyr still reads `.e.tsv`, `.cr.tsv` and `.r.tsv`. Never add a row in that form.
+- **The side tables are retired** (Part 0), and every row is class A. `validate.py`'s check and the parity harness
+  both fail if a `.e.tsv`, `.cr.tsv` or `.r.tsv` reappears, and the harness fails a row of another class. A new case
+  is an emitted row in `validate.py`.
 - **The scripts read plan §14:** a milestone is done when its Status cell has ✅. Closing one changes the ledgers'
   generated pages, so regenerate `rust-test-ledger.md` and `docs/benchmarks-rust-v-cyrius.md` afterwards.
 

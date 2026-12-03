@@ -218,6 +218,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     - **Every header names its reference:** `constants.tsv`'s header named the deleted cargo generator and glibc;
       now, like all 29 headers, it names `validate.py` (or `gen_layout.py` for `layout`).
     - **Removed:** `validate.py`'s last side-table code (the writer and the platform header it read).
+    - **Removed (the leftovers, port-parity §6.27):** `validate.py`'s 12 dead items and `rederive_module`'s `keep`
+      (the models the probes import stay); tests/parity_core.cyr's other classes, side-table loading, measured and
+      accepted outcomes and shadow comparisons (1,240 → 696 lines), with the replay files' four stub hooks. The
+      harness now fails a row of another class and a module whose side table reappears. Every module's outcome is
+      unchanged, and `validate.py --write` leaves the corpus byte-identical.
     - **Rewritten:** `validate.py`'s docstring and `scripts/oracle/README.md` describe the correctness reference
       alone, and every module row there is current. Plan §5 has one corpus class (A); B, C, E, R and B-img are
       retired. The plan's, state's and port-parity's generator-era passages carry their supersession inline, and

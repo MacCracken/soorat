@@ -473,7 +473,7 @@ Retired by ADR 0003 (historical in §6, §14 and port-parity): **B** (≤ 2 ulp,
 **C** (a transcendental's ulp bound, with `.cr.tsv` correctly rounded rows), **E** (Rust's formula in f64 rounded
 once, the differing rows in `.e.tsv`), **R** (an adopted formula's rows in `.r.tsv`) and selah's **B-img** (it
 returns with class G's reference). Each of their rows is now class A against the correct value, and no side table is
-left.
+left: the parity harness fails a row of another class and a module whose side table reappears.
 
 Rules:
 - **Never widen a tolerance to make a row pass.** A failure is a port defect, a reference defect (fixed in

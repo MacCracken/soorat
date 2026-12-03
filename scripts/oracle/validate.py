@@ -394,14 +394,13 @@ def math_reference(fn, ins):
 EMITTED = "ADR 0003: "   # the note prefix of a row emitted here (its inputs built in Python), not recorded from Rust
 
 
-def rederive_module(module, expected, derive, extra=(), rename=None, keep=(), renote=None):
+def rederive_module(module, expected, derive, extra=(), rename=None, renote=None):
     """A re-derived module (ADR 0003): every row of tests/golden/<module>.tsv gets the outputs `derive(fn, ins, outs)`
     returns (its correct values, as a token list), class A; the inputs and notes are kept. `extra` rows (fn, inputs,
     an output template, a note starting EMITTED) replace the previously emitted ones at the end of the file. `rename`
     (fn, inputs) gives a row's name, for rows that wait on a dependency, and `renote` (fn, inputs, note) its note.
-    --write writes the file and removes the module's retired side tables (.e.tsv, .cr.tsv, .r.tsv); the check fails
-    on any difference, or on a side table still present. `keep` names functions whose rows wait for a later bite: they keep their recorded class and
-    outputs, and the module's side tables stay (its check owns them). Returns the failure count."""
+    --write writes the file and removes any retired side table (.e.tsv, .cr.tsv, .r.tsv); the check fails on any
+    difference, or on a side table present. Returns the failure count."""
     path = os.path.join(GOLDEN, f"{module}.tsv")
     _, body = rows(path)
     body = [r for r in body if not r[4].startswith(EMITTED)] + [[fn, "A", ins, outs, note] for fn, ins, outs, note in extra]
@@ -409,15 +408,14 @@ def rederive_module(module, expected, derive, extra=(), rename=None, keep=(), re
         body = [[rename(fn, ins), cls, ins, outs, note] for fn, cls, ins, outs, note in body]
     if renote is not None:
         body = [[fn, cls, ins, outs, renote(fn, ins, note)] for fn, cls, ins, outs, note in body]
-    out_rows = [f"{fn}\t{cls}\t{ins}\t{outs}\t{note}" if fn in keep else
-                f"{fn}\tA\t{ins}\t{derive(fn, ins, outs)}\t{note}" for fn, cls, ins, outs, note in body]
+    out_rows = [f"{fn}\tA\t{ins}\t{derive(fn, ins, outs)}\t{note}" for fn, cls, ins, outs, note in body]
     head = [f"# soorat golden corpus, format 1: {module}",
             f"# expected: the correct value (ADR 0003): {expected}",
             "# regenerate: python3 -I -B scripts/oracle/validate.py . --write (never patch a row)",
             "# columns: fn<TAB>class<TAB>inputs<TAB>outputs<TAB>note (tokens: scripts/oracle/README.md)",
             f"# rows: {len(out_rows)}"]
     text = "\n".join(head + out_rows) + "\n"
-    sides = [] if keep else [os.path.join(GOLDEN, module + ext) for ext in (".e.tsv", ".cr.tsv", ".r.tsv")]
+    sides = [os.path.join(GOLDEN, module + ext) for ext in (".e.tsv", ".cr.tsv", ".r.tsv")]
     failures = 0
     if WRITE:
         with open(path, "w", encoding="utf-8") as f:
@@ -486,8 +484,8 @@ def g_tokens(template, values):
 
 
 def seq_tokens(vals, idx=None):
-    """A fresh `v:n g:…` token list for the f32 values vals, then `v:m i:…` for the indices idx when given: a class-E
-    output whose length can differ from Rust's (an f32 overflow Rust guards on, which f64 doesn't reach)."""
+    """A fresh `v:n g:…` token list for the f32 values vals, then `v:m i:…` for the indices idx when given: an output
+    whose length can differ from Rust's (an f32 overflow Rust guards on, which the exact value doesn't reach)."""
     out = [f"v:{len(vals)}"] + ["g:%08x" % bits(v) for v in vals]
     if idx is not None:
         out += [f"v:{len(idx)}"] + [f"i:{i}" for i in idx]
@@ -501,7 +499,6 @@ def same(a, b):
 # ── color: Rust's f32 sequence (D4 rule a), re-derived ──────────────────────────────
 
 F32_255 = 255.0
-LUMA = (from_bits(0x3E59B3D0), from_bits(0x3F371759), from_bits(0x3D93DD98))   # 0.2126f32, 0.7152f32, 0.0722f32
 
 
 def clamp32(x, lo, hi):
@@ -758,13 +755,6 @@ def check_color():
 # ── lights: copies, and the spot cones' cos correctly rounded (ADR 0002 #16) ──────────
 
 F32_0_1 = from_bits(0x3DCCCCCD)   # 0.1f32
-
-
-def cos_cr(x):
-    """The correctly rounded f32 cos of an f32: glibc's f64 cos (correctly rounded) rounded once."""
-    if math.isnan(x) or math.isinf(x):
-        return math.nan
-    return r32(math.cos(x))
 
 
 def light_default():
@@ -1616,7 +1606,6 @@ def check_color_optics():
 
 
 # ── json: serde's derive semantics for Color, as serde_json 1.0.154 reads ────────────────────────────────
-
 
 
 def int_to_f32(n):
@@ -3136,9 +3125,11 @@ def check_terrain():
         "exact slopes (scripts/oracle/validate.py's terrain_reference)", terrain_reference, terrain_extra_rows())
 
 
-# ── heightfield and terrain (recorded), and M5's meshes: Rust's f32 sequence; f64 once for class E ──────────────
+# ── mesh helpers, and the measurement models ──────────────────────────────────────────────────────────────────────
+# A model with an `f32` flag evaluates Rust's f32 sequence (true) or the f64-once method the port used before
+# ADR 0003 (false). Neither is an expected value: the probes in scripts/probes/math/ use them to measure Rust and
+# that method against the correctness reference.
 
-PI32 = from_bits(0x40490FDB)
 EPS32 = from_bits(0x34000000)
 WHITE4 = [1.0, 1.0, 1.0, 1.0]
 
@@ -3183,40 +3174,6 @@ def xz_mesh(nx, nz, ox, oz, gy, dx, dz, f32, color=None):
     return vs, idx
 
 
-def hf_mesh(cols, rows, ox, oz, dx, dz, height, color, f32):
-    q = _q(f32)
-    if cols == 0 or rows == 0:
-        return [], []
-    hs = []
-    for iz in range(rows):
-        for ix in range(cols):
-            h = height(ix, iz)
-            hs.append(h if math.isfinite(h) else 0.0)
-
-    def slope(base, i, stride, n, step):
-        lo, hi = max(i - 1, 0), min(i + 1, n - 1)
-        span = q((hi - lo) * step)
-        if math.isnan(span) or abs(span) <= EPS32:
-            return 0.0
-        return q(q(hs[base + lo * stride] - hs[base + hi * stride]) / span)
-    inu, inv = q(1.0 / max(cols - 1, 1)), q(1.0 / max(rows - 1, 1))
-    vs = []
-    for iz in range(rows):
-        for ix in range(cols):
-            y = hs[iz * cols + ix]
-            sx = slope(iz * cols, ix, 1, cols, dx)
-            sz = slope(ix, iz, cols, rows, dz)
-            ln = q(math.sqrt(q(q(q(sx * sx) + 1.0) + q(sz * sz))))
-            vs.append(vtx((q(ox + q(ix * dx)), y, q(oz + q(iz * dz))), (q(sx / ln), q(1.0 / ln), q(sz / ln)),
-                          (q(ix * inu), q(iz * inv)), color(ix, iz, y)))
-    idx = []
-    for r in range(rows - 1):
-        for c in range(cols - 1):
-            tl = r * cols + c
-            idx += [tl, tl + cols, tl + 1, tl + 1, tl + cols, tl + cols + 1]
-    return vs, idx
-
-
 def flat(vs):
     return [x for v in vs for x in v]
 
@@ -3244,7 +3201,7 @@ def signed_t_ref(v, mn, mx, mag):
     return clamp32(r32(abs(v) / sc), 0.0, 1.0) if mag else clamp32(r32(v / sc), -1.0, 1.0)
 
 
-# ── animation (M3 part b): brackets and lerp in Rust's f32 (A); slerp and joint chains in f64 once (E) ──────────
+# ── animation (M3 part b) ─────────────────────────────────────────────────────────────────────────────────────────
 
 F32_9995 = from_bits(0x3F7FDF3B)     # 0.9995f32
 F32_1E_12 = from_bits(0x2B8CBCCC)    # 1e-12f32
@@ -3546,7 +3503,6 @@ def _local_exact(j):
                 out.append(r32(f))
         out.append(0.0)
     return out + list(t) + [1.0]
-
 
 
 # ── slerp's reference (Part 0c, ADR 0002 #45) ────────────────────────────────────────────────────
@@ -5354,7 +5310,6 @@ def gl_meshes_ref(g):
     return meshes, images
 
 
-
 def gl_anims_ref(g):
     """load_gltf_animations: a skeleton per skin (a joint's parent is its parent node when that is a joint of the
     skin; a joint below a non-joint node below a joint can't be represented and is refused), its bind matrices
@@ -5528,7 +5483,7 @@ def check_gltf():
     return failures
 
 
-# ── shadow (M4 part a): the matrices and splits in f64 once (E), the atlas exact (A) ─────────────────────────
+# ── shadow (M4 part a) ────────────────────────────────────────────────────────────────────────────────────────────
 
 F32_0_001 = from_bits(0x3A83126F)    # 0.001f32
 
@@ -6599,11 +6554,10 @@ def pbr_optics_reference(fn, ins, outs):
     raise ValueError(f"pbr_optics: {fn}: no reference")
 
 
-# ── acoustic (M5 part a): the core rows exact (A); the renderers in f64 once (E) ─────────────────────────────────
+# ── acoustic (M5 part a) ──────────────────────────────────────────────────────────────────────────────────────────
 
 F32_0_2 = from_bits(0x3E4CCCCD)       # 0.2f32
 F32_1E_10 = from_bits(0x2EDBE6FF)     # 1e-10f32
-F32_CORNFLOWER = [from_bits(0x3EC8B439), from_bits(0x3F158106), from_bits(0x3F6DD2F2), 1.0]
 
 
 def fmin(a, b):
@@ -6621,37 +6575,8 @@ def lerp_color(a, b, t):
     return [r32(p + r32(r32(q - p) * t)) for p, q in zip(a, b)]
 
 
-def cr_exp(x):
-    """e^x correctly rounded to f64 (decimal at 60 digits)."""
-    if math.isnan(x):
-        return math.nan
-    if x > 710.0:
-        return math.inf
-    if x < -746.0:
-        return 0.0
-    with decimal.localcontext() as ctx:
-        ctx.prec = 60
-        return float(decimal.Decimal(x).exp())
-
-
-def cr_log10(x):
-    """log10(x) correctly rounded to f64 (decimal at 60 digits)."""
-    if math.isnan(x) or x < 0.0:
-        return math.nan
-    if x == 0.0:
-        return -math.inf
-    if math.isinf(x):
-        return math.inf
-    with decimal.localcontext() as ctx:
-        ctx.prec = 60
-        return float(decimal.Decimal(x).log10())
-
-
-CR_LN10 = 2.302585092994046   # ln 10 correctly rounded (0x40026BB1BBB55516)
-
-
 def ray_lines(src, paths, ca, cb, f32):
-    """`ray_paths_to_lines`' vertices: Rust's f32 band average (f32 true), or the f64 one rounded once (class E)."""
+    """`ray_paths_to_lines`' vertices: Rust's f32 band average (f32 true), or the f64 one rounded once (the old f64-once method)."""
     out = []
     for path in paths:
         prev, energy = src, 1.0
@@ -6970,7 +6895,7 @@ def decay_exact(dc_in, prm):
 
 
 def pressure_slice_ref(dims, vals, org, sp, y, mode, alpha, f32):
-    """`pressure_map_slice`'s mesh: Rust's f32 slice height (f32 true) or the f64 one rounded once (class E)."""
+    """`pressure_map_slice`'s mesh: Rust's f32 slice height (f32 true) or the f64 one rounded once (the old f64-once method)."""
     nx, ny, nz = dims
     n = nx * ny * nz
     if y >= ny or n == 0 or n > len(vals):
@@ -8033,7 +7958,7 @@ def check_acoustic():
     return bad
 
 
-# ── thermo (M5 part c): the core rows exact (A); the renderers in f64 once (E) ────────────────────────────────
+# ── thermo (M5 part c) ────────────────────────────────────────────────────────────────────────────────────────────
 
 EPS64 = 2.220446049250313e-16
 F32_0_1 = from_bits(0x3DCCCCCD)   # 0.1f32
@@ -8083,34 +8008,6 @@ def finite_bounds(vs):
         lo = v if v <= lo else lo
         hi = v if v >= hi else hi
     return lo, hi
-
-
-def diagram_lines(pts, ox, oy, oz, xs, ys, color, f32):
-    if len(pts) < 2:
-        return []
-    bx, by = finite_bounds([p[0] for p in pts]), finite_bounds([p[1] for p in pts])
-    if bx is None or by is None:
-        return []
-    rx, ry = fmax(bx[1] - bx[0], EPS64), fmax(by[1] - by[0], EPS64)
-    out = []
-    for p, q2 in zip(pts, pts[1:]):
-        if not all(math.isfinite(c) for c in p + q2):
-            continue
-        ends = []
-        for e in (p, q2):
-            ux, uy = (e[0] - bx[0]) / rx, (e[1] - by[0]) / ry
-            if f32:
-                ends.append([r32(ox + r32(r32(ux) * xs)), r32(oy + r32(r32(uy) * ys)), oz])
-            else:
-                ends.append([r32(ox + ux * xs), r32(oy + uy * ys), oz])
-        out += ends[0] + color + ends[1] + color
-    return out
-
-
-def cycle_lines(ts, pv, origin, xs, ys, tsc, pvc, off, f32):
-    pvx = r32(origin[0] + off) if f32 else origin[0] + off
-    return (diagram_lines(ts, origin[0], origin[1], origin[2], xs, ys, tsc, f32)
-            + diagram_lines(pv, pvx, origin[1], origin[2], xs, ys, pvc, f32))
 
 
 def network_positions(n, center, radius, f32, alt=None):
@@ -8167,42 +8064,6 @@ def network_lines(temps, edges, conds, center, radius, ns, f32, pos):
     return out
 
 
-def flux_lines(dims, vecs, sp, mm, y, scale, f32):
-    nx, ny = dims
-    if nx * ny == 0 or nx * ny > len(vecs):
-        return []
-    q = _q(f32)
-    if math.isfinite(mm) and mm > 0.0:
-        mxm = r32(mm) if f32 else mm
-    else:
-        hi = finite_bounds([math.sqrt(v[0] * v[0] + v[1] * v[1]) for v in vecs])
-        mxm = 0.0 if hi is None else (r32(hi[1]) if f32 else hi[1])
-    mxm = fmax(mxm, EPS32)
-    dxq, dyq = (r32(sp[0]), r32(sp[1])) if f32 else sp
-    out = []
-    for iy in range(ny):
-        for ix in range(nx):
-            v = vecs[iy * nx + ix]
-            qx, qy = (r32(v[0]), r32(v[1])) if f32 else v
-            ss = q(q(qx * qx) + q(qy * qy))
-            mag = q(math.sqrt(ss)) if not math.isnan(ss) else math.nan
-            if not math.isfinite(mag) or mag < EPS32:
-                continue
-            dxr, dzr = q(qx / mag), q(qy / mag)
-            t = clamp32(q(mag / mxm), 0.0, 1.0)
-            ln = q(t * scale)
-            bx, bz = q(ix * dxq), q(iy * dyq)
-            tx, tz = q(bx + q(dxr * ln)), q(bz + q(dzr * ln))
-            col = heat_map(r32(t))
-            hs = q(ln * F32_0_2)
-            bkx, bkz = q(tx - q(dxr * hs)), q(tz - q(dzr * hs))
-            tip = [r32(tx), y, r32(tz)]
-            out += [r32(bx), y, r32(bz)] + col + tip + col
-            out += tip + col + [r32(q(bkx + q(-dzr * hs))), y, r32(q(bkz + q(dxr * hs)))] + col
-            out += tip + col + [r32(q(bkx - q(-dzr * hs))), y, r32(q(bkz - q(dxr * hs)))] + col
-    return out
-
-
 # ── thermo_render: the correctness reference (ADR 0003) ────────────────────────────────────────────────────────
 # - ushma's values are inputs (f64); the `as f32` casts, the f32 arithmetic on them and soorat's own sub-calls
 #   (unit_t, the heat map, with_alpha, xz_heatmap_mesh) are the functions' own steps, so each output is its exact
@@ -8218,7 +8079,6 @@ def flux_lines(dims, vecs, sp, mm, y, scale, f32):
 #   circles); edge and node colours as the profile's mean place; the raised line where cond > max_cond/2 exactly.
 # - heat_flux_to_arrows: |q| = √(qx² + qy²) exactly, the largest the stored maximum or the largest exact |q|; every
 #   coordinate B + W/√R and the colour's channels decided by exact signs of squares (_fl_coord, _fl_heat).
-
 
 
 def _th_z(x):
@@ -8818,7 +8678,7 @@ def check_thermo():
     return bad
 
 
-# ── fluid (M5 part d): the core rows exact (A); the renderers in f64 once (E) ─────────────────────────────────
+# ── fluid (M5 part d) ─────────────────────────────────────────────────────────────────────────────────────────────
 
 def particle_color(p, mode, base, mv, md, mp, f32):
     """`particle_color`: the base colour, or the heat map of speed, density or pressure over its floored maximum.
@@ -8865,21 +8725,6 @@ def boards_ref(parts, size, rv, uv, mode, base, mv, md, mp, f32):
             vs.append(vtx([q(q(pos[i] + a * rr[i]) + b * uu[i]) for i in range(3)], n, tc, col))
         idx += [4 * k + i for i in (0, 1, 2, 2, 3, 0)]
     return vs, idx
-
-
-def water_ref(nx, ny, dx, hs, ys, color, f32):
-    d32 = r32(dx)
-    if nx < 2 or ny < 2 or not (math.isfinite(d32) and d32 > 0.0) or nx * ny > len(hs):
-        return [], []
-    if f32:
-        ox, oz = r32(r32(-(nx - 1) * d32) * 0.5), r32(r32(-(ny - 1) * d32) * 0.5)
-    else:
-        ox, oz = r32(((nx - 1) * d32) * -0.5), r32(((ny - 1) * d32) * -0.5)
-
-    def height(ix, iz):
-        h = hs[iz * nx + ix]
-        return r32(r32(h) * ys) if f32 else r32(h * ys)
-    return hf_mesh(nx, ny, ox, oz, d32, d32, height, lambda ix, iz, y: list(color), f32)
 
 
 MAX_QUADS_N = (2 ** 32 - 1) // 4                         # viz::MAX_QUADS

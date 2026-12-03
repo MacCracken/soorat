@@ -166,7 +166,7 @@ fn ulp32_is_inf(bits): i64 {
     return 0;
 }
 
-# 1 if the f32 bits are identical, or both are NaN. This is class A (and class E against its outputs).
+# 1 if the f32 bits are identical, or both are NaN. This is class A.
 #must_use
 fn ulp32_bits_match(got, want): i64 {
     if ((got & 0xFFFFFFFF) == (want & 0xFFFFFFFF)) { return 1; }

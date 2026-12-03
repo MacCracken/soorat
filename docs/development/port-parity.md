@@ -2807,6 +2807,33 @@ names (`_bayan_` 16: ledger L23 and ADR 0002 #19; `_prakash` 7: L26, L27), and `
 both since M2, but no dispatcher read them, so they sat pending. Rust 1.2.0's defects are ADR 0002 #32–#62, module
 by module, with the counts in their sections here.
 
-**Left in the code** (not in 0f's scope): `validate.py` holds 18 functions that nothing calls (279 lines, chiefly the
-emulations of Rust's f32 sequence the class-E rows used), and tests/parity_core.cyr still reads classes B–E and R and
-the side tables, which no row reaches.
+**Left in the code** (not in 0f's scope): this said `validate.py` held 18 functions nothing calls. That was wrong:
+12 of them are imported by the probes in `scripts/probes/math/`. §6.27 removes what was dead, and tests/parity_core.cyr's
+other classes and side tables.
+
+### 6.27 Part 0's leftovers removed (2026-12-03)
+
+**`validate.py`.** A function is dead when neither `validate.py` nor any other script uses it, counted again after
+each removal. The probes in `scripts/probes/math/` import many of its names, among them the models of Rust's f32
+sequence and of the old f64-once method that they measure against the reference, so those stay. 12 items were
+dead: `cos_cr`, `hf_mesh`, `cr_exp`, `cr_log10`, `diagram_lines`, `cycle_lines`, `flux_lines`, `water_ref`, and the
+constants `LUMA`, `PI32`, `F32_CORNFLOWER` and `CR_LN10`. `rederive_module` loses its `keep` parameter, which let a
+function's rows keep Rust's outputs until a later bite; no caller passed it since Part 0c. Seven section headers that
+still described class E are now neutral, and one note says what the `f32` flag of a model means. 9,486 → 9,331 lines.
+`validate.py --write` left every file in `tests/golden/` byte-identical, and `gen_tables.py`, `gen_gltf.py` and every
+probe's imports still resolve.
+
+**The harness.** tests/parity_core.cyr keeps class A alone (1,240 → 696 lines):
+- removed: the side-table loader and its hash index (`.e.tsv`, `.cr.tsv`, `.r.tsv`), the alternate wanted list, the
+  transitional glibc rule, classes B, C, D, E and S, the measured and accepted outcomes, the shadow comparisons, and the
+  counters each kept;
+- a row of another class now fails as malformed, and a side table that reappears fails its module, where before it
+  would have been read as an expectation;
+- the five replay files lose their four stub hooks (`_par_c_bound`, `_par_accepted`, `_par_accepted_quiet`,
+  `_par_shadows`), none of which ever returned anything but "none";
+- the summary reads `rows: N ok, N failed, N pending`.
+
+All five harnesses give the same outcome for every module as before (24,925 + 1,947 + 875 + 309 + 169 ok, 17 + 7
+pending). A constants-only copy of the harness, run on mutated rows, fails each: a float 1 ulp off, an integer off by
+one, a list one short, a row of class E and of class B, and an empty `constants.e.tsv` (the module fails before its
+rows).

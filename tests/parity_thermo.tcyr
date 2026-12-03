@@ -182,26 +182,6 @@ fn _par_dispatch(mp, ml, fp, fl): i64 {
     return 0;
 }
 
-# No class-C rows here.
-#must_use
-fn _par_c_bound(fp, fl): i64 {
-    return 0 - 1;
-}
-
-#must_use
-fn _par_accepted(fp, fl, ip, il): i64 {
-    return 0;
-}
-
-#must_use
-fn _par_accepted_quiet(adr): i64 {
-    return 0;
-}
-
-fn _par_shadows(mp, ml, fp, fl, cls) {
-    return 0;
-}
-
 fn _par_module_done(mp, ml) {
     return 0;
 }

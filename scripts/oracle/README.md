@@ -96,8 +96,8 @@ fn <TAB> class <TAB> inputs <TAB> outputs <TAB> note
 
 **Class.** Every row is class **A**: exact, bit for bit (an integer equal, NaN matching any NaN). ADR 0003 made the
 expected value the correct one, so no tolerance is needed. The format's other classes (B, C, D, E, S) and its side
-tables (`.e.tsv`, `.cr.tsv`, `.r.tsv`) came with the sibling ports' harness; soorat's corpus has none since Part 0 (the
-last side table retired 2026-12-02). Where a port method cannot be proven correctly rounded on every input, its gap is
+tables (`.e.tsv`, `.cr.tsv`, `.r.tsv`) came with the sibling ports' harness. soorat retired them in Part 0, and
+tests/parity_core.cyr now fails a row of another class and a module whose side table reappears. Where a port method cannot be proven correctly rounded on every input, its gap is
 stated in plan §5 ("Method bounds"), and the rows still compare bit for bit. Image parity (class G) gets its own
 correctness reference at M6 (ADR 0003 #7): Rust's renders in `tests/golden/render/` are data, not an oracle.
 

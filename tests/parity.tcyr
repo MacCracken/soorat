@@ -10,8 +10,7 @@
 # - FAILED: an output differs; the first 10 per module are printed with the row's note and both bit patterns;
 # - pending: its function isn't ported yet (no dispatcher entry), or the row waits on a dependency (`_bayan_`,
 #   `_prakash`).
-# parity_core.cyr still reads the format's other classes and side tables (measured, accepted (cr), (E), (R)); no
-# soorat row reaches them.
+# A row of another class fails as malformed, and a retired side table (.e.tsv, .cr.tsv, .r.tsv) fails its module.
 #
 # Each milestone adds its modules' dispatchers here (`_par_<module>`); the library comes in through tests/lib.cyr,
 # above parity_core. A function without a dispatcher entry is pending. The exit code is the number of modules with
@@ -1647,33 +1646,6 @@ fn _par_dispatch(mp, ml, fp, fl): i64 {
     if (_par_eq(mp, ml, "acoustic") == 1) { return _par_acoustic(fp, fl); }
     if (_par_eq(mp, ml, "thermo") == 1) { return _par_thermo(fp, fl); }
     if (_par_eq(mp, ml, "fluid") == 1) { return _par_fluid(fp, fl); }
-    return 0;
-}
-
-# A class-C function's ulp bound, or -1 (measured). The spot cones' cos and the sRGB transfer functions' pow are
-# correctly rounded (ganita's f32 tier), so they are held to 0 against lights.cr.tsv and tables.cr.tsv where glibc
-# misrounds, and to Rust's bits elsewhere (ADR 0002 #16).
-#must_use
-fn _par_c_bound(fp, fl): i64 {
-    if (_par_eq(fp, fl, "GpuLight::spot") == 1) { return 0; }
-    if (_par_eq(fp, fl, "srgb_to_linear") == 1 || _par_eq(fp, fl, "linear_to_srgb") == 1) { return 0; }
-    if (_par_eq(fp, fl, "encode_face") == 1 || _par_eq(fp, fl, "face_mip_chain") == 1) { return 0; }
-    return 0 - 1;
-}
-
-# The ADR accepting a divergent row, or 0. Class E and the correctly rounded rows come from their own files.
-#must_use
-fn _par_accepted(fp, fl, ip, il): i64 {
-    return 0;
-}
-
-#must_use
-fn _par_accepted_quiet(adr): i64 {
-    return 0;
-}
-
-# No shadow comparisons yet.
-fn _par_shadows(mp, ml, fp, fl, cls) {
     return 0;
 }
 
