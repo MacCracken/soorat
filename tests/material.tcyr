@@ -1,0 +1,28 @@
+# material.tcyr — the ported test of Rust 1.2.0's src/material.rs (M6 part a), its one: the type exists. Here that is
+# SrMaterial's layout, its three fields where src/material.cyr reads them. tests/gpu_material.cyr makes materials on a
+# device (scripts/gpu_test.sh material).
+
+include "tests/lib.cyr"
+include "src/compute.cyr"
+include "src/texture.cyr"
+include "src/material.cyr"
+
+# Runs the ported material test.
+fn main() {
+    alloc_init();
+
+    test_group("material_types_exist");
+    assert_eq(sizeof(SrMaterial), 32, "texture, a 16-byte colour factor, bind group");
+    var m: SrMaterial;
+    m.base_color_texture = 0x1111;
+    m.bind_group = 0x2222;
+    assert_eq(load64(&m), 0x1111, "the texture at 0");
+    assert_eq(load64(&m + 24), 0x2222, "the bind group at 24, after the 16-byte factor at 8");
+    assert_eq(SrMaterial_drop(0), 0, "dropping none");
+
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

@@ -25,7 +25,7 @@ We are porting **away from Rust to Cyrius**.
 - **Rust 1.2.0** (tag `1.2.0`) is frozen in `rust-old/` as the functionality reference.
 - **The Cyrius port (2.0.0) has M0–M5 ported, the whole CPU track, and Part 0 is complete** (2026-12-03). The
   maintainer's last commit is `2778864` ("m6 pta", part a's first bite); part a's second and third bites (texture,
-  the GPU harness, the ranga profile) are uncommitted in this tree.
+  the GPU harness, the ranga profile) and `material` are uncommitted in this tree.
   - **Every golden row expects the correct value** (ADR 0003): 28,249 rows in 29 modules, all class A, compared bit
     for bit. 26,975 sit on the inputs the deleted Rust generator chose, and 1,274 were emitted for edges and
     near-ties. Each header names its reference: `validate.py`, or `gen_layout.py` for `layout`. No side table is left.
@@ -50,7 +50,7 @@ We are porting **away from Rust to Cyrius**.
   #63), probe P12 is measured (port-parity §1.25, `scripts/probes/bundle/run.sh p12`), and class G's reference is
   decided (ADR 0003 #7). See "Then M6" below.
 - **Each Part 0 bite is committed by the maintainer** (`git log`; the CHANGELOG and port-parity §6 say what each
-  changed). **Uncommitted in this tree: M6 part a's second and third bites** (below).
+  changed). **Uncommitted in this tree: M6 part a's second and third bites, and `material`** (below).
 
 ## Part 0: correctness becomes the oracle (complete 2026-12-03)
 
@@ -533,7 +533,10 @@ This is large, so take small bites (CLAUDE.md, *Task Sizing*), each gated.
        `--features …,gpu,ranga`, since an explicit `ranga = ["ranga", …]` never activates the dependency
        (L29, filed in cyrius). `CubemapTexture` is mabda's own. **Part a is complete.**
      - **Still to do from part a:** record `texture/cache_lookup_1000` in a quiet full bench run.
-     - **Next: `material.rs`**, then part b (`pipeline.rs`, `debug_draw.rs`, `mesh_pipeline.rs`).
+     - **`material.rs`: done 2026-12-03** (port-parity §7.4, ADR 0002 #67): `src/material.cyr` in `[lib.gpu]` and
+       `[lib.ranga]`, tests/material.tcyr and tests/gpu_material.cyr.
+     - **Next: part b**, `pipeline.rs` (sprites), `debug_draw.rs` (lines) and `mesh_pipeline.rs`: the first
+       pixels, so class G's analytic scenes (ADR 0003 #7) arrive with them.
    - `pipeline.rs` (sprites), `debug_draw.rs` (lines) and `mesh_pipeline.rs`;
    - `gpu.rs`'s re-export (ADR 0002 #2, #3), and `profiler.rs` and `capabilities.rs` over mabda's `profiler_*` and
      `gpu_caps_*`;

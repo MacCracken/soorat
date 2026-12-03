@@ -454,6 +454,7 @@ modules = [
     "src/fluid.cyr",
     "src/compute.cyr",
     "src/texture.cyr",
+    "src/material.cyr",
 ]
 
 # `ranga` (ADR 0002 #66): the gpu profile plus Texture::from_pixel_buffer, which src/texture_ranga.cyr includes ranga for.
@@ -490,5 +491,6 @@ modules = [
     "src/fluid.cyr",
     "src/compute.cyr",
     "src/texture.cyr",
+    "src/material.cyr",
     "src/texture_ranga.cyr",
 ]

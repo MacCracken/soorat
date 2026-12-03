@@ -684,6 +684,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     formats, tests/gpu_ranga.cyr uploads an RGBA8 buffer on the device. The feature is ranga's implicit one
     (`--features gpu,ranga`): cyrius 6.7.18 never activates a dependency through an explicit feature of its own name,
     filed as L29. **Part a is complete.**
+  - **M6: `Material`** (port-parity §7.4; ADR 0002 #67): `src/material.cyr` in `[lib.gpu]` and `[lib.ranga]`, a mesh's
+    base-colour texture, colour factor and bind group, owned; `new` and `default_material`. tests/material.tcyr (Rust's
+    one test, as the struct's layout) and tests/gpu_material.cyr on the device (10 assertions).
 
 ### Fixed (M5)
 - The water's normals (`sr_shallow_water_to_mesh`, through `src/viz.cyr`'s height-field builder) took pravash's f64

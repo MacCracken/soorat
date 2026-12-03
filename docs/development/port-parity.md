@@ -2998,3 +2998,13 @@ uploads a 3 × 2 RGBA8 buffer on the Radeon, size (3, 2) and no validation error
 
 **Part a is complete:** `texture.rs`, `render_target.rs` and `compute.rs` are ported or recorded as mabda's own.
 
+### 7.4 Material (2026-12-03)
+
+`src/material.cyr` in `[lib.gpu]` (and `[lib.ranga]`): `SrMaterial`, 32 bytes, its texture, its colour factor inline and
+its bind group, owning both GPU objects (ADR 0002 #67). `new` binds the texture in the given layout; `default_material`
+is a white pixel with a white factor. tests/material.tcyr ports Rust's one test (the type exists) as the layout: 32
+bytes, the texture at 0, the bind group at 24 (4 assertions). tests/gpu_material.cyr on the Radeon: the default
+material's 1 × 1 texture and Color::WHITE factor, a material from a red texture with cornflower blue's factor bit for
+bit, both under a validation error scope with no error (10 assertions). Rust tests 330 → 331; surface 530 → 537 (with
+lib.rs's re-export). **M6's first line of the plan (texture, render targets, compute, material) is done.**
+

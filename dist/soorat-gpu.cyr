@@ -15805,3 +15805,53 @@ fn SrTextureCache_drop(c) {
     fl_free(c);
     return 0;
 }
+
+# --- material.cyr ---
+
+# material.cyr — Rust 1.2.0's src/material.rs (moved from M1 to M6 part a, as it owns a GPU texture and bind group): a
+# mesh's surface, its base-colour texture, a colour factor and the bind group that binds the texture.
+#
+# **OPTIONAL**: the `[lib.gpu]` profile (ADR 0002 #63), after src/texture.cyr, whose SrTexture it owns.
+#
+# An SrMaterial owns its texture and bind group; SrMaterial_drop releases both, as Rust's Drop does. The colour factor
+# is copied in (an SrColor, 16 bytes inline). Rust's `new` can't fail; here a material is allocated, so SrMaterial_new
+# returns 0 when memory runs out, the texture then released, and default_material's Err covers that too.
+
+# A material: its base-colour texture (an SrTexture), its colour factor, and the texture's bind group. Mirrors
+# `Material`.
+struct SrMaterial { base_color_texture; base_color_factor: SrColor; bind_group; }
+
+# A material owning texture (an SrTexture), with the colour factor at c copied and texture's bind group in layout (the
+# mesh pipeline's material group: the view at binding 0, the sampler at 1). The SrMaterial to free with
+# SrMaterial_drop, or 0 when memory runs out (texture released). Mirrors `Material::new`.
+fn SrMaterial_new(device, layout, texture, c): i64 {
+    var m = fl_alloc(sizeof(SrMaterial));
+    if (m == 0) {
+        SrTexture_drop(texture);
+        return 0;
+    }
+    store64(m, texture);
+    store64(m + 8, load64(c));
+    store64(m + 16, load64(c + 8));
+    store64(m + 24, SrTexture_bind_group(texture, device, layout));
+    return m;
+}
+
+# The default material: a 1×1 white texture and a white factor. Ok(an SrMaterial) or Err(SR_ERR_TEXTURE) when the
+# texture can't be made or memory runs out. Mirrors `Material::default_material`.
+fn SrMaterial_default_material(device, queue, layout): Result {
+    var t, v = SrTexture_white_pixel(device, queue);
+    if (is_err_result(t) == 1) { return Err(v); }
+    var m = SrMaterial_new(device, layout, v, SR_COLOR_WHITE);
+    if (m == 0) { return Err(SR_ERR_TEXTURE); }
+    return Ok(m);
+}
+
+# Releases m's bind group and texture, and frees it (0 is ignored).
+fn SrMaterial_drop(m) {
+    if (m == 0) { return 0; }
+    if (load64(m + 24) != 0) { wgpu_bind_group_release(load64(m + 24)); }
+    SrTexture_drop(load64(m));
+    fl_free(m);
+    return 0;
+}
