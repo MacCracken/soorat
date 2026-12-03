@@ -1,0 +1,74 @@
+# hdr.tcyr — Rust 1.2.0's six src/hdr.rs tests (M8 part a), and soorat's own checks of its GPU half that need no device.
+# tests/gpu_post.cyr runs that half on a device (scripts/gpu_test.sh post), with class G's post-chain scenes.
+#
+# The expected values: BloomUniforms' texel size is the exact 1/1920 and 1/1080 rounded once (the `post` corpus holds
+# the sides past 2^24 where Rust's cast rounds first); Rust's test only checks them to 1e-4.
+
+include "tests/lib.cyr"
+include "src/compute.cyr"
+include "src/texture.cyr"
+include "src/sprite_pipeline.cyr"
+include "src/mesh_pipeline.cyr"
+include "src/shadow.cyr"
+include "src/environment.cyr"
+include "src/hdr.cyr"
+include "tests/support.cyr"
+
+# Runs the ported tests and soorat's own.
+fn main() {
+    alloc_init();
+    var u: u8[32];
+
+    test_group("hdr_format");
+    assert_eq(SR_HDR_FRAMEBUFFER_FORMAT, MABDA_TEXFMT_RGBA16F, "Rgba16Float");
+
+    test_group("bloom_uniforms_size");
+    assert_eq(sizeof(SrBloomUniforms), 32, "32 bytes");
+
+    test_group("bloom_uniforms_default");
+    SrBloomUniforms_default(&u);
+    assert_eq(load32(&u), 0x3F800000, "threshold 1.0");
+    assert_eq(load32(&u + 8), 0x3E99999A, "intensity 0.3 (f32)");
+
+    test_group("bloom_uniforms_texel_size");
+    SrBloomUniforms_new(0x3F800000, 0x3F000000, 0x3E99999A, 1920, 1080, &u);
+    assert_eq(load32(&u + 16), 0x3A088889, "1/1920 rounded once");
+    assert_eq(load32(&u + 20), 0x3A72B9D6, "1/1080 rounded once");
+
+    test_group("bloom_uniforms_bytemuck");
+    assert_eq(sizeof(SrBloomUniforms), 32, "its bytes are the 32 the shader reads");
+
+    test_group("bloom_uniforms_zero_dimensions");
+    memset(&u, 0x55, 32);
+    SrBloomUniforms_new(0x3F000000, 0x3F000000, 0x3F800000, 0, 0, &u);
+    var z = 1;
+    var i = 0;
+    while (i < 4) {
+        if (load32(&u + 16 + i * 4) != 0) { z = 0; }
+        i = i + 1;
+    }
+    assert_eq(z, 1, "texel_size [0, 0, 0, 0]: no ∞, no NaN");
+
+    test_group("cyrius: the embedded shader is shaders/bloom.wgsl");
+    assert_eq(SR_WGSL_BLOOM_len(), 2702, "2702 bytes");
+    assert_eq(memeq(SR_WGSL_BLOOM(), "// Bloom post-processing", 24), 1, "its first line");
+
+    test_group("cyrius: the records, and every constructor refuses without a context");
+    assert_eq(sizeof(SrHdrFramebuffer), 32, "SrHdrFramebuffer: target, sampler, width, height");
+    assert_eq(sizeof(SrBloomTargets), 48, "SrBloomTargets: six handles");
+    assert_eq(sizeof(SrBloomPipeline), 48, "SrBloomPipeline: six words");
+    assert_eq(SrHdrFramebuffer_new(0, 16, 16), 0, "HdrFramebuffer::new");
+    assert_eq(SrBloomPipeline_new(0, SR_HDR_FRAMEBUFFER_FORMAT), 0, "BloomPipeline::new: None");
+    var none: u8[48];
+    memset(&none, 0, 48);
+    var bt, bv = SrBloomPipeline_create_bind_group(&none, 0, 0, 0);
+    assert(is_ok(bt) == 0 && bv == SR_ERR_PIPELINE, "create_bind_group without a layout: Err(Pipeline)");
+    assert_eq(SrHdrFramebuffer_drop(0, 0), 0, "dropping 0 is a no-op");
+    assert_eq(SrBloomPipeline_drop(0, 0), 0, "dropping 0 is a no-op");
+    gpu_error_clear();
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

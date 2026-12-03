@@ -1,0 +1,249 @@
+# hdr.cyr — Rust 1.2.0's src/hdr.rs, its GPU half (M8 part a): HdrFramebuffer, BloomTargets and BloomPipeline. The
+# CPU half (BloomUniforms' constructor and Default) is src/post_uniforms.cyr's (core); the layout is src/layout.cyr's.
+#
+# **OPTIONAL**: the `[lib.gpu]` profile (ADR 0002 #63), on mabda's @public API (#65, #69; ADR 0002 #79). An HDR
+# framebuffer is a mabda Rgba16Float render target (`gpu_render_target_create`), whose record carries its view, so
+# SrHdrFramebuffer has no `view` field (as SrDepthBuffer, #70); mabda gives a colour target Rust's RENDER_ATTACHMENT |
+# TEXTURE_BINDING plus COPY_SRC and COPY_DST, so a frame reads back. Its sampler is Rust's: linear magnification and
+# minification, clamped to the edge. Rust clamps a zero side to 1; so does this.
+#
+# **The bloom pipeline** is Rust's three full-screen passes over Rust's bloom.wgsl verbatim (shaders/bloom.wgsl,
+# embedded as SR_WGSL_BLOOM): threshold (`fs_threshold`), horizontal blur (`fs_blur_h`) and vertical blur (`fs_blur_v`),
+# each drawing three vertices with no vertex buffer into a target it clears to black, no blending, no depth. The three
+# share one bind group layout (a filterable 2D texture, a filtering sampler and the bloom uniforms, all for the fragment
+# stage), which Rust builds once per pipeline from the same entries. `new` is 0 where Rust's is None.
+#
+# Rust's tracing events are sakshi events (src/log.cyr), without their fields (ADR 0002 #17).
+
+# An HDR framebuffer: its mabda Rgba16Float render target, its sampler and its size. Mirrors `HdrFramebuffer`.
+struct SrHdrFramebuffer { texture; sampler; width; height; }
+
+# The HDR framebuffer's format: MABDA_TEXFMT_RGBA16F. Mirrors `HdrFramebuffer::FORMAT` (Rgba16Float).
+const SR_HDR_FRAMEBUFFER_FORMAT = MABDA_TEXFMT_RGBA16F;
+
+# An HDR framebuffer's sampler: linear, clamped to the edge. 0 when refused.
+fn _sr_hdr_sampler(ctx): i64 {
+    return gpu_sampler_object_create(ctx, GPU_FILTER_LINEAR, GPU_ADDRESS_CLAMP, GPU_COMPARE_NONE);
+}
+
+# Fills fb with a new width × height target (each side at least 1) and sampler: 1, or 0 when mabda refuses either
+# (fb's fields then untouched).
+fn _sr_hdr_make(fb, ctx, width, height): i64 {
+    var w = _sr_depth_side(width);
+    var h = _sr_depth_side(height);
+    var t = gpu_render_target_create(ctx, w, h, SR_HDR_FRAMEBUFFER_FORMAT, 1);
+    if (t == 0) { return 0; }
+    var s = _sr_hdr_sampler(ctx);
+    if (s == 0) {
+        gpu_render_target_release(ctx, t);
+        return 0;
+    }
+    store64(fb, t);
+    store64(fb + 8, s);
+    store64(fb + 16, w);
+    store64(fb + 24, h);
+    return 1;
+}
+
+# A width × height HDR framebuffer (each side at least 1): the SrHdrFramebuffer, freed with SrHdrFramebuffer_drop, or 0
+# when mabda refuses the target (a side past the device's 8192, where Rust's call would fail wgpu's validation) or the
+# sampler, or memory runs out. Mirrors `HdrFramebuffer::new`.
+fn SrHdrFramebuffer_new(ctx, width, height): i64 {
+    _sr_debug("soorat::hdr: creating hdr framebuffer");
+    var fb = fl_alloc(sizeof(SrHdrFramebuffer));
+    if (fb == 0) { return 0; }
+    if (_sr_hdr_make(fb, ctx, width, height) == 0) {
+        fl_free(fb);
+        return 0;
+    }
+    return fb;
+}
+
+# Replaces fb's target and sampler by new ones of width × height (each side at least 1): 0, or SR_ERR_TEXTURE when mabda
+# refuses them (fb then keeps its old ones). Mirrors `HdrFramebuffer::resize`.
+fn SrHdrFramebuffer_resize(fb, ctx, width, height): i64 {
+    var old: u8[16];
+    store64(&old, load64(fb));
+    store64(&old + 8, load64(fb + 8));
+    if (_sr_hdr_make(fb, ctx, width, height) == 0) { return SR_ERR_TEXTURE; }
+    gpu_render_target_release(ctx, load64(&old));
+    gpu_sampler_object_release(ctx, load64(&old + 8));
+    return 0;
+}
+
+# Releases fb, its target and its sampler (fb may be 0). Rust's Drop.
+fn SrHdrFramebuffer_drop(ctx, fb) {
+    if (fb == 0) { return 0; }
+    gpu_render_target_release(ctx, load64(fb));
+    gpu_sampler_object_release(ctx, load64(fb + 8));
+    fl_free(fb);
+    return 0;
+}
+
+# ── full-screen passes ───────────────────────────────────────────────────────────────
+
+# One full-screen pass from the reusable descriptor pd: view cleared to opaque black (clear 1) or kept (clear 0), the
+# pipeline pipe with group 0 (and group 1 unless 0), three vertices drawn. 0, or 1 when mabda refuses a step.
+fn _sr_fullscreen_pass(pd, ctx, view, clear, pipe, g0, g1): i64 {
+    gpu_pass_desc_reset(pd);
+    var black: u8[32];
+    var z: f64 = 0.0;
+    var o: f64 = 1.0;
+    store64(&black, z);
+    store64(&black + 8, z);
+    store64(&black + 16, z);
+    store64(&black + 24, o);
+    var rc = 0;
+    if (clear == 1) {
+        rc = gpu_pass_desc_color(pd, view, GPU_LOAD_CLEAR, &black);
+    } else {
+        rc = gpu_pass_desc_color(pd, view, GPU_LOAD_LOAD, 0);
+    }
+    if (rc != 0) { return 1; }
+    var pass = gpu_render_pass_begin_desc(ctx, pd);
+    if (pass == 0) { return 1; }
+    var bad = 0;
+    if (gpu_render_pass_set_pipeline(ctx, pass, pipe) != 0) { bad = 1; }
+    if (gpu_render_pass_set_bind_group(ctx, pass, 0, g0, 0, 0) != 0) { bad = 1; }
+    if (g1 != 0) {
+        if (gpu_render_pass_set_bind_group(ctx, pass, 1, g1, 0, 0) != 0) { bad = 1; }
+    }
+    if (gpu_render_pass_draw_vertices(ctx, pass, 3, 1, 0, 0) != 0) { bad = 1; }
+    if (gpu_render_pass_end(ctx, pass) != 0) { bad = 1; }
+    return bad;
+}
+
+# A full-screen pipeline from the module m, fragment entry fs, colour target fmt (no blending), with the bind group
+# layouts l0 and l1 (l1 0 for one group). The pipeline, or 0 when mabda refuses it.
+fn _sr_fullscreen_pipeline(ctx, m, fs, fmt, l0, l1): i64 {
+    var d = gpu_pipeline_desc_new(m, "vs_main");
+    if (d == 0) { return 0; }
+    var rc = gpu_pipeline_desc_fragment(d, m, fs);
+    if (rc == 0) { rc = gpu_pipeline_desc_primitive(d, GPU_TOPOLOGY_TRIANGLE_LIST, GPU_CULL_NONE, GPU_FRONT_CCW); }
+    if (rc == 0) { rc = gpu_pipeline_desc_target(d, fmt, GPU_BLEND_NONE, GPU_WRITE_ALL); }
+    if (rc == 0) { rc = gpu_pipeline_desc_bind_group_layout(d, 0, l0); }
+    if (rc == 0 && l1 != 0) { rc = gpu_pipeline_desc_bind_group_layout(d, 1, l1); }
+    if (rc != 0) { return 0; }
+    return gpu_render_pipeline_create_desc(ctx, d);
+}
+
+# The layout of a pass input: a filterable 2D texture at binding 0 and a filtering sampler at 1, and, when with_uniform
+# is 1, a uniform buffer at 2, all for the fragment stage. The layout, or 0.
+fn _sr_input_layout(ctx, with_uniform): i64 {
+    var l = gpu_bind_group_layout_new();
+    if (l == 0) { return 0; }
+    gpu_bgl_texture(l, 0, GPU_STAGE_FRAGMENT, GPU_SAMPLE_FLOAT, GPU_VIEW_2D, 0);
+    gpu_bgl_sampler(l, 1, GPU_STAGE_FRAGMENT, GPU_SAMPLER_FILTERING);
+    if (with_uniform == 1) { gpu_bgl_uniform(l, 2, GPU_STAGE_FRAGMENT, 0, 0); }
+    return gpu_bind_group_layout_create(ctx, l);
+}
+
+# A bind group in layout of the texture view and sampler at bindings 0 and 1, and the uniform buffer ub at 2 unless 0.
+# The group, or 0 when mabda refuses it.
+fn _sr_input_group(ctx, layout, view, sampler, ub): i64 {
+    var g = gpu_bind_group_new(layout);
+    if (g == 0) { return 0; }
+    gpu_bg_texture(g, 0, view);
+    gpu_bg_sampler(g, 1, sampler);
+    if (ub != 0) { gpu_bg_buffer(g, 2, ub, 0, 0); }
+    return gpu_bind_group_create(ctx, g);
+}
+
+# ── BloomPipeline ────────────────────────────────────────────────────────────────────
+
+# The bloom passes' targets: the HDR scene's bind group, the bright target's view, the blur's temporary target's view,
+# the bloom output's view, and the bind groups that sample the bright and temporary targets. Mirrors `BloomTargets`.
+struct SrBloomTargets {
+    hdr_bind_group; bright_view; blur_temp_view; bloom_output_view; bright_bind_group; blur_temp_bind_group;
+}
+
+# The bloom pipeline: the threshold, horizontal-blur and vertical-blur pipelines, the bloom uniforms' buffer, the bind
+# group layout the three share, and the pass descriptor `render` fills (`gpu_pass_desc_new`'s, from the stdlib's alloc,
+# which never frees). Mirrors `BloomPipeline`.
+struct SrBloomPipeline { threshold_pipeline; blur_h_pipeline; blur_v_pipeline; uniform_buffer; layout; pass_desc; }
+
+# Releases what p holds that is not 0, then p itself.
+fn _sr_blp_free(ctx, p) {
+    var k = 0;
+    while (k < 24) {
+        if (load64(p + k) != 0) { gpu_render_pipeline_release(ctx, load64(p + k)); }
+        k = k + 8;
+    }
+    if (load64(p + 24) != 0) { gpu_buffer_release(ctx, load64(p + 24)); }
+    if (load64(p + 32) != 0) { gpu_bind_group_layout_release(ctx, load64(p + 32)); }
+    fl_free(p);
+    return 0;
+}
+
+# Releases the pipeline p and everything it owns (p may be 0). Rust's Drop.
+fn SrBloomPipeline_drop(ctx, p) {
+    if (p == 0) { return 0; }
+    return _sr_blp_free(ctx, p);
+}
+
+# The bloom pipeline rendering into format (MABDA_TEXFMT_*, typically SR_HDR_FRAMEBUFFER_FORMAT): the
+# SrBloomPipeline, freed with SrBloomPipeline_drop, its uniform buffer holding BloomUniforms' Default; or 0 when the
+# shader, the layout, a pipeline or the buffer is refused, or memory runs out (Rust's None, with its error event).
+# Mirrors `BloomPipeline::new`.
+fn SrBloomPipeline_new(ctx, format): i64 {
+    _sr_debug("soorat::hdr: creating bloom pipeline");
+    var p = fl_alloc(sizeof(SrBloomPipeline));
+    if (p == 0) { return 0; }
+    memset(p, 0, sizeof(SrBloomPipeline));
+    var m = gpu_shader_module_create(ctx, SR_WGSL_BLOOM(), SR_WGSL_BLOOM_len());
+    var l = 0;
+    if (m != 0) { l = _sr_input_layout(ctx, 1); }
+    store64(p + 32, l);
+    if (l != 0) {
+        store64(p, _sr_fullscreen_pipeline(ctx, m, "fs_threshold", format, l, 0));
+        store64(p + 8, _sr_fullscreen_pipeline(ctx, m, "fs_blur_h", format, l, 0));
+        store64(p + 16, _sr_fullscreen_pipeline(ctx, m, "fs_blur_v", format, l, 0));
+    }
+    if (m != 0) { gpu_shader_module_release(ctx, m); }
+    var u: u8[32];
+    if (load64(p) != 0 && load64(p + 8) != 0 && load64(p + 16) != 0) {
+        store64(p + 24, _sr_uniform_buffer(ctx, SrBloomUniforms_default(&u), 32));
+        store64(p + 40, gpu_pass_desc_new());
+    }
+    if (load64(p + 24) == 0 || load64(p + 40) == 0) {
+        _sr_error("soorat::hdr: bloom pipeline creation failed");
+        _sr_blp_free(ctx, p);
+        return 0;
+    }
+    return p;
+}
+
+# A bind group for a bloom pass's input: the texture view input_view and its sampler, with the pipeline's uniforms.
+# Ok(the group), Err(SR_ERR_PIPELINE) when p has no layout (Rust's `?`), or Err(SR_ERR_OTHER) when mabda refuses the
+# group (Rust's can't fail: wgpu panics). Mirrors `BloomPipeline::create_bind_group`.
+fn SrBloomPipeline_create_bind_group(p, ctx, input_view, sampler): Result {
+    if (load64(p + 32) == 0) { return Err(SR_ERR_PIPELINE); }
+    var g = _sr_input_group(ctx, load64(p + 32), input_view, sampler, load64(p + 24));
+    if (g == 0) { return Err(SR_ERR_OTHER); }
+    return Ok(g);
+}
+
+# Writes the bloom uniforms (an SrBloomUniforms, 32 bytes): 0, or SR_ERR_OTHER when the write is refused. Mirrors
+# `BloomPipeline::update_uniforms`.
+fn SrBloomPipeline_update_uniforms(p, ctx, uniforms): i64 {
+    if (gpu_buffer_write(ctx, load64(p + 24), 0, uniforms, 32) != 0) { return SR_ERR_OTHER; }
+    return 0;
+}
+
+# Runs the three bloom passes on targets (an SrBloomTargets): the threshold pass samples the HDR scene into
+# bright_view, the horizontal blur samples the bright target into blur_temp_view, and the vertical blur samples the
+# temporary target into bloom_output_view, each target cleared to black first. 0, or SR_ERR_OTHER when mabda refuses a
+# step. Mirrors `BloomPipeline::render`.
+fn SrBloomPipeline_render(p, ctx, targets): i64 {
+    _sr_debug("soorat::hdr: rendering bloom passes");
+    var pd = load64(p + 40);
+    var bad = _sr_fullscreen_pass(pd, ctx, load64(targets + 8), 1, load64(p), load64(targets), 0);
+    if (bad == 0) {
+        bad = _sr_fullscreen_pass(pd, ctx, load64(targets + 16), 1, load64(p + 8), load64(targets + 32), 0);
+    }
+    if (bad == 0) {
+        bad = _sr_fullscreen_pass(pd, ctx, load64(targets + 24), 1, load64(p + 16), load64(targets + 40), 0);
+    }
+    if (bad != 0) { return SR_ERR_OTHER; }
+    return 0;
+}

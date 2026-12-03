@@ -1,0 +1,295 @@
+# gpu_post.cyr — hdr.rs's and postprocess.rs's GPU halves on a real device (scripts/gpu_test.sh post; M8 part a), on
+# mabda's @public API, with mabda's error channel clear after each check:
+# - Rust's `post_processing_composites_bloom_when_bound` (tests/gpu_smoke.rs): black input, a white bloom texture,
+#   intensity 1, exposure 1, Reinhard: (0 + 1·1)/(1 + 1) = ½ with bloom, 0 without, into Rgba8Unorm, where ½ stores as
+#   127 or 128 (255·½ = 127.5 rounded to either neighbour).
+# - **Class G** (ADR 0003 #7, decided at M8: uniform regions): Reinhard and ACES at an exposure, the bloom composite
+#   and the bloom chain's three targets (threshold, horizontal blur, vertical blur), each on a 32 × 32 Rgba16Float
+#   checkerboard of two regions split at column 16 and row 16, every checked pixel's channels within the f16 range
+#   scripts/oracle/gen_post.py derives (tests/post_cases.cyr, generated). The checked columns and rows are where every
+#   sample and its filter neighbour lie on decided texels of one region (gen_post.py's docstring).
+# - HdrFramebuffer's clamp and resize, and the bloom pipeline's and post pipeline's objects.
+
+include "tests/lib.cyr"
+include "src/compute.cyr"
+include "src/texture.cyr"
+include "src/sprite_pipeline.cyr"
+include "src/mesh_pipeline.cyr"
+include "src/shadow.cyr"
+include "src/environment.cyr"
+include "src/hdr.cyr"
+include "src/postprocess.cyr"
+include "tests/post_cases.cyr"
+
+var _gpp_ctx = 0;
+
+# 1 when mabda's error channel is clear, else 0 (its message printed); then clears it.
+fn gpp_clean(): i64 {
+    if (gpu_last_error() == GPU_ERR_NONE) { return 1; }
+    print("    mabda: ", 11);
+    println(gpu_last_error_message());
+    gpu_error_clear();
+    return 0;
+}
+
+# A key that orders the f16 bits h by value (−0 and +0 both 0; a NaN lies past every finite value).
+fn gpp_key(h): i64 {
+    if (h >= 0x8000) { return 0 - (h & 0x7FFF); }
+    return h;
+}
+
+# Rust's `post_processing_composites_bloom_when_bound`.
+fn gpp_rust_composite() {
+    var ctx = _gpp_ctx;
+    test_group("post_processing_composites_bloom_when_bound");
+    var blk: u8[16];
+    memset(&blk, 0, 12);
+    store32(&blk + 12, 0x3F800000);
+    var bt, black = SrTexture_from_color(ctx, &blk);
+    var wt, white = SrTexture_white_pixel(ctx);
+    var output = gpu_render_target_create(ctx, 4, 4, MABDA_TEXFMT_RGBA8, 1);
+    var pt, post = SrPostProcessPipeline_new(ctx, MABDA_TEXFMT_RGBA8);
+    assert(is_ok(bt) == 1 && is_ok(wt) == 1 && output != 0 && is_ok(pt) == 1, "textures, target, pipeline");
+    if (is_ok(pt) != 1) { return 0; }
+    assert_eq(SrPostProcessPipeline_set_input(post, ctx, load64(black), load64(black + 8)), 0, "set_input");
+    var u: u8[16];
+    SrPostProcessUniforms_default(&u);
+    SrPostProcessUniforms_with_bloom_intensity(&u, 0x3F800000);
+    assert_eq(SrPostProcessPipeline_update_uniforms(post, ctx, &u), 0, "update_uniforms");
+    var px: u8[64];
+    assert_eq(SrPostProcessPipeline_render(post, ctx, output), 0, "render");
+    assert_eq(gpu_render_target_read(ctx, output, &px, 64), 0, "read_pixels");
+    assert_eq(load32(&px + 20) & 0xFFFFFF, 0, "no bloom bound");
+    assert_eq(SrPostProcessPipeline_set_bloom(post, ctx, load64(white), load64(white + 8)), 0, "set_bloom");
+    assert_eq(SrPostProcessPipeline_render(post, ctx, output), 0, "render");
+    assert_eq(gpu_render_target_read(ctx, output, &px, 64), 0, "read_pixels");
+    var ok = 1;
+    var c = 0;
+    while (c < 3) {
+        var v = load8(&px + 20 + c);
+        if (v < 127 || v > 128) { ok = 0; }
+        c = c + 1;
+    }
+    assert_eq(ok, 1, "bloom composited: each channel 127 or 128");
+    SrPostProcessPipeline_clear_bloom(post, ctx);
+    assert_eq(SrPostProcessPipeline_render(post, ctx, output), 0, "render");
+    assert_eq(gpu_render_target_read(ctx, output, &px, 64), 0, "read_pixels");
+    assert_eq(load32(&px + 20) & 0xFFFFFF, 0, "bloom cleared");
+    assert(gpp_clean() == 1, "no error");
+    SrPostProcessPipeline_drop(ctx, post);
+    SrTexture_drop(ctx, black);
+    SrTexture_drop(ctx, white);
+    gpu_render_target_release(ctx, output);
+    return 0;
+}
+
+# 1 or 2: the checkerboard region of pixel (x, y) of a 32 × 32 image (region 1 the top-left and bottom-right quarters).
+fn gpp_region(x, y): i64 {
+    if ((x < 16) == (y < 16)) { return 1; }
+    return 2;
+}
+
+# A 32 × 32 HDR framebuffer holding c1 (4 f16 bits at c1, words) in region 1 and c2 in region 2; 0 if refused.
+fn gpp_two_regions(c1, c2): i64 {
+    var fb = SrHdrFramebuffer_new(_gpp_ctx, 32, 32);
+    if (fb == 0) { return 0; }
+    var px: u8[8192];
+    var i = 0;
+    while (i < 1024) {
+        var src = c1;
+        if (gpp_region(i % 32, i / 32) == 2) { src = c2; }
+        var ch = 0;
+        while (ch < 4) {
+            store16(&px + i * 8 + ch * 2, load64(src + ch * 8));
+            ch = ch + 1;
+        }
+        i = i + 1;
+    }
+    if (gpu_texture_write(_gpp_ctx, load64(fb), &px, 8192) != 0) { return 0; }
+    return fb;
+}
+
+# 1 when coordinate v is checked: v ≤ lo_end or v ≥ hi_start.
+fn gpp_on(v, lo_end, hi_start): i64 {
+    if (v <= lo_end || v >= hi_start) { return 1; }
+    return 0;
+}
+
+# The number of channels of the 32 × 32 Rgba16Float target t outside scene s's ranges (each pixel's region's), over the
+# columns ≤ xlo or ≥ xhi and the rows ≤ ylo or ≥ yhi; −1 if the read is refused. The first few are printed.
+fn gpp_misses(t, s, xlo, xhi, ylo, yhi): i64 {
+    var got: u8[8192];
+    memset(&got, 0x55, 8192);
+    if (gpu_render_target_read(_gpp_ctx, t, &got, 8192) != 0) { return 0 - 1; }
+    var r1: u8[64];
+    var r2: u8[64];
+    gpo_range(s, 1, &r1);
+    gpo_range(s, 2, &r2);
+    var bad = 0;
+    var i = 0;
+    while (i < 1024) {
+        var x = i % 32;
+        var y = i / 32;
+        var r = 0;
+        if (gpp_on(x, xlo, xhi) == 1 && gpp_on(y, ylo, yhi) == 1) {
+            r = &r1;
+            if (gpp_region(x, y) == 2) { r = &r2; }
+        }
+        if (r != 0) {
+            var ch = 0;
+            while (ch < 4) {
+                var h = load16(&got + i * 8 + ch * 2);
+                var k = gpp_key(h);
+                if (k < gpp_key(load64(r + ch * 16)) || k > gpp_key(load64(r + ch * 16 + 8))) {
+                    if (bad < 4) {
+                        print("    scene ", 10);
+                        print_num(s);
+                        print(" pixel ", 7);
+                        print_num(i);
+                        print(" channel ", 9);
+                        print_num(ch);
+                        print(": f16 ", 6);
+                        fmt_hex(h);
+                        println("");
+                    }
+                    bad = bad + 1;
+                }
+                ch = ch + 1;
+            }
+        }
+        i = i + 1;
+    }
+    return bad;
+}
+
+# Class G: the tone maps and the composite through the post pipeline (an Rgba16Float output).
+fn gpp_tone_scenes() {
+    var ctx = _gpp_ctx;
+    var inp: u8[136];
+    gpo_inputs(&inp);
+    var fb = gpp_two_regions(&inp, &inp + 32);
+    var bfb = gpp_two_regions(&inp + 64, &inp + 64);
+    var out = SrHdrFramebuffer_new(ctx, 32, 32);
+    var pt, post = SrPostProcessPipeline_new(ctx, SR_HDR_FRAMEBUFFER_FORMAT);
+    assert(fb != 0 && bfb != 0 && out != 0 && is_ok(pt) == 1, "the two-region input, the bloom input, the output");
+    if (is_ok(pt) != 1) { return 0; }
+    assert_eq(SrPostProcessPipeline_set_input(post, ctx, load64(fb), load64(fb + 8)), 0, "set_input");
+    var u: u8[16];
+
+    test_group("cyrius: class G, Reinhard at exposure 1.5, both regions in their derived f16 ranges");
+    SrPostProcessUniforms_new(load64(&inp + 96), SR_TONE_MAP_MODE_REINHARD, &u);
+    assert_eq(SrPostProcessPipeline_update_uniforms(post, ctx, &u), 0, "update_uniforms");
+    assert_eq(SrPostProcessPipeline_render(post, ctx, load64(out)), 0, "render");
+    assert_eq(gpp_misses(load64(out), 0, 14, 17, 14, 17), 0, "columns and rows 0–14 and 17–31, every channel");
+    assert(gpp_clean() == 1, "no error");
+
+    test_group("cyrius: class G, ACES filmic at exposure 1, both regions in range");
+    SrPostProcessUniforms_new(load64(&inp + 104), SR_TONE_MAP_MODE_ACES_FILMIC, &u);
+    assert_eq(SrPostProcessPipeline_update_uniforms(post, ctx, &u), 0, "update_uniforms");
+    assert_eq(SrPostProcessPipeline_render(post, ctx, load64(out)), 0, "render");
+    assert_eq(gpp_misses(load64(out), 1, 14, 17, 14, 17), 0, "columns and rows 0–14 and 17–31, every channel");
+    assert(gpp_clean() == 1, "no error");
+
+    test_group("cyrius: class G, the bloom composite (intensity ¼) then Reinhard, both regions in range");
+    SrPostProcessUniforms_new(load64(&inp + 96), SR_TONE_MAP_MODE_REINHARD, &u);
+    SrPostProcessUniforms_with_bloom_intensity(&u, load64(&inp + 112));
+    assert_eq(SrPostProcessPipeline_update_uniforms(post, ctx, &u), 0, "update_uniforms");
+    assert_eq(SrPostProcessPipeline_set_bloom(post, ctx, load64(bfb), load64(bfb + 8)), 0, "set_bloom");
+    assert_eq(SrPostProcessPipeline_render(post, ctx, load64(out)), 0, "render");
+    assert_eq(gpp_misses(load64(out), 2, 14, 17, 14, 17), 0, "columns and rows 0–14 and 17–31, every channel");
+    SrPostProcessPipeline_clear_bloom(post, ctx);
+    SrPostProcessUniforms_new(load64(&inp + 96), SR_TONE_MAP_MODE_REINHARD, &u);
+    SrPostProcessUniforms_with_bloom_intensity(&u, load64(&inp + 112));
+    assert_eq(SrPostProcessPipeline_update_uniforms(post, ctx, &u), 0, "the same uniforms");
+    assert_eq(SrPostProcessPipeline_render(post, ctx, load64(out)), 0, "render after clear_bloom");
+    assert_eq(gpp_misses(load64(out), 0, 14, 17, 14, 17), 0, "no composite: Reinhard's ranges again");
+    assert(gpp_clean() == 1, "no error");
+    SrPostProcessPipeline_drop(ctx, post);
+    SrHdrFramebuffer_drop(ctx, fb);
+    SrHdrFramebuffer_drop(ctx, bfb);
+    SrHdrFramebuffer_drop(ctx, out);
+    return 0;
+}
+
+# Class G: the bloom chain's three targets.
+fn gpp_bloom_scene() {
+    var ctx = _gpp_ctx;
+    test_group("cyrius: class G, bloom: threshold, horizontal and vertical blur, each target in range");
+    var inp: u8[136];
+    gpo_inputs(&inp);
+    var fb = gpp_two_regions(&inp, &inp + 32);
+    var bright = SrHdrFramebuffer_new(ctx, 32, 32);
+    var temp = SrHdrFramebuffer_new(ctx, 32, 32);
+    var out = SrHdrFramebuffer_new(ctx, 32, 32);
+    var bp = SrBloomPipeline_new(ctx, SR_HDR_FRAMEBUFFER_FORMAT);
+    assert(fb != 0 && bright != 0 && temp != 0 && out != 0 && bp != 0, "the input, three targets, the pipeline");
+    if (bp == 0) { return 0; }
+    var h0, hdr_bg = SrBloomPipeline_create_bind_group(bp, ctx, load64(fb), load64(fb + 8));
+    var b0, bright_bg = SrBloomPipeline_create_bind_group(bp, ctx, load64(bright), load64(bright + 8));
+    var t0, temp_bg = SrBloomPipeline_create_bind_group(bp, ctx, load64(temp), load64(temp + 8));
+    assert(is_ok(h0) == 1 && is_ok(b0) == 1 && is_ok(t0) == 1, "three bind groups");
+    var bu: u8[32];
+    SrBloomUniforms_new(load64(&inp + 120), load64(&inp + 128), 0x3E99999A, 32, 32, &bu);
+    assert_eq(SrBloomPipeline_update_uniforms(bp, ctx, &bu), 0, "update_uniforms");
+    var tg: u8[48];
+    store64(&tg, hdr_bg);
+    store64(&tg + 8, load64(bright));
+    store64(&tg + 16, load64(temp));
+    store64(&tg + 24, load64(out));
+    store64(&tg + 32, bright_bg);
+    store64(&tg + 40, temp_bg);
+    assert_eq(SrBloomPipeline_render(bp, ctx, &tg), 0, "render the three passes");
+    assert_eq(gpp_misses(load64(bright), 3, 14, 17, 14, 17), 0, "the bright target: 0–14 and 17–31 both ways");
+    assert_eq(gpp_misses(load64(temp), 4, 9, 22, 13, 18), 0, "horizontal blur: columns 0–9, 22–31, rows 0–13, 18–31");
+    assert_eq(gpp_misses(load64(out), 5, 8, 23, 8, 23), 0, "the vertical blur: 0–8 and 23–31 both ways");
+    assert(gpp_clean() == 1, "no error");
+    gpu_bind_group_release(ctx, hdr_bg);
+    gpu_bind_group_release(ctx, bright_bg);
+    gpu_bind_group_release(ctx, temp_bg);
+    SrBloomPipeline_drop(ctx, bp);
+    SrHdrFramebuffer_drop(ctx, fb);
+    SrHdrFramebuffer_drop(ctx, bright);
+    SrHdrFramebuffer_drop(ctx, temp);
+    SrHdrFramebuffer_drop(ctx, out);
+    return 0;
+}
+
+# HdrFramebuffer's clamp and resize.
+fn gpp_framebuffer() {
+    var ctx = _gpp_ctx;
+    test_group("cyrius: HdrFramebuffer::new clamps 0 to 1; resize replaces, and keeps the old on a refusal");
+    var fb = SrHdrFramebuffer_new(ctx, 0, 0);
+    assert(fb != 0 && load64(fb + 16) == 1 && load64(fb + 24) == 1, "0 × 0 → 1 × 1");
+    assert_eq(SrHdrFramebuffer_resize(fb, ctx, 64, 8), 0, "resize to 64 × 8");
+    assert(load64(fb + 16) == 64 && load64(fb + 24) == 8, "64 × 8");
+    var keep = load64(fb);
+    assert_eq(SrHdrFramebuffer_resize(fb, ctx, 8193, 8), SR_ERR_TEXTURE, "8193 refused");
+    gpu_error_clear();
+    assert(load64(fb) == keep && load64(fb + 16) == 64, "the old target kept");
+    assert_eq(SrHdrFramebuffer_new(ctx, 8193, 1), 0, "new past 8192 refused");
+    gpu_error_clear();
+    SrHdrFramebuffer_drop(ctx, fb);
+    return 0;
+}
+
+# The launcher's entry. Exit code: failed assertions, or 77 without an adapter.
+fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
+    wgpu_ffi_init_table(fn_table_ptr);
+    if (preinit_ptr == 0) {
+        println("gpu_post: no adapter");
+        return 77;
+    }
+    var rt0, ctx = gpu_context_from_preinit(preinit_ptr);
+    if (ctx == 0) {
+        println("gpu_post: no context");
+        return 77;
+    }
+    _gpp_ctx = ctx;
+    gpu_error_clear();
+    gpp_rust_composite();
+    gpp_tone_scenes();
+    gpp_bloom_scene();
+    gpp_framebuffer();
+    gpu_context_release(ctx);
+    return assert_summary();
+}

@@ -8,6 +8,12 @@
 # Rust's events also carry fields (`near=1.0 far=1.0`). Those are left out until soorat has Rust's shortest
 # round-trip f32 formatting, which the first module that needs it brings (ADR 0002 #17).
 
+# Emits `msg` (a C string: "soorat::<module>: <message>") as a sakshi ERROR event.
+fn _sr_error(msg): i64 {
+    sakshi_error(msg, strlen(msg));
+    return 0;
+}
+
 # Emits `msg` (a C string: "soorat::<module>: <message>") as a sakshi WARN event.
 fn _sr_warn(msg): i64 {
     sakshi_warn(msg, strlen(msg));

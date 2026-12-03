@@ -165,6 +165,8 @@ EXCEPTIONS = {
                                        "(ADR 0002 #76)",
     "environment::EnvironmentMap::view": "mabda's cube texture record carries its cube view, which `gpu_bg_texture` binds: "
                                          "SrEnvironmentMap holds the record (ADR 0002 #77)",
+    "hdr::HdrFramebuffer::view": "mabda's render target record carries its view, which a pass attaches and "
+                                 "`gpu_bg_texture` binds: SrHdrFramebuffer holds the record (ADR 0002 #79)",
     "capabilities::GpuCapabilities": "mabda's capability record: `gpu_caps_new` and its `gpu_caps_*` accessors; one "
                                      "namespace (ADR 0002 #3)",
     "capabilities::SooratCapabilities": "a trait with one implementor, mabda's GpuCapabilities record, which Cyrius "

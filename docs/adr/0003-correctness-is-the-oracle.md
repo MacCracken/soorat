@@ -99,6 +99,18 @@ may contain Rust. `rust-old/` stays until the port is finished.
          results, and the IBL cubes filter texels; a filtered sum of exact zeros stays an exact 0 (x·0 = 0, x + 0 = x).
          The IBL sphere has a second case with metallic 0: with roughness 1 the colour is still independent of the
          normal (k_s = f0 exactly), and the irradiance map, whose term metallic 1 zeroes, then shows.
+     - **Decided at M8** (the maintainer, 2026-12-03):
+       - **The post chain** (bloom's threshold and blur, the composite, exposure, Reinhard and ACES): inputs uniform
+         within regions, and only pixels whose every sample (the blur's ±4 texels plus the filter's neighbour) lies in
+         one region are checked, against ranges `gen_lit.py` derives. No new assumption; the blur's weights are seen
+         only through their sum. Not chosen: a texel-centre sampling assumption for pixels next to an edge; uploads and
+         inequalities only.
+       - **SSAO** (no choice): its sample directions hash `sin` past ±π, where WGSL bounds nothing, so the decidable
+         scene is a flat unoccluded plane, whose every sample lies in front of the surface: the output is exactly 1.
+       - **Screenshots:** PNG and BMP are decoded back by an independent stdlib decoder (`scripts/oracle`) and must give
+         the pixels exactly; BMP's layout is fixed by the format. JPEG has no single correct output: by the dependency
+         rule (#2), its bytes must equal the vendored selah encoder's for the same pixels, form a valid JPEG and decode
+         to the right size. Not chosen: a decode-error bound from the quantization tables.
      - **Skinning** (the maintainer, 2026-12-03): Rust 1.2.0 has no skinned pipeline, only `pbr_skinned.wgsl` and a test
        that compiles it. The port carries the shader and the compile test; the plan's skinned scene has no
        functionality behind it and is dropped. Not chosen: a new skinned pipeline.

@@ -1,0 +1,87 @@
+# postprocess.tcyr — Rust 1.2.0's six src/postprocess.rs tests (M8 part a), and soorat's own checks of its GPU half that
+# need no device. tests/gpu_post.cyr runs that half on a device (scripts/gpu_test.sh post).
+#
+# with_bloom_intensity keeps a positive finite intensity and makes every other 0; −0 becomes +0 (IEEE 754's maximum),
+# where Rust's `f32::max` leaves the sign of a zero unspecified. The `post` corpus holds the same rows.
+
+include "tests/lib.cyr"
+include "src/compute.cyr"
+include "src/texture.cyr"
+include "src/sprite_pipeline.cyr"
+include "src/mesh_pipeline.cyr"
+include "src/shadow.cyr"
+include "src/environment.cyr"
+include "src/hdr.cyr"
+include "src/postprocess.cyr"
+include "tests/support.cyr"
+
+# The bloom intensity with_bloom_intensity(x) leaves in the default uniforms (f32 bits).
+fn pp_bloom(x): i64 {
+    var u: u8[16];
+    SrPostProcessUniforms_default(&u);
+    SrPostProcessUniforms_with_bloom_intensity(&u, x);
+    return load32(&u + 8);
+}
+
+# Runs the ported tests and soorat's own.
+fn main() {
+    alloc_init();
+    var u: u8[16];
+
+    test_group("postprocess_uniforms_size");
+    assert_eq(sizeof(SrPostProcessUniforms), 16, "16 bytes");
+
+    test_group("postprocess_uniforms_default");
+    SrPostProcessUniforms_default(&u);
+    assert_eq(load32(&u), 0x3F800000, "exposure 1.0");
+    assert_eq(load32(&u + 12), 0, "Reinhard (0.0)");
+
+    test_group("postprocess_uniforms_aces");
+    SrPostProcessUniforms_new(0x40000000, SR_TONE_MAP_MODE_ACES_FILMIC, &u);
+    assert_eq(load32(&u), 0x40000000, "exposure 2.0");
+    assert_eq(load32(&u + 12), 0x3F800000, "ACES (1.0)");
+
+    test_group("postprocess_uniforms_bytemuck");
+    assert_eq(sizeof(SrPostProcessUniforms), 16, "its bytes are the 16 the shader reads");
+
+    test_group("bloom_intensity_builder_sanitizes");
+    SrPostProcessUniforms_default(&u);
+    SrPostProcessUniforms_with_bloom_intensity(&u, 0x3F400000);
+    assert_eq(load32(&u + 8), 0x3F400000, "0.75 kept");
+    assert_eq(load32(&u), 0x3F800000, "exposure untouched");
+    assert_eq(pp_bloom(0xBF800000), 0, "−1 → 0");
+    assert_eq(pp_bloom(0x7FC00000), 0, "NaN → 0");
+    assert_eq(pp_bloom(0x7F800000), 0, "+∞ → 0");
+
+    test_group("tone_map_modes");
+    assert_eq(SR_TONE_MAP_MODE_REINHARD, 0, "Reinhard 0");
+    assert_eq(SR_TONE_MAP_MODE_ACES_FILMIC, 1, "AcesFilmic 1");
+
+    test_group("cyrius: with_bloom_intensity's zeros and edges");
+    assert_eq(pp_bloom(0x80000000), 0, "−0 → +0");
+    assert_eq(pp_bloom(0xFF800000), 0, "−∞ → 0");
+    assert_eq(pp_bloom(1), 1, "the least subnormal kept");
+    assert_eq(pp_bloom(0x7F7FFFFF), 0x7F7FFFFF, "f32::MAX kept");
+
+    test_group("cyrius: the embedded shader is shaders/postprocess.wgsl");
+    assert_eq(SR_WGSL_POSTPROCESS_len(), 2429, "2429 bytes");
+    assert_eq(memeq(SR_WGSL_POSTPROCESS(), "// Full-screen post-processing shader.", 38), 1, "its first line");
+
+    test_group("cyrius: the record; without a context or an input, nothing reaches the GPU");
+    assert_eq(sizeof(SrPostProcessPipeline), 64, "SrPostProcessPipeline: eight words");
+    var t, v = SrPostProcessPipeline_new(0, MABDA_TEXFMT_RGBA8);
+    assert(is_ok(t) == 0 && v == SR_ERR_SHADER, "new without a context: Err(Shader)");
+    var none: u8[64];
+    memset(&none, 0, 64);
+    assert_eq(SrPostProcessPipeline_set_input(&none, 0, 0, 0), SR_ERR_PIPELINE, "set_input without a layout");
+    assert_eq(SrPostProcessPipeline_set_bloom(&none, 0, 0, 0), SR_ERR_PIPELINE, "set_bloom without a layout");
+    assert_eq(SrPostProcessPipeline_render(&none, 0, 0), 0, "render before set_input does nothing");
+    assert_eq(SrPostProcessPipeline_clear_bloom(&none, 0), 0, "clear_bloom with none bound");
+    assert_eq(SrPostProcessPipeline_drop(0, 0), 0, "dropping 0 is a no-op");
+    gpu_error_clear();
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

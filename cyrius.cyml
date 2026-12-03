@@ -27,6 +27,8 @@ SR_WGSL_SPRITE = "shaders/sprite.wgsl"
 SR_WGSL_LINE = "shaders/line.wgsl"
 SR_WGSL_PBR = "shaders/pbr.wgsl"
 SR_WGSL_SHADOW = "shaders/shadow.wgsl"
+SR_WGSL_BLOOM = "shaders/bloom.wgsl"
+SR_WGSL_POSTPROCESS = "shaders/postprocess.wgsl"
 SR_WGSL_PBR_SKINNED = "shaders/pbr_skinned.wgsl"
 
 # stdlib leaves, vendored into lib/ by `cyrius deps` and prepended to every compile:
@@ -165,6 +167,7 @@ modules = [
     "src/env_cpu.cyr",
     "src/pbr_material.cyr",
     "src/mesh_uniforms.cyr",
+    "src/post_uniforms.cyr",
     "src/render_graph.cyr",
     "src/acoustic.cyr",
     "src/thermo.cyr",
@@ -201,6 +204,7 @@ modules = [
     "src/env_cpu.cyr",
     "src/pbr_material.cyr",
     "src/mesh_uniforms.cyr",
+    "src/post_uniforms.cyr",
     "src/render_graph.cyr",
     "src/acoustic.cyr",
     "src/thermo.cyr",
@@ -241,6 +245,7 @@ modules = [
     "src/env_cpu.cyr",
     "src/pbr_material.cyr",
     "src/mesh_uniforms.cyr",
+    "src/post_uniforms.cyr",
     "src/render_graph.cyr",
     "src/acoustic.cyr",
     "src/thermo.cyr",
@@ -281,6 +286,7 @@ modules = [
     "src/env_cpu.cyr",
     "src/pbr_material.cyr",
     "src/mesh_uniforms.cyr",
+    "src/post_uniforms.cyr",
     "src/render_graph.cyr",
     "src/acoustic.cyr",
     "src/thermo.cyr",
@@ -320,6 +326,7 @@ modules = [
     "src/env_cpu.cyr",
     "src/pbr_material.cyr",
     "src/mesh_uniforms.cyr",
+    "src/post_uniforms.cyr",
     "src/render_graph.cyr",
     "src/acoustic.cyr",
     "src/thermo.cyr",
@@ -359,6 +366,7 @@ modules = [
     "src/env_cpu.cyr",
     "src/pbr_material.cyr",
     "src/mesh_uniforms.cyr",
+    "src/post_uniforms.cyr",
     "src/render_graph.cyr",
     "src/acoustic.cyr",
     "src/thermo.cyr",
@@ -396,6 +404,7 @@ modules = [
     "src/env_cpu.cyr",
     "src/pbr_material.cyr",
     "src/mesh_uniforms.cyr",
+    "src/post_uniforms.cyr",
     "src/render_graph.cyr",
     "src/acoustic.cyr",
     "src/thermo.cyr",
@@ -433,6 +442,7 @@ modules = [
     "src/env_cpu.cyr",
     "src/pbr_material.cyr",
     "src/mesh_uniforms.cyr",
+    "src/post_uniforms.cyr",
     "src/render_graph.cyr",
     "src/acoustic.cyr",
     "src/thermo.cyr",
@@ -470,6 +480,7 @@ modules = [
     "src/env_cpu.cyr",
     "src/pbr_material.cyr",
     "src/mesh_uniforms.cyr",
+    "src/post_uniforms.cyr",
     "src/render_graph.cyr",
     "src/acoustic.cyr",
     "src/thermo.cyr",
@@ -484,8 +495,10 @@ modules = [
     "src/line_pipeline.cyr",
     "src/shadow.cyr",
     "src/environment.cyr",
+    "src/hdr.cyr",
+    "src/postprocess.cyr",
 ]
-embed = ["SR_WGSL_SPRITE", "SR_WGSL_LINE", "SR_WGSL_PBR", "SR_WGSL_SHADOW"]
+embed = ["SR_WGSL_SPRITE", "SR_WGSL_LINE", "SR_WGSL_PBR", "SR_WGSL_SHADOW", "SR_WGSL_BLOOM", "SR_WGSL_POSTPROCESS"]
 
 # `ranga` (ADR 0002 #66): the gpu profile plus Texture::from_pixel_buffer, which src/texture_ranga.cyr includes ranga for.
 [lib.ranga]
@@ -516,6 +529,7 @@ modules = [
     "src/env_cpu.cyr",
     "src/pbr_material.cyr",
     "src/mesh_uniforms.cyr",
+    "src/post_uniforms.cyr",
     "src/render_graph.cyr",
     "src/acoustic.cyr",
     "src/thermo.cyr",
@@ -531,8 +545,10 @@ modules = [
     "src/line_pipeline.cyr",
     "src/shadow.cyr",
     "src/environment.cyr",
+    "src/hdr.cyr",
+    "src/postprocess.cyr",
 ]
-embed = ["SR_WGSL_SPRITE", "SR_WGSL_LINE", "SR_WGSL_PBR", "SR_WGSL_SHADOW"]
+embed = ["SR_WGSL_SPRITE", "SR_WGSL_LINE", "SR_WGSL_PBR", "SR_WGSL_SHADOW", "SR_WGSL_BLOOM", "SR_WGSL_POSTPROCESS"]
 
 # `gpu-optics` (M6, the maintainer's call 2026-12-03: a function needing two optional features lives in a combined
 # profile): the `gpu` profile plus the `optics` modules (prakash) and create_brdf_lut_texture's bridge.
@@ -564,6 +580,7 @@ modules = [
     "src/env_cpu.cyr",
     "src/pbr_material.cyr",
     "src/mesh_uniforms.cyr",
+    "src/post_uniforms.cyr",
     "src/render_graph.cyr",
     "src/acoustic.cyr",
     "src/thermo.cyr",
@@ -578,11 +595,13 @@ modules = [
     "src/line_pipeline.cyr",
     "src/shadow.cyr",
     "src/environment.cyr",
+    "src/hdr.cyr",
+    "src/postprocess.cyr",
     "src/color_optics.cyr",
     "src/pbr_optics.cyr",
     "src/pbr_optics_gpu.cyr",
 ]
-embed = ["SR_WGSL_SPRITE", "SR_WGSL_LINE", "SR_WGSL_PBR", "SR_WGSL_SHADOW"]
+embed = ["SR_WGSL_SPRITE", "SR_WGSL_LINE", "SR_WGSL_PBR", "SR_WGSL_SHADOW", "SR_WGSL_BLOOM", "SR_WGSL_POSTPROCESS"]
 
 # `gpu-gltf` (M6, as `gpu-optics`): the `gpu` profile plus the `gltf` modules and Model / load_model's bridge; a
 # consumer declares bayan, as the `gltf` profile's do.
@@ -614,6 +633,7 @@ modules = [
     "src/env_cpu.cyr",
     "src/pbr_material.cyr",
     "src/mesh_uniforms.cyr",
+    "src/post_uniforms.cyr",
     "src/render_graph.cyr",
     "src/acoustic.cyr",
     "src/thermo.cyr",
@@ -628,8 +648,10 @@ modules = [
     "src/line_pipeline.cyr",
     "src/shadow.cyr",
     "src/environment.cyr",
+    "src/hdr.cyr",
+    "src/postprocess.cyr",
     "src/gltf.cyr",
     "src/gltf_check.cyr",
     "src/gltf_model.cyr",
 ]
-embed = ["SR_WGSL_SPRITE", "SR_WGSL_LINE", "SR_WGSL_PBR", "SR_WGSL_SHADOW"]
+embed = ["SR_WGSL_SPRITE", "SR_WGSL_LINE", "SR_WGSL_PBR", "SR_WGSL_SHADOW", "SR_WGSL_BLOOM", "SR_WGSL_POSTPROCESS"]

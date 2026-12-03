@@ -26,9 +26,9 @@ We are porting **away from Rust to Cyrius**.
 - **The Cyrius port (2.0.0) has M0–M7 ported: the CPU track, the GPU core, and shadows with image-based lighting. Part
   0 is complete** (2026-12-03). The maintainer's last commit is `a37a1f0` ("b3c", class G's lit scenes). M6's rest and
   close (port-parity §7.11–§7.12) and all of M7 (§8) are uncommitted.
-  - **Every golden row expects the correct value** (ADR 0003): 28,395 rows in 30 modules (`mesh` joined at M6), all class A, compared bit
-    for bit. 26,975 sit on the inputs the deleted Rust generator chose, and 1,420 were emitted for edges and
-    near-ties (1,274 at Part 0's close, `mesh`'s 142 and four NaN-sign rows at M6). Each header names its reference: `validate.py`, or `gen_layout.py` for `layout`. No side table is left.
+  - **Every golden row expects the correct value** (ADR 0003): 28,462 rows in 31 modules (`mesh` joined at M6, `post` at M8), all class A, compared bit
+    for bit. 26,975 sit on the inputs the deleted Rust generator chose, and 1,487 were emitted for edges and
+    near-ties (1,274 at Part 0's close, `mesh`'s 142 and four NaN-sign rows at M6, `post`'s 67 at M8). Each header names its reference: `validate.py`, or `gen_layout.py` for `layout`. No side table is left.
   - **The port passes every row but 24 pending:** 16 `_bayan_` rows (`json` 4, ADR 0002 #19; `gltf` 12, L23) and 7
     `_prakash` rows (L26, L27) wait on their dependencies under their own names, and `MAX_PARTICLES` waits for
     `gpu_particles` (M8).
@@ -636,8 +636,23 @@ Plan §3.1 and §7: `hdr.rs`, `postprocess.rs` and `ssao.rs` (mabda MB3), `gpu_p
 (MB3, selah: D8). 35 Rust tests and 69 surface items are pending at M8, among them gpu_smoke's four
 (`post_processing_composites_bloom_when_bound`, `post_processing_and_debug_pipelines_build_and_run`,
 `particle_system_simulates_and_reads_back`, `particle_damping_is_frame_rate_independent`). Each shader is carried
-verbatim (`bloom.wgsl`, `postprocess.wgsl`, `ssao.wgsl`, `gpu_particles.wgsl`). **Ask before designing M8's class G
-scenes**: tone mapping, bloom's blur and SSAO's random kernel each need a reference the M6/M7 decisions don't cover yet.
+verbatim (`bloom.wgsl`, `postprocess.wgsl`, `ssao.wgsl`, `gpu_particles.wgsl`).
+
+**Decided at M8's start** (the maintainer, 2026-12-03; ADR 0003 #7): the post chain's class G by uniform regions
+(`scripts/oracle/gen_post.py`); SSAO by a flat unoccluded plane (exactly 1); PNG and BMP decoded back exactly by an
+independent stdlib decoder, JPEG as the vendored selah encoder's own output; the six selah-typed screenshot functions in
+a `[lib.screenshot]` profile after a binary-cost probe (P33). Bites: a, hdr and postprocess; b, ssao; c, gpu_particles;
+d, the screenshot core; e, the `screenshot` profile.
+
+- **Part a: done 2026-12-03** (port-parity §9.1, ADR 0002 #79): `src/post_uniforms.cyr` (core), `src/hdr.cyr`,
+  `src/postprocess.cyr`, the golden module `post`, `gen_post.py` (its decided-pixel rule: each later pass's samples and
+  their filter neighbours land on texels the previous pass decided), tests/hdr.tcyr, tests/postprocess.tcyr,
+  tests/gpu_post.cyr. **Check a new helper's name is unique** across `src/` (Cyrius keeps the last definition).
+- **Next: part b, ssao.** `SsaoUniforms` (core: `_default`, `_new`), `SsaoPipeline` (`new`, `update_uniforms`,
+  `create_bind_group`, `render`) over `ssao.wgsl`; Rust's 4 tests and gpu_smoke's
+  `post_processing_and_debug_pipelines_build_and_run` (it needs SSAO). mabda has no R8Unorm or R16Float target, which
+  Rust's docs name for SSAO's output: file that upstream (a mabda issue, a plan §10 row, an `UPSTREAM` marker) and
+  render into Rgba8 or Rgba16Float meanwhile.
 
 ## The maintainer's standing rules
 

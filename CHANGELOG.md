@@ -807,6 +807,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **M7's close** (port-parity §8.4): the gate; all twelve GPU programs on the Radeon (404 assertions); M7's CPU test
     files identical on x86_64 ELF, aarch64 and x86_64 PE. **M7 is complete**: 39 of 39 surface items and all 4 Rust
     tests.
+  - **M8 begins** (port-parity §9). The maintainer decided its class G: the post chain by uniform regions, SSAO by a
+    flat unoccluded plane, PNG and BMP decoded back exactly and JPEG as the vendored encoder's own output; the
+    selah-typed screenshot functions go in a `[lib.screenshot]` profile after a probe (ADR 0003 #7).
+  - **M8 part a: hdr and postprocess** (port-parity §9.1; ADR 0002 #79).
+    - **`src/post_uniforms.cyr`** (new, core): BloomUniforms and PostProcessUniforms' constructors and ToneMapMode.
+      **`src/hdr.cyr`** and **`src/postprocess.cyr`** (new, every GPU profile): HdrFramebuffer, BloomPipeline and
+      PostProcessPipeline, over `shaders/bloom.wgsl` and `shaders/postprocess.wgsl` verbatim.
+    - **Golden module `post`** (new, 67 rows): BloomUniforms' texel size is the exact 1/width rounded once, where Rust
+      rounds the width first past 2^24.
+    - **`scripts/oracle/gen_post.py`** (new; CI checks it) derives the post chain's ranges; tests/gpu_post.cyr checks
+      them on the Radeon (46 assertions) with Rust's composite test; 11 of 12 mutations fail it. tests/hdr.tcyr and
+      tests/postprocess.tcyr hold Rust's 12 unit tests.
 
 ### Fixed (M6)
 - **`face_mip_chain`'s NaN sign depended on the CPU** (ADR 0002 #48). An f16 level whose taps include a NaN, or both

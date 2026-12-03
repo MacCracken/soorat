@@ -7,12 +7,12 @@ function's mathematics evaluated exactly (or at high precision for roots and tra
 output type, or, for non-numeric behaviour, what the governing specification requires.
 
 **Where the corpus stands (Part 0 closed, 2026-12-03).** Every expected output in `tests/golden/*.tsv` is the correct
-value, class A, compared bit for bit: 28,395 rows in 30 modules (29 at Part 0's close; `mesh` joined at M6). Each
+value, class A, compared bit for bit: 28,462 rows in 31 modules (29 at Part 0's close; `mesh` joined at M6, `post` at M8). Each
 module's header names its reference
 (`validate.py`, or `gen_layout.py` for `layout`) and how to regenerate it. The Rust generator that first recorded the
 corpus (`src/m_*.rs`, a cargo crate driving `rust-old/`) is deleted; its source is in git history at `3fee87b`. Its
-inputs stay (ADR 0003 #5: an input is valid whoever chose it), and 1,420 rows were emitted here (1,274 by Part 0's
-close; `mesh`'s 142 and four NaN-sign rows in `env` at M6) for the edges and
+inputs stay (ADR 0003 #5: an input is valid whoever chose it), and 1,487 rows were emitted here (1,274 by Part 0's
+close; `mesh`'s 142 and four NaN-sign rows in `env` at M6; `post`'s 67 at M8) for the edges and
 near-ties its grids missed. Rust 1.2.0's defects, module by module, are ADR 0002 #32–#62. 23 rows wait on a
 dependency under their own names, `_bayan_` (16) and `_prakash` (7), and `MAX_PARTICLES` waits for its module (M8).
 
@@ -22,7 +22,8 @@ python3 -I -B scripts/oracle/validate.py . --write        # rewrite every module
 python3 -I -B scripts/oracle/gen_layout.py . [--check]    # src/layout.cyr, tests/layout_probe.cyr, golden/layout.tsv
 python3 -I -B scripts/oracle/gen_tables.py . [--check]    # src/tables_data.cyr
 python3 -I -B scripts/oracle/gen_gltf.py . [--check]      # tests/golden/gltf/spec_*
-python3 -I -B scripts/oracle/gen_lit.py . [--check]       # tests/lit_cases.cyr: class G's lit ranges (M6)
+python3 -I -B scripts/oracle/gen_lit.py . [--check]       # tests/lit_cases.cyr: class G's lit ranges (M6, M7)
+python3 -I -B scripts/oracle/gen_post.py . [--check]      # tests/post_cases.cyr: class G's post-chain ranges (M8)
 cyrius test --bounds tests/parity.tcyr                    # replay the corpus against the port
 ```
 

@@ -20,6 +20,7 @@ shadow
 env
 pbr_material
 mesh
+post
 pbr_optics
 render_graph
 acoustic

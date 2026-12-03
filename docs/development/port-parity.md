@@ -3634,3 +3634,64 @@ line_pipeline.tcyr, sprite_pipeline.tcyr, texture.tcyr and mesh_uniforms.tcyr. E
   benches `texture/cache_lookup_1000` and `mesh/set_model_1000` wait for a quiet bench run.
 
 Next is M8: post-processing, particles and screenshots.
+
+## 9. M8: post-processing, particles, screenshots (in progress)
+
+M8 began on 2026-12-03. Its surface is 69 items in five modules (hdr, postprocess, ssao, gpu_particles, screenshot) and
+its Rust tests 35, gpu_smoke's four among them.
+
+**The maintainer's decisions** (ADR 0003 #7, decided at M8):
+- **The post chain: uniform regions.** Pixels whose every sample (and filter neighbour) lies in one region of uniform
+  input are checked against ranges `scripts/oracle/gen_post.py` derives; there is no new assumption, and the blur's
+  weights are seen only through their sum.
+- **SSAO: a flat unoccluded plane, exactly 1.** No choice was needed: SSAO's directions hash `sin` past ±π, where WGSL
+  bounds nothing.
+- **Screenshots.** The core goes in the gpu profile with selah's private encoders vendored (D8, L9 open); the six
+  selah-typed functions go in a `[lib.screenshot]` profile after probe P33. PNG and BMP are decoded back exactly, and
+  JPEG is checked as the vendored encoder's own output.
+
+**Bites:** a, hdr and postprocess; b, ssao; c, gpu_particles; d, the screenshot core; e, the `screenshot` profile.
+
+### 9.1 Part a: hdr and postprocess (2026-12-03)
+
+**The port** (ADR 0002 #79):
+- **`src/post_uniforms.cyr`** (new, core) holds the CPU half: ToneMapMode, `SrBloomUniforms_new` and `_default`, and
+  PostProcessUniforms' `_default`, `_new` and `_with_bloom_intensity`.
+- **`src/hdr.cyr`** (new, in every GPU profile) holds HdrFramebuffer, BloomTargets and BloomPipeline, plus the
+  full-screen pass, pipeline and input-layout helpers that `src/postprocess.cyr` (new) shares for PostProcessPipeline.
+- The shaders are Rust's `bloom.wgsl` and `postprocess.wgsl`, verbatim.
+- `src/log.cyr` gains `_sr_error` for Rust's error events.
+
+**A Rust defect** (ADR 0002 #79): BloomUniforms' texel size rounds twice past 2^24. The port rounds the exact 1/width
+once, and the new golden module `post` (67 rows, class A) holds the sides past 2^24, u32::MAX and a seeded spread.
+
+**Class G, the post chain** (tests/gpu_post.cyr, ranges from `gen_post.py`, which imports `gen_lit.py`'s interval
+kit):
+- **The input:** every scene's input is a 32 × 32 Rgba16Float checkerboard of two regions.
+- **The scenes:** Reinhard at exposure 1.5, ACES at 1, the bloom composite (intensity ¼), and the bloom chain's three
+  targets: the threshold (one region inside the soft knee, the other clamped to 1), the horizontal blur and the
+  vertical blur.
+- **The checked pixels:**
+  - for a pass that samples once, columns and rows 0–14 and 17–31;
+  - for the horizontal blur, columns 0–9 and 22–31 and rows 0–13 and 18–31;
+  - for the vertical blur, 0–8 and 23–31 both ways.
+- **Why those:** each later pass's samples and their filter neighbours must land on texels the previous pass decided.
+  A first version checked a column too close after a blur; working the rule through fixed it.
+- **Why a checkerboard:** splitting in both directions makes the blurs' directions show.
+
+**Results:**
+- **The Radeon:** 46 assertions, among them Rust's `post_processing_composites_bloom_when_bound` (½ stored as 127 or
+  128 in Rgba8Unorm).
+- **No device:** tests/hdr.tcyr and tests/postprocess.tcyr hold Rust's 12 unit tests and the checks without a device.
+
+**Mutation.** 11 of 12 mutants fail it:
+- in the port: the bloom pipeline ignored, `clear_bloom` keeping its group, the threshold pass blurring, swapped blur
+  directions, the vertical pass skipped, an overstated texel size, and exposure ignored;
+- in the reference, each applied to both the derivation and the exact value: ACES's a, Reinhard's denominator, a blur
+  side dropped, and no exposure.
+
+An understated texel size (bloom uniforms half written) survives. That is the blind spot of uniform regions: nearer taps
+stay in their region.
+
+**Found on the way:** `hdr.cyr`'s first `_sr_bp_free` silently replaced `animation.cyr`'s function of the same name.
+Cyrius keeps the last definition, and the gate counts the warning. It is renamed `_sr_blp_free`.

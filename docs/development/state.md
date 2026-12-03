@@ -44,7 +44,8 @@ Decisions: [ADR 0001](../adr/0001-cyrius-port-with-rust-oracle.md),
 | Part 0 (ADR 0003): the corpus re-derived from correctness | 0a ✅ (Rust out of the test path), 0b ✅ (`math`), 0c: `color`, `lights`, `tables`, `color_optics` ✅ 2026-11-18/19, `sprite` ✅ 2026-11-20, `text` and `debug` ✅ 2026-12-01 (M2 done), `primitives`, `viz` and `terrain` ✅ 2026-12-01 (M3 part a done), `animation` ✅ 2026-12-01 (M3 part b done), `pbr_material` and `env` ✅ 2026-12-01, `shadow` ✅ 2026-12-01 (point lights, atlas and defaults; directional matrices; splits: M4 part a done), M5's `acoustic`, `thermo` and `fluid` ✅ 2026-12-01, `fluid_render` ✅ 2026-12-01, `thermo_render` ✅ 2026-12-01, `acoustic_render`'s rays, pressure slices and portals ✅ 2026-12-01, its room modes, balloons and decay curves ✅ 2026-12-02 (`acoustic_render` class A throughout), `pbr_optics` ✅ 2026-12-02 (0c done); 0d ✅ 2026-12-02 (`tables_data` and the GPU layouts); 0e ✅ 2026-12-02 (`render_graph`, `lod`, `json`, and `gltf` against the glTF 2.0 specification; the port's verdicts and reading are the specification's, every `gltf` row passing but bayan's 12); 0f ✅ 2026-12-03 (`constants` from its declarations; every header names its reference; the generator-era wording retired): **Part 0 complete** |
 | M6: the GPU core | ✅ 2026-12-03: **M6 complete**. mabda 4.5.0 optional behind `gpu` (ADR 0002 #63; probe P12, port-parity §1.25); class G's reference decided (ADR 0003 #7). Part a: compute, texture, chitra in `gpu`, the GPU harness, the `ranga` profile, `material`, all on mabda's @public API (§7.1–§7.5). Part b: the sprite, line and mesh pipelines, `shaders/` embedded, class G's analytic and lit scenes (§7.6–§7.10; #68–#72). The rest: errors, mabda's own types, capabilities, terrain, and the combined profiles `[lib.gpu-optics]` and `[lib.gpu-gltf]` with the BRDF LUT and the model (§7.11; #73–#75). Closed on three targets, with a NaN's sign fixed in `face_mip_chain` (§7.12; #48) |
 | M7: shadows, IBL, PBR | ✅ 2026-12-03: **M7 complete**. Class G decided (ADR 0003 #7's M7 extension; skinning is the shader and its compile test); part a, shadow's GPU half (port-parity §8.1; ADR 0002 #76); part b, environment's GPU half (§8.2; #77); part c, the shadowed and IBL scenes, Rust's smoke tests, the skinned shader (§8.3; #78); closed on three targets (§8.4) |
-| M8–M10 | ☐ |
+| M8: post, particles, screenshots | ☐ in progress: class G and the screenshot profile decided (ADR 0003 #7); part a, hdr and postprocess (port-parity §9.1; ADR 0002 #79) |
+| M9–M10 | ☐ |
 
 **M1.** 13,793 golden rows over nine modules pass:
 - the 1,436 `math` rows hold the correct value since ADR 0003 (Part 0b, 2026-11-18), all bit-identical; Rust 1.2.0
@@ -198,7 +199,7 @@ so the cross-target builds use `--locked`.
   `src/crmath_ext.cyr` are vendored (`scripts/vendor_crmath.py`). `src/main.cyr` is still the scaffold's smoke program.
 - **Port machinery (M0):**
   - `scripts/oracle/`: `validate.py` (the correctness reference, ADR 0003), `gen_layout.py` and `gen_tables.py`. The
-    Rust generator that first recorded the corpus is deleted. `tests/golden/` holds 30 modules and 28,395 rows (`mesh` joined at M6),
+    Rust generator that first recorded the corpus is deleted. `tests/golden/` holds 31 modules and 28,462 rows (`mesh` joined at M6, `post` at M8),
     every one class A against the correct value and every header naming its reference, no side table, and the glTF
     fixtures in `tests/golden/gltf/`. Re-derived from correctness: `constants` (18, from its declarations), `math`
     (1,436 rows), `color` (3,439, 42 of them emitted), `lights` (1,077, 11 emitted), `tables` (5,259, 44 emitted),
@@ -221,7 +222,7 @@ so the cross-target builds use `--locked`.
 - **Cyrius:**
   - `cyrius test` and `cyrius test --bounds` pass with zero warnings: 47 test files, holding the 380 ported Rust
     tests, the port's own unit tests, the smoke test, and the five parity replays (core, features, acoustics, thermo,
-    fluids). All 28,395 rows are class A against the correct value: 28,371 pass bit for bit, and 24 are pending (16
+    fluids). All 28,462 rows are class A against the correct value: 28,438 pass bit for bit, and 24 are pending (16
     bayan rows, 7 prakash rows, and `MAX_PARTICLES`, M8's) (2026-12-03, M6's close);
   - `sh scripts/gpu_test.sh` (the dev box): twelve GPU programs pass on the Radeon, on mabda's public API, with 404
     assertions: texture 37, ranga 8, material 12, sprite 76, line 28, mesh 42, lit 58, optics 12, model 20, shadow 55,

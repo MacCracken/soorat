@@ -1195,6 +1195,77 @@ def check_mesh():
                            "over det, or the cofactor when |det| ≤ 1e-10f32), the defaults Rust's literals: "
                            "scripts/oracle/validate.py's mesh_reference", mesh_reference, mesh_extra())
 
+# ── post: the CPU half of hdr.rs and postprocess.rs (M8 part a) ──────────────────────────────────────────────────
+
+def post_reference(fn, ins, outs):
+    """The correct outputs of one `post` row: BloomUniforms' texel size the exact 1/width and 1/height rounded once (the
+    u32 sides exact; ADR 0003), every other field a copy or a literal; with_bloom_intensity IEEE 754's maximum of the
+    intensity and +0 (−0 gives +0), NaN and ±∞ giving +0."""
+    rd = Rd(ins)
+    if fn == "BloomUniforms::new":
+        t, sf, it, w, h = rd.g(), rd.g(), rd.g(), rd.i(), rd.i()
+        w, h = w & 0xFFFFFFFF, h & 0xFFFFFFFF
+        texel = [0.0, 0.0] if w == 0 or h == 0 else [_rn32_q(_Q(1, w)), _rn32_q(_Q(1, h))]
+        vals = [t, sf, it, 0.0] + texel + [0.0, 0.0]
+    elif fn == "BloomUniforms::default":
+        vals = [1.0, 0.5, r32(0.3), 0.0, _rn32_q(_Q(1, 1920)), _rn32_q(_Q(1, 1080)), 0.0, 0.0]
+    elif fn == "PostProcessUniforms::default":
+        vals = [1.0, 1.0, 0.0, 0.0]
+    elif fn == "PostProcessUniforms::new":
+        e, m = rd.g(), rd.i()
+        vals = [e, 1.0, 0.0, float(m)]
+    elif fn == "PostProcessUniforms::with_bloom_intensity":
+        x = rd.g()
+        vals = [1.0, 1.0, x if (math.isfinite(x) and x > 0) else 0.0, 0.0]
+    else:
+        raise ValueError(f"post: {fn}: no reference")
+    return f"v:{len(vals)} " + " ".join(_gt(v) for v in vals)
+
+
+def post_extra():
+    """The `post` rows (all emitted, ADR 0003: the module is new at M8): the defaults; BloomUniforms over zero sides, small
+    and screen sizes, sides past 2^24 (Rust's `1.0 / width as f32` rounds the width first: 16,777,217 gives 2^-24, the
+    correct quotient one ulp below), u32::MAX and a seeded spread; non-finite parameters copied; PostProcessUniforms'
+    modes; with_bloom_intensity on its sanitized values."""
+    third = r32(0.3)
+    rows = [("BloomUniforms::default", "-", "v:8", f"{EMITTED}the default bloom (1920 × 1080)"),
+            ("PostProcessUniforms::default", "-", "v:4", f"{EMITTED}the default post-process (Reinhard)")]
+
+    def bloom(t, sf, it, w, h, what):
+        rows.append(("BloomUniforms::new", f"{_gt(t)} {_gt(sf)} {_gt(it)} i:{w} i:{h}", "v:8", f"{EMITTED}{what}"))
+    bloom(1.0, 0.5, third, 1920, 1080, "Rust's bloom_uniforms_texel_size")
+    bloom(0.5, 0.5, 1.0, 0, 0, "Rust's bloom_uniforms_zero_dimensions: no ∞")
+    bloom(1.0, 0.5, third, 0, 5, "a zero width: all zero")
+    bloom(1.0, 0.5, third, 5, 0, "a zero height: all zero")
+    bloom(1.0, 0.5, third, 1, 1, "1 × 1: exactly 1")
+    bloom(1.0, 0.5, third, 3, 7, "thirds and sevenths")
+    bloom(1.0, 0.5, third, 16, 4096, "powers of two: exact")
+    bloom(1.0, 0.5, third, 16777216, 16777217, "2^24 and 2^24 + 1: Rust's cast rounds the second to 2^24 first")
+    bloom(1.0, 0.5, third, 33554431, 8388609, "2^25 − 1 and 2^23 + 1")
+    bloom(1.0, 0.5, third, 4294967295, 4294967294, "u32::MAX and one below")
+    bloom(math.nan, -math.inf, -0.0, 640, 480, "non-finite and −0 parameters copied")
+    rng = random.Random(0x8B1)
+    for _ in range(40):
+        bloom(1.0, 0.5, third, rng.randrange(1, 1 << 32), rng.randrange(1, 1 << rng.randrange(1, 33)), "seeded sides")
+    for e, m, what in ((2.0, 1, "Rust's postprocess_uniforms_aces"), (1.0, 0, "Reinhard"), (0.5, 1, "ACES, half exposure"),
+                       (math.inf, 0, "an infinite exposure copied")):
+        rows.append(("PostProcessUniforms::new", f"{_gt(e)} i:{m}", "v:4", f"{EMITTED}{what}"))
+    for x, what in ((0.75, "Rust's 0.75"), (-1.0, "negative: 0"), (math.nan, "NaN: 0"), (math.inf, "+∞: 0"),
+                    (-math.inf, "−∞: 0"), (-0.0, "−0: +0"), (0.0, "+0"), (from_bits(1), "the least subnormal"),
+                    (from_bits(0x7F7FFFFF), "f32::MAX"), (1.0, "1")):
+        rows.append(("PostProcessUniforms::with_bloom_intensity", _gt(x), "v:4", f"{EMITTED}{what}"))
+    return rows
+
+
+def check_post():
+    """Re-derives every `post` row (rederive_module) from post_reference; returns the failure count."""
+    if not os.path.exists(os.path.join(GOLDEN, "post.tsv")):
+        return 0
+    return rederive_module("post", "BloomUniforms' texel size the exact 1/width and 1/height rounded once, every other "
+                           "field a copy, a literal or IEEE 754's maximum: scripts/oracle/validate.py's post_reference",
+                           post_reference, post_extra())
+
+
 # ── tables: f16 (Python's IEEE half) and sRGB (powf correctly rounded, ADR 0002 #16) ──
 
 def f16_to_f32_ref(h):
@@ -9532,6 +9603,7 @@ def main():
     failures += check_color()
     failures += check_lod()
     failures += check_mesh()
+    failures += check_post()
     failures += check_color_optics()
     failures += check_json()
     failures += check_text()

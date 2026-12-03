@@ -1389,6 +1389,34 @@ fn _par_mesh(fp, fl): i64 {
     return 0;
 }
 
+# ── post (src/post_uniforms.cyr) ──────────────────────────────────────────────────────
+
+fn _par_post(fp, fl): i64 {
+    var u = _par_mc;
+    if (_par_eq(fp, fl, "BloomUniforms::new") == 1) {
+        _par_got_g32s(SrBloomUniforms_new(_par_in(0), _par_in(1), _par_in(2), _par_in(3), _par_in(4), u), 8);
+        return 1;
+    }
+    if (_par_eq(fp, fl, "BloomUniforms::default") == 1) {
+        _par_got_g32s(SrBloomUniforms_default(u), 8);
+        return 1;
+    }
+    if (_par_eq(fp, fl, "PostProcessUniforms::default") == 1) {
+        _par_got_g32s(SrPostProcessUniforms_default(u), 4);
+        return 1;
+    }
+    if (_par_eq(fp, fl, "PostProcessUniforms::new") == 1) {
+        _par_got_g32s(SrPostProcessUniforms_new(_par_in(0), _par_in(1), u), 4);
+        return 1;
+    }
+    if (_par_eq(fp, fl, "PostProcessUniforms::with_bloom_intensity") == 1) {
+        SrPostProcessUniforms_default(u);
+        _par_got_g32s(SrPostProcessUniforms_with_bloom_intensity(u, _par_in(0)), 4);
+        return 1;
+    }
+    return 0;
+}
+
 # ── render_graph (src/render_graph.cyr) ──────────────────────────────────────────────
 
 # The golden name of an SR_PASS_TYPE_* code's `PassType` variant.
@@ -1671,6 +1699,7 @@ fn _par_dispatch(mp, ml, fp, fl): i64 {
     if (_par_eq(mp, ml, "env") == 1) { return _par_env(fp, fl); }
     if (_par_eq(mp, ml, "pbr_material") == 1) { return _par_pbr(fp, fl); }
     if (_par_eq(mp, ml, "mesh") == 1) { return _par_mesh(fp, fl); }
+    if (_par_eq(mp, ml, "post") == 1) { return _par_post(fp, fl); }
     if (_par_eq(mp, ml, "render_graph") == 1) { return _par_rg(fp, fl); }
     if (_par_eq(mp, ml, "acoustic") == 1) { return _par_acoustic(fp, fl); }
     if (_par_eq(mp, ml, "thermo") == 1) { return _par_thermo(fp, fl); }

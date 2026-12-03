@@ -1,0 +1,72 @@
+# soorat golden corpus, format 1: post
+# expected: the correct value (ADR 0003): BloomUniforms' texel size the exact 1/width and 1/height rounded once, every other field a copy, a literal or IEEE 754's maximum: scripts/oracle/validate.py's post_reference
+# regenerate: python3 -I -B scripts/oracle/validate.py . --write (never patch a row)
+# columns: fn<TAB>class<TAB>inputs<TAB>outputs<TAB>note (tokens: scripts/oracle/README.md)
+# rows: 67
+BloomUniforms::default	A	-	v:8 g:3f800000 g:3f000000 g:3e99999a g:00000000 g:3a088889 g:3a72b9d6 g:00000000 g:00000000	ADR 0003: the default bloom (1920 × 1080)
+PostProcessUniforms::default	A	-	v:4 g:3f800000 g:3f800000 g:00000000 g:00000000	ADR 0003: the default post-process (Reinhard)
+BloomUniforms::new	A	g:3f800000 g:3f000000 g:3e99999a i:1920 i:1080	v:8 g:3f800000 g:3f000000 g:3e99999a g:00000000 g:3a088889 g:3a72b9d6 g:00000000 g:00000000	ADR 0003: Rust's bloom_uniforms_texel_size
+BloomUniforms::new	A	g:3f000000 g:3f000000 g:3f800000 i:0 i:0	v:8 g:3f000000 g:3f000000 g:3f800000 g:00000000 g:00000000 g:00000000 g:00000000 g:00000000	ADR 0003: Rust's bloom_uniforms_zero_dimensions: no ∞
+BloomUniforms::new	A	g:3f800000 g:3f000000 g:3e99999a i:0 i:5	v:8 g:3f800000 g:3f000000 g:3e99999a g:00000000 g:00000000 g:00000000 g:00000000 g:00000000	ADR 0003: a zero width: all zero
+BloomUniforms::new	A	g:3f800000 g:3f000000 g:3e99999a i:5 i:0	v:8 g:3f800000 g:3f000000 g:3e99999a g:00000000 g:00000000 g:00000000 g:00000000 g:00000000	ADR 0003: a zero height: all zero
+BloomUniforms::new	A	g:3f800000 g:3f000000 g:3e99999a i:1 i:1	v:8 g:3f800000 g:3f000000 g:3e99999a g:00000000 g:3f800000 g:3f800000 g:00000000 g:00000000	ADR 0003: 1 × 1: exactly 1
+BloomUniforms::new	A	g:3f800000 g:3f000000 g:3e99999a i:3 i:7	v:8 g:3f800000 g:3f000000 g:3e99999a g:00000000 g:3eaaaaab g:3e124925 g:00000000 g:00000000	ADR 0003: thirds and sevenths
+BloomUniforms::new	A	g:3f800000 g:3f000000 g:3e99999a i:16 i:4096	v:8 g:3f800000 g:3f000000 g:3e99999a g:00000000 g:3d800000 g:39800000 g:00000000 g:00000000	ADR 0003: powers of two: exact
+BloomUniforms::new	A	g:3f800000 g:3f000000 g:3e99999a i:16777216 i:16777217	v:8 g:3f800000 g:3f000000 g:3e99999a g:00000000 g:33800000 g:337fffff g:00000000 g:00000000	ADR 0003: 2^24 and 2^24 + 1: Rust's cast rounds the second to 2^24 first
+BloomUniforms::new	A	g:3f800000 g:3f000000 g:3e99999a i:33554431 i:8388609	v:8 g:3f800000 g:3f000000 g:3e99999a g:00000000 g:33000000 g:33fffffe g:00000000 g:00000000	ADR 0003: 2^25 − 1 and 2^23 + 1
+BloomUniforms::new	A	g:3f800000 g:3f000000 g:3e99999a i:4294967295 i:4294967294	v:8 g:3f800000 g:3f000000 g:3e99999a g:00000000 g:2f800000 g:2f800000 g:00000000 g:00000000	ADR 0003: u32::MAX and one below
+BloomUniforms::new	A	g:7fc00000 g:ff800000 g:80000000 i:640 i:480	v:8 g:7fc00000 g:ff800000 g:80000000 g:00000000 g:3acccccd g:3b088889 g:00000000 g:00000000	ADR 0003: non-finite and −0 parameters copied
+BloomUniforms::new	A	g:3f800000 g:3f000000 g:3e99999a i:790286089 i:75621	v:8 g:3f800000 g:3f000000 g:3e99999a g:00000000 g:30ade90f g:375ddbf6 g:00000000 g:00000000	ADR 0003: seeded sides
+BloomUniforms::new	A	g:3f800000 g:3f000000 g:3e99999a i:3564870619 i:208526	v:8 g:3f800000 g:3f000000 g:3e99999a g:00000000 g:2f9a36fd g:36a0e997 g:00000000 g:00000000	ADR 0003: seeded sides
+BloomUniforms::new	A	g:3f800000 g:3f000000 g:3e99999a i:1661793795 i:28	v:8 g:3f800000 g:3f000000 g:3e99999a g:00000000 g:3025690d g:3d124925 g:00000000 g:00000000	ADR 0003: seeded sides
+BloomUniforms::new	A	g:3f800000 g:3f000000 g:3e99999a i:1458469486 i:1	v:8 g:3f800000 g:3f000000 g:3e99999a g:00000000 g:303c7859 g:3f800000 g:00000000 g:00000000	ADR 0003: seeded sides
+BloomUniforms::new	A	g:3f800000 g:3f000000 g:3e99999a i:3582094646 i:3341265	v:8 g:3f800000 g:3f000000 g:3e99999a g:00000000 g:2f997929 g:34a0adcf g:00000000 g:00000000	ADR 0003: seeded sides
+BloomUniforms::new	A	g:3f800000 g:3f000000 g:3e99999a i:2979014522 i:74169	v:8 g:3f800000 g:3f000000 g:3e99999a g:00000000 g:2fb88af8 g:376233d9 g:00000000 g:00000000	ADR 0003: seeded sides
+BloomUniforms::new	A	g:3f800000 g:3f000000 g:3e99999a i:2687350862 i:34260	v:8 g:3f800000 g:3f000000 g:3e99999a g:00000000 g:2fcc9258 g:37f4d9f4 g:00000000 g:00000000	ADR 0003: seeded sides
+BloomUniforms::new	A	g:3f800000 g:3f000000 g:3e99999a i:3254263382 i:11083	v:8 g:3f800000 g:3f000000 g:3e99999a g:00000000 g:2fa8ef1c g:38bd38f0 g:00000000 g:00000000	ADR 0003: seeded sides
+BloomUniforms::new	A	g:3f800000 g:3f000000 g:3e99999a i:4156478492 i:438579991	v:8 g:3f800000 g:3f000000 g:3e99999a g:00000000 g:2f8443ca g:311cafb1 g:00000000 g:00000000	ADR 0003: seeded sides
+BloomUniforms::new	A	g:3f800000 g:3f000000 g:3e99999a i:1140949331 i:580360	v:8 g:3f800000 g:3f000000 g:3e99999a g:00000000 g:3070eb9c g:35e7442e g:00000000 g:00000000	ADR 0003: seeded sides
+BloomUniforms::new	A	g:3f800000 g:3f000000 g:3e99999a i:2788494644 i:21	v:8 g:3f800000 g:3f000000 g:3e99999a g:00000000 g:2fc526c7 g:3d430c31 g:00000000 g:00000000	ADR 0003: seeded sides
+BloomUniforms::new	A	g:3f800000 g:3f000000 g:3e99999a i:1493474465 i:1	v:8 g:3f800000 g:3f000000 g:3e99999a g:00000000 g:30380d79 g:3f800000 g:00000000 g:00000000	ADR 0003: seeded sides
+BloomUniforms::new	A	g:3f800000 g:3f000000 g:3e99999a i:30134507 i:18193103	v:8 g:3f800000 g:3f000000 g:3e99999a g:00000000 g:330e86cc g:336c13a1 g:00000000 g:00000000	ADR 0003: seeded sides
+BloomUniforms::new	A	g:3f800000 g:3f000000 g:3e99999a i:3989639523 i:13073232	v:8 g:3f800000 g:3f000000 g:3e99999a g:00000000 g:2f89cbbe g:33a44405 g:00000000 g:00000000	ADR 0003: seeded sides
+BloomUniforms::new	A	g:3f800000 g:3f000000 g:3e99999a i:782743566 i:721238	v:8 g:3f800000 g:3f000000 g:3e99999a g:00000000 g:30af9610 g:35ba17f2 g:00000000 g:00000000	ADR 0003: seeded sides
+BloomUniforms::new	A	g:3f800000 g:3f000000 g:3e99999a i:2463037778 i:7472416	v:8 g:3f800000 g:3f000000 g:3e99999a g:00000000 g:2fdf33cd g:340fb1ae g:00000000 g:00000000	ADR 0003: seeded sides
+BloomUniforms::new	A	g:3f800000 g:3f000000 g:3e99999a i:1231866357 i:101	v:8 g:3f800000 g:3f000000 g:3e99999a g:00000000 g:305f23af g:3c2237c3 g:00000000 g:00000000	ADR 0003: seeded sides
+BloomUniforms::new	A	g:3f800000 g:3f000000 g:3e99999a i:378939401 i:344	v:8 g:3f800000 g:3f000000 g:3e99999a g:00000000 g:313558cd g:3b3e82fa g:00000000 g:00000000	ADR 0003: seeded sides
+BloomUniforms::new	A	g:3f800000 g:3f000000 g:3e99999a i:3405396925 i:269966994	v:8 g:3f800000 g:3f000000 g:3e99999a g:00000000 g:2fa16fc7 g:317e8c36 g:00000000 g:00000000	ADR 0003: seeded sides
+BloomUniforms::new	A	g:3f800000 g:3f000000 g:3e99999a i:892720146 i:4296084	v:8 g:3f800000 g:3f000000 g:3e99999a g:00000000 g:3099f48b g:3479ef5d g:00000000 g:00000000	ADR 0003: seeded sides
+BloomUniforms::new	A	g:3f800000 g:3f000000 g:3e99999a i:2263788721 i:60657517	v:8 g:3f800000 g:3f000000 g:3e99999a g:00000000 g:2ff2d901 g:328d9d1b g:00000000 g:00000000	ADR 0003: seeded sides
+BloomUniforms::new	A	g:3f800000 g:3f000000 g:3e99999a i:2480899212 i:12	v:8 g:3f800000 g:3f000000 g:3e99999a g:00000000 g:2fdd986b g:3daaaaab g:00000000 g:00000000	ADR 0003: seeded sides
+BloomUniforms::new	A	g:3f800000 g:3f000000 g:3e99999a i:3294441227 i:77	v:8 g:3f800000 g:3f000000 g:3e99999a g:00000000 g:2fa6dfaf g:3c54c77b g:00000000 g:00000000	ADR 0003: seeded sides
+BloomUniforms::new	A	g:3f800000 g:3f000000 g:3e99999a i:3636662096 i:170518	v:8 g:3f800000 g:3f000000 g:3e99999a g:00000000 g:2f972ba2 g:36c4c788 g:00000000 g:00000000	ADR 0003: seeded sides
+BloomUniforms::new	A	g:3f800000 g:3f000000 g:3e99999a i:2568396091 i:3	v:8 g:3f800000 g:3f000000 g:3e99999a g:00000000 g:2fd60bde g:3eaaaaab g:00000000 g:00000000	ADR 0003: seeded sides
+BloomUniforms::new	A	g:3f800000 g:3f000000 g:3e99999a i:2992612775 i:25228199	v:8 g:3f800000 g:3f000000 g:3e99999a g:00000000 g:2fb7b44d g:332a3ea5 g:00000000 g:00000000	ADR 0003: seeded sides
+BloomUniforms::new	A	g:3f800000 g:3f000000 g:3e99999a i:2221580374 i:801338	v:8 g:3f800000 g:3f000000 g:3e99999a g:00000000 g:2ff7762b g:35a77df6 g:00000000 g:00000000	ADR 0003: seeded sides
+BloomUniforms::new	A	g:3f800000 g:3f000000 g:3e99999a i:3089429224 i:513779520	v:8 g:3f800000 g:3f000000 g:3e99999a g:00000000 g:2fb1f287 g:3105c0bb g:00000000 g:00000000	ADR 0003: seeded sides
+BloomUniforms::new	A	g:3f800000 g:3f000000 g:3e99999a i:3219632935 i:3618	v:8 g:3f800000 g:3f000000 g:3e99999a g:00000000 g:2faac047 g:3990e937 g:00000000 g:00000000	ADR 0003: seeded sides
+BloomUniforms::new	A	g:3f800000 g:3f000000 g:3e99999a i:1501080095 i:9	v:8 g:3f800000 g:3f000000 g:3e99999a g:00000000 g:30371ebe g:3de38e39 g:00000000 g:00000000	ADR 0003: seeded sides
+BloomUniforms::new	A	g:3f800000 g:3f000000 g:3e99999a i:449429119 i:81733200	v:8 g:3f800000 g:3f000000 g:3e99999a g:00000000 g:3118e768 g:325231cb g:00000000 g:00000000	ADR 0003: seeded sides
+BloomUniforms::new	A	g:3f800000 g:3f000000 g:3e99999a i:96318339 i:1613893	v:8 g:3f800000 g:3f000000 g:3e99999a g:00000000 g:32325d92 g:352653f2 g:00000000 g:00000000	ADR 0003: seeded sides
+BloomUniforms::new	A	g:3f800000 g:3f000000 g:3e99999a i:967160157 i:1	v:8 g:3f800000 g:3f000000 g:3e99999a g:00000000 g:308e1b0e g:3f800000 g:00000000 g:00000000	ADR 0003: seeded sides
+BloomUniforms::new	A	g:3f800000 g:3f000000 g:3e99999a i:120459515 i:367	v:8 g:3f800000 g:3f000000 g:3e99999a g:00000000 g:320e9e94 g:3b32927c g:00000000 g:00000000	ADR 0003: seeded sides
+BloomUniforms::new	A	g:3f800000 g:3f000000 g:3e99999a i:6011261 i:3589043	v:8 g:3f800000 g:3f000000 g:3e99999a g:00000000 g:34329f2a g:3495960a g:00000000 g:00000000	ADR 0003: seeded sides
+BloomUniforms::new	A	g:3f800000 g:3f000000 g:3e99999a i:181844659 i:875163	v:8 g:3f800000 g:3f000000 g:3e99999a g:00000000 g:31bcf378 g:35995cf5 g:00000000 g:00000000	ADR 0003: seeded sides
+BloomUniforms::new	A	g:3f800000 g:3f000000 g:3e99999a i:3586117867 i:1626	v:8 g:3f800000 g:3f000000 g:3e99999a g:00000000 g:2f994d15 g:3a21385d g:00000000 g:00000000	ADR 0003: seeded sides
+BloomUniforms::new	A	g:3f800000 g:3f000000 g:3e99999a i:245147650 i:509546372	v:8 g:3f800000 g:3f000000 g:3e99999a g:00000000 g:318c28cc g:3106dd31 g:00000000 g:00000000	ADR 0003: seeded sides
+BloomUniforms::new	A	g:3f800000 g:3f000000 g:3e99999a i:1132708729 i:54704	v:8 g:3f800000 g:3f000000 g:3e99999a g:00000000 g:3072ac4e g:3799586e g:00000000 g:00000000	ADR 0003: seeded sides
+BloomUniforms::new	A	g:3f800000 g:3f000000 g:3e99999a i:525921485 i:5025260	v:8 g:3f800000 g:3f000000 g:3e99999a g:00000000 g:3102aa37 g:3455ab3e g:00000000 g:00000000	ADR 0003: seeded sides
+PostProcessUniforms::new	A	g:40000000 i:1	v:4 g:40000000 g:3f800000 g:00000000 g:3f800000	ADR 0003: Rust's postprocess_uniforms_aces
+PostProcessUniforms::new	A	g:3f800000 i:0	v:4 g:3f800000 g:3f800000 g:00000000 g:00000000	ADR 0003: Reinhard
+PostProcessUniforms::new	A	g:3f000000 i:1	v:4 g:3f000000 g:3f800000 g:00000000 g:3f800000	ADR 0003: ACES, half exposure
+PostProcessUniforms::new	A	g:7f800000 i:0	v:4 g:7f800000 g:3f800000 g:00000000 g:00000000	ADR 0003: an infinite exposure copied
+PostProcessUniforms::with_bloom_intensity	A	g:3f400000	v:4 g:3f800000 g:3f800000 g:3f400000 g:00000000	ADR 0003: Rust's 0.75
+PostProcessUniforms::with_bloom_intensity	A	g:bf800000	v:4 g:3f800000 g:3f800000 g:00000000 g:00000000	ADR 0003: negative: 0
+PostProcessUniforms::with_bloom_intensity	A	g:7fc00000	v:4 g:3f800000 g:3f800000 g:00000000 g:00000000	ADR 0003: NaN: 0
+PostProcessUniforms::with_bloom_intensity	A	g:7f800000	v:4 g:3f800000 g:3f800000 g:00000000 g:00000000	ADR 0003: +∞: 0
+PostProcessUniforms::with_bloom_intensity	A	g:ff800000	v:4 g:3f800000 g:3f800000 g:00000000 g:00000000	ADR 0003: −∞: 0
+PostProcessUniforms::with_bloom_intensity	A	g:80000000	v:4 g:3f800000 g:3f800000 g:00000000 g:00000000	ADR 0003: −0: +0
+PostProcessUniforms::with_bloom_intensity	A	g:00000000	v:4 g:3f800000 g:3f800000 g:00000000 g:00000000	ADR 0003: +0
+PostProcessUniforms::with_bloom_intensity	A	g:00000001	v:4 g:3f800000 g:3f800000 g:00000001 g:00000000	ADR 0003: the least subnormal
+PostProcessUniforms::with_bloom_intensity	A	g:7f7fffff	v:4 g:3f800000 g:3f800000 g:7f7fffff g:00000000	ADR 0003: f32::MAX
+PostProcessUniforms::with_bloom_intensity	A	g:3f800000	v:4 g:3f800000 g:3f800000 g:3f800000 g:00000000	ADR 0003: 1
