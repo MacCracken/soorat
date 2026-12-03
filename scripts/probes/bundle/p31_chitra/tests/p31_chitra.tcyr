@@ -1,0 +1,38 @@
+# P31 "chitra as the gpu profile's image decoder" (M6 part a). A minimal consumer of chitra 1.4.1's one-call decoder,
+# reachable on an image it is handed, as Texture::from_bytes would call it. The measurement is the compile's
+# diagnostics under --bounds, the binary, and (run.sh p31) the static data chitra adds.
+#   cyrius test --bounds tests/p31_chitra.tcyr
+
+# 1x1 PNG, one opaque red pixel (zlib-compressed IDAT), the smallest valid file chitra must decode.
+var _P31_PNG: u8[70];
+
+fn p31_png(): i64 {
+    var b = &_P31_PNG;
+    var hex = "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c63f8cfc0f01f00050001ff89993d1d0000000049454e44ae426082";
+    var i = 0;
+    while (i < 70) {
+        var h = load8(hex + i * 2);
+        var l = load8(hex + i * 2 + 1);
+        var hv = h - 48;
+        if (h >= 97) { hv = h - 87; }
+        var lv = l - 48;
+        if (l >= 97) { lv = l - 87; }
+        store8(b + i, hv * 16 + lv);
+        i = i + 1;
+    }
+    return b;
+}
+
+fn p31_main(): i64 {
+    test_group("chitra 1.4.1: decode a PNG to RGBA8");
+    var err[8];
+    store64(&err, 0);
+    var img = chitra_image_decode(p31_png(), 70, &err);
+    assert(img != 0, "decoded");
+    if (img == 0) { print("err ", 4); fmt_int(load64(&err)); println(""); }
+    return 0;
+}
+
+alloc_init();
+p31_main();
+var r = assert_summary();

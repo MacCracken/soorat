@@ -1,0 +1,23 @@
+# P31 "chitra as the gpu profile's image decoder" (M6 part a, texture's from_bytes): chitra 1.4.1 as a [deps.chitra]
+# dependency, with the zlib bundle of sankoch it needs. soorat's own [deps] stdlib leaves, so the measured cost is what
+# chitra adds to a soorat compile.
+#   cd scripts/probes/bundle/p31_chitra && cyrius deps && cyrius test --bounds tests/p31_chitra.tcyr
+[package]
+name = "soorat-probes-p31-chitra"
+version = "0.0.0"
+description = "soorat M6 probe P31: chitra 1.4.1 ([deps.chitra] git tag) on cyrius 6.7.18, a minimal PNG/JPEG consumer"
+license = "GPL-3.0-only"
+language = "cyrius"
+cyrius = "6.7.18"
+
+[deps]
+stdlib = ["string", "fmt", "alloc", "vec", "str", "syscalls", "io", "args", "math", "ganita", "tagged", "result",
+    "freelist", "sakshi", "fnptr"]
+
+[deps.chitra]
+git = "https://github.com/MacCracken/chitra.git"
+tag = "1.4.1"
+modules = ["dist/chitra.cyr"]
+
+[test]
+stdlib = ["assert", "bench"]

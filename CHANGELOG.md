@@ -662,6 +662,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     (ADR 0002 #64). The re-exported mabda items (ComputePipeline, PingPongBuffer, the workgroup and dispatch helpers,
     RenderTarget and its builder) are mabda's own in one namespace (ADR 0002 #3). tests/compute.tcyr: 9 of Rust's 11
     tests and soorat's own, 29 assertions.
+  - **M6 part a, second bite: Texture, TextureCache and the GPU harness** (port-parity §7.2; ADR 0002 #65).
+    - **`scripts/gpu_test.sh`** builds and runs `tests/gpu_*.cyr` on the device, the way mabda's consumers are built
+      (cycc object, mabda's pinned launcher and static wgpu-native), logging to `build/logs/` first; each check sits in
+      a validation error scope. A dev-box gate: CI can't run it.
+    - **`src/texture.cyr`**: `SrTexture` (Rust's sRGB and linear RGBA8 formats and usage, its checks in its order, the
+      device's limit 8192: L28, filed in mabda) with `from_bytes` on **chitra 1.4.1**, which joins the `gpu` feature
+      (probe P31: +14,504 B of static data, about +192 KB with DCE; the maintainer's decision); `SrTextureCache` on
+      soorat's own open-addressing table (the stdlib's u64 map can't hold key 0); the two mabda 1.0 helpers mabda 4.5.0
+      lacks, `sr_create_default_sampler` and `sr_copy_texture_to_texture`. `CubemapTexture` and `from_pixel_buffer` (the
+      `ranga` profile) come later in M6.
+    - **Tests:** tests/texture.tcyr, all 5 of Rust's tests and soorat's own (70 assertions); tests/gpu_texture.cyr on the
+      Radeon (38 assertions: every constructor, a PNG decoded and two inputs refused, the sprite bind group, the cache,
+      a padded storage buffer read back, a texture copy read back byte for byte). Three mutations each fail it.
+    - **Speed:** `texture/cache_lookup_1000` (new) 18.2–19.2 µs for 1,000 hits; not yet in a recorded run (the machine
+      was loaded).
 
 ### Fixed (M5)
 - The water's normals (`sr_shallow_water_to_mesh`, through `src/viz.cyr`'s height-field builder) took pravash's f64

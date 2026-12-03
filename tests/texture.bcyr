@@ -1,0 +1,37 @@
+# texture.bcyr — TextureCache lookups (M6 part a). Rust 1.2.0 has no bench for them, so this is an extra: a sprite batch
+# draws by texture id, so each draw call asks the cache for an id's bind group. A cache of 256 ids, 1,000 lookups per
+# batch, every one a hit (no GPU objects: a texture pointer of 0 and a bind group of id + 1 stand in, never released).
+
+include "tests/lib.cyr"
+include "src/compute.cyr"
+include "src/texture.cyr"
+
+var _sink = 0;
+
+# Runs the texture cache bench.
+fn main(): i64 {
+    alloc_init();
+    var c = SrTextureCache_new();
+    var k = 0;
+    while (k < 256) {
+        _sr_tc_put(c, k * 0x9E37 + 3, 0, k + 1);         # spread ids, as an atlas's texture ids might be
+        k = k + 1;
+    }
+    var b = bench_new("texture/cache_lookup_1000");
+    bench_batch_start(b);
+    var i = 0;
+    while (i < 200) {
+        var j = 0;
+        while (j < 1000) {
+            _sink = _sink + SrTextureCache_get_bind_group(c, (j & 255) * 0x9E37 + 3);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    bench_batch_stop(b, 200);
+    bench_report(b);
+    return 0;
+}
+
+var exit_code = main();
+sys_exit_group(exit_code);

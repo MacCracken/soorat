@@ -38,7 +38,7 @@ physics-debug = ["impetus"]
 acoustics = ["goonj"]
 thermo = ["ushma"]
 fluids = ["pravash"]
-gpu = ["mabda"]
+gpu = ["mabda", "chitra"]
 
 # prakash 2.15.2 (`optics`): Color's spectral conversions (src/color_optics.cyr), and the BRDF LUT's split-sum
 # integration (src/pbr_optics.cyr). Its bundle is 1.19 MB, which is why it is optional.
@@ -88,6 +88,15 @@ optional = true
 git = "https://github.com/MacCracken/mabda.git"
 tag = "4.5.0"
 modules = ["dist/mabda.cyr"]
+optional = true
+
+# chitra 1.4.1 (`gpu`): Texture::from_bytes decodes PNG, JPEG, BMP and GIF to RGBA8 (src/texture.cyr), as Rust's image
+# crate did. It brings sankoch 2.8.9's zlib bundle. Probe P31 (port-parity §1.26): +14,504 B of static data, about
+# 192 KB with DCE, no name clashes; the maintainer put it in the gpu profile (2026-12-03, ADR 0002 #63).
+[deps.chitra]
+git = "https://github.com/MacCracken/chitra.git"
+tag = "1.4.1"
+modules = ["dist/chitra.cyr"]
 optional = true
 
 [test]
@@ -398,7 +407,7 @@ modules = [
 ]
 
 # `gpu` (ADR 0002 #63): the GPU half, on mabda 4.5.0, which src/compute.cyr includes (after mmap, dynlib and sakshi,
-# mabda's README order). A consumer takes dist/soorat-gpu.cyr and declares mabda. M6 adds its modules part by part.
+# mabda's README order), and chitra 1.4.1, which src/texture.cyr includes for Texture::from_bytes. A consumer takes dist/soorat-gpu.cyr and declares mabda. M6 adds its modules part by part.
 [lib.gpu]
 modules = [
     "src/error.cyr",
@@ -431,4 +440,5 @@ modules = [
     "src/thermo.cyr",
     "src/fluid.cyr",
     "src/compute.cyr",
+    "src/texture.cyr",
 ]

@@ -149,6 +149,7 @@ EXCEPTIONS = {
     "compute::workgroups_2d": "mabda's `workgroups_2d(dst, w, h, wg_x, wg_y)`; one namespace (ADR 0002 #3)",
     "render_target::RenderTarget": "mabda's RenderTarget: `render_target_*`; one namespace (ADR 0002 #3)",
     "render_target::RenderTargetBuilder": "mabda's RenderTargetBuilder: `rtb_*`; one namespace (ADR 0002 #3)",
+    "texture::validate_dimensions": "mabda's `validate_dimensions(w, h, max_dim)`; one namespace (ADR 0002 #3)",
     "window::Window::new": "winit window creation and its GPU context (§3.2, D5, ADR 0002 #2): the application owns "
                            "both and calls `new_with_gpu`'s counterpart",
     "window::Window::winit_window": "the winit window (§3.2, D5): the application owns the window",

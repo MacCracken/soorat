@@ -1,0 +1,12 @@
+mabda: DEPRECATION - AMD-on-wgpu is deprecated (v4.0.1); use BACKEND_KIND_AMD native.
+  The AMD wgpu route retires in a future release; build -D MABDA_AMD_WGPU_STRICT to enforce now.
+adapter vendor_id=0x1002 device_id=0x1638 name=AMD Radeon Graphics (RADV RENOIR)
+P7 (c): 2000 frames, 1000 sprites = 128000 B vertices + 12000 B u16 indices per frame
+  gen (sr_batch_to_vertices_into): mean=70653 median=69148 p99=87448 min=68170 max=138925 ns
+  write (gpu_buffer_write x2, 140000 B): mean=9878 median=9360 p99=20605 min=8102 max=31501 ns
+  submit (empty pass begin+end): mean=49100 median=46587 p99=74945 min=43794 max=105748 ns
+  wait (gpu_device_wait_idle): mean=48994 median=47286 p99=64679 min=18439 max=893620 ns
+  frame total: mean=178627 median=175246 p99=226513 min=164559 max=1021299 ns
+  baseline frame (no writes): mean=149747 median=146049 p99=194942 min=138646 max=537610 ns
+  Cyrius heap growth over the upload frames (alloc_used): 0 B (0 B/frame; render-pass begin allocates its pass struct per call)
+  gpu_buffer_read(128000) rc=0 time_us=3366 bytes_match=1

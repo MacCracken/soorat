@@ -24,7 +24,8 @@ We are porting **away from Rust to Cyrius**.
 
 - **Rust 1.2.0** (tag `1.2.0`) is frozen in `rust-old/` as the functionality reference.
 - **The Cyrius port (2.0.0) has M0–M5 ported, the whole CPU track, and Part 0 is complete** (2026-12-03). The
-  maintainer's last commit is `50233d4` ("0f"); the removal of Part 0's leftovers is uncommitted in this tree.
+  maintainer's last commit is `2778864` ("m6 pta", part a's first bite); part a's second bite (texture, the GPU
+  harness) is uncommitted in this tree.
   - **Every golden row expects the correct value** (ADR 0003): 28,249 rows in 29 modules, all class A, compared bit
     for bit. 26,975 sit on the inputs the deleted Rust generator chose, and 1,274 were emitted for edges and
     near-ties. Each header names its reference: `validate.py`, or `gen_layout.py` for `layout`. No side table is left.
@@ -49,7 +50,7 @@ We are porting **away from Rust to Cyrius**.
   #63), probe P12 is measured (port-parity §1.25, `scripts/probes/bundle/run.sh p12`), and class G's reference is
   decided (ADR 0003 #7). See "Then M6" below.
 - **Each Part 0 bite is committed by the maintainer** (`git log`; the CHANGELOG and port-parity §6 say what each
-  changed). **Uncommitted in this tree: Part 0's leftovers removed** (0f, below).
+  changed). **Uncommitted in this tree: M6 part a's second bite** (below).
 
 ## Part 0: correctness becomes the oracle (complete 2026-12-03)
 
@@ -520,17 +521,17 @@ This is large, so take small bites (CLAUDE.md, *Task Sizing*), each gated.
      - **Part a, first bite: done 2026-12-03** (port-parity §7.1): `[lib.gpu]` with `src/compute.cyr` (which includes
        mabda), Rust's storage-buffer helpers (ADR 0002 #64: the filled one takes the queue), the re-exports and their
        `size_of` tests recorded as mabda's own (one namespace), tests/compute.tcyr (9 of 11 Rust tests).
-     - **Next: `texture.rs`**, and with it **a GPU harness**: soorat's GPU code has run nowhere yet. GPU programs are
-       built outside `cyrius test` (object-mode cycc, linked with mabda's C launcher `deps/wgpu_main.c` and its static
-       wgpu-native; `scripts/probes/gpu/build.sh` is the working recipe), so the harness is a build-and-run script the
-       maintainer's gate runs on the dev box, logging first; CI skips it, as Rust's GPU smoke tests skip without an
-       adapter. Two points to put to the maintainer before porting `Texture`:
-       - `Texture::from_bytes` and `TextureCache::get_or_load` decode PNG and JPEG: chitra (probe P10, ADR 0002 #15)
-         would be the profile's second optional dependency; measure its static data and binary cost first (CLAUDE.md);
-       - `Texture::from_pixel_buffer` is behind Rust's `ranga` feature, which can't be combined with `acoustics` or
-         `thermo` until L18 lands.
-       `Texture`'s formats are Rust's: `Rgba8UnormSrgb` for `from_rgba(_with_sampler)` and `Rgba8Unorm` for
-       `from_rgba_linear` (mabda's `texture_from_rgba` makes linear RGBA8 only).
+     - **Part a, second bite: done 2026-12-03** (port-parity §7.2, ADR 0002 #65): `src/texture.cyr` (Texture,
+       TextureCache, `sr_create_default_sampler`, `sr_copy_texture_to_texture`), chitra in the `gpu` feature (probe
+       P31; the maintainer's decision), L28 filed in mabda (no device-limits query), and **the GPU harness,
+       `scripts/gpu_test.sh`**: `tests/gpu_<name>.cyr` programs built like mabda's consumers and run on the device,
+       logging to `build/logs/gpu-*.log` first. It needs mabda's checkout beside this one with its static
+       wgpu-native; CI can't run it, so it is the maintainer's dev-box gate.
+     - **Left in part a:** `CubemapTexture` (mabda 4.5.0's cube texture is `gpu_texture_create_cube`, a context-API
+       call, not Rust mabda 1.0's six-face constructor: decide between a soorat stand-in with an upstream request and
+       pointing consumers at mabda's call), and `Texture::from_pixel_buffer` in a `ranga` profile over `gpu` (the
+       maintainer's call: later in M6, measured as P31 measured chitra; ranga can't combine with acoustics or thermo
+       until L18). `texture/cache_lookup_1000` still needs a quiet full bench run to be recorded.
    - `pipeline.rs` (sprites), `debug_draw.rs` (lines) and `mesh_pipeline.rs`;
    - `gpu.rs`'s re-export (ADR 0002 #2, #3), and `profiler.rs` and `capabilities.rs` over mabda's `profiler_*` and
      `gpu_caps_*`;
@@ -570,6 +571,7 @@ cyrius test --bounds                         # zero warnings, every file passed
 cyrius fmt --check src/*.cyr tests/*.cyr tests/*.tcyr tests/*.bcyr
 cyrius audit                                 # directly, not through a pipe
 cyrius vet src/main.cyr
+sh scripts/gpu_test.sh                       # on the dev box (M6 on): the GPU programs, logged first
 python3 -I -B scripts/oracle/validate.py .
 python3 -I -B scripts/oracle/gen_layout.py . --check
 python3 -I -B scripts/oracle/gen_tables.py . --check

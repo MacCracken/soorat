@@ -42,7 +42,7 @@ Decisions: [ADR 0001](../adr/0001-cyrius-port-with-rust-oracle.md),
 | M5 close: the gate on three targets; `em_render` to 2.1.0 (D7) | ✅ 2026-11-15: **M5 complete**, the CPU track done |
 | MB1–MB5 (mabda) | ✅ 2026-11-16 in mabda 4.3.0 and 4.3.1 |
 | Part 0 (ADR 0003): the corpus re-derived from correctness | 0a ✅ (Rust out of the test path), 0b ✅ (`math`), 0c: `color`, `lights`, `tables`, `color_optics` ✅ 2026-11-18/19, `sprite` ✅ 2026-11-20, `text` and `debug` ✅ 2026-12-01 (M2 done), `primitives`, `viz` and `terrain` ✅ 2026-12-01 (M3 part a done), `animation` ✅ 2026-12-01 (M3 part b done), `pbr_material` and `env` ✅ 2026-12-01, `shadow` ✅ 2026-12-01 (point lights, atlas and defaults; directional matrices; splits: M4 part a done), M5's `acoustic`, `thermo` and `fluid` ✅ 2026-12-01, `fluid_render` ✅ 2026-12-01, `thermo_render` ✅ 2026-12-01, `acoustic_render`'s rays, pressure slices and portals ✅ 2026-12-01, its room modes, balloons and decay curves ✅ 2026-12-02 (`acoustic_render` class A throughout), `pbr_optics` ✅ 2026-12-02 (0c done); 0d ✅ 2026-12-02 (`tables_data` and the GPU layouts); 0e ✅ 2026-12-02 (`render_graph`, `lod`, `json`, and `gltf` against the glTF 2.0 specification; the port's verdicts and reading are the specification's, every `gltf` row passing but bayan's 12); 0f ✅ 2026-12-03 (`constants` from its declarations; every header names its reference; the generator-era wording retired): **Part 0 complete** |
-| M6: the GPU core | ☐ in progress: mabda 4.5.0 pinned, optional behind `gpu` (ADR 0002 #63); probe P12 (port-parity §1.25); class G's reference decided (ADR 0003 #7); part a's first bite, `[lib.gpu]` with `src/compute.cyr` (port-parity §7.1), 2026-12-03 |
+| M6: the GPU core | ☐ in progress: mabda 4.5.0 pinned, optional behind `gpu` (ADR 0002 #63); probe P12 (port-parity §1.25); class G's reference decided (ADR 0003 #7); part a's first two bites, `[lib.gpu]` with `src/compute.cyr` and `src/texture.cyr`, chitra in `gpu`, and the GPU harness `scripts/gpu_test.sh` (port-parity §7.1, §7.2), 2026-12-03 |
 | M7–M10 | ☐ |
 
 **M1.** 13,793 golden rows over nine modules pass:
@@ -218,18 +218,20 @@ so the cross-target builds use `--locked`.
 
 - **Rust 1.2.0:** not built or run (ADR 0003). Its 502 tests are the functionality the Rust-test ledger tracks.
 - **Cyrius:**
-  - `cyrius test` and `cyrius test --bounds` pass with zero warnings: 33 test files, among them 27 of ported tests
-    (325 Rust tests), the smoke test, and the five parity replays (core, features, acoustics, thermo, fluids). All
+  - `cyrius test` and `cyrius test --bounds` pass with zero warnings: 34 test files, among them 28 of ported tests
+    (330 Rust tests), the smoke test, and the five parity replays (core, features, acoustics, thermo, fluids). All
     28,249 rows are class A against the correct value: 28,225 pass bit for bit, and 24 are pending (16 bayan rows,
     7 prakash rows, and `MAX_PARTICLES`, M8's) (2026-12-03, Part 0f);
+  - `sh scripts/gpu_test.sh` (the dev box): tests/gpu_texture.cyr, 38 assertions on the Radeon, each GPU object
+    under a validation error scope;
   - `cyrius audit` exits 0; `cyrius distlib --check` is current (9 bundles: the core and 8 profiles, `gpu` the
     newest); `cyrius vet` is clean;
   - at M5's close, all five parity harnesses and the M5 renderer tests gave the same outcome for every row on x86_64
     ELF, aarch64 (qemu) and x86_64 PE (wine) (port-parity §6.9; M4's close, §5.7).
 - **Ledgers:**
-  - surface: 912 public items, 501 ported (every M1–M5 item, and M6's storage-buffer helpers), 25 deferred, `em_render`'s among them (D7)
+  - surface: 912 public items, 529 ported (every M1–M5 item, and M6's compute and texture), 25 deferred, `em_render`'s among them (D7)
     (`scripts/surface_parity.py`);
-  - Rust tests: 502, 325 ported (every M1–M5 test, and 9 of `compute.rs`'s), 40 deferred, `em_render`'s 37 among them (D7)
+  - Rust tests: 502, 330 ported (every M1–M5 test, `compute.rs`'s 9 and `texture.rs`'s 5), 40 deferred, `em_render`'s 37 among them (D7)
     (`docs/development/rust-test-ledger.md`);
   - benches: 34 of 35 Rust benches twinned, plus 36 extras (`docs/benchmarks-rust-v-cyrius.md`).
 
@@ -240,7 +242,7 @@ Declared in `cyrius.cyml` today: the stdlib (`string`, `fmt`, `alloc`, `vec`, `s
 prakash 2.15.2 (optional, `optics`), impetus 2.0.0 (optional, `physics-debug`), goonj 2.3.2 (optional, `acoustics`)
 and ushma 2.0.0 (optional, `thermo`), both with hisab 3.5.0 (goonj declared first, D9), and pravash 2.0.1
 (optional, `fluids`). The `serde` and `gltf` bundles need
-bayan, which their consumers add to their own stdlib leaves. mabda 4.5.0 (optional, `gpu`, since M6) is the `[lib.gpu]` profile's dependency, which its sources include after `mmap`, `dynlib` and `sakshi` (ADR 0002 #63). Each bundle's sidecar (`dist/*.deps`) names the stdlib leaves it needs. Each milestone adds its own; the full list and its order
+bayan, which their consumers add to their own stdlib leaves. mabda 4.5.0 and chitra 1.4.1 (optional, `gpu`, since M6) are the `[lib.gpu]` profile's dependencies, which its sources include (mabda after `mmap`, `dynlib` and `sakshi`; ADR 0002 #63). Each bundle's sidecar (`dist/*.deps`) names the stdlib leaves it needs. Each milestone adds its own; the full list and its order
 are in the plan's §4 step 3.
 
 **Open upstream requests** (ledger, plan §10):
@@ -264,8 +266,9 @@ kiran (rendering), salai (editor viewport), joshua (visualization): all still Ru
 
 **Part 0 is complete (2026-12-03): every golden row expects the correct value.** **M6 (the GPU core) has begun:**
 mabda 4.5.0 is pinned as the `gpu` profile's optional dependency, probe P12 is measured, and class G's reference is
-decided, and part a's first bite (`[lib.gpu]` with `src/compute.cyr`) is done. Next is `texture` with a GPU harness:
-soorat's GPU code has not run on hardware yet. **The next agent starts from [handoff.md](handoff.md).** The `ranga`
+decided, and part a's compute and texture are done, with a GPU harness (`scripts/gpu_test.sh`) that runs them on the
+Radeon. Left in part a: `CubemapTexture` and the `ranga` profile's `from_pixel_buffer`; then `material`. **The next
+agent starts from [handoff.md](handoff.md).** The `ranga`
 feature cannot be combined with `acoustics` or `thermo` until L18 lands, and `acoustics` with `fluids` warns on
 `logging_init` until L20 does.
 

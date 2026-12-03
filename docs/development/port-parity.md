@@ -636,6 +636,24 @@ README also asks for it opt-in. **The maintainer chose the GPU half as a profile
 their tests in their own files. `cyrius deps --features …,gpu` vendors `lib/mabda.cyr` (identical to the tag) and
 `lib/hashmap.cyr` (identical to the toolchain's, so no existing compile changes), and both locked resolves pass.
 
+### 1.26 P31: chitra 1.4.1 as the gpu profile's image decoder (`bundle/p31_chitra/`, M6 part a, 2026-12-03)
+
+**Question.** What does chitra, which `Texture::from_bytes` needs to decode PNG and JPEG (probe P10, ADR 0002 #15), cost
+a soorat compile? **Method.** `scripts/probes/bundle/run.sh p31`, P12's: a minimal consumer of `chitra_image_decode`
+on a 70-byte PNG, on soorat's own stdlib leaves; the static data against the same leaves without chitra and the
+sankoch zlib bundle it brings; production binaries with and without DCE against a baseline with neither.
+
+| | |
+|---|---|
+| `dist/chitra.cyr` + `dist/sankoch-zlib.cyr` | 434,077 + 246,729 B (chitra 1.4.1 `0320010`, sankoch 2.8.9 `21470ae`) |
+| warnings under `--bounds` | 0; the PNG decodes |
+| static data | 14,504 B (28,400 with, 13,896 without) |
+| production binary | 240,688 B with DCE against 49,064 without chitra (+191,624 B); 588,848 B without DCE |
+
+`names.py` finds no name chitra or sankoch-zlib shares with mabda, `src/`, the profiles' dependencies or soorat's
+leaves. **Decision** (the maintainer, 2026-12-03): chitra joins the `gpu` feature, `gpu = ["mabda", "chitra"]`. A GPU
+test compile then holds about 64 KB of static data.
+
 ### 1.5 P6, P7 and P8: the GPU path (`scripts/probes/gpu/`)
 
 **Setup.**
@@ -2908,4 +2926,39 @@ where Rust's `div_ceil` panics; and the helpers' usage bits (0x8C read-write, 0x
 assertions. The helpers' GPU path is compile-checked; it runs on hardware with the GPU harness, the next bite.
 
 **Ledgers.** Rust tests 316 → 325 ported, 4 more n/a; surface 499 → 501 ported, the re-exports n/a.
+
+### 7.2 Part a, second bite: Texture, TextureCache and the GPU harness (2026-12-03)
+
+**The GPU harness.** `scripts/gpu_test.sh [name]` builds each `tests/gpu_<name>.cyr`, a program that defines
+`mabda_main`, the way mabda's consumers are built (scripts/probes/gpu/build.sh's recipe): cycc in object mode on a unit
+that includes the stdlib leaves cyrius would prepend (the manifest's `[deps]` and `[test]` lists, then thread_local),
+the stdlib's libc-named globals localized, linked with the pinned tag's `deps/wgpu_main.c` (`git show 4.5.0:`) and
+mabda's static wgpu-native. It logs to `build/logs/gpu-<name>-<timestamp>.log` before printing; no adapter is exit 77,
+a failure on the dev box. CI doesn't run it. Each check that creates GPU objects sits in a validation error scope and
+requires wgpu's NoError. Three mutations, each run through the harness, fail it: a texture without
+TEXTURE_BINDING (2 failures), an unpadded storage buffer (5) and a copy one row short (1).
+
+**Texture** (`src/texture.cyr`, ADR 0002 #65). Rust's formats and usage (Rgba8UnormSrgb for colour, Rgba8Unorm for
+linear data; TEXTURE_BINDING | COPY_DST, one mip, one sample), built from mabda's descriptors since mabda's
+`texture_from_rgba` makes linear RGBA8 only; Rust's checks in its order, against the device's limit, 8192 (L28: no
+device-limits query; filed in mabda). `from_bytes` decodes with chitra within the largest texture's budget. The two mabda
+1.0 helpers 4.5.0 lacks are soorat's: `sr_create_default_sampler` (the SAMPLER_NEAREST preset, 1.0's descriptor) and
+`sr_copy_texture_to_texture`. `CubemapTexture` waits within M6 (mabda 4.5.0's cube texture is a context-API call, not
+1.0's constructor), and `from_pixel_buffer` for the `ranga` profile later in M6.
+
+**TextureCache**: soorat's own open-addressing table (the stdlib's u64 map can't hold key 0); an insert over an id
+releases the old texture and bind group.
+
+**Tests.** tests/texture.tcyr, 70 assertions: Rust's 5 (an empty and a default cache, the mip counts, the dimension
+limit), the table with 40 ids including 0 and u64's largest past its growth to 64 slots, and the checks that refuse
+before any GPU call. tests/gpu_texture.cyr on the Radeon (RADV RENOIR), 38 assertions: every constructor and its size;
+a PNG decoded, garbage and a truncated PNG refused; a bind group in the sprite texture layout; the cache inserting,
+loading once, refusing a failed load and replacing; a storage buffer of 5 bytes padded to 8, read back with zero
+padding; and a 4 × 4 texture-to-texture copy read back byte for byte.
+
+**Speed.** `texture/cache_lookup_1000` (new, no Rust twin): 1,000 hits in a cache of 256 ids, 18.2–19.2 µs (about
+18 ns a lookup; `taskset -c 4`, three runs).
+
+**Ledgers.** Rust tests 325 → 330 ported (`texture.rs` 5 of 5); surface 501 → 529 ported (with lib.rs's
+re-exports), `texture::validate_dimensions` mabda's own, `CubemapTexture` and `from_pixel_buffer` pending.
 

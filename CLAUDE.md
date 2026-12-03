@@ -42,6 +42,7 @@ layout rules) through an independent model.
 - `cyrius test --bounds`, with **zero warnings**: the f32 and f64 type diagnostics appear only there;
 - `cyrius fmt --check`, `cyrius lint`;
 - `cyrius audit`, run directly and not through a pipe, so its exit status counts.
+- on the dev box, from M6: `sh scripts/gpu_test.sh`, the GPU programs (`tests/gpu_*.cyr`) on the device; it logs first.
 
 **Rules learned from the M0 probes** (port-parity §1):
 - **f32 arithmetic goes through helpers with `: f32` parameters.** An operator takes its type from its left
@@ -61,9 +62,10 @@ layout rules) through an independent model.
 - **Optional dependencies are profiles** (M1): the code is a file outside `[lib]`, bundled by `[lib.<feature>]`
   (`optics`: prakash; `serde` and `gltf`: bayan, whose tables cost every including binary ~372 KB; `physics-debug`:
   impetus; `acoustics`: goonj and hisab, ~329 KB; `thermo`: ushma, hisab and the bayan ushma reads JSON with, ~712 KB;
-  `fluids`: pravash with its bayan and thread leaves, ~457 KB; `gpu`: mabda 4.5.0, ~600 KB with DCE, ADR 0002 #63).
-  Each of `acoustics`, `thermo` and `fluids` has its own replay harness, since no two fit under the 128 KiB
-  static-data advisory together. Measure a new stdlib leaf's binary cost before making it a production dependency.
+  `fluids`: pravash with its bayan and thread leaves, ~457 KB; `gpu`: mabda 4.5.0, ~600 KB with DCE, and chitra 1.4.1,
+  ~192 KB, ADR 0002 #63). Each of `acoustics`, `thermo` and `fluids` has its own replay harness, since no two fit
+  under the 128 KiB static-data advisory together. Measure a new stdlib leaf's binary cost before making it a
+  production dependency.
 - **A top-level bare `var g[N]` is N i64 slots** (N × 8 bytes); a local one is N bytes. Write `var g: u8[N]` for an
   N-byte static buffer. Static data counts against the compiler's 128 KiB advisory, which is a gate warning.
 

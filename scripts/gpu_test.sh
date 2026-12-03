@@ -1,0 +1,81 @@
+#!/bin/sh
+# gpu_test.sh — soorat's GPU tests (M6 on): each tests/gpu_<name>.cyr is a program that defines mabda_main and runs
+# its checks on a real device, reporting through lib/assert.cyr; its exit code is the number of failed assertions.
+#
+# A GPU program can't run under `cyrius test`: it is built the way every mabda consumer is (mabda's README,
+# docs/stdlib-integration.md; scripts/probes/gpu/build.sh is the same recipe): compiled as an object by cycc, the
+# stdlib's libc-named globals localized, and linked with mabda's C launcher and its static wgpu-native. cycc gets the
+# unit directly, so the stdlib leaves cyrius would prepend (cyrius.cyml's [deps] and [test] stdlib, in order) are
+# written as includes, with thread_local, which the launcher calls; the program includes the rest itself.
+#
+# The launcher is the pinned tag's (`git show`), so the program and the launcher always agree with lib/mabda.cyr.
+# A program that finds no adapter exits 77; that counts as a failure here, because this gate runs on the dev box.
+#
+# Usage, from anywhere:  sh scripts/gpu_test.sh [name ...]      (default: every tests/gpu_*.cyr)
+# Needs: cyrius 6.7.18 (cycc), gcc, objcopy, git, python3, and mabda's checkout beside this one ($MABDA, default
+# ../mabda) with its static wgpu-native in deps/wgpu-native (mabda's deps/fetch-wgpu.sh). Logs:
+# build/logs/gpu-<name>-<UTC timestamp>.log, written before the result is printed.
+set -eu
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+cd "$ROOT"
+MABDA=${MABDA:-$(cd "$ROOT/.." && pwd)/mabda}
+TAG=$(sed -n '/^\[deps.mabda\]/,/^$/s/^tag = "\(.*\)"/\1/p' cyrius.cyml)
+WGPU="$MABDA/deps/wgpu-native"
+OUT=build/gpu
+LOGS=build/logs
+mkdir -p "$OUT" "$LOGS"
+TS=$(date -u +%Y%m%dT%H%M%SZ)
+
+[ -n "$TAG" ] || { echo "gpu_test.sh: no [deps.mabda] tag in cyrius.cyml" >&2; exit 2; }
+[ -f "$WGPU/lib/libwgpu_native.a" ] || { echo "gpu_test.sh: no $WGPU/lib/libwgpu_native.a (run mabda's deps/fetch-wgpu.sh)" >&2; exit 2; }
+git -C "$MABDA" show "$TAG:deps/wgpu_main.c" > "$OUT/wgpu_main.c"
+gcc -c "$OUT/wgpu_main.c" -I"$MABDA/deps" -I"$WGPU/include" -Wall -Wextra -Werror -o "$OUT/wgpu_main.o"
+
+# The stdlib leaves of [deps] and [test], in order, then thread_local.
+LEAVES=$(python3 -I -c '
+import re, sys
+text = open("cyrius.cyml", encoding="utf-8").read()
+out = []
+for sec in ("deps", "test"):
+    m = re.search(r"^\[" + sec + r"\]\n(?:.*\n)*?stdlib = \[([^\]]*)\]", text, re.M)
+    out += re.findall(r"\"([a-z_0-9-]+)\"", m.group(1)) if m else []
+out.append("thread_local")
+print(" ".join(dict.fromkeys(out)))
+')
+LOCALIZE="-L memcpy -L memset -L memchr -L strlen -L strchr -L strstr -L memeq -L atoi -L print_num -L println"
+
+names=${*:-$(for f in tests/gpu_*.cyr; do basename "$f" .cyr | sed 's/^gpu_//'; done)}
+failed=0
+for n in $names; do
+    src="tests/gpu_$n.cyr"
+    [ -f "$src" ] || { echo "gpu_test.sh: no $src" >&2; exit 2; }
+    log="$LOGS/gpu-$n-$TS.log"
+    {
+        echo "object;"
+        for l in $LEAVES; do echo "include \"lib/$l.cyr\""; done
+        echo "include \"$src\""
+    } > "$OUT/$n.unit.cyr"
+    if ! cycc < "$OUT/$n.unit.cyr" > "$OUT/$n.o" 2> "$OUT/$n.cycc.log"; then
+        cat "$OUT/$n.cycc.log" > "$log"
+        echo "=== gpu $n: COMPILE FAILED ($log)"
+        failed=$((failed + 1))
+        continue
+    fi
+    # shellcheck disable=SC2086
+    objcopy $LOCALIZE "$OUT/$n.o"
+    gcc "$OUT/wgpu_main.o" "$OUT/$n.o" "$WGPU/lib/libwgpu_native.a" -lpthread -ldl -lm -o "$OUT/$n"
+    set +e
+    timeout 300 "./$OUT/$n" > "$log" 2>&1
+    rc=$?
+    set -e
+    grep -E '^=== |passed|FAIL' "$log" | sed 's/^/    /'
+    if [ "$rc" -eq 0 ]; then
+        echo "=== gpu $n: ok ($log)"
+    else
+        [ "$rc" -eq 77 ] && echo "    no adapter"
+        echo "=== gpu $n: FAILED, exit $rc ($log)"
+        failed=$((failed + 1))
+    fi
+done
+echo "gpu_test: $failed program(s) failed"
+[ "$failed" -eq 0 ]

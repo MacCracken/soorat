@@ -1,0 +1,97 @@
+# texture.tcyr — the ported tests of Rust 1.2.0's src/texture.rs (M6 part a), all 5: they need no device. The mip count
+# is soorat's sr_mip_level_count (src/env_cpu.cyr), ⌊log₂ max(w, h)⌋ + 1 and 1 for an empty texture; the dimension check
+# is mabda's validate_dimensions against the device's limit, 8192 for the default limits mabda's launcher requests.
+# Then soorat's own: the cache's table past its first growth, with no GPU objects (a texture pointer of 0 and a bind
+# group of 1 stand in, never released: SrTextureCache_drop would release them, so the test frees the table itself).
+# tests/gpu/texture_gpu.cyr runs the constructors and the cache on a device (scripts/gpu_test.sh).
+
+include "tests/lib.cyr"
+include "src/compute.cyr"
+include "src/texture.cyr"
+include "tests/support.cyr"
+
+# Runs the ported texture tests and soorat's own.
+fn main() {
+    alloc_init();
+
+    test_group("texture_cache_empty");
+    var c = SrTextureCache_new();
+    assert(c != 0, "a cache");
+    assert_eq(SrTextureCache_is_empty(c), 1, "is_empty");
+    assert_eq(SrTextureCache_len(c), 0, "len 0");
+    assert_eq(SrTextureCache_contains(c, 0), 0, "id 0 absent");
+    assert_eq(SrTextureCache_get(c, 0), 0, "get(0) is None");
+    assert_eq(SrTextureCache_get_bind_group(c, 0), 0, "get_bind_group(0) is None");
+    SrTextureCache_drop(c);
+
+    test_group("texture_cache_default");
+    var d = SrTextureCache_default();
+    assert_eq(SrTextureCache_is_empty(d), 1, "default is empty");
+    SrTextureCache_drop(d);
+
+    test_group("mip_level_count_values");
+    assert_eq(sr_mip_level_count(1, 1), 1, "1 x 1");
+    assert_eq(sr_mip_level_count(2, 2), 2, "2 x 2");
+    assert_eq(sr_mip_level_count(4, 4), 3, "4 x 4");
+    assert_eq(sr_mip_level_count(256, 256), 9, "256 x 256");
+    assert_eq(sr_mip_level_count(1024, 512), 11, "1024 x 512");
+    assert_eq(sr_mip_level_count(1, 512), 10, "1 x 512");
+    assert_eq(sr_mip_level_count(0, 0), 1, "empty");
+
+    test_group("validate_dimensions_within_limits");
+    assert_eq(validate_dimensions(1024, 1024, 8192), 0, "1024 x 1024");
+    assert_eq(validate_dimensions(8192, 8192, 8192), 0, "at the limit");
+
+    test_group("validate_dimensions_exceeds_limits");
+    assert_eq(validate_dimensions(8193, 1024, 8192), GPU_ERR_TEXTURE_DIMENSION, "width over");
+    assert_eq(validate_dimensions(1024, 8193, 8192), GPU_ERR_TEXTURE_DIMENSION, "height over");
+
+    test_group("cyrius: the cache's table holds every id, 0 and u64's largest included, past its growth");
+    var g = SrTextureCache_new();
+    var ids: i64[40];
+    var i = 0;
+    while (i < 40) {
+        ids[i] = i * 0x100000001;                    # 0, then ids that differ in both halves
+        i = i + 1;
+    }
+    ids[39] = 0 - 1;                                 # u64::MAX
+    i = 0;
+    while (i < 40) {
+        assert_eq(_sr_tc_put(g, ids[i], 0, 1), 0, "put");
+        i = i + 1;
+    }
+    assert_eq(SrTextureCache_len(g), 40, "40 entries");
+    assert_eq(load64(g + 8), 64, "grown from 16 to 64 slots (70 % load)");
+    i = 0;
+    var found = 0;
+    while (i < 40) {
+        found = found + SrTextureCache_contains(g, ids[i]);
+        i = i + 1;
+    }
+    assert_eq(found, 40, "every id found");
+    assert_eq(SrTextureCache_contains(g, 7), 0, "an id never put is absent");
+    assert_eq(SrTextureCache_get_bind_group(g, 0), 1, "id 0's bind group");
+    assert_eq(_sr_tc_put(g, 0, 0, 0), SR_ERR_TEXTURE, "a refused bind group is an error");
+    assert_eq(SrTextureCache_len(g), 40, "and leaves the cache as it was");
+    fl_free(load64(g));
+    fl_free(g);
+
+    test_group("cyrius: the texture checks refuse before any GPU call");
+    var px[16];
+    var t1, v1 = SrTexture_from_rgba_with_sampler(0, 0, &px, 16, 0, 2, "zero", 0);
+    assert(is_err_result(t1) == 1 && v1 == SR_ERR_TEXTURE, "zero width");
+    var t2, v2 = SrTexture_from_rgba_with_sampler(0, 0, &px, 16, 2, 0, "zero", 0);
+    assert(is_err_result(t2) == 1 && v2 == SR_ERR_TEXTURE, "zero height");
+    var t3, v3 = SrTexture_from_rgba_with_sampler(0, 0, &px, 8193 * 4, 8193, 1, "wide", 0);
+    assert(is_err_result(t3) == 1 && v3 == SR_ERR_TEXTURE, "past the device limit");
+    var t4, v4 = SrTexture_from_rgba_linear(0, 0, &px, 15, 2, 2, "short", 0);
+    assert(is_err_result(t4) == 1 && v4 == SR_ERR_TEXTURE, "15 bytes for 2 x 2");
+    var t5, v5 = SrTexture_from_rgba_linear(0, 0, &px, 20, 2, 2, "long", 0);
+    assert(is_err_result(t5) == 1 && v5 == SR_ERR_TEXTURE, "20 bytes for 2 x 2");
+
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

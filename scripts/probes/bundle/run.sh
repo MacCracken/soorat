@@ -3,12 +3,13 @@
 # Logs go to out/. Needs cyrius 6.7.18, git, python3, and the sibling checkouts under ../../../../ (read only).
 #
 #   scripts/probes/bundle/run.sh            # everything (about 3 minutes on the dev box)
-#   scripts/probes/bundle/run.sh p4|p5|p11|p12  # one probe
+#   scripts/probes/bundle/run.sh p4|p5|p11|p12|p31  # one probe
 #
 # P4  one hisab:        p4_h350/ p4_h341/ p4_nopin/   (names.py p4 is the static cross-check)
 # P5  mabda on 6.7.18:  p5_fold/ p5_dep/
 # P11 the full bundle:  p11_full/ (patched/ and control/ are generated or measurement-only; see below)
 # P12 mabda 4.5.0:      p12_mabda450/
+# P31 chitra 1.4.1:     p31_chitra/
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPOS=$(cd "$HERE/../../../.." && pwd)
@@ -190,11 +191,56 @@ p12() {
     cd "$HERE" || return 1
 }
 
+# P31 (M6 part a): chitra 1.4.1, the decoder Texture::from_bytes needs, on soorat's own stdlib leaves; P12's method,
+# the baseline dropping chitra and the sankoch zlib bundle it brings.
+p31() {
+    echo "== P31: chitra 1.4.1 as the gpu profile's image decoder"
+    cd "$HERE/p31_chitra" || return 1
+    mkdir -p build
+    cyrius -v deps > "$OUT/p31_deps.log" 2>&1
+    grep -E 'tag [0-9]' "$OUT/p31_deps.log" | sed 's/^/  /'
+    wc -c lib/chitra.cyr lib/sankoch-zlib.cyr | sed 's/^/  /'
+    for i in 1 2 3; do logrun "p31_run$i" cyrius -v test --bounds tests/p31_chitra.tcyr; done
+    grep -h 'binary:\|unreachable fns' "$OUT/p31_run1.log" | sed 's/^/  /'
+    gen() {
+        awk -v dep="$2" '
+          /^  stdlib: /            { print "include \"lib/" $2 ".cyr\""; next }
+          /^  stdlib \(test\): /   { print "include \"lib/" $3 ".cyr\""; next }
+          /^  (chitra|sankoch): [a-z_-]+\.cyr$/ { if (dep == 1) print "include \"lib/" $2 "\""; next }
+        ' "$1"
+    }
+    { gen "$OUT/p31_run1.log" 1; cat tests/p31_chitra.tcyr; echo 'var _pad: i64[16384];'; } > build/p31_pad.tcyr
+    { gen "$OUT/p31_run1.log" 0; echo 'var _pad: i64[16384];'; echo 'alloc_init();'; echo 'assert(1 == 1, "baseline");'; echo 'var r = assert_summary();'; } \
+        > build/p31_base.tcyr
+    logrun p31_static cyrius test --no-deps --bounds build/p31_pad.tcyr
+    logrun p31_static_base cyrius test --no-deps --bounds build/p31_base.tcyr
+    local s1 s0
+    s1=$(grep -o 'large static data ([0-9]*' "$OUT/p31_static.log" | grep -o '[0-9]*$')
+    s0=$(grep -o 'large static data ([0-9]*' "$OUT/p31_static_base.log" | grep -o '[0-9]*$')
+    echo "  static data: with chitra $((s1 - 131072)) B, the same leaves without $((s0 - 131072)) B: chitra adds $((s1 - s0)) B" \
+        | tee "$OUT/p31_static_data.log"
+    { sed '/^fn p31_main/,$d' tests/p31_chitra.tcyr
+      echo 'fn main(): i64 { alloc_init(); var e[8]; var img = chitra_image_decode(p31_png(), 70, &e); if (img == 0) { return 1; } return 0; }'
+      echo 'var r = main();'
+      echo 'sys_exit_group(r);'; } > build/p31_main.cyr
+    { gen "$OUT/p31_run1.log" 0 | grep -v '"lib/assert.cyr"\|"lib/bench.cyr"'
+      echo 'fn main(): i64 { alloc_init(); return 0; }'
+      echo 'var r = main();'
+      echo 'sys_exit_group(r);'; } > build/p31_main_base.cyr
+    for i in 1 2 3; do logrun "p31_build_dce_run$i" env CYRIUS_DCE=1 cyrius build build/p31_main.cyr build/p31_dce; done
+    logrun p31_build_nodce env CYRIUS_DCE=0 cyrius build build/p31_main.cyr build/p31_nodce
+    logrun p31_build_base_dce env CYRIUS_DCE=1 cyrius build --no-deps build/p31_main_base.cyr build/p31_base_dce
+    ls -l build/p31_nodce build/p31_dce build/p31_base_dce | awk '{print "  " $5 " B  " $9}'
+    ./build/p31_dce; echo "  run: exit $? (0 = the PNG decoded)"
+    cd "$HERE" || return 1
+}
+
 case "${1:-all}" in
     p4) p4 ;;
     p5) p5 ;;
     p11) p11 ;;
     p12) p12 ;;
-    all) p4; p5; p11; p12 ;;
-    *) echo "usage: $0 [p4|p5|p11|p12|all]"; exit 2 ;;
+    p31) p31 ;;
+    all) p4; p5; p11; p12; p31 ;;
+    *) echo "usage: $0 [p4|p5|p11|p12|p31|all]"; exit 2 ;;
 esac
