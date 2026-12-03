@@ -159,6 +159,10 @@ EXCEPTIONS = {
                               "record and the sampler (ADR 0002 #65)",
     "mesh_pipeline::DepthBuffer::view": "mabda's render target record carries its view, which `gpu_pass_desc_depth` "
                                         "attaches: SrDepthBuffer holds the record (ADR 0002 #70)",
+    "shadow::ShadowMap::depth_view": "mabda's render target record carries its view, which `gpu_pass_desc_depth` "
+                                     "attaches and `gpu_bg_texture` binds: SrShadowMap holds the record (ADR 0002 #76)",
+    "shadow::ShadowAtlas::depth_view": "mabda's render target record carries its view: SrShadowAtlas holds the record "
+                                       "(ADR 0002 #76)",
     "capabilities::GpuCapabilities": "mabda's capability record: `gpu_caps_new` and its `gpu_caps_*` accessors; one "
                                      "namespace (ADR 0002 #3)",
     "capabilities::SooratCapabilities": "a trait with one implementor, mabda's GpuCapabilities record, which Cyrius "

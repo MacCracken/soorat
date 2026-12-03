@@ -593,9 +593,19 @@ CPU mip chain, mabda MB3), the PBR and skinned paths. Four Rust tests are pendin
 with `create_shadow_bind_group`, which was moved there from M6 (`surface_parity.py`'s SPLITS). tests/gpu_mesh.cyr's
 hand-built shadow and IBL groups are the pattern.
 
-**Ask before designing M7's class G scenes.** The plan names a shadowed mesh, an IBL sphere and a skinned mesh. A sphere
-and a skinned mesh have vertex outputs that vary across their triangles, and the maintainer's lit-scene decision (ADR
-0003 #7) covers only scenes designed around interpolation. Don't add varying-attribute lit scenes without asking.
+**Class G at M7 is decided** (ADR 0003 #7's M7 extension, 2026-12-03): the 2^-20 assumption covers shadow lookups and
+depth; a shadowed scene is checked only where lit or shadowed is decided (shadowed pixels exactly 0 under a black IBL,
+lit pixels in gen_lit.py's ranges); an IBL sphere uses uniform HDR cubes and LUT, metallic 1 and roughness 1, so its
+colour can't depend on the varying normal. Skinning is `pbr_skinned.wgsl` and its compile test only: Rust 1.2.0 has no
+skinned pipeline, and the plan's skinned scene is dropped. Anything else with freely varying attributes: ask.
+
+- **Part a, shadow's GPU half: done 2026-12-03** (port-parity §8.1, ADR 0002 #76): `src/shadow.cyr` in all four GPU
+  profiles, `shaders/shadow.wgsl` (`SR_WGSL_SHADOW`); tests/shadow.tcyr and tests/gpu_shadow.cyr (its depth model,
+  `gs_model`'s windows, is the pattern for depth checks).
+- **Next: part b**, environment.rs's GPU half: `SrEnvironmentMap` (`from_faces` in RGBA8 sRGB, `from_faces_hdr` in
+  RGBA16F, `solid_color`; each face and mip level from M4's `sr_face_mip_chain`, written with
+  `gpu_texture_write_layer_level`), `SrIblBindGroup` (`new`, `layout`); environment.rs's two `size_of` tests are n/a
+  like M6's. Then part c: the shadowed and IBL scenes, Rust's two smoke tests, the skinned shader.
 
 
 ## The maintainer's standing rules

@@ -3443,3 +3443,58 @@ x86. The corpus is now 28,395 rows.
 **M6 is complete.** Still to do: Rust's `sprite_grid` scene waits for a bound on sRGB conversion (§7.10), and the extra
 benches `texture/cache_lookup_1000` and `mesh/set_model_1000` wait for a quiet bench run. Next is M7: shadows, image-based
 lighting, and the PBR and skinned paths.
+
+## 8. M7: shadows, image-based lighting, the PBR and skinned paths (in progress)
+
+M7 began on 2026-12-03. Its surface is 42 items: shadow.rs's GPU half (29), environment.rs's GPU half (12) and
+`MeshPipeline::create_shadow_bind_group`. Four Rust tests are pending at M7: environment.rs's two `size_of` checks and
+gpu_smoke's `pbr_mesh_with_shadow_and_ibl_renders` and `skinned_pbr_shader_compiles_for_backend`.
+
+**The maintainer's decisions** (ADR 0003 #7, 2026-12-03):
+- **Class G extends the 2^-20 design.** The one stated assumption also covers shadow lookups and depth. Shadowed scenes
+  are checked only where lit or shadowed is decided; IBL scenes are built so the colour can't depend on a varying
+  normal.
+- **Skinning is the shader and its compile test.** Rust 1.2.0 has no skinned pipeline, so the plan's skinned scene is
+  dropped.
+
+mabda's @public API covers everything M7 needs: a pipeline with no fragment stage, depth bias, a pass with only a
+depth attachment, cube writes per face and mip (`gpu_texture_write_layer_level`), a linear sampler that also filters
+between mips, and a pipeline with no group layouts (wgpu derives one, as Rust's skinned test needs).
+
+### 8.1 Part a: shadow's GPU half (2026-12-03)
+
+**The port** (`src/shadow.cyr`, in all four GPU profiles; ADR 0002 #76):
+- **ShadowMap and ShadowAtlas** are mabda depth targets with Rust's comparison sampler. The atlas's tile functions are
+  M4's `sr_tile_viewport_in` and `sr_tile_uv_in`, and `max_lights` is columns² saturated.
+- **ShadowPipeline** is Rust's, with `shaders/shadow.wgsl` verbatim (`SR_WGSL_SHADOW`): depth only, back faces culled,
+  LessEqual written, and a bias of constant 2 and slope scale 2. `render` clears the map to 1 and draws each mesh.
+- **CascadedShadowMap** holds fixed-length arrays and clamps its count to 1–4. `compute_splits` is M4's
+  `sr_compute_practical_splits`.
+- **`create_shadow_bind_group`** binds a map's target and sampler in the mesh pipeline's group 2.
+
+**Class G for the depth pass** (tests/gpu_shadow.cyr). Every texel of a 16 × 16 map is checked:
+- a texel no quad covers reads exactly 1.0, the clear;
+- a covered texel reads WebGPU's biased fragment depth, z + depthBias·2^(e − 23) + depthBiasSlopeScale·m. z is exact at
+  the texel centre (a dyadic), and m is the quad's exact slope per texel;
+- the tolerance is 2^-20 of the largest depth (the stated assumption) plus four f32 roundings of a value below 1.
+
+The scenes: the clear alone; a flat quad at ½; a quad tilted from ¼ to ¾, whose slope bias is 2·(1/16); a clockwise
+quad, culled; two overlapping meshes in either order (LessEqual keeps the nearer); and `light_view_proj · (model · p)`,
+with a scale and a translation that land on texels [7, 11) × [6, 10), not the [8, 12) of the other order. The other
+checks:
+- ShadowMap's clamp and its refusal at 8193;
+- the cascades' count, splits and matrices, and one cascade rendered;
+- the atlas's columns, tiles and lights, and its target bound in the mesh pipeline's shadow layout;
+- `create_shadow_bind_group` used in a mesh draw: opaque black under no lights and a black IBL, exactly.
+
+**Results:**
+- **The Radeon:** 55 assertions pass. RADV applies the slope bias as WebGPU defines it.
+- **No device:** tests/shadow.tcyr (21 assertions) checks the embedded shader, the records, the null-context refusals,
+  the cascade and atlas functions on hand-built records (max_lights saturating at 65,536 columns), and the
+  bind group's Err(Pipeline).
+
+**Mutation.** 11 of 12 mutants fail it: dropping the bias or halving its slope scale, no culling, loading instead of
+clearing, a 64-byte uniform write, drawing only the first mesh, three cascades, the wrong atlas size in `tile_uv`,
+swapped bindings, a wrong split count and an off-by-one matrix index. Dropping the constant bias survives: 2^-23 at
+depth ½ is a quarter of the 2^-20 interpolation allowance, and both scale with the depth, so no scene under the stated
+assumption separates them.

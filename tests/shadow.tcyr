@@ -1,0 +1,126 @@
+# shadow.tcyr — shadow.rs's GPU half (M7 part a) where no device is needed: the embedded shader, the records' sizes,
+# the null-context refusals, and the cascade and atlas functions on hand-built records. Rust has no tests of this half;
+# tests/gpu_shadow.cyr runs it on a device (scripts/gpu_test.sh shadow), with class G's depth checks.
+#
+# The expected values: the cascade splits are src/shadow_math.cyr's sr_compute_practical_splits (class A, the `shadow`
+# corpus); the atlas tiles are its sr_tile_viewport_in and sr_tile_uv_in; max_lights is columns² saturated to u32::MAX
+# (Rust's `saturating_mul`), so 65,535 columns give 4,294,836,225 and 65,536 give 4,294,967,295.
+
+include "tests/lib.cyr"
+include "src/compute.cyr"
+include "src/texture.cyr"
+include "src/sprite_pipeline.cyr"
+include "src/mesh_pipeline.cyr"
+include "src/shadow.cyr"
+include "tests/support.cyr"
+
+# A hand-built SrCascadedShadowMap of n cascades (no maps: their slots 0), its arrays from fl_alloc.
+fn sh_cascades(n): i64 {
+    var c = fl_alloc(32);
+    store64(c, fl_alloc(n * 8));
+    memset(load64(c), 0, n * 8);
+    store64(c + 8, fl_alloc((n + 1) * 4));
+    memset(load64(c + 8), 0, (n + 1) * 4);
+    store64(c + 16, fl_alloc(n * 64));
+    var i = 0;
+    while (i < n) {
+        _sr_mat4_set_identity(load64(c + 16) + i * 64);
+        i = i + 1;
+    }
+    store64(c + 24, n);
+    return c;
+}
+
+# A hand-built SrShadowAtlas (no target or sampler) of size, tile_size and columns.
+fn sh_atlas(size, tile_size, columns): i64 {
+    var a = fl_alloc(40);
+    store64(a, 0);
+    store64(a + 8, 0);
+    store64(a + 16, size);
+    store64(a + 24, tile_size);
+    store64(a + 32, columns);
+    return a;
+}
+
+# Runs soorat's checks of the shadow GPU half that need no device.
+fn main() {
+    alloc_init();
+
+    test_group("cyrius: the embedded shader is shaders/shadow.wgsl");
+    assert_eq(SR_WGSL_SHADOW_len(), 542, "542 bytes");
+    assert_eq(memeq(SR_WGSL_SHADOW(), "// Shadow map depth-only vertex shader.", 39), 1, "its first line");
+
+    test_group("cyrius: the records");
+    assert_eq(sizeof(SrShadowMap), 24, "SrShadowMap: target, sampler, size");
+    assert_eq(sizeof(SrShadowPipeline), 40, "SrShadowPipeline: five words");
+    assert_eq(sizeof(SrCascadedShadowMap), 32, "SrCascadedShadowMap: three arrays and the count");
+    assert_eq(sizeof(SrShadowAtlas), 40, "SrShadowAtlas: target, sampler, size, tile_size, columns");
+
+    test_group("cyrius: without a context every constructor refuses");
+    assert_eq(SrShadowMap_new(0, 16), 0, "ShadowMap::new");
+    var pt, pv = SrShadowPipeline_new(0);
+    assert(is_ok(pt) == 0 && pv == SR_ERR_SHADER, "ShadowPipeline::new: Err(Shader)");
+    assert_eq(SrCascadedShadowMap_new(0, 2, 8), 0, "CascadedShadowMap::new");
+    assert_eq(SrShadowAtlas_new(0, 64, 16), 0, "ShadowAtlas::new");
+    gpu_error_clear();
+
+    test_group("cyrius: CascadedShadowMap's splits, matrices and count");
+    var c = sh_cascades(3);
+    assert_eq(SrCascadedShadowMap_cascade_count(c), 3, "3 cascades");
+    var want: u8[16];
+    SrCascadedShadowMap_compute_splits(c, 0x3F800000, 0x44FA0000, 0x3F400000);
+    sr_compute_practical_splits(0x3F800000, 0x44FA0000, 3, 0x3F400000, &want);
+    assert_eq(memeq(load64(c + 8), &want, 16), 1, "the 4 splits of (1, 2000, 3, ¾)");
+    SrCascadedShadowMap_compute_splits(c, 0x7FC00000, 0x00000000, 0x7FC00000);
+    sr_compute_practical_splits(0x7FC00000, 0x00000000, 3, 0x7FC00000, &want);
+    assert_eq(memeq(load64(c + 8), &want, 16), 1, "NaN and 0 sanitized as sr_compute_practical_splits does");
+    var m: u8[64];
+    memset(&m, 0x22, 64);
+    SrCascadedShadowMap_set_cascade_matrix(c, 3, &m);
+    SrCascadedShadowMap_set_cascade_matrix(c, 0 - 5, &m);
+    var id: u8[64];
+    _sr_mat4_set_identity(&id);
+    var k = 0;
+    var kept = 1;
+    while (k < 3) {
+        if (memeq(load64(c + 16) + k * 64, &id, 64) != 1) { kept = 0; }
+        k = k + 1;
+    }
+    assert_eq(kept, 1, "indices 3 and −5 ignored");
+    SrCascadedShadowMap_set_cascade_matrix(c, 2, &m);
+    assert_eq(memeq(load64(c + 16) + 128, &m, 64), 1, "index 2 set");
+    assert_eq(memeq(load64(c + 16) + 64, &id, 64), 1, "index 1 untouched");
+    SrCascadedShadowMap_drop(0, c);
+
+    test_group("cyrius: ShadowAtlas's tiles and lights");
+    var a = sh_atlas(4096, 1024, 4);
+    var got: u8[16];
+    var exp: u8[16];
+    var i = 0;
+    var same = 1;
+    while (i < 20) {
+        SrShadowAtlas_tile_viewport(a, i, &got);
+        sr_tile_viewport_in(4, 1024, i, &exp);
+        if (memeq(&got, &exp, 16) != 1) { same = 0; }
+        SrShadowAtlas_tile_uv(a, i, &got);
+        sr_tile_uv_in(4, 1024, 4096, i, &exp);
+        if (memeq(&got, &exp, 16) != 1) { same = 0; }
+        i = i + 1;
+    }
+    assert_eq(same, 1, "tiles 0 … 19 as sr_tile_viewport_in and sr_tile_uv_in");
+    assert_eq(SrShadowAtlas_max_lights(a), 16, "4 columns: 16 lights");
+    assert_eq(SrShadowAtlas_max_lights(sh_atlas(1, 0, 65535)), 4294836225, "65,535 columns: 65,535²");
+    assert_eq(SrShadowAtlas_max_lights(sh_atlas(1, 0, 65536)), 4294967295, "65,536 columns: saturated");
+
+    test_group("cyrius: create_shadow_bind_group without a shadow layout is Err(Pipeline)");
+    var none: u8[88];
+    memset(&none, 0, 88);
+    var bt, bv = SrMeshPipeline_create_shadow_bind_group(&none, 0, 0);
+    assert(is_ok(bt) == 0 && bv == SR_ERR_PIPELINE, "Err(Pipeline), before any GPU call");
+
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

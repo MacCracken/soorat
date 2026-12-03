@@ -87,6 +87,16 @@ may contain Rust. `rust-old/` stays until the port is finished.
        value lies within 2^-20 of the exact one (relative to the vertices' largest magnitude). Everything else is
        derived. Not chosen: assuming a bound on freely varying attributes, which would allow spheres and point lights
        on a larger unstated basis; and dropping the lit scenes.
+     - **Extended at M7** (the maintainer, 2026-12-03): the same single assumption covers shadow lookups and depth.
+       - **Shadowed scenes:** an occluder over a receiver, checked only at pixels at least 2 shadow texels from any
+         shadow edge, with depths separated far beyond the depth bias, so lit or shadowed is decided. Shadowed pixels
+         are exactly 0 under a black IBL; lit pixels lie in the ranges `gen_lit.py` derives.
+       - **IBL scenes:** uniform HDR cubes and LUT, metallic 1 and roughness 1, so the colour can't depend on a varying
+         normal; every interior pixel lies in one derived range.
+       - Not chosen: uploads and inequalities only, and a free sphere under a wider bound.
+     - **Skinning** (the maintainer, 2026-12-03): Rust 1.2.0 has no skinned pipeline, only `pbr_skinned.wgsl` and a test
+       that compiles it. The port carries the shader and the compile test; the plan's skinned scene has no
+       functionality behind it and is dropped. Not chosen: a new skinned pipeline.
      - The uploads (vertex, index and uniform bytes) are CPU math and take the Part 0 reference, class A.
      - `scenes.json` and `scripts/render_ref/derive_camera.py` stay as the scene definitions.
    - Not chosen: analytic scenes alone (lit shading left to the CPU side), and a CPU reference rasteriser for every

@@ -778,6 +778,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **M6's close** (port-parity §7.12): the gate; all nine GPU programs on the Radeon (265 assertions); 19 test files
     give identical per-function results on x86_64 ELF, aarch64 and x86_64 PE. **M6 is complete**: 102 of 102 surface
     items and all 60 portable Rust tests.
+  - **M7 begins** (port-parity §8). The maintainer decided its class G: the 2^-20 design extends to shadow lookups and
+    depth, IBL scenes are built so the colour can't depend on a varying normal, and skinning is the shader and its
+    compile test, since Rust 1.2.0 has no skinned pipeline (ADR 0003 #7).
+  - **M7 part a: shadow's GPU half** (port-parity §8.1; ADR 0002 #76). **`src/shadow.cyr`** (new, in every GPU
+    profile): `SrShadowMap`, the depth-only `SrShadowPipeline` (`shaders/shadow.wgsl` verbatim, embedded as
+    `SR_WGSL_SHADOW`), `SrCascadedShadowMap`, `SrShadowAtlas` and `SrMeshPipeline_create_shadow_bind_group`.
+    - **Tests:** tests/shadow.tcyr (21 assertions, no device) and tests/gpu_shadow.cyr on the Radeon (55). Every texel
+      of the shadow pass is checked against WebGPU's biased fragment depth, including the slope bias. 11 of 12
+      mutations fail it; the constant bias lies inside the interpolation allowance and can't be seen.
 
 ### Fixed (M6)
 - **`face_mip_chain`'s NaN sign depended on the CPU** (ADR 0002 #48). An f16 level whose taps include a NaN, or both
