@@ -72,6 +72,21 @@ may contain Rust. `rust-old/` stays until the port is finished.
      - **Lit scenes:** checked at sample pixels against the shading formula evaluated exactly at that pixel, with a
        tolerance derived from WGSL's floating-point accuracy rules for the operations the shader performs. The
        tolerance is a derivation recorded with the test, never a measurement and never Rust's distance.
+     - **What governs each stage** (M6 b3c, from the specifications' sources, 2026-12-03):
+       - WGSL's accuracy table governs the shader's arithmetic. "Correctly rounded" there means either neighbouring
+         f32, since WGSL sets no rounding mode. An implementation may reassociate and may fuse operations; inputs and
+         outputs may flush to zero.
+       - Vulkan's conversion rules govern the formats: a unorm texel c reads as c/(2^b − 1); a value stored to a float
+         format is rounded to either neighbour; blending runs at no less than the destination's precision; and
+         fixed-function arithmetic keeps 1·x = x, x·0 = 0 and x + 0 = x.
+       - **Nothing bounds the interpolation of vertex outputs.** WebGPU defines it as a barycentric combination with
+         no error stated (its privacy section calls interpolation precision machine-specific), and Vulkan is silent.
+     - **Decided** (the maintainer, 2026-12-03): design the lit scenes around interpolation. Every vertex output is
+       constant across its triangle, or reaches the shading only through `normalize` or through a path a far camera
+       scales by 2^-40, and the shadow is forced lit (w = 0). One assumption is stated with the tests: an interpolated
+       value lies within 2^-20 of the exact one (relative to the vertices' largest magnitude). Everything else is
+       derived. Not chosen: assuming a bound on freely varying attributes, which would allow spheres and point lights
+       on a larger unstated basis; and dropping the lit scenes.
      - The uploads (vertex, index and uniform bytes) are CPU math and take the Part 0 reference, class A.
      - `scenes.json` and `scripts/render_ref/derive_camera.py` stay as the scene definitions.
    - Not chosen: analytic scenes alone (lit shading left to the CPU side), and a CPU reference rasteriser for every

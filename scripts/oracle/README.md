@@ -21,6 +21,7 @@ python3 -I -B scripts/oracle/validate.py . --write        # rewrite every module
 python3 -I -B scripts/oracle/gen_layout.py . [--check]    # src/layout.cyr, tests/layout_probe.cyr, golden/layout.tsv
 python3 -I -B scripts/oracle/gen_tables.py . [--check]    # src/tables_data.cyr
 python3 -I -B scripts/oracle/gen_gltf.py . [--check]      # tests/golden/gltf/spec_*
+python3 -I -B scripts/oracle/gen_lit.py . [--check]       # tests/lit_cases.cyr: class G's lit ranges (M6)
 cyrius test --bounds tests/parity.tcyr                    # replay the corpus against the port
 ```
 

@@ -746,6 +746,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
       exact pixels and a material at alpha 0 are checked at every pixel.
     - **Tests:** tests/mesh_pipeline.tcyr (21 assertions), tests/gpu_mesh.cyr on the Radeon (36). 16 mutations each
       fail it.
+  - **M6 part b, third bite (c): class G's lit scenes** (port-parity §7.10; ADR 0003 #7). The specifications' sources
+    show that WGSL's accuracy table governs the shader's arithmetic and Vulkan governs the formats, but nothing bounds
+    the interpolation of vertex outputs. The maintainer chose to design the lit scenes around it, with one stated
+    assumption: an interpolated value lies within 2^-20 of the exact one.
+    - **`scripts/oracle/gen_lit.py`** (new; CI checks it) derives, by an exact interval evaluation of pbr.wgsl's lit
+      path with each operation widened by its WGSL rule, the f16 values a conforming device may write. It writes
+      `tests/lit_cases.cyr`, and each range must hold the formula's exact value and a plain f32 run.
+    - **tests/gpu_lit.cyr** (new): five cases (dielectric, metal, half-metal, grazing Fresnel, the roughness floor) on
+      an rgba16float target; every pixel inside its 3–4-value range on the Radeon (30 assertions). 10 mutations, 5 in
+      the port and 5 in the reference, each fail it. **Part b is complete.**
 
 ### Fixed (M5)
 - The water's normals (`sr_shallow_water_to_mesh`, through `src/viz.cyr`'s height-field builder) took pravash's f64

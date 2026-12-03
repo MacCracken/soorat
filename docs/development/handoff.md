@@ -556,9 +556,17 @@ This is large, so take small bites (CLAUDE.md, *Task Sizing*), each gated.
        `shaders/pbr.wgsl` (`SR_WGSL_PBR`); `create_shadow_bind_group` moved to M7; the pipelines share
        `_sr_uniform_buffer` and `_sr_pass_begin`. tests/gpu_mesh.cyr's `gm_model` (black IBL, no lights: colour an
        exact 0) and its hand-built shadow and IBL groups are the pattern for M7's tests.
-     - **Then b3c:** the lit scenes, class G's sampled half (ADR 0003 #7). Derive the tolerance from WGSL's accuracy
-       rules for pbr.wgsl's operations, including how far the interpolated varyings may stray (WebGPU leaves
-       interpolation precision to the implementation, so find the governing bound first), and record it with the test.
+     - **Part b, third bite (c): class G's lit scenes, done 2026-12-03** (port-parity §7.10): nothing bounds
+       interpolation (WebGPU and Vulkan are silent), so the maintainer chose to design around it with one stated
+       assumption (ADR 0003 #7). `scripts/oracle/gen_lit.py` derives each lit case's f16 ranges by an exact interval
+       evaluation of pbr.wgsl under WGSL's accuracy table and Vulkan's format rules, and writes
+       `tests/lit_cases.cyr`; tests/gpu_lit.cyr checks every pixel. Add a lit case by adding it to gen_lit.py's
+       CASES; keep its vertex outputs constant, its n·v and h·v below 1, and its normal off the GGX peak. **Part b is
+       complete.**
+     - **Next: M6's rest:** `error.rs`'s three `from_gpu_error_*` tests (`sr_error_from_gpu`), `profiler.rs` and
+       `capabilities.rs` over mabda's `profiler_*` and `gpu_caps_*`, `gpu.rs`'s re-export; then close M6 (the gate, the
+       three-target check, the docs). Rust's `sprite_grid` scene waits for a bound on sRGB conversion, which Vulkan
+       leaves to the implementation.
      - **Waiting on the sampled half:** Rust's `sprite_grid` scene (scenes.json) isn't analytic (an sRGB atlas,
        translucent tints, a rotated sprite); it needs the tolerance derived from the sRGB conversion and blending
        rules, which the lit scenes derive anyway.

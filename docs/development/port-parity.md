@@ -3274,3 +3274,67 @@ mutations each fail it** (failed assertions in brackets):
 **Ledgers.** Surface 576 → 602 ported (the mesh pipeline, Mesh, MeshDrawParams and lib.rs's re-exports);
 `create_shadow_bind_group` pending at M7. Rust tests unchanged at 352: Rust's mesh smoke test needs M7's shadow and
 environment maps. No bench: a mesh draw's CPU work is two buffer uploads.
+
+### 7.10 Part b, third bite (c): class G's lit scenes (2026-12-03)
+
+**What the specifications govern** (read from their sources, WGSL and WebGPU's Bikeshed and Vulkan's AsciiDoc):
+- **WGSL's accuracy table** covers the shader's arithmetic. `+ - *`, `max`, `min` and `clamp` are "correctly rounded",
+  which WGSL defines as either neighbouring f32, since it sets no rounding mode. `/` is 2.5 ULP and `inverseSqrt` 2 ULP;
+  `sqrt`, `length`, `normalize`, `dot`, `mix` and `pow` are inherited from their defining expressions (`pow` from
+  `exp2(y * log2(x))`). `log2` errs by 2^-21 absolute on [0.5, 2], else 3 ULP; `exp2` by 3 + 2|x| ULP. Reassociation
+  is allowed, fusion only where at least as accurate, and subnormals may flush.
+- **WebGPU** defines the front face by the sign of the framebuffer-space area, which confirms counter-clockwise in NDC
+  as front (§7.9). It defines a fragment's depth as Σ bᵢ dᵢ, and a fragment input as "the interpolated fragment input,
+  based on the barycentric coordinates", **with no precision**; its privacy section calls interpolation precision
+  machine-specific.
+- **Vulkan** is silent on interpolation too, but governs the formats: a unorm texel c is c/(2^b − 1); a store to a float
+  format rounds to either neighbour; blending runs at no less than the destination's precision; fixed-function
+  arithmetic keeps 1·x = x, x·0 = 0 and x + 0 = x.
+
+**The maintainer's call** (ADR 0003 #7): design the lit scenes around interpolation, under one stated assumption, that
+an interpolated value lies within 2^-20 of the exact one.
+
+**The scenes** (tests/gpu_lit.cyr, `scripts/gpu_test.sh lit`): a quad over a 16 × 16 rgba16float target through the mesh
+pipeline (pbr.wgsl verbatim), one directional light, every vertex the same normal, colour and uv. With camera_pos
+(0, 0, 2^40) the view vector is (0, 0, 1) to 2^-40 wherever the fragment lies, so the world position barely enters. The
+ambient intensity is 0, which zeroes the black image-based lighting exactly, and a zero `light_view_proj` makes every
+shadow coordinate's w 0, so `sample_shadow` returns 1. There are five cases:
+- a rough dielectric;
+- a smooth metal;
+- a very rough half-metal;
+- a grazing case with h·v ½, where Fresnel's (1 − h·v)⁵ is large enough to matter;
+- roughness under the shader's 0.04 floor.
+
+**The derivation** (`scripts/oracle/gen_lit.py`, stdlib only; CI checks it): an interval evaluation of pbr.wgsl's lit
+path through `fs_main`, in exact rationals. Each operation widens its exact result by its rule:
+- either neighbouring f32 for the correctly rounded operations, 2.5 ULP for `/`, 2 ULP for `inverseSqrt`;
+- `log2` and `exp2` bounded in 80-digit Decimal, padded outward;
+- a product–quotient chain by (1 + 2^-23)^products · (1 + 2.5·2^-23)^quotients, and a sum of n terms by (n − 1) ULPs of
+  its magnitudes, so no reassociation escapes the bound;
+- the literals PI, 1e-7, 0.04 and 0.001 as either neighbouring f32.
+
+The interpolated inputs carry the 2^-20 allowance, the blend over (0, 0, 0, 0) one f16 ULP, and the store either
+neighbouring f16. The result, `tests/lit_cases.cyr` (generated), is the set of f16 values a conforming device may
+write per channel: 3 to 4 values each. Two checks guard it:
+- each case's exact value at the quad's centre, the formula in 80-digit Decimal with π and the literals exact, must lie
+  inside its range;
+- a plain f32 run of the shader (round to nearest, written order) at the corners and the centre must too.
+
+Asserting that n·v and h·v stay below 1 (pow(0, 5) leaves WGSL's finite range) caught a first normal facing the camera.
+Putting the grazing normal on the half vector gave 8-ULP ranges, because GGX's `ndh²·(a² − 1) + 1` cancels at the peak;
+it now sits off it.
+
+**On the Radeon:** every pixel of the five cases lies inside its range: 30 assertions.
+
+**Mutation.** 10 mutants all fail it:
+- 5 in the port: lights, material, camera or shadow pass not uploaded, or written 16 bytes off;
+- 5 in the reference, each applied consistently to the evaluator and the exact value, the plain-f32 self-check off so
+  the device judges: Fresnel's exponent 4 (caught by the grazing case only, which is why it was added), GGX with a² in
+  place of a⁴, geometry's k over 4, the diffuse term without its 1/π, and k_d without (1 − metallic).
+
+With its self-check on, gen_lit.py itself refuses four of those five, since the plain f32 run falls outside the mutated
+ranges.
+
+**Part b is complete:** the sprite, line and mesh pipelines, with class G's analytic and lit scenes. Rust's
+`sprite_grid` corpus scene (sRGB conversions, translucent blends) still waits: Vulkan leaves sRGB conversion precision
+to the implementation, so it needs its own bound first.

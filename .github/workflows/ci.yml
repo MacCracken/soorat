@@ -58,6 +58,9 @@ jobs:
       - name: Generated tables current (src/tables_data.cyr, from tests/golden/tables.tsv)
         run: python3 -I -B scripts/oracle/gen_tables.py . --check
 
+      - name: Lit class G ranges current (tests/lit_cases.cyr, from scripts/oracle/gen_lit.py)
+        run: python3 -I -B scripts/oracle/gen_lit.py . --check
+
       - name: glTF fixtures current (tests/golden/gltf/spec_*, from scripts/oracle/gen_gltf.py)
         run: python3 -I -B scripts/oracle/gen_gltf.py . --check
 
