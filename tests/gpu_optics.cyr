@@ -1,0 +1,84 @@
+# gpu_optics.cyr — create_brdf_lut_texture on a real device (scripts/gpu_test.sh optics; M6; the `gpu-optics`
+# profile), on mabda's @public API: the LUT's texture holds exactly the bytes sr_generate_brdf_lut makes (class A: the
+# LUT is CPU math, ADR 0002 #60), with mabda's error channel clear; a zero size and one past the device's limit are
+# refused. Sampled through the sprite pipeline onto a linear 8 × 8 target (each pixel centre on a texel centre), every
+# channel is its byte to within 1: linear data reads c/255 (Vulkan's unorm rule) and stores back as c or a neighbour,
+# where an sRGB texture would decode mid values tens away.
+
+include "tests/lib.cyr"
+include "src/compute.cyr"
+include "src/texture.cyr"
+include "src/sprite_pipeline.cyr"
+include "src/color_optics.cyr"
+include "src/pbr_optics.cyr"
+include "src/pbr_optics_gpu.cyr"
+
+# The launcher's entry. Exit code: failed assertions, or 77 without an adapter.
+fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
+    wgpu_ffi_init_table(fn_table_ptr);
+    if (preinit_ptr == 0) {
+        println("gpu_optics: no adapter");
+        return 77;
+    }
+    var rt, ctx = gpu_context_from_preinit(preinit_ptr);
+    if (ctx == 0) {
+        println("gpu_optics: no context");
+        return 77;
+    }
+    var a = arena_allocator_growable(1 << 16);
+
+    test_group("cyrius: create_brdf_lut_texture uploads the generated LUT");
+    gpu_error_clear();
+    var t, tex = sr_create_brdf_lut_texture(ctx, 8, 16, a);
+    assert(is_ok(t) == 1, "Ok");
+    if (is_ok(t) != 1) { return assert_summary(); }
+    var w, h = SrTexture_size(tex);
+    assert(w == 8 && h == 8, "8 x 8");
+    var want = sr_generate_brdf_lut(8, 16, a);
+    var got: u8[256];
+    memset(&got, 0x55, 256);
+    assert_eq(gpu_texture_read(ctx, load64(tex), &got, 256), 0, "read back");
+    assert_eq(memeq(&got, want, 256), 1, "every byte the generated LUT's");
+    assert_eq(gpu_last_error(), GPU_ERR_NONE, "no error");
+
+    test_group("cyrius: sampled, the LUT reads as linear data");
+    var target = gpu_render_target_create(ctx, 8, 8, MABDA_TEXFMT_RGBA8, 1);
+    var pt, p = SrSpritePipeline_new(ctx, MABDA_TEXFMT_RGBA8);
+    var lt, layout = SrSpritePipeline_texture_bind_group_layout(p);
+    var bg = SrTexture_bind_group(tex, ctx, layout);
+    assert(target != 0 && is_ok(pt) == 1 && bg != 0, "a target, a sprite pipeline, the LUT's bind group");
+    SrSpritePipeline_update_projection(p, ctx, 0x41000000, 0x41000000);
+    var batch = SrSpriteBatch_new();
+    var sp: u8[72];
+    SrSprite_new(0, 0, 0x41000000, 0x41000000, &sp);
+    SrSpriteBatch_push(batch, &sp);
+    var clear: u8[16];
+    memset(&clear, 0, 16);
+    var st: u8[16];
+    assert_eq(SrSpritePipeline_draw(p, ctx, target, batch, bg, &clear, &st), 0, "draw the LUT over the target");
+    var drawn: u8[256];
+    assert_eq(gpu_render_target_read(ctx, target, &drawn, 256), 0, "read back");
+    var far = 0;
+    var i = 0;
+    while (i < 256) {
+        var d = load8(&drawn + i) - load8(want + i);
+        if (d < 0 - 1 || d > 1) { far = far + 1; }
+        i = i + 1;
+    }
+    assert_eq(far, 0, "every channel within 1 of its byte");
+    assert_eq(gpu_last_error(), GPU_ERR_NONE, "no error");
+    SrSpriteBatch_drop(batch);
+    gpu_bind_group_release(ctx, bg);
+    SrSpritePipeline_drop(ctx, p);
+    gpu_render_target_release(ctx, target);
+    SrTexture_drop(ctx, tex);
+
+    test_group("cyrius: a zero size and one past the device's limit are refused");
+    var t0, v0 = sr_create_brdf_lut_texture(ctx, 0, 16, a);
+    assert(is_err_result(t0) == 1 && v0 == SR_ERR_TEXTURE, "size 0: Err(Texture)");
+    var t1, v1 = sr_create_brdf_lut_texture(ctx, 8193, 1, a);
+    assert(is_err_result(t1) == 1 && v1 == SR_ERR_TEXTURE, "size 8193: Err(Texture)");
+    gpu_error_clear();
+    gpu_context_release(ctx);
+    return assert_summary();
+}

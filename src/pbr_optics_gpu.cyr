@@ -1,0 +1,18 @@
+# pbr_optics_gpu.cyr — Rust 1.2.0's `create_brdf_lut_texture` (src/pbr_material.rs, its `optics` GPU function; M6).
+#
+# **OPTIONAL**: the `[lib.gpu-optics]` profile (the maintainer's call, 2026-12-03: a function that needs two optional
+# features lives in a combined profile), the `gpu` profile plus the `optics` modules (prakash) and this bridge. The LUT
+# is src/pbr_optics.cyr's `sr_generate_brdf_lut` (prakash 2.15.2's integration, ADR 0002 #60), uploaded as linear data
+# (RGBA8, not sRGB: decoding would darken the specular IBL) with a bilinear clamp-to-edge sampler, as Rust's.
+
+# A size × size BRDF LUT texture at samples samples a texel: its bytes generated from the allocator a (the caller's
+# frame arena; Rust's frees its Vec, ADR 0002 #74), uploaded as a linear RGBA8 SrTexture with a linear clamp sampler.
+# Ok(the SrTexture), or Err(SR_ERR_TEXTURE) when the allocation fails, the size is 0 or past the device's limit, or
+# mabda refuses the texture. Mirrors `create_brdf_lut_texture`.
+fn sr_create_brdf_lut_texture(ctx, size, samples, a): Result {
+    var px = 0;
+    if (size > 0) { px = sr_generate_brdf_lut(size, samples, a); }
+    if (size > 0 && px == 0) { return Err(SR_ERR_TEXTURE); }
+    var s = gpu_sampler_object_create(ctx, GPU_FILTER_LINEAR, GPU_ADDRESS_CLAMP, GPU_COMPARE_NONE);
+    return SrTexture_from_rgba_linear(ctx, px, size * size * 4, size, size, s);
+}

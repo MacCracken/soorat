@@ -2917,7 +2917,7 @@ pending). A constants-only copy of the harness, run on mutated rows, fails each:
 one, a list one short, a row of class E and of class B, and an empty `constants.e.tsv` (the module fails before its
 rows).
 
-## 7. M6: the GPU core (in progress)
+## 7. M6: the GPU core (parts a and b and the rest, 2026-12-03; M6 complete)
 
 M6 began on 2026-12-03 with mabda 4.5.0 pinned behind the `gpu` feature (probe P12, §1.25; ADR 0002 #63) and class G's
 reference decided (ADR 0003 #7).
@@ -3338,3 +3338,108 @@ ranges.
 **Part b is complete:** the sprite, line and mesh pipelines, with class G's analytic and lit scenes. Rust's
 `sprite_grid` corpus scene (sRGB conversions, translucent blends) still waits: Vulkan leaves sRGB conversion precision
 to the implementation, so it needs its own bound first.
+
+### 7.11 M6's rest: errors, mabda's own types, capabilities, terrain, the BRDF LUT and the model (2026-12-03)
+
+**Errors** (ADR 0002 #73). Rust's `From<mabda::GpuError> for RenderError` is `sr_error_from_gpu(code)`
+(`src/gpu_error.cyr`). Adapter not found, device request, surface configuration, shader and pipeline keep their kind,
+none is SR_ERR_NONE, and every other code, an unknown one too, is SR_ERR_OTHER. The message stays in mabda's error
+channel (#1). error.rs's five `from_gpu_error_*` tests are in tests/mabda_reexports.tcyr.
+
+**mabda's own types** (#73). Rust's profiler.rs, capabilities.rs and instancing.rs re-export mabda 1.0's
+`FrameProfiler`, `GpuTimestamps`, `PassTiming`, `ProfileScope`, `GpuCapabilities`, `webgpu` and `InstanceBuffer`. In
+2.0 they are mabda's own functions in the one namespace (#3), and their tests run on those functions:
+- vertex.rs's 2 and instancing.rs's 4 in tests/mabda_reexports.tcyr (24 assertions with error.rs's 5);
+- profiler.rs's 8 in tests/profiler.tcyr (13 assertions).
+
+**Capabilities** (#73). `SooratCapabilities` is a trait Rust implements for mabda's record. Cyrius can't implement a
+trait for another library's record, so `meets_soorat_requirements` is the function
+`SrSooratCapabilities_meets_soorat_requirements(caps)` (`src/capabilities.cyr`), over the record's accessors: a 2D
+texture of at least 2048, a uniform buffer of at least 16,384 bytes and at least 4 bind groups.
+`sr_check_soorat_uniforms(out)` writes eight `SrUniformCheck` records (name, size, fits) and returns 8.
+capabilities.rs's 4 tests are in tests/capabilities.tcyr (18 assertions).
+
+**Terrain and the BRDF LUT** (#74). `sr_create_terrain_mesh(ctx, config, heights, n, a)` and
+`sr_create_brdf_lut_texture(ctx, size, samples, a)` take the caller's allocator, as `sr_generate_terrain` and
+`sr_generate_brdf_lut` do: the global `alloc` never frees, so a temporary arena per call would leak.
+- tests/gpu_mesh.cyr reads the terrain's buffers back byte for byte against the generated vertices and indices.
+- tests/gpu_optics.cyr (12 assertions) checks three things: the LUT's texels read back as `sr_generate_brdf_lut`'s
+  class-A bytes; sampled through the sprite pipeline, it reads as linear data, which shows its format (a readback
+  can't); and a zero size or one past the device's limit is refused.
+- tests/pbr_optics_gpu.tcyr checks, with no device, the zero size and the allocation failure.
+
+**The combined profiles** (#75; the maintainer's decision, 2026-12-03). `create_brdf_lut_texture` needs `gpu` and
+`optics`, and `load_model` needs `gpu` and `gltf`. A function that needs two optional features lives in a combined
+profile: the `gpu` profile plus the other feature's modules and a bridge file, with Rust's signature kept.
+
+| Profile | Contents | Bundle |
+|---|---|---|
+| `[lib.gpu-optics]` | `gpu` + color_optics, pbr_optics, pbr_optics_gpu | `dist/soorat-gpu-optics.cyr`, 779 KB of source |
+| `[lib.gpu-gltf]` | `gpu` + gltf, gltf_check, gltf_model | `dist/soorat-gpu-gltf.cyr`, 931 KB of source |
+
+Neither profile brings a new dependency: prakash and bayan are the `optics` and `gltf` profiles' own.
+
+**Static data**, each GPU program's `.data`, against the compiler's 128 KiB advisory:
+
+| Program | Static data |
+|---|---|
+| mesh (the `gpu` profile) | 65,192 B |
+| sprite (the `gpu` profile) | 65,912 B |
+| optics (`gpu-optics`) | 65,720 B |
+| model (`gpu-gltf`) | 65,600 B |
+
+**The model** (#75). `SrModel` (40 bytes) owns its meshes and textures (`SrModel_drop`).
+`sr_load_model(ctx, bytes, len, a)` returns one of four results:
+- Ok(the model);
+- Err(SR_ERR_MODEL) for an invalid document (`src/gltf.cyr`'s verdicts, #62);
+- Err(SR_ERR_TEXTURE) when an image doesn't decode (Rust's `?`);
+- Err(SR_ERR_OTHER) when memory runs out or a mesh's buffer is refused.
+
+An image the loader couldn't read (an external file) becomes a white pixel, as in Rust. The fixtures are
+`tests/data/model_textured.gltf` and `model_external_image.gltf`. Two test files cover it:
+- tests/gltf_model.tcyr, with no device (5 assertions);
+- tests/gpu_model.cyr, on the device (20 assertions): a textured model's buffers and texels read back exactly, the
+  white pixel, and both errors.
+
+Seven mutations of the two bridge files each fail their tests.
+
+**integration.rs's `texture_cache_workflow`** is in tests/texture.tcyr (73 assertions).
+
+**M6's ledgers.**
+- Surface: 102 of 102 items ported.
+- Rust tests: all 60 portable tests ported, plus 5 n/a (render_target.rs's and compute.rs's four `size_of` tests, and
+  gpu.rs's re-export).
+- Overall: 611 of 912 surface items and 376 of 502 Rust tests ported, none of M6's pending.
+
+### 7.12 M6's close: three targets, and a NaN's sign (2026-12-03)
+
+**The three targets.** Nineteen test files were run on x86_64 ELF, on aarch64 (qemu) and as x86_64 PE (wine):
+- the five parity replays;
+- every M6 CPU test file;
+- tests/env_cpu.tcyr.
+
+The first aarch64 run failed one row. With the fix below, all three targets pass, and all 215 per-function lines
+(every module's row counts and ulp histograms, every file's assertion count) are identical on the three.
+
+**A NaN's sign** (ADR 0002 #48). The failing row is `face_mip_chain` on an f16 face of +∞, −∞, a −NaN and 1: x86 gave
+0xFE00 (the expected value) and aarch64 0x7E00. IEEE 754 leaves a NaN's sign open (§6.3), and the two hardware
+families differ: ∞ + −∞ is −NaN on x86 and +NaN on ARM. The first NaN in the sum's order then propagates. The port
+summed the four taps' specials in f64, so its bytes depended on the target. So did the reference, which summed in
+Python floats.
+
+The chain now fixes the sign itself, in integers (`_sr_ch_special`; `validate.py`'s `_f16_avg` does no float arithmetic
+on a special):
+- the first NaN tap in tap order gives its sign (§6.2.3: an input NaN propagates);
+- +∞ and −∞ without a NaN give +NaN;
+- otherwise the result is the infinity.
+
+The recorded row's value stands. Four emitted rows pin the rule where x86 and ARM differ: a +NaN tap after ∞ + −∞,
+∞ + −∞ alone, two NaNs of opposite sign, and three +∞ with a subnormal. The code before the fix fails two of them on
+x86. The corpus is now 28,395 rows.
+
+**The device.** `sh scripts/gpu_test.sh` passes all nine GPU programs on the Radeon (265 assertions): sprite 76, line
+28, mesh 42, lit 30, optics 12, model 20, texture 37, material 12, ranga 8.
+
+**M6 is complete.** Still to do: Rust's `sprite_grid` scene waits for a bound on sRGB conversion (§7.10), and the extra
+benches `texture/cache_lookup_1000` and `mesh/set_model_1000` wait for a quiet bench run. Next is M7: shadows, image-based
+lighting, and the PBR and skinned paths.

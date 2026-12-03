@@ -126,6 +126,17 @@ fn SrMesh_new(ctx, vertices, vertex_count, indices, index_count): i64 {
     return m;
 }
 
+# The terrain mesh of config over the n heights at heights, generated (src/terrain.cyr's sr_generate_terrain: its
+# vertices and indices from the allocator a, the caller's frame arena) and uploaded as an SrMesh, or 0 when an
+# allocation fails or mabda refuses a buffer. An empty terrain (a zero width or depth) is an empty mesh. Rust's takes no
+# allocator and frees its Vecs; here the CPU arrays live in a until the caller resets it (ADR 0002 #74). Mirrors
+# `create_terrain_mesh`.
+fn sr_create_terrain_mesh(ctx, config, heights, n, a): i64 {
+    var data: u8[32];
+    if (sr_generate_terrain(config, heights, n, a, &data) == 0) { return 0; }
+    return SrMesh_new(ctx, load64(&data), load64(&data + 8), load64(&data + 16), load64(&data + 24));
+}
+
 # ── MeshPipeline ──────────────────────────────────────────────────────────────────────
 
 # The PBR mesh pipeline: the render pipeline, its four bind group layouts, the camera, light-array, material and

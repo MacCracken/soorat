@@ -6388,6 +6388,15 @@ def env_extra_rows():
                  f"{EMITTED}−0, +0, −0, −0: +0"))
     rows.append(("face_mip_chain", _face_tokens(1, 2, f16_face([0x7C00, 0xFC00, 0xFE00, 0x3C00])), "-",
                  f"{EMITTED}∞, −∞, a −NaN and 1: IEEE 754's NaN"))
+    # IEEE 754 leaves a NaN's sign open, and x86 and ARM differ; the chain's fixed rule (_f16_avg) decides it.
+    rows.append(("face_mip_chain", _face_tokens(1, 2, f16_face([0x7C00, 0xFC00, 0x7E00, 0x3C00])), "-",
+                 f"{EMITTED}∞, −∞, a +NaN and 1: the NaN tap's sign, not ∞ + −∞'s (−NaN on x86)"))
+    rows.append(("face_mip_chain", _face_tokens(1, 2, f16_face([0x7C00, 0x3C00, 0xFC00, 0x0000])), "-",
+                 f"{EMITTED}∞, 1, −∞, 0: the invalid operation's NaN, positive on every target"))
+    rows.append(("face_mip_chain", _face_tokens(1, 2, f16_face([0x3C00, 0xFE00, 0x7E00, 0x7C00])), "-",
+                 f"{EMITTED}1, −NaN, +NaN, ∞: the first NaN tap's sign"))
+    rows.append(("face_mip_chain", _face_tokens(1, 2, f16_face([0x7C00, 0x7C00, 0x0001, 0x7C00])), "-",
+                 f"{EMITTED}three +∞ and 2^-24: +∞"))
     rows.append(("face_mip_chain", _face_tokens(1, 4, f16_face([0x7BFF] * 15 + [0x0001])), "-",
                  f"{EMITTED}65504 fifteen times and 2^-24: no overflow, the sums exact"))
     return rows
@@ -6464,10 +6473,18 @@ def _chain_box(vals, size, comb):
 
 def _f16_avg(taps):
     """(a + b + c + d)/4 of exact f16 values (z-values, or float specials): exact, zeros signed by Rust's sum; a special
-    by IEEE 754 (the finite taps' exact values cannot change it)."""
-    if any(isinstance(t, float) for t in taps):
-        f = [t if isinstance(t, float) else float(t[0]) for t in taps]
-        return 0.25 * (((f[0] + f[1]) + f[2]) + f[3])
+    by IEEE 754 (the finite taps' exact values cannot change it). IEEE 754 leaves a NaN's sign open (§6.3), and the
+    host's arithmetic would decide it (∞ + −∞ is −NaN on x86, +NaN on ARM), so no float arithmetic touches a special
+    here: the first NaN tap in tap order gives its sign (§6.2.3: an input NaN propagates); +∞ and −∞ without a NaN give
+    the invalid operation's NaN, positive; otherwise the infinity."""
+    specials = [t for t in taps if isinstance(t, float)]
+    if specials:
+        for t in specials:
+            if math.isnan(t):
+                return math.copysign(math.nan, math.copysign(1.0, t))
+        if math.inf in specials and -math.inf in specials:
+            return math.copysign(math.nan, 1.0)
+        return specials[0]
     sm = _zadd(_zadd(_zadd(taps[0], taps[1]), taps[2]), taps[3])
     return (sm[0] / 4, sm[1])
 

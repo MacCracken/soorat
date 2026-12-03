@@ -1,0 +1,67 @@
+# capabilities.tcyr — the ported tests of Rust 1.2.0's src/capabilities.rs (M6), all 4, and soorat's own: the minimum
+# check at each threshold and the eight uniform sizes (src/capabilities.cyr). GpuCapabilities and `webgpu` are mabda's
+# own (`gpu_caps_*`, WEBGPU_*, `webgpu_uniform_fits`).
+
+include "tests/lib.cyr"
+include "src/compute.cyr"
+include "src/capabilities.cyr"
+include "tests/support.cyr"
+
+# A capability record with a 2D texture limit t, a uniform limit u and g bind groups.
+fn cp_caps(t, u, g): i64 {
+    var c = gpu_caps_new();
+    gpu_caps_set_max_texture_2d(c, t);
+    gpu_caps_set_max_uniform(c, u);
+    gpu_caps_set_max_bind_groups(c, g);
+    return c;
+}
+
+# Runs the ported tests and soorat's own.
+fn main() {
+    alloc_init();
+
+    test_group("webgpu_uniform_fits");
+    assert_eq(webgpu_uniform_fits(1024), 1, "1024 fits");
+    assert_eq(webgpu_uniform_fits(65536), 1, "65536 fits");
+    assert_eq(webgpu_uniform_fits(65537), 0, "65537 doesn't");
+
+    test_group("webgpu_constants");
+    assert_eq(WEBGPU_MAX_BIND_GROUPS, 4, "MAX_BIND_GROUPS 4");
+    assert_eq(WEBGPU_MAX_UNIFORM_BUFFER, 65536, "MAX_UNIFORM_BUFFER 65536");
+
+    test_group("soorat_uniforms_webgpu_compatible");
+    var checks: u8[192];
+    assert_eq(sr_check_soorat_uniforms(&checks), 8, "eight uniform types");
+    var fits = 0;
+    var k = 0;
+    while (k < 8) {
+        fits = fits + load64(&checks + k * 24 + 16);
+        k = k + 1;
+    }
+    assert_eq(fits, 8, "every one fits WebGPU's uniform limit");
+
+    test_group("gpu_capabilities_types");
+    var caps = gpu_caps_new();
+    assert(caps != 0 && gpu_caps_compute_shaders(caps) == 1, "mabda's record: a fresh one has compute shaders");
+
+    test_group("cyrius: the uniform sizes, in Rust's order");
+    assert(memeq(load64(&checks), "CameraUniforms", 15) == 1 && load64(&checks + 8) == 192, "CameraUniforms 192");
+    assert(load64(&checks + 32) == 544 && load64(&checks + 56) == 32 && load64(&checks + 80) == 80,
+      "LightArrayUniforms 544, MaterialUniforms 32, ShadowPassUniforms 80");
+    assert(load64(&checks + 104) == 272 && load64(&checks + 128) == 16 && load64(&checks + 152) == 32
+      && load64(&checks + 176) == 144, "Cascade 272, PostProcess 16, Bloom 32, Ssao 144 (each ...Uniforms)");
+    assert(memeq(load64(&checks + 168), "SsaoUniforms", 13) == 1, "the last is SsaoUniforms");
+
+    test_group("cyrius: meets_soorat_requirements at each threshold");
+    assert_eq(SrSooratCapabilities_meets_soorat_requirements(cp_caps(2048, 16384, 4)), 1, "the minimum meets it");
+    assert_eq(SrSooratCapabilities_meets_soorat_requirements(cp_caps(8192, 65536, 4)), 1, "WebGPU's defaults meet it");
+    assert_eq(SrSooratCapabilities_meets_soorat_requirements(cp_caps(2047, 16384, 4)), 0, "a 2047 texture limit");
+    assert_eq(SrSooratCapabilities_meets_soorat_requirements(cp_caps(2048, 16383, 4)), 0, "a 16383 uniform limit");
+    assert_eq(SrSooratCapabilities_meets_soorat_requirements(cp_caps(2048, 16384, 3)), 0, "3 bind groups");
+    assert_eq(SrSooratCapabilities_meets_soorat_requirements(gpu_caps_new()), 0, "a fresh record (all limits 0)");
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

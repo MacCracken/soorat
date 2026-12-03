@@ -66,8 +66,10 @@ layout rules) through an independent model.
   impetus; `acoustics`: goonj and hisab, ~329 KB; `thermo`: ushma, hisab and the bayan ushma reads JSON with, ~712 KB;
   `fluids`: pravash with its bayan and thread leaves, ~457 KB; `gpu`: mabda 4.5.0, ~600 KB with DCE, and chitra 1.4.1,
   ~192 KB, ADR 0002 #63; `ranga`: ranga 2.4.0, ~10 KB, over `gpu`, which can't share a compile with `acoustics` or
-  `thermo` until L18, ADR 0002 #66). Each of `acoustics`, `thermo` and `fluids` has its own replay harness, since no
-  two fit under the 128 KiB static-data advisory together. Measure a new stdlib leaf's binary cost before making it a
+  `thermo` until L18, ADR 0002 #66; `gpu-optics` and `gpu-gltf`: `gpu` plus the `optics` or `gltf` modules and a
+  bridge file, for the functions that need two features, `create_brdf_lut_texture` and `load_model`, ADR 0002 #75).
+  Each of `acoustics`, `thermo` and `fluids` has its own replay harness, since no two fit under the 128 KiB static-data
+  advisory together. Measure a new stdlib leaf's binary cost before making it a
   production dependency.
 - **A top-level bare `var g[N]` is N i64 slots** (N × 8 bytes); a local one is N bytes. Write `var g: u8[N]` for an
   N-byte static buffer. Static data counts against the compiler's 128 KiB advisory, which is a gate warning.

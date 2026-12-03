@@ -756,6 +756,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     - **tests/gpu_lit.cyr** (new): five cases (dielectric, metal, half-metal, grazing Fresnel, the roughness floor) on
       an rgba16float target; every pixel inside its 3–4-value range on the Radeon (30 assertions). 10 mutations, 5 in
       the port and 5 in the reference, each fail it. **Part b is complete.**
+  - **M6's rest** (port-parity §7.11; ADR 0002 #73–#75):
+    - **`src/gpu_error.cyr`** (new): `sr_error_from_gpu(code)` maps mabda's GPU_ERR_* codes as Rust's
+      `From<GpuError>`: five kinds keep theirs, none is SR_ERR_NONE, and every other code is SR_ERR_OTHER.
+    - **mabda's own types:** Rust re-exports mabda 1.0's profiler, capability record, WebGPU limits and instance
+      buffer. In 2.0 they are mabda's own functions, and the Rust tests run on them: tests/mabda_reexports.tcyr
+      (error.rs's 5, vertex.rs's 2, instancing.rs's 4; 24 assertions) and tests/profiler.tcyr (8; 13 assertions).
+    - **`src/capabilities.cyr`** (new): `SrSooratCapabilities_meets_soorat_requirements(caps)` (a function, since
+      Cyrius can't implement a trait for mabda's record) and `sr_check_soorat_uniforms(out)` with eight
+      `SrUniformCheck` records; tests/capabilities.tcyr (4 Rust tests, 18 assertions).
+    - **`sr_create_terrain_mesh`** uploads `sr_generate_terrain`'s mesh from the caller's arena. tests/gpu_mesh.cyr
+      reads it back byte for byte.
+    - **Combined profiles** (the maintainer's decision): a function that needs two optional features lives in a
+      profile that combines them, with a bridge file and Rust's signature. **`[lib.gpu-optics]`** is `gpu` plus the
+      optics modules and `src/pbr_optics_gpu.cyr`, which holds `sr_create_brdf_lut_texture`; tests/gpu_optics.cyr (12
+      assertions) reads the LUT's texels back and samples it as linear data. **`[lib.gpu-gltf]`** is `gpu` plus the
+      glTF modules and `src/gltf_model.cyr`, which holds `SrModel` and `sr_load_model`: Ok, or Err(MODEL), Err(TEXTURE)
+      or Err(OTHER), and an unreadable image is a white pixel. tests/gltf_model.tcyr and tests/gpu_model.cyr (20
+      assertions) use the new fixtures in `tests/data/`. Each GPU program holds about 64 KB of static data.
+    - integration.rs's `texture_cache_workflow` is in tests/texture.tcyr.
+  - **M6's close** (port-parity §7.12): the gate; all nine GPU programs on the Radeon (265 assertions); 19 test files
+    give identical per-function results on x86_64 ELF, aarch64 and x86_64 PE. **M6 is complete**: 102 of 102 surface
+    items and all 60 portable Rust tests.
+
+### Fixed (M6)
+- **`face_mip_chain`'s NaN sign depended on the CPU** (ADR 0002 #48). An f16 level whose taps include a NaN, or both
+  infinities, was summed in f64. IEEE 754 leaves a NaN's sign open, and x86 makes ∞ + −∞ a −NaN where ARM makes it a
+  +NaN, so aarch64 wrote 0x7E00 where x86 wrote 0xFE00. The reference, `validate.py`, summed in Python floats and had
+  the same flaw. Both now use integer logic with a fixed rule: the first NaN tap gives its sign, +∞ with −∞ gives +NaN,
+  and otherwise the result is the infinity. Four emitted `env` rows pin the rule, and the corpus is 28,395 rows.
 
 ### Fixed (M5)
 - The water's normals (`sr_shallow_water_to_mesh`, through `src/viz.cyr`'s height-field builder) took pravash's f64

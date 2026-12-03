@@ -23,20 +23,20 @@ We are porting **away from Rust to Cyrius**.
 ## Where things stand
 
 - **Rust 1.2.0** (tag `1.2.0`) is frozen in `rust-old/` as the functionality reference.
-- **The Cyrius port (2.0.0) has M0–M5 ported, the whole CPU track, and Part 0 is complete** (2026-12-03). The
-  maintainer's last commit is `2778864` ("m6 pta", part a's first bite); part a's second and third bites (texture,
-  the GPU harness, the ranga profile), `material` and part a's rework onto mabda's public API are uncommitted.
-  - **Every golden row expects the correct value** (ADR 0003): 28,391 rows in 30 modules (`mesh` joined at M6), all class A, compared bit
-    for bit. 26,975 sit on the inputs the deleted Rust generator chose, and 1,274 were emitted for edges and
-    near-ties. Each header names its reference: `validate.py`, or `gen_layout.py` for `layout`. No side table is left.
+- **The Cyrius port (2.0.0) has M0–M6 ported: the whole CPU track and the GPU core. Part 0 is complete**
+  (2026-12-03). The maintainer's last commit is `a37a1f0` ("b3c", class G's lit scenes). M6's rest and its close
+  (port-parity §7.11–§7.12) are uncommitted.
+  - **Every golden row expects the correct value** (ADR 0003): 28,395 rows in 30 modules (`mesh` joined at M6), all class A, compared bit
+    for bit. 26,975 sit on the inputs the deleted Rust generator chose, and 1,420 were emitted for edges and
+    near-ties (1,274 at Part 0's close, `mesh`'s 142 and four NaN-sign rows at M6). Each header names its reference: `validate.py`, or `gen_layout.py` for `layout`. No side table is left.
   - **The port passes every row but 24 pending:** 16 `_bayan_` rows (`json` 4, ADR 0002 #19; `gltf` 12, L23) and 7
     `_prakash` rows (L26, L27) wait on their dependencies under their own names, and `MAX_PARTICLES` waits for
     `gpu_particles` (M8).
   - Rust 1.2.0's defects are ADR 0002 #32–#62; port-parity §6.10–§6.26 give each module's numbers. Probe P2 found
     Rust's f32 matrix math correctly rounded on only 37–78 % of its outputs.
-  - The Rust-test ledger counts 502 tests: 316 ported, 28 n/a, 40 deferred and 118 pending (M6 64, M7 4, M8 35, M9
-    15). This is functionality, and it stays.
-  - Surface: 499 of 912 public items ported. Benches: 34 of 35 Rust benches twinned, plus 36 extras. The Rust
+  - The Rust-test ledger counts 502 tests: 376 ported, 32 n/a, 40 deferred and 54 pending (M7 4, M8 35, M9 15).
+    This is functionality, and it stays.
+  - Surface: 611 of 912 public items ported (every M1–M6 item). Benches: 34 of 35 Rust benches twinned, plus 36 extras. The Rust
     column is recorded data; no Rust runs.
 - **`em_render` follows in 2.1.0 (D7).** Its tests and items are `deferred` in both ledgers.
 - **mabda: 4.4.0 and 4.5.0 have shipped** (tag 4.5.0 is `506c2cf`; mabda's main is at `d90d61b` "handoff
@@ -46,11 +46,12 @@ We are porting **away from Rust to Cyrius**.
   - P6/MB2-5 passes 8 of 8 with soorat's shaders;
   - P7 uploads, and reads back with `bytes_match=1`;
   - P8 runs 100,000 frames at a flat 109.9 MB RSS and 0 B a frame.
-- **M6 has begun (2026-12-03, uncommitted):** mabda 4.5.0 is pinned, optional behind the `gpu` feature (ADR 0002
-  #63), probe P12 is measured (port-parity §1.25, `scripts/probes/bundle/run.sh p12`), and class G's reference is
-  decided (ADR 0003 #7). See "Then M6" below.
-- **Each Part 0 bite is committed by the maintainer** (`git log`; the CHANGELOG and port-parity §6 say what each
-  changed). **Uncommitted in this tree: M6 part a's second and third bites, and `material`** (below).
+- **M6 is complete (2026-12-03):** the sprite, line and mesh pipelines draw through mabda's public API, and their
+  pixels are checked on the Radeon (class G: nine GPU programs, 265 assertions). The three-target check passed after
+  a NaN's sign was fixed in `face_mip_chain` (ADR 0002 #48, port-parity §7.12). See "M6, the GPU core (done)" and
+  "Then M7" below.
+- **Each bite is committed by the maintainer** (`git log`; the CHANGELOG and port-parity §6–§7 say what each changed).
+  **Uncommitted in this tree: M6's rest and its close.**
 
 ## Part 0: correctness becomes the oracle (complete 2026-12-03)
 
@@ -497,7 +498,7 @@ This is large, so take small bites (CLAUDE.md, *Task Sizing*), each gated.
     keeps class A alone (1,240 → 696 lines), refuses another class and fails a module whose side table reappears,
     and the replay files lose their four stub class hooks.
 
-## Then M6, the GPU core
+## M6, the GPU core (done 2026-12-03)
 
 1. **Pin mabda: done 2026-12-03.** 4.5.0 is the newest tag (its one later commit changes docs and a comment).
    `[deps.mabda]` is **optional behind the `gpu` feature** (the maintainer's decision, ADR 0002 #63): the GPU half is
@@ -563,10 +564,18 @@ This is large, so take small bites (CLAUDE.md, *Task Sizing*), each gated.
        `tests/lit_cases.cyr`; tests/gpu_lit.cyr checks every pixel. Add a lit case by adding it to gen_lit.py's
        CASES; keep its vertex outputs constant, its n·v and h·v below 1, and its normal off the GGX peak. **Part b is
        complete.**
-     - **Next: M6's rest:** `error.rs`'s three `from_gpu_error_*` tests (`sr_error_from_gpu`), `profiler.rs` and
-       `capabilities.rs` over mabda's `profiler_*` and `gpu_caps_*`, `gpu.rs`'s re-export; then close M6 (the gate, the
-       three-target check, the docs). Rust's `sprite_grid` scene waits for a bound on sRGB conversion, which Vulkan
-       leaves to the implementation.
+     - **M6's rest: done 2026-12-03** (port-parity §7.11, ADR 0002 #73–#75): `sr_error_from_gpu`; profiler.rs,
+       capabilities.rs, vertex.rs's and instancing.rs's tests on mabda's own functions; `SooratCapabilities` as a
+       function; `sr_create_terrain_mesh`. Functions needing two features live in **combined profiles** (the
+       maintainer's decision): `[lib.gpu-optics]` (`sr_create_brdf_lut_texture`) and `[lib.gpu-gltf]` (`SrModel`,
+       `sr_load_model`), each the `gpu` profile plus the feature's modules and a bridge file. Follow that pattern for
+       M7–M9's cross-feature functions.
+     - **M6's close: done 2026-12-03** (port-parity §7.12): the gate; the GPU harness; 19 files on x86_64, aarch64
+       and PE, all 215 per-function lines identical. aarch64 first failed a `face_mip_chain` row: IEEE 754 leaves a
+       NaN's sign open and x86 and ARM differ, so the chain's sum of specials is now integer logic with a fixed rule
+       (ADR 0002 #48). **A NaN's sign must never come from the hardware where it reaches the output's bytes.**
+     - **Still owed:** a quiet full bench run to record `texture/cache_lookup_1000` and `mesh/set_model_1000`
+       (previous runs were at load ~3).
      - **Waiting on the sampled half:** Rust's `sprite_grid` scene (scenes.json) isn't analytic (an sRGB atlas,
        translucent tints, a rotated sprite); it needs the tolerance derived from the sRGB conversion and blending
        rules, which the lit scenes derive anyway.
@@ -575,7 +584,19 @@ This is large, so take small bites (CLAUDE.md, *Task Sizing*), each gated.
      `gpu_caps_*`;
    - `error.rs`'s three `from_gpu_error_*` tests.
 5. **Close each part** with the gate, then the docs (state, plan §14, port-parity, CHANGELOG, ADR rows). Close M6
-   with the three-target check.
+   with the three-target check. Done.
+
+## Then M7: shadows, image-based lighting, the PBR and skinned paths
+
+Plan §3.1 and §7: `shadow.rs`'s GPU half (passes, maps, atlas textures), `environment.rs`'s GPU half (cube maps with the
+CPU mip chain, mabda MB3), the PBR and skinned paths. Four Rust tests are pending at M7, and 42 surface items. Start
+with `create_shadow_bind_group`, which was moved there from M6 (`surface_parity.py`'s SPLITS). tests/gpu_mesh.cyr's
+hand-built shadow and IBL groups are the pattern.
+
+**Ask before designing M7's class G scenes.** The plan names a shadowed mesh, an IBL sphere and a skinned mesh. A sphere
+and a skinned mesh have vertex outputs that vary across their triangles, and the maintainer's lit-scene decision (ADR
+0003 #7) covers only scenes designed around interpolation. Don't add varying-attribute lit scenes without asking.
+
 
 ## The maintainer's standing rules
 

@@ -14283,8 +14283,9 @@ fn sr_downsample(src, n, size, out): i64 {
 #   threshold lies inside it the exact test of _sr_ch_ge. Alpha's byte is ⌊X + ½⌋.
 # - f16 (96 bytes): channel c at 24c as the exact value N·2^-(24 + 2i), N's high limb (i64) at 0 and low one
 #   (0 ≤ lo < 2^48) at 8, and at 16 its state: 0 finite, 1 +∞, 2 −∞, 3 NaN (bit 2 its sign), bit 3 an exact −0. A
-#   level adds four N (the /4 is the next level's scale); a non-finite tap gives IEEE 754's sum (in f64, the finite
-#   taps as 0: they change neither an infinity nor a NaN). Each level's half is N's correctly rounded binary16.
+#   level adds four N (the /4 is the next level's scale); a non-finite tap gives IEEE 754's sum, fixed where IEEE 754
+#   leaves a NaN's sign open (_sr_ch_special), so no target's NaN rules reach the bytes. Each level's half is N's
+#   correctly rounded binary16.
 
 var _SR_CH_LO = (1 << 48) - 1;
 var _SR_CH_U53: f64 = 0x3CA0000000000000;        # 2^-53
@@ -14359,19 +14360,24 @@ fn _sr_ch_avg_srgb(a, b, c, d, o) {
     return o;
 }
 
-# A chain f16 state as an f64 for IEEE 754's special sums: a finite value as 0, ±∞, a NaN with its sign.
+# The chain f16 state of the sum of four taps' states sa … sd, at least one non-finite (finite taps change neither an
+# infinity nor a NaN). IEEE 754 decides an infinity and that the sum is a NaN, but leaves a NaN's sign open (§6.3), and
+# x86 and ARM differ (∞ + −∞ is −NaN on x86, +NaN on ARM), so the chain fixes it: the first NaN tap in tap order gives
+# its sign (§6.2.3: an input NaN propagates); +∞ and −∞ without a NaN give the invalid operation's NaN, positive.
 #must_use
-fn _sr_ch_sf(st): f64 {
-    var r: f64 = 0.0;
-    var k = st & 3;
-    if (k == 1) { store64(&r, 0x7FF0000000000000); }
-    if (k == 2) { store64(&r, 0xFFF0000000000000); }
-    if (k == 3) { store64(&r, 0x7FF8000000000000 | (((st >> 2) & 1) << 63)); }
-    return r;
+fn _sr_ch_special(sa, sb, sc, sd): i64 {
+    if ((sa & 3) == 3) { return sa & 7; }
+    if ((sb & 3) == 3) { return sb & 7; }
+    if ((sc & 3) == 3) { return sc & 7; }
+    if ((sd & 3) == 3) { return sd & 7; }
+    var seen = (1 << (sa & 3)) | (1 << (sb & 3)) | (1 << (sc & 3)) | (1 << (sd & 3));
+    if ((seen & 6) == 6) { return 3; }
+    if ((seen & 2) != 0) { return 1; }
+    return 2;
 }
 
 # The chain's average of four f16 level texels a … d (96 bytes each) into o: per channel the exact sum of the four N
-# (two limbs), −0 only when all four are; a non-finite tap gives IEEE 754's sum.
+# (two limbs), −0 only when all four are; a non-finite tap gives IEEE 754's sum (_sr_ch_special).
 fn _sr_ch_avg_f16(a, b, c, d, o) {
     var ch = 0;
     while (ch < 96) {
@@ -14382,19 +14388,7 @@ fn _sr_ch_avg_f16(a, b, c, d, o) {
         store64(o + ch, 0);
         store64(o + ch + 8, 0);
         if (((sa | sb | sc | sd) & 3) != 0) {
-            var fa: f64 = _sr_ch_sf(sa);
-            var fb: f64 = _sr_ch_sf(sb);
-            var fc: f64 = _sr_ch_sf(sc);
-            var fd: f64 = _sr_ch_sf(sd);
-            var sm: f64 = ((fa + fb) + fc) + fd;
-            var bits = load64(&sm);
-            var st = 1;
-            if ((bits & 0x000FFFFFFFFFFFFF) != 0) {
-                st = 3 | (((bits >> 63) & 1) << 2);
-            } elif ((bits >> 63) == 1) {
-                st = 2;
-            }
-            store64(o + ch + 16, st);
+            store64(o + ch + 16, _sr_ch_special(sa, sb, sc, sd));
         } else {
             var lo = load64(a + ch + 8) + load64(b + ch + 8) + load64(c + ch + 8) + load64(d + ch + 8);
             var hi = load64(a + ch) + load64(b + ch) + load64(c + ch) + load64(d + ch) + (lo >> 48);

@@ -14304,8 +14304,9 @@ fn sr_downsample(src, n, size, out): i64 {
 #   threshold lies inside it the exact test of _sr_ch_ge. Alpha's byte is ⌊X + ½⌋.
 # - f16 (96 bytes): channel c at 24c as the exact value N·2^-(24 + 2i), N's high limb (i64) at 0 and low one
 #   (0 ≤ lo < 2^48) at 8, and at 16 its state: 0 finite, 1 +∞, 2 −∞, 3 NaN (bit 2 its sign), bit 3 an exact −0. A
-#   level adds four N (the /4 is the next level's scale); a non-finite tap gives IEEE 754's sum (in f64, the finite
-#   taps as 0: they change neither an infinity nor a NaN). Each level's half is N's correctly rounded binary16.
+#   level adds four N (the /4 is the next level's scale); a non-finite tap gives IEEE 754's sum, fixed where IEEE 754
+#   leaves a NaN's sign open (_sr_ch_special), so no target's NaN rules reach the bytes. Each level's half is N's
+#   correctly rounded binary16.
 
 var _SR_CH_LO = (1 << 48) - 1;
 var _SR_CH_U53: f64 = 0x3CA0000000000000;        # 2^-53
@@ -14380,19 +14381,24 @@ fn _sr_ch_avg_srgb(a, b, c, d, o) {
     return o;
 }
 
-# A chain f16 state as an f64 for IEEE 754's special sums: a finite value as 0, ±∞, a NaN with its sign.
+# The chain f16 state of the sum of four taps' states sa … sd, at least one non-finite (finite taps change neither an
+# infinity nor a NaN). IEEE 754 decides an infinity and that the sum is a NaN, but leaves a NaN's sign open (§6.3), and
+# x86 and ARM differ (∞ + −∞ is −NaN on x86, +NaN on ARM), so the chain fixes it: the first NaN tap in tap order gives
+# its sign (§6.2.3: an input NaN propagates); +∞ and −∞ without a NaN give the invalid operation's NaN, positive.
 #must_use
-fn _sr_ch_sf(st): f64 {
-    var r: f64 = 0.0;
-    var k = st & 3;
-    if (k == 1) { store64(&r, 0x7FF0000000000000); }
-    if (k == 2) { store64(&r, 0xFFF0000000000000); }
-    if (k == 3) { store64(&r, 0x7FF8000000000000 | (((st >> 2) & 1) << 63)); }
-    return r;
+fn _sr_ch_special(sa, sb, sc, sd): i64 {
+    if ((sa & 3) == 3) { return sa & 7; }
+    if ((sb & 3) == 3) { return sb & 7; }
+    if ((sc & 3) == 3) { return sc & 7; }
+    if ((sd & 3) == 3) { return sd & 7; }
+    var seen = (1 << (sa & 3)) | (1 << (sb & 3)) | (1 << (sc & 3)) | (1 << (sd & 3));
+    if ((seen & 6) == 6) { return 3; }
+    if ((seen & 2) != 0) { return 1; }
+    return 2;
 }
 
 # The chain's average of four f16 level texels a … d (96 bytes each) into o: per channel the exact sum of the four N
-# (two limbs), −0 only when all four are; a non-finite tap gives IEEE 754's sum.
+# (two limbs), −0 only when all four are; a non-finite tap gives IEEE 754's sum (_sr_ch_special).
 fn _sr_ch_avg_f16(a, b, c, d, o) {
     var ch = 0;
     while (ch < 96) {
@@ -14403,19 +14409,7 @@ fn _sr_ch_avg_f16(a, b, c, d, o) {
         store64(o + ch, 0);
         store64(o + ch + 8, 0);
         if (((sa | sb | sc | sd) & 3) != 0) {
-            var fa: f64 = _sr_ch_sf(sa);
-            var fb: f64 = _sr_ch_sf(sb);
-            var fc: f64 = _sr_ch_sf(sc);
-            var fd: f64 = _sr_ch_sf(sd);
-            var sm: f64 = ((fa + fb) + fc) + fd;
-            var bits = load64(&sm);
-            var st = 1;
-            if ((bits & 0x000FFFFFFFFFFFFF) != 0) {
-                st = 3 | (((bits >> 63) & 1) << 2);
-            } elif ((bits >> 63) == 1) {
-                st = 2;
-            }
-            store64(o + ch + 16, st);
+            store64(o + ch + 16, _sr_ch_special(sa, sb, sc, sd));
         } else {
             var lo = load64(a + ch + 8) + load64(b + ch + 8) + load64(c + ch + 8) + load64(d + ch + 8);
             var hi = load64(a + ch) + load64(b + ch) + load64(c + ch) + load64(d + ch) + (lo >> 48);
@@ -15866,6 +15860,80 @@ fn sr_create_storage_buffer_empty(ctx, size, read_only): i64 {
     return gpu_buffer_create(ctx, size, _sr_storage_usage(read_only));
 }
 
+# --- gpu_error.cyr ---
+
+# gpu_error.cyr — Rust 1.2.0's `impl From<mabda::GpuError> for RenderError` (src/error.rs's GPU half; M6). The error
+# codes are src/error.cyr's (core).
+#
+# **OPTIONAL**: the `[lib.gpu]` profile (ADR 0002 #63), after src/compute.cyr, which includes mabda. A mabda error is a
+# GPU_ERR_* code (gpu_last_error(), or a call's return), its message in mabda's error channel
+# (gpu_last_error_message()): soorat's errors carry no detail string (ADR 0002 #1), so Rust's `msg` stays there.
+
+# The SR_ERR_* code for the mabda error code `code`, as Rust's mapping: adapter not found, device request, surface
+# configuration, shader and pipeline keep their kind; GPU_ERR_NONE is SR_ERR_NONE; every other code (the surface's
+# timeout, outdated and lost, the readback's channel and map, the texture, the buffer and the rest, an unknown code too)
+# is SR_ERR_OTHER. Mirrors `impl From<mabda::GpuError> for RenderError`.
+#must_use
+fn sr_error_from_gpu(code): i64 {
+    if (code == GPU_ERR_NONE) { return SR_ERR_NONE; }
+    if (code == GPU_ERR_ADAPTER_NOT_FOUND) { return SR_ERR_ADAPTER_NOT_FOUND; }
+    if (code == GPU_ERR_DEVICE_REQUEST) { return SR_ERR_DEVICE_REQUEST; }
+    if (code == GPU_ERR_SURFACE_CONFIG) { return SR_ERR_SURFACE_CONFIG; }
+    if (code == GPU_ERR_SHADER) { return SR_ERR_SHADER; }
+    if (code == GPU_ERR_PIPELINE) { return SR_ERR_PIPELINE; }
+    return SR_ERR_OTHER;
+}
+
+# --- capabilities.cyr ---
+
+# capabilities.cyr — Rust 1.2.0's src/capabilities.rs (M6): soorat's two checks over mabda's capability record and
+# WebGPU's limits. Rust re-exports mabda 1.0's GpuCapabilities and `webgpu` module; here they are mabda's own (one
+# namespace, ADR 0002 #3): the record is `gpu_caps_new` and its `gpu_caps_*` accessors, the limits WEBGPU_* and
+# `webgpu_uniform_fits`. The profiler (src/profiler.rs) is mabda's whole: `profiler_*`, `pass_timing_*`,
+# `gpu_timestamps_*`, `profile_begin` / `profile_end`.
+#
+# **OPTIONAL**: the `[lib.gpu]` profile (ADR 0002 #63), after src/compute.cyr, which includes mabda. Rust's
+# SooratCapabilities is a trait with one implementor, mabda's GpuCapabilities: Cyrius can't implement a trait for
+# another library's record, so its one method is a function on that record (ADR 0002 #73).
+
+# One uniform type's WebGPU check: its name (a C string), its size in bytes, and 1 when it fits WebGPU's uniform limit.
+# Mirrors the `(&'static str, u32, bool)` of `check_soorat_uniforms`.
+struct SrUniformCheck { name; size; fits; }
+
+# 1 when the capabilities record caps (mabda's GpuCapabilities) meets soorat's minimum: a 2D texture of at least 2048,
+# a uniform buffer of at least 16384 bytes and at least 4 bind groups; else 0. Mirrors
+# `SooratCapabilities::meets_soorat_requirements`.
+#must_use
+fn SrSooratCapabilities_meets_soorat_requirements(caps): i64 {
+    if (gpu_caps_max_texture_2d(caps) < 2048) { return 0; }
+    if (gpu_caps_max_uniform_buffer(caps) < 16384) { return 0; }
+    if (gpu_caps_max_bind_groups(caps) < 4) { return 0; }
+    return 1;
+}
+
+# Writes check k (name, size) at out + 24·k, with whether it fits WebGPU's uniform limit.
+fn _sr_caps_check(out, k, name, size) {
+    var r = out + k * sizeof(SrUniformCheck);
+    store64(r, name);
+    store64(r + 8, size);
+    store64(r + 16, webgpu_uniform_fits(size));
+    return 0;
+}
+
+# soorat's uniform types against WebGPU's uniform-buffer limit (65,536 bytes), in Rust's order: 8 SrUniformCheck records
+# at out (192 bytes). Returns 8. Mirrors `soorat_webgpu::check_soorat_uniforms`.
+fn sr_check_soorat_uniforms(out): i64 {
+    _sr_caps_check(out, 0, "CameraUniforms", sizeof(SrCameraUniforms));
+    _sr_caps_check(out, 1, "LightArrayUniforms", sizeof(SrLightArrayUniforms));
+    _sr_caps_check(out, 2, "MaterialUniforms", sizeof(SrMaterialUniforms));
+    _sr_caps_check(out, 3, "ShadowPassUniforms", sizeof(SrShadowPassUniforms));
+    _sr_caps_check(out, 4, "CascadeUniforms", sizeof(SrCascadeUniforms));
+    _sr_caps_check(out, 5, "PostProcessUniforms", sizeof(SrPostProcessUniforms));
+    _sr_caps_check(out, 6, "BloomUniforms", sizeof(SrBloomUniforms));
+    _sr_caps_check(out, 7, "SsaoUniforms", sizeof(SrSsaoUniforms));
+    return 8;
+}
+
 # --- texture.cyr ---
 
 # texture.cyr — Rust 1.2.0's src/texture.rs (M6 part a): Texture, an RGBA8 GPU texture with its sampler; TextureCache,
@@ -16954,6 +17022,17 @@ fn SrMesh_new(ctx, vertices, vertex_count, indices, index_count): i64 {
     }
     store64(m + 16, _sr_mesh_index_count(index_count));
     return m;
+}
+
+# The terrain mesh of config over the n heights at heights, generated (src/terrain.cyr's sr_generate_terrain: its
+# vertices and indices from the allocator a, the caller's frame arena) and uploaded as an SrMesh, or 0 when an
+# allocation fails or mabda refuses a buffer. An empty terrain (a zero width or depth) is an empty mesh. Rust's takes no
+# allocator and frees its Vecs; here the CPU arrays live in a until the caller resets it (ADR 0002 #74). Mirrors
+# `create_terrain_mesh`.
+fn sr_create_terrain_mesh(ctx, config, heights, n, a): i64 {
+    var data: u8[32];
+    if (sr_generate_terrain(config, heights, n, a, &data) == 0) { return 0; }
+    return SrMesh_new(ctx, load64(&data), load64(&data + 8), load64(&data + 16), load64(&data + 24));
 }
 
 # ── MeshPipeline ──────────────────────────────────────────────────────────────────────

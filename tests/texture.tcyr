@@ -3,7 +3,8 @@
 # is mabda's validate_dimensions against the device's limit, 8192 for the default limits mabda's launcher requests.
 # Then soorat's own: the cache's table past its first growth, with no GPU objects (a texture pointer of 0 and a bind
 # group of 1 stand in, never released: SrTextureCache_drop would release them, so the test frees the table itself).
-# tests/gpu_texture.cyr runs the constructors and the cache on a device (scripts/gpu_test.sh texture).
+# tests/gpu_texture.cyr runs the constructors and the cache on a device (scripts/gpu_test.sh texture). Also
+# tests/integration.rs's `texture_cache_workflow` (M6), as the cache is the `gpu` profile's.
 
 include "tests/lib.cyr"
 include "src/compute.cyr"
@@ -45,6 +46,13 @@ fn main() {
     test_group("validate_dimensions_exceeds_limits");
     assert_eq(validate_dimensions(8193, 1024, 8192), GPU_ERR_TEXTURE_DIMENSION, "width over");
     assert_eq(validate_dimensions(1024, 8193, 8192), GPU_ERR_TEXTURE_DIMENSION, "height over");
+
+    test_group("texture_cache_workflow");
+    var w = SrTextureCache_new();
+    assert_eq(SrTextureCache_is_empty(w), 1, "is_empty");
+    assert_eq(SrTextureCache_contains(w, 0), 0, "id 0 absent");
+    assert_eq(SrTextureCache_contains(w, 42), 0, "id 42 absent");
+    SrTextureCache_drop(w, 0);
 
     test_group("cyrius: the cache's table holds every id, 0 and u64's largest included, past its growth");
     var g = SrTextureCache_new();

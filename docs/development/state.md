@@ -42,7 +42,7 @@ Decisions: [ADR 0001](../adr/0001-cyrius-port-with-rust-oracle.md),
 | M5 close: the gate on three targets; `em_render` to 2.1.0 (D7) | ✅ 2026-11-15: **M5 complete**, the CPU track done |
 | MB1–MB5 (mabda) | ✅ 2026-11-16 in mabda 4.3.0 and 4.3.1 |
 | Part 0 (ADR 0003): the corpus re-derived from correctness | 0a ✅ (Rust out of the test path), 0b ✅ (`math`), 0c: `color`, `lights`, `tables`, `color_optics` ✅ 2026-11-18/19, `sprite` ✅ 2026-11-20, `text` and `debug` ✅ 2026-12-01 (M2 done), `primitives`, `viz` and `terrain` ✅ 2026-12-01 (M3 part a done), `animation` ✅ 2026-12-01 (M3 part b done), `pbr_material` and `env` ✅ 2026-12-01, `shadow` ✅ 2026-12-01 (point lights, atlas and defaults; directional matrices; splits: M4 part a done), M5's `acoustic`, `thermo` and `fluid` ✅ 2026-12-01, `fluid_render` ✅ 2026-12-01, `thermo_render` ✅ 2026-12-01, `acoustic_render`'s rays, pressure slices and portals ✅ 2026-12-01, its room modes, balloons and decay curves ✅ 2026-12-02 (`acoustic_render` class A throughout), `pbr_optics` ✅ 2026-12-02 (0c done); 0d ✅ 2026-12-02 (`tables_data` and the GPU layouts); 0e ✅ 2026-12-02 (`render_graph`, `lod`, `json`, and `gltf` against the glTF 2.0 specification; the port's verdicts and reading are the specification's, every `gltf` row passing but bayan's 12); 0f ✅ 2026-12-03 (`constants` from its declarations; every header names its reference; the generator-era wording retired): **Part 0 complete** |
-| M6: the GPU core | ☐ in progress: mabda 4.5.0 pinned, optional behind `gpu` (ADR 0002 #63); probe P12 (port-parity §1.25); class G's reference decided (ADR 0003 #7); part a done: `[lib.gpu]` with `src/compute.cyr` and `src/texture.cyr`, chitra in `gpu`, the GPU harness `scripts/gpu_test.sh`, and `[lib.ranga]` with `from_pixel_buffer`; `material`; all on mabda's @public API (port-parity §7.1–§7.5); part b's sprite pipeline, `shaders/sprite.wgsl` embedded, with class G's first analytic scenes (port-parity §7.6; ADR 0002 #68, #69); the line pipeline and the depth buffer (§7.7; #70); the mesh pipeline's CPU half, set_model exact (§7.8; #71); Mesh and MeshPipeline on the device (§7.9; #72); class G's lit scenes, ranges derived by `gen_lit.py` (§7.10; ADR 0003 #7). **Part b complete**, 2026-12-03 |
+| M6: the GPU core | ✅ 2026-12-03: **M6 complete**. mabda 4.5.0 optional behind `gpu` (ADR 0002 #63; probe P12, port-parity §1.25); class G's reference decided (ADR 0003 #7). Part a: compute, texture, chitra in `gpu`, the GPU harness, the `ranga` profile, `material`, all on mabda's @public API (§7.1–§7.5). Part b: the sprite, line and mesh pipelines, `shaders/` embedded, class G's analytic and lit scenes (§7.6–§7.10; #68–#72). The rest: errors, mabda's own types, capabilities, terrain, and the combined profiles `[lib.gpu-optics]` and `[lib.gpu-gltf]` with the BRDF LUT and the model (§7.11; #73–#75). Closed on three targets, with a NaN's sign fixed in `face_mip_chain` (§7.12; #48) |
 | M7–M10 | ☐ |
 
 **M1.** 13,793 golden rows over nine modules pass:
@@ -197,18 +197,18 @@ so the cross-target builds use `--locked`.
   `src/crmath_ext.cyr` are vendored (`scripts/vendor_crmath.py`). `src/main.cyr` is still the scaffold's smoke program.
 - **Port machinery (M0):**
   - `scripts/oracle/`: `validate.py` (the correctness reference, ADR 0003), `gen_layout.py` and `gen_tables.py`. The
-    Rust generator that first recorded the corpus is deleted. `tests/golden/` holds 30 modules and 28,391 rows (`mesh` joined at M6),
+    Rust generator that first recorded the corpus is deleted. `tests/golden/` holds 30 modules and 28,395 rows (`mesh` joined at M6),
     every one class A against the correct value and every header naming its reference, no side table, and the glTF
     fixtures in `tests/golden/gltf/`. Re-derived from correctness: `constants` (18, from its declarations), `math`
     (1,436 rows), `color` (3,439, 42 of them emitted), `lights` (1,077, 11 emitted), `tables` (5,259, 44 emitted),
     `color_optics` (1,762, 58 emitted), `sprite` (653, 15 emitted), `text` (492, 13 emitted), `debug` (163, 12
     emitted), `debug_collider` (60), `primitives` (35, 7 emitted), `viz` (654, 55 emitted), `terrain` (17, 7
-    emitted), `animation` (1,844, 67 emitted), `pbr_material` (69), `env` (214, 17 emitted), `shadow` (7,027, 55
+    emitted), `animation` (1,844, 67 emitted), `pbr_material` (69), `env` (218, 21 emitted), `shadow` (7,027, 55
     emitted), `acoustic` (82, 1 emitted), `thermo` (24, 12 emitted), `fluid` (22, 14 emitted), `fluid_render` (169,
     26 emitted), `thermo_render` (309, 73 emitted), `acoustic_render` (875, 123 emitted), `pbr_optics` (132, 18
     emitted), `layout` (19, from WGSL's layout rules), `render_graph` (435, from its contract), `lod` (776, 6
-    emitted), `json` (299, 2 emitted) and `gltf` (888 from the glTF 2.0 specification, 596 emitted): 1,274 emitted
-    in all;
+    emitted), `json` (299, 2 emitted) and `gltf` (888 from the glTF 2.0 specification, 596 emitted): 1,278 emitted
+    in all; `mesh` (142, all emitted) joined at M6;
   - `tests/parity.tcyr` with `parity_core.cyr`, `ulp.cyr` and the generated `layout_probe.cyr`: the replay;
   - `scripts/render_ref/`: the class-G scene definitions. The Rust renderer is deleted, and its renders in
     `tests/golden/render/` are not an oracle (ADR 0003);
@@ -218,20 +218,22 @@ so the cross-target builds use `--locked`.
 
 - **Rust 1.2.0:** not built or run (ADR 0003). Its 502 tests are the functionality the Rust-test ledger tracks.
 - **Cyrius:**
-  - `cyrius test` and `cyrius test --bounds` pass with zero warnings: 36 test files, among them 29 of ported tests
-    (331 Rust tests), the smoke test, and the five parity replays (core, features, acoustics, thermo, fluids). All
-    28,249 rows are class A against the correct value: 28,225 pass bit for bit, and 24 are pending (16 bayan rows,
-    7 prakash rows, and `MAX_PARTICLES`, M8's) (2026-12-03, Part 0f);
-  - `sh scripts/gpu_test.sh` (the dev box): tests/gpu_texture.cyr (37 assertions), tests/gpu_ranga.cyr (8) and
-    tests/gpu_material.cyr (12) on the Radeon, on mabda's public API, every upload read back;
-  - `cyrius audit` exits 0; `cyrius distlib --check` is current (10 bundles: the core and 9 profiles, `gpu` and
-    `ranga` the newest); `cyrius vet` is clean;
-  - at M5's close, all five parity harnesses and the M5 renderer tests gave the same outcome for every row on x86_64
-    ELF, aarch64 (qemu) and x86_64 PE (wine) (port-parity §6.9; M4's close, §5.7).
+  - `cyrius test` and `cyrius test --bounds` pass with zero warnings: 45 test files, holding the 376 ported Rust
+    tests, the port's own unit tests, the smoke test, and the five parity replays (core, features, acoustics, thermo,
+    fluids). All 28,395 rows are class A against the correct value: 28,371 pass bit for bit, and 24 are pending (16
+    bayan rows, 7 prakash rows, and `MAX_PARTICLES`, M8's) (2026-12-03, M6's close);
+  - `sh scripts/gpu_test.sh` (the dev box): nine GPU programs pass on the Radeon, on mabda's public API, with 265
+    assertions: texture 37, ranga 8, material 12, sprite 76, line 28, mesh 42, lit 30, optics 12, model 20. Every
+    upload is read back, and class G's analytic scenes are compared bit for bit and its lit scenes within derived f16
+    ranges;
+  - `cyrius audit` exits 0; `cyrius distlib --check` is current (12 bundles: the core and 11 profiles, `gpu-optics`
+    and `gpu-gltf` the newest); `cyrius vet` is clean;
+  - at M6's close, the five parity replays, every M6 CPU test file and tests/env_cpu.tcyr gave identical per-function
+    results on x86_64 ELF, aarch64 (qemu) and x86_64 PE (wine) (port-parity §7.12; M5's close, §6.9).
 - **Ledgers:**
-  - surface: 912 public items, 602 ported (every M1–M5 item, and M6's compute, texture, material, the sprite, line and mesh pipelines and the depth buffer), 25 deferred, `em_render`'s among them (D7)
+  - surface: 912 public items, 611 ported (every M1–M6 item), 25 deferred, `em_render`'s among them (D7)
     (`scripts/surface_parity.py`);
-  - Rust tests: 502, 352 ported (every M1–M5 test, and M6's compute, texture, material, sprite and line pipelines, depth buffer and mesh uniforms), 40 deferred, `em_render`'s 37 among them (D7)
+  - Rust tests: 502, 376 ported (every M1–M6 test), 40 deferred, `em_render`'s 37 among them (D7)
     (`docs/development/rust-test-ledger.md`);
   - benches: 34 of 35 Rust benches twinned, plus 36 extras (`docs/benchmarks-rust-v-cyrius.md`).
 
@@ -264,11 +266,7 @@ kiran (rendering), salai (editor viewport), joshua (visualization): all still Ru
 
 ## Next
 
-**Part 0 is complete (2026-12-03): every golden row expects the correct value.** **M6 (the GPU core) has begun:**
-mabda 4.5.0 is pinned as the `gpu` profile's optional dependency, probe P12 is measured, and class G's reference is
-decided, and part a's compute and texture are done, with a GPU harness (`scripts/gpu_test.sh`) that runs them on the
-Radeon, and the `ranga` profile's `from_pixel_buffer`: part a is done, and `material` with it. Next is part b, the
-sprite, line and mesh pipelines and the first pixels. **The next
+**M6 (the GPU core) is complete (2026-12-03).** soorat 2.0 draws: sprites, lines and lit meshes through mabda's public API, with their pixels checked on the Radeon against the correct values (class G), and every M1–M6 item and test ported. Next is **M7**: shadows, image-based lighting, and the PBR and skinned paths (plan §3.1). It starts with `create_shadow_bind_group`, which was moved there from M6. Still to do: Rust's `sprite_grid` scene waits for a bound on sRGB conversion, and the extra benches `texture/cache_lookup_1000` and `mesh/set_model_1000` wait for a quiet bench run. **The next
 agent starts from [handoff.md](handoff.md).** The `ranga`
 feature cannot be combined with `acoustics` or `thermo` until L18 lands, and `acoustics` with `fluids` warns on
 `logging_init` until L20 does.

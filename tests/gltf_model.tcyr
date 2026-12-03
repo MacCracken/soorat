@@ -1,0 +1,35 @@
+# gltf_model.tcyr — load_model's checks that need no device (M6; the `gpu-gltf` profile, src/gltf_model.cyr): an
+# invalid document is Err(Model) before any GPU call, a valid one without a context fails at its first upload with
+# nothing left behind, and the struct's layout. tests/gpu_model.cyr loads models on a device.
+
+include "tests/lib.cyr"
+include "src/compute.cyr"
+include "src/texture.cyr"
+include "src/sprite_pipeline.cyr"
+include "src/mesh_pipeline.cyr"
+include "src/gltf.cyr"
+include "src/gltf_check.cyr"
+include "src/gltf_model.cyr"
+include "tests/support.cyr"
+
+# Runs the checks.
+fn main() {
+    alloc_init();
+    var a = arena_allocator_growable(1 << 20);
+
+    test_group("cyrius: load_model without a device");
+    assert_eq(sizeof(SrModel), 40, "SrModel: the three arrays and two counts");
+    var t1, v1 = sr_load_model(0, "", 0, a);
+    assert(is_err_result(t1) == 1 && v1 == SR_ERR_MODEL, "empty bytes: Err(Model)");
+    var buf = alloc(65536);
+    var n = file_read_all("tests/data/model_textured.gltf", buf, 65536);
+    assert(n > 0, "the fixture read");
+    var t2, v2 = sr_load_model(0, buf, n, a);
+    assert(is_err_result(t2) == 1 && v2 == SR_ERR_OTHER, "a valid model without a context: Err(Other) at the upload");
+    assert_eq(SrModel_drop(0, 0), 0, "dropping 0 is a no-op");
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

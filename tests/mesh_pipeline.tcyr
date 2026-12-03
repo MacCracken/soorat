@@ -47,6 +47,19 @@ fn main() {
     var t1, v1 = SrMeshPipeline_material_bind_group_layout(&z);
     assert(is_err_result(t1) == 1 && v1 == SR_ERR_PIPELINE, "no layout: Err(Pipeline)");
     assert_eq(SrMeshPipeline_drop(0, 0), 0, "dropping 0 is a no-op");
+
+    test_group("cyrius: create_terrain_mesh generates from the caller's allocator before uploading");
+    var a = arena_allocator_growable(1 << 16);
+    var cfg: u8[32];
+    memset(&cfg, 0, 32);
+    store64(&cfg, 2);
+    store64(&cfg + 8, 2);
+    var tm = sr_create_terrain_mesh(0, &cfg, sr_flat_heightmap(2, 2, a), 9, a);
+    assert_eq(tm, 0, "no context: refused after generating");
+    store64(&cfg, 0);
+    var te = sr_create_terrain_mesh(0, &cfg, 0, 0, a);
+    assert(te != 0 && load64(te + 16) == 0 && load64(te) == 0, "an empty terrain: an empty mesh, no buffers");
+    SrMesh_drop(0, te);
     return assert_summary();
 }
 

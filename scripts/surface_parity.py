@@ -159,6 +159,20 @@ EXCEPTIONS = {
                               "record and the sampler (ADR 0002 #65)",
     "mesh_pipeline::DepthBuffer::view": "mabda's render target record carries its view, which `gpu_pass_desc_depth` "
                                         "attaches: SrDepthBuffer holds the record (ADR 0002 #70)",
+    "capabilities::GpuCapabilities": "mabda's capability record: `gpu_caps_new` and its `gpu_caps_*` accessors; one "
+                                     "namespace (ADR 0002 #3)",
+    "capabilities::SooratCapabilities": "a trait with one implementor, mabda's GpuCapabilities record, which Cyrius "
+                                        "can't implement a trait for: its method is the function "
+                                        "SrSooratCapabilities_meets_soorat_requirements(caps) (ADR 0002 #73)",
+    "profiler::FrameProfiler": "mabda's profiler: `profiler_new`, `_begin_frame`, `_end_frame`, `_record_pass`, "
+                               "`_total_pass_time_ms`, …; one namespace (ADR 0002 #3)",
+    "profiler::GpuTimestamps": "mabda's `gpu_timestamps_*`; one namespace (ADR 0002 #3)",
+    "profiler::PassTiming": "mabda's pass records: `profiler_pass` and `pass_timing_label`, `_label_len`, `_duration_ms`; "
+                            "one namespace (ADR 0002 #3)",
+    "profiler::ProfileScope": "mabda has no RAII scope: `profile_begin` and `profile_end` (or `profile_end_record`); one "
+                              "namespace (ADR 0002 #3)",
+    "instancing::InstanceBuffer": "mabda's InstanceBuffer: `instance_buffer_new`, `_handle`, `_count`, `_capacity`; "
+                                  "one namespace (ADR 0002 #3)",
     "texture::CubemapTexture": "mabda's cube texture: `gpu_texture_create_cube(ctx, size, fmt, mip_count)` (6 layers, a "
                                "cube view) and `gpu_texture_write_layer_level` per face (each face's exact size "
                                "checked), with `sr_create_default_sampler` for 1.0's sampler; one namespace (ADR 0002 #3)",
@@ -200,6 +214,7 @@ TRAIT_RENAMES = {
     "impl From<[f32; 3]> for Color": "SrColor_from_array3",
     "impl From<Color> for [f32; 4]": "SrColor_to_array",
     "impl From<mabda::GpuError> for RenderError": "sr_error_from_gpu",
+    "impl SooratCapabilities for GpuCapabilities": "SrSooratCapabilities_meets_soorat_requirements",
 }
 
 

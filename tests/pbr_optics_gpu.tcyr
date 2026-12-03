@@ -1,0 +1,28 @@
+# pbr_optics_gpu.tcyr — create_brdf_lut_texture's checks that need no device (M6; the `gpu-optics` profile,
+# src/pbr_optics_gpu.cyr): a zero size is Err(Texture) before any GPU call, and without a context the upload is
+# refused. tests/gpu_optics.cyr uploads LUTs on a device.
+
+include "tests/lib.cyr"
+include "src/compute.cyr"
+include "src/texture.cyr"
+include "src/color_optics.cyr"
+include "src/pbr_optics.cyr"
+include "src/pbr_optics_gpu.cyr"
+include "tests/support.cyr"
+
+# Runs the checks.
+fn main() {
+    alloc_init();
+    var a = arena_allocator_growable(1 << 16);
+
+    test_group("cyrius: create_brdf_lut_texture without a device");
+    var t0, v0 = sr_create_brdf_lut_texture(0, 0, 16, a);
+    assert(is_err_result(t0) == 1 && v0 == SR_ERR_TEXTURE, "size 0: Err(Texture)");
+    var t1, v1 = sr_create_brdf_lut_texture(0, 4, 8, a);
+    assert(is_err_result(t1) == 1 && v1 == SR_ERR_TEXTURE, "no context: Err(Texture)");
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

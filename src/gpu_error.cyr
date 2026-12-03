@@ -1,0 +1,21 @@
+# gpu_error.cyr — Rust 1.2.0's `impl From<mabda::GpuError> for RenderError` (src/error.rs's GPU half; M6). The error
+# codes are src/error.cyr's (core).
+#
+# **OPTIONAL**: the `[lib.gpu]` profile (ADR 0002 #63), after src/compute.cyr, which includes mabda. A mabda error is a
+# GPU_ERR_* code (gpu_last_error(), or a call's return), its message in mabda's error channel
+# (gpu_last_error_message()): soorat's errors carry no detail string (ADR 0002 #1), so Rust's `msg` stays there.
+
+# The SR_ERR_* code for the mabda error code `code`, as Rust's mapping: adapter not found, device request, surface
+# configuration, shader and pipeline keep their kind; GPU_ERR_NONE is SR_ERR_NONE; every other code (the surface's
+# timeout, outdated and lost, the readback's channel and map, the texture, the buffer and the rest, an unknown code too)
+# is SR_ERR_OTHER. Mirrors `impl From<mabda::GpuError> for RenderError`.
+#must_use
+fn sr_error_from_gpu(code): i64 {
+    if (code == GPU_ERR_NONE) { return SR_ERR_NONE; }
+    if (code == GPU_ERR_ADAPTER_NOT_FOUND) { return SR_ERR_ADAPTER_NOT_FOUND; }
+    if (code == GPU_ERR_DEVICE_REQUEST) { return SR_ERR_DEVICE_REQUEST; }
+    if (code == GPU_ERR_SURFACE_CONFIG) { return SR_ERR_SURFACE_CONFIG; }
+    if (code == GPU_ERR_SHADER) { return SR_ERR_SHADER; }
+    if (code == GPU_ERR_PIPELINE) { return SR_ERR_PIPELINE; }
+    return SR_ERR_OTHER;
+}

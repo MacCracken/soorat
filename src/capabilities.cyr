@@ -1,0 +1,47 @@
+# capabilities.cyr — Rust 1.2.0's src/capabilities.rs (M6): soorat's two checks over mabda's capability record and
+# WebGPU's limits. Rust re-exports mabda 1.0's GpuCapabilities and `webgpu` module; here they are mabda's own (one
+# namespace, ADR 0002 #3): the record is `gpu_caps_new` and its `gpu_caps_*` accessors, the limits WEBGPU_* and
+# `webgpu_uniform_fits`. The profiler (src/profiler.rs) is mabda's whole: `profiler_*`, `pass_timing_*`,
+# `gpu_timestamps_*`, `profile_begin` / `profile_end`.
+#
+# **OPTIONAL**: the `[lib.gpu]` profile (ADR 0002 #63), after src/compute.cyr, which includes mabda. Rust's
+# SooratCapabilities is a trait with one implementor, mabda's GpuCapabilities: Cyrius can't implement a trait for
+# another library's record, so its one method is a function on that record (ADR 0002 #73).
+
+# One uniform type's WebGPU check: its name (a C string), its size in bytes, and 1 when it fits WebGPU's uniform limit.
+# Mirrors the `(&'static str, u32, bool)` of `check_soorat_uniforms`.
+struct SrUniformCheck { name; size; fits; }
+
+# 1 when the capabilities record caps (mabda's GpuCapabilities) meets soorat's minimum: a 2D texture of at least 2048,
+# a uniform buffer of at least 16384 bytes and at least 4 bind groups; else 0. Mirrors
+# `SooratCapabilities::meets_soorat_requirements`.
+#must_use
+fn SrSooratCapabilities_meets_soorat_requirements(caps): i64 {
+    if (gpu_caps_max_texture_2d(caps) < 2048) { return 0; }
+    if (gpu_caps_max_uniform_buffer(caps) < 16384) { return 0; }
+    if (gpu_caps_max_bind_groups(caps) < 4) { return 0; }
+    return 1;
+}
+
+# Writes check k (name, size) at out + 24·k, with whether it fits WebGPU's uniform limit.
+fn _sr_caps_check(out, k, name, size) {
+    var r = out + k * sizeof(SrUniformCheck);
+    store64(r, name);
+    store64(r + 8, size);
+    store64(r + 16, webgpu_uniform_fits(size));
+    return 0;
+}
+
+# soorat's uniform types against WebGPU's uniform-buffer limit (65,536 bytes), in Rust's order: 8 SrUniformCheck records
+# at out (192 bytes). Returns 8. Mirrors `soorat_webgpu::check_soorat_uniforms`.
+fn sr_check_soorat_uniforms(out): i64 {
+    _sr_caps_check(out, 0, "CameraUniforms", sizeof(SrCameraUniforms));
+    _sr_caps_check(out, 1, "LightArrayUniforms", sizeof(SrLightArrayUniforms));
+    _sr_caps_check(out, 2, "MaterialUniforms", sizeof(SrMaterialUniforms));
+    _sr_caps_check(out, 3, "ShadowPassUniforms", sizeof(SrShadowPassUniforms));
+    _sr_caps_check(out, 4, "CascadeUniforms", sizeof(SrCascadeUniforms));
+    _sr_caps_check(out, 5, "PostProcessUniforms", sizeof(SrPostProcessUniforms));
+    _sr_caps_check(out, 6, "BloomUniforms", sizeof(SrBloomUniforms));
+    _sr_caps_check(out, 7, "SsaoUniforms", sizeof(SrSsaoUniforms));
+    return 8;
+}

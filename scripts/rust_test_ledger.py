@@ -52,11 +52,11 @@ KIND_OF_FILE = {"tests/integration.rs": "integration", "tests/gpu_smoke.rs": "gp
 # Rust file -> (milestone, the Cyrius test files its tests are ported into). Milestones: plan §3.1. The Cyrius files
 # are named after §3.1's Cyrius modules; rename them here if a milestone names them otherwise. "—": no milestone.
 FILES = {
-    "src/error.rs": ("M1", ["tests/error.tcyr"]),
+    "src/error.rs": ("M1", ["tests/error.tcyr", "tests/mabda_reexports.tcyr"]),
     "src/math_util.rs": ("M1", ["tests/math.tcyr"]),
     "src/color.rs": ("M1", ["tests/color.tcyr", "tests/color_optics.tcyr"]),
-    "src/vertex.rs": ("M1", ["tests/layout.tcyr"]),
-    "src/instancing.rs": ("M1", ["tests/layout.tcyr"]),
+    "src/vertex.rs": ("M1", ["tests/layout.tcyr", "tests/mabda_reexports.tcyr"]),
+    "src/instancing.rs": ("M1", ["tests/layout.tcyr", "tests/mabda_reexports.tcyr"]),
     "src/lights.rs": ("M1", ["tests/lights.tcyr"]),
     "src/lod.rs": ("M1", ["tests/lod.tcyr"]),
     "src/material.rs": ("M6", ["tests/material.tcyr"]),  # owns a GPU texture and bind group: with texture.rs (M6)
@@ -96,7 +96,7 @@ FILES = {
     "src/window.rs": ("M9", ["tests/surface.tcyr"]),
     "src/drm.rs": ("M9", ["tests/drm.tcyr"]),
     "src/egui_bridge.rs": ("—", []),
-    "tests/integration.rs": ("M2", ["tests/integration.tcyr"]),
+    "tests/integration.rs": ("M2", ["tests/integration.tcyr", "tests/texture.tcyr"]),   # texture_cache_workflow: gpu
     "tests/gpu_smoke.rs": ("M6", ["tests/gpu_sprite.cyr"]),   # one GPU program per pipeline (scripts/gpu_test.sh)
     "tests/oracle.rs": ("—", []),
     "tests/shaders.rs": ("—", []),
@@ -105,7 +105,7 @@ FILES = {
 # (Rust file, test) -> its milestone, where it isn't its file's.
 TEST_MILESTONE = {
     # error's `From<mabda::GpuError>` (M6): mabda, and with it the GPU_ERR_* codes, becomes a dependency at M6
-    # (`sr_error_from_gpu`, tests/error.tcyr). The rest of error.rs is M1.
+    # (`sr_error_from_gpu`, src/gpu_error.cyr; tests/mabda_reexports.tcyr). The rest of error.rs is M1.
     ("src/error.rs", "from_gpu_error_adapter_not_found"): "M6",
     ("src/error.rs", "from_gpu_error_surface_config"): "M6",
     ("src/error.rs", "from_gpu_error_shader"): "M6",

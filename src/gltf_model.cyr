@@ -1,0 +1,88 @@
+# gltf_model.cyr — Rust 1.2.0's `Model` and `load_model` (src/gltf_loader.rs, its GPU half; M6): a glTF's meshes and
+# images uploaded. The loader itself, `load_gltf_meshes`, is src/gltf.cyr's (M3, Part 0e: the glTF 2.0 specification's
+# verdicts and readers, ADR 0002 #62).
+#
+# **OPTIONAL**: the `[lib.gpu-gltf]` profile (the maintainer's call, 2026-12-03: a function that needs two optional
+# features lives in a combined profile), the `gpu` profile plus the `gltf` modules and this bridge; a consumer declares
+# bayan (as the `gltf` profile's do). A Model owns its meshes and textures; SrModel_drop releases them (Rust's Drop).
+
+# A loaded model: mesh_count SrMesh pointers at meshes, texture_count SrTexture pointers at textures, and mesh_count
+# material indices at material_indices (a glTF material's index, or SR_MATERIAL_NONE). Mirrors `Model`.
+struct SrModel { meshes; mesh_count; textures; texture_count; material_indices; }
+
+# Releases what m owns (m may be 0): each mesh, each texture, the arrays and m. Rust's Drop.
+fn SrModel_drop(ctx, m) {
+    if (m == 0) { return 0; }
+    var k = 0;
+    while (k < load64(m + 8)) {
+        SrMesh_drop(ctx, load64(load64(m) + k * 8));
+        k = k + 1;
+    }
+    k = 0;
+    while (k < load64(m + 24)) {
+        SrTexture_drop(ctx, load64(load64(m + 16) + k * 8));
+        k = k + 1;
+    }
+    if (load64(m) != 0) { fl_free(load64(m)); }
+    if (load64(m + 16) != 0) { fl_free(load64(m + 16)); }
+    if (load64(m + 32) != 0) { fl_free(load64(m + 32)); }
+    fl_free(m);
+    return 0;
+}
+
+# The model of the glTF in [bytes, bytes + len): its meshes (sr_load_gltf_meshes, the CPU arrays from the allocator a,
+# the caller's frame arena) uploaded as SrMesh, its images as textures (an empty image, one the loader couldn't read,
+# a white pixel; otherwise decoded, SrTexture_from_bytes), and each mesh's material index. Ok(the SrModel, freed with
+# SrModel_drop); Err(SR_ERR_MODEL) when the document is invalid (sr_gltf_last_error() says why); Err(SR_ERR_TEXTURE)
+# when an image doesn't decode, as Rust's `?`; Err(SR_ERR_OTHER) when memory runs out or mabda refuses a mesh's buffer,
+# where Rust's can't fail. What was built is released on an error. Mirrors `load_model`.
+fn sr_load_model(ctx, bytes, len, a): Result {
+    _sr_debug("soorat::gltf_loader: loading gltf model");
+    var gm: u8[32];
+    var rc = sr_load_gltf_meshes(bytes, len, a, &gm);
+    if (rc != 0) { return Err(rc); }
+    var m = fl_alloc(sizeof(SrModel));
+    if (m == 0) { return Err(SR_ERR_OTHER); }
+    memset(m, 0, sizeof(SrModel));
+    var nm = load64(&gm + 8);
+    var ni = load64(&gm + 24);
+    store64(m, fl_alloc(nm * 8 + 8));
+    store64(m + 16, fl_alloc(ni * 8 + 8));
+    store64(m + 32, fl_alloc(nm * 8 + 8));
+    if (load64(m) == 0 || load64(m + 16) == 0 || load64(m + 32) == 0) {
+        SrModel_drop(ctx, m);
+        return Err(SR_ERR_OTHER);
+    }
+    var k = 0;
+    while (k < nm) {
+        var md = load64(&gm) + k * sizeof(SrMeshData);
+        var mesh = SrMesh_new(ctx, load64(md), load64(md + 8), load64(md + 16), load64(md + 24));
+        if (mesh == 0) {
+            SrModel_drop(ctx, m);
+            return Err(SR_ERR_OTHER);
+        }
+        store64(load64(m) + k * 8, mesh);
+        store64(load64(m + 32) + k * 8, load64(md + 32));
+        store64(m + 8, k + 1);
+        k = k + 1;
+    }
+    k = 0;
+    while (k < ni) {
+        var img = load64(&gm + 16) + k * 16;
+        var t = 0;
+        var v = 0;
+        if (load64(img + 8) == 0) {
+            t, v = SrTexture_white_pixel(ctx);
+        } else {
+            t, v = SrTexture_from_bytes(ctx, load64(img), load64(img + 8));
+        }
+        if (is_err_result(t) == 1) {
+            SrModel_drop(ctx, m);
+            return Err(v);
+        }
+        store64(load64(m + 16) + k * 8, v);
+        store64(m + 24, k + 1);
+        k = k + 1;
+    }
+    return Ok(m);
+}

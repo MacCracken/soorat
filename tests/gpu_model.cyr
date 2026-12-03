@@ -1,0 +1,92 @@
+# gpu_model.cyr — load_model on a real device (scripts/gpu_test.sh model; M6; the `gpu-gltf` profile), on mabda's
+# @public API: a valid textured glTF (tests/data/model_textured.gltf) becomes one mesh whose buffers read back as the
+# loader's arrays, one texture holding the decoded PNG's texels, and the mesh's material index; a document whose image
+# doesn't decode is Err(Texture), as Rust's `?`; an invalid one Err(Model). mabda's error channel stays clear.
+
+include "tests/lib.cyr"
+include "src/compute.cyr"
+include "src/texture.cyr"
+include "src/sprite_pipeline.cyr"
+include "src/mesh_pipeline.cyr"
+include "src/gltf.cyr"
+include "src/gltf_check.cyr"
+include "src/gltf_model.cyr"
+
+var _gmd_buf = 0;
+
+# The bytes of the file at path into the shared buffer: its length, or 0.
+fn gmd_read(path): i64 {
+    return file_read_all(path, _gmd_buf, 65536);
+}
+
+# The launcher's entry. Exit code: failed assertions, or 77 without an adapter.
+fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
+    wgpu_ffi_init_table(fn_table_ptr);
+    if (preinit_ptr == 0) {
+        println("gpu_model: no adapter");
+        return 77;
+    }
+    var rt, ctx = gpu_context_from_preinit(preinit_ptr);
+    if (ctx == 0) {
+        println("gpu_model: no context");
+        return 77;
+    }
+    _gmd_buf = alloc(65536);
+    var a = arena_allocator_growable(1 << 20);
+
+    test_group("cyrius: load_model uploads the meshes, decodes the images, keeps the material indices");
+    gpu_error_clear();
+    var n = gmd_read("tests/data/model_textured.gltf");
+    assert(n > 0, "the fixture read");
+    var t, m = sr_load_model(ctx, _gmd_buf, n, a);
+    assert(is_ok(t) == 1, "Ok");
+    if (is_ok(t) != 1) {
+        println(sr_gltf_last_error());
+        return assert_summary();
+    }
+    assert(load64(m + 8) == 1 && load64(m + 24) == 1, "one mesh, one texture");
+    var gm: u8[32];
+    assert_eq(sr_load_gltf_meshes(_gmd_buf, n, a, &gm), 0, "the loader's own arrays, for comparison");
+    var md = load64(&gm);
+    var mesh = load64(load64(m));
+    assert_eq(load64(mesh + 16), load64(md + 24), "the index count");
+    var back: u8[512];
+    var vb = load64(md + 8) * 48;
+    assert_eq(gpu_buffer_read(ctx, load64(mesh), 0, &back, vb), 0, "the vertex buffer read back");
+    assert_eq(memeq(&back, load64(md), vb), 1, "byte for byte the loader's vertices");
+    var ib = load64(md + 24) * 4;
+    assert_eq(gpu_buffer_read(ctx, load64(mesh + 8), 0, &back, ib), 0, "the index buffer read back");
+    assert_eq(memeq(&back, load64(md + 16), ib), 1, "byte for byte the loader's indices");
+    assert_eq(load64(load64(m + 32)), 0, "material index 0");
+    var tex = load64(load64(m + 16));
+    var w, h = SrTexture_size(tex);
+    assert(w == 2 && h == 1, "the texture is 2 x 1");
+    var px: u8[8];
+    assert_eq(gpu_texture_read(ctx, load64(tex), &px, 8), 0, "its texels read back");
+    assert(load32(&px) == 0xFF0000FF && load32(&px + 4) == 0x80FF0000, "red, then blue at alpha 128");
+    assert_eq(gpu_last_error(), GPU_ERR_NONE, "no error");
+    SrModel_drop(ctx, m);
+
+    test_group("cyrius: an image in an external file is an empty slot: a white pixel");
+    var ne = gmd_read("tests/data/model_external_image.gltf");
+    var te, me = sr_load_model(ctx, _gmd_buf, ne, a);
+    assert(is_ok(te) == 1 && load64(me + 24) == 1, "Ok, one texture");
+    if (is_ok(te) == 1) {
+        var we, he = SrTexture_size(load64(load64(me + 16)));
+        assert(we == 1 && he == 1, "1 x 1");
+        var wp: u8[4];
+        assert_eq(gpu_texture_read(ctx, load64(load64(load64(me + 16))), &wp, 4), 0, "read back");
+        assert_eq(load32(&wp), 0xFFFFFFFF, "white");
+        SrModel_drop(ctx, me);
+    }
+
+    test_group("cyrius: an image that doesn't decode is Err(Texture); an invalid document Err(Model)");
+    var n2 = gmd_read("tests/golden/gltf/spec_text_data_uri_image.gltf");
+    var t2, v2 = sr_load_model(ctx, _gmd_buf, n2, a);
+    assert(is_err_result(t2) == 1 && v2 == SR_ERR_TEXTURE, "PNG bytes that aren't an image: Err(Texture)");
+    var t3, v3 = sr_load_model(ctx, "not a gltf file", 15, a);
+    assert(is_err_result(t3) == 1 && v3 == SR_ERR_MODEL, "not a glTF: Err(Model)");
+    gpu_error_clear();
+    gpu_context_release(ctx);
+    return assert_summary();
+}

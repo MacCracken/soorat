@@ -6,15 +6,15 @@
 > milestone (plan §3.1; done = ✅ in the plan's §14). The golden corpus checks every ported function on its
 > grid besides; this ledger is about the oracle's own assertions.
 
-**502 Rust tests** (460 unit, 12 integration, 9 GPU smoke, 18 oracle-hook, 2 shader-validation, 1 doc): 352 ported, 32 not applicable, 40 deferred, 78 pending, 0 unaccounted. Milestones done: M0, M1, M2, M3, M4, M5.
+**502 Rust tests** (460 unit, 12 integration, 9 GPU smoke, 18 oracle-hook, 2 shader-validation, 1 doc): 376 ported, 32 not applicable, 40 deferred, 54 pending, 0 unaccounted. Milestones done: M0, M1, M2, M3, M4, M5, M6.
 
 | Rust file | Kind | Milestone | Cyrius tests | Rust tests | Ported | N/A | Deferred | Pending |
 |---|---|---|---|---:|---:|---:|---:|---:|
-| `src/error.rs` | unit | M1+M6 | `tests/error.tcyr` | 9 | 1 | 3 | 0 | 5 |
+| `src/error.rs` | unit | M1+M6 | `tests/error.tcyr`<br>`tests/mabda_reexports.tcyr` | 9 | 6 | 3 | 0 | 0 |
 | `src/math_util.rs` | unit | M1 | `tests/math.tcyr` | 13 | 13 | 0 | 0 | 0 |
 | `src/color.rs` | unit | M1 | `tests/color.tcyr`<br>`tests/color_optics.tcyr` | 23 | 23 | 0 | 0 | 0 |
-| `src/vertex.rs` | unit | M1+M6 | `tests/layout.tcyr` | 8 | 6 | 0 | 0 | 2 |
-| `src/instancing.rs` | unit | M1+M6 | `tests/layout.tcyr` | 6 | 2 | 0 | 0 | 4 |
+| `src/vertex.rs` | unit | M1+M6 | `tests/layout.tcyr`<br>`tests/mabda_reexports.tcyr` | 8 | 8 | 0 | 0 | 0 |
+| `src/instancing.rs` | unit | M1+M6 | `tests/layout.tcyr`<br>`tests/mabda_reexports.tcyr` | 6 | 6 | 0 | 0 | 0 |
 | `src/lights.rs` | unit | M1 | `tests/lights.tcyr` | 8 | 8 | 0 | 0 | 0 |
 | `src/lod.rs` | unit | M1 | `tests/lod.tcyr` | 7 | 7 | 0 | 0 | 0 |
 | `src/material.rs` | unit | M6 | `tests/material.tcyr` | 1 | 1 | 0 | 0 | 0 |
@@ -31,8 +31,8 @@
 | `src/environment.rs` | unit | M1+M4+M7 | `tests/tables.tcyr`<br>`tests/env_cpu.tcyr`<br>`tests/environment.tcyr` | 8 | 6 | 0 | 0 | 2 |
 | `src/pbr_material.rs` | unit | M4 | `tests/pbr_material.tcyr` | 8 | 8 | 0 | 0 | 0 |
 | `src/render_graph.rs` | unit | M4 | `tests/render_graph.tcyr` | 10 | 10 | 0 | 0 | 0 |
-| `src/profiler.rs` | unit | M6 | `tests/profiler.tcyr` | 8 | 0 | 0 | 0 | 8 |
-| `src/capabilities.rs` | unit | M6 | `tests/capabilities.tcyr` | 4 | 0 | 0 | 0 | 4 |
+| `src/profiler.rs` | unit | M6 | `tests/profiler.tcyr` | 8 | 8 | 0 | 0 | 0 |
+| `src/capabilities.rs` | unit | M6 | `tests/capabilities.tcyr` | 4 | 4 | 0 | 0 | 0 |
 | `src/acoustic_render.rs` | unit | M5 | `tests/acoustic_render.tcyr` | 35 | 35 | 0 | 0 | 0 |
 | `src/thermo_render.rs` | unit | M5 | `tests/thermo_render.tcyr` | 24 | 24 | 0 | 0 | 0 |
 | `src/fluid_render.rs` | unit | M5 | `tests/fluid_render.tcyr` | 15 | 15 | 0 | 0 | 0 |
@@ -51,15 +51,15 @@
 | `src/window.rs` | unit | M9 | `tests/surface.tcyr` | 8 | 0 | 0 | 0 | 8 |
 | `src/drm.rs` | unit | M9 | `tests/drm.tcyr` | 9 | 0 | 0 | 3 | 6 |
 | `src/egui_bridge.rs` | doc, unit | — | — | 4 | 0 | 4 | 0 | 0 |
-| `tests/integration.rs` | integration | M1+M2+M6+M9 | `tests/integration.tcyr` | 12 | 10 | 0 | 0 | 2 |
+| `tests/integration.rs` | integration | M1+M2+M6+M9 | `tests/integration.tcyr`<br>`tests/texture.tcyr` | 12 | 11 | 0 | 0 | 1 |
 | `tests/gpu_smoke.rs` | gpu smoke | M6+M7+M8 | `tests/gpu_sprite.cyr` | 9 | 3 | 0 | 0 | 6 |
 | `tests/oracle.rs` | oracle hooks | — | — | 18 | 0 | 18 | 0 | 0 |
 | `tests/shaders.rs` | shader validation | — | — | 2 | 0 | 2 | 0 | 0 |
-| **Total** | | | | **502** | **352** | **32** | **40** | **78** |
+| **Total** | | | | **502** | **376** | **32** | **40** | **54** |
 
 ## Pending by milestone
 
-M6: 24, M7: 4, M8: 35, M9: 15
+M7: 4, M8: 35, M9: 15
 
 ## Rust's ignored tests
 

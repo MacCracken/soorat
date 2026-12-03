@@ -1,0 +1,122 @@
+# mabda_reexports.tcyr — the ported tests of Rust 1.2.0 that need mabda but no device (M6): error.rs's five
+# `from_gpu_error_*` (`sr_error_from_gpu`, src/gpu_error.cyr), and vertex.rs's and instancing.rs's tests of the types
+# soorat re-exports from mabda, which exercise mabda's own functions (its vertex layout presets, read back from its
+# documented pipeline descriptor; its InstanceData functions). Their sizes and bytes are tests/layout.tcyr's (M1).
+#
+# A Rust test that compares an error's message (`msg == "test config"`) checks the kind here: soorat's errors carry no
+# detail string (ADR 0002 #1); the message stays in mabda's error channel.
+
+include "tests/lib.cyr"
+include "src/compute.cyr"
+include "src/gpu_error.cyr"
+include "tests/support.cyr"
+
+# The errors.
+fn mr_errors() {
+    test_group("from_gpu_error_adapter_not_found");
+    assert_eq(sr_error_from_gpu(GPU_ERR_ADAPTER_NOT_FOUND), SR_ERR_ADAPTER_NOT_FOUND, "AdapterNotFound");
+
+    test_group("from_gpu_error_surface_config");
+    assert_eq(sr_error_from_gpu(GPU_ERR_SURFACE_CONFIG), SR_ERR_SURFACE_CONFIG, "SurfaceConfig");
+
+    test_group("from_gpu_error_shader");
+    assert_eq(sr_error_from_gpu(GPU_ERR_SHADER), SR_ERR_SHADER, "Shader");
+
+    test_group("from_gpu_error_pipeline");
+    assert_eq(sr_error_from_gpu(GPU_ERR_PIPELINE), SR_ERR_PIPELINE, "Pipeline");
+
+    test_group("from_gpu_error_other_variants_fallback");
+    assert_eq(sr_error_from_gpu(GPU_ERR_SURFACE_TIMEOUT), SR_ERR_OTHER, "SurfaceTimeout");
+    assert_eq(sr_error_from_gpu(GPU_ERR_SURFACE_OUTDATED), SR_ERR_OTHER, "SurfaceOutdated");
+    assert_eq(sr_error_from_gpu(GPU_ERR_SURFACE_LOST), SR_ERR_OTHER, "SurfaceLost");
+    assert_eq(sr_error_from_gpu(GPU_ERR_READBACK_CHANNEL), SR_ERR_OTHER, "ReadbackChannel");
+
+    test_group("cyrius: every other mabda code is Other; none is None; DeviceRequest keeps its kind");
+    assert_eq(sr_error_from_gpu(GPU_ERR_NONE), SR_ERR_NONE, "GPU_ERR_NONE");
+    assert_eq(sr_error_from_gpu(GPU_ERR_DEVICE_REQUEST), SR_ERR_DEVICE_REQUEST, "DeviceRequest");
+    var others = 0;
+    var c = GPU_ERR_TEXTURE;
+    while (c <= GPU_ERR_OUT_OF_MEMORY) {
+        if (sr_error_from_gpu(c) == SR_ERR_OTHER) { others = others + 1; }
+        c = c + 1;
+    }
+    assert_eq(others, GPU_ERR_OUT_OF_MEMORY - GPU_ERR_TEXTURE + 1, "codes 9 to 25: Other");
+    assert_eq(sr_error_from_gpu(GPU_ERR_OTHER), SR_ERR_OTHER, "GPU_ERR_OTHER");
+    assert_eq(sr_error_from_gpu(12345), SR_ERR_OTHER, "an unknown code");
+    return 0;
+}
+
+# The stride of mabda's vertex layout preset, read back from a pipeline descriptor (its documented layout: the first
+# vertex buffer at +176, its stride at +0, its step mode at +8).
+fn mr_preset_stride(preset): i64 {
+    var d = gpu_pipeline_desc_new(0, "vs_main");
+    if (gpu_pipeline_desc_vertex_preset(d, preset) != 0) { return 0 - 1; }
+    return load64(d + 176);
+}
+
+# The vertex and instance types (mabda's).
+fn mr_types() {
+    test_group("vertex2d_layout_stride");
+    assert_eq(mr_preset_stride(GPU_VERTEX_LAYOUT_2D), 32, "Vertex2D: 32");
+
+    test_group("vertex3d_layout_stride");
+    assert_eq(mr_preset_stride(GPU_VERTEX_LAYOUT_3D), 48, "Vertex3D: 48");
+
+    test_group("instance_data_default");
+    var d: u8[80];
+    memset(&d, 0x55, 80);
+    instance_data_identity(&d);
+    assert(load32(&d) == 0x3F800000 && load32(&d + 20) == 0x3F800000 && load32(&d + 40) == 0x3F800000
+      && load32(&d + 60) == 0x3F800000, "the identity's diagonal");
+    assert(load32(&d + 4) == 0 && load32(&d + 48) == 0, "zeros off it");
+    assert(load32(&d + 64) == 0x3F800000 && load32(&d + 76) == 0x3F800000, "colour (1, 1, 1, 1)");
+
+    test_group("instance_data_translation");
+    var x: f64 = 5.0;
+    var y: f64 = 3.0;
+    var z: f64 = 1.0;
+    var t = instance_data_from_translation(x, y, z);
+    assert(load32(t + 48) == 0x40A00000 && load32(t + 52) == 0x40400000 && load32(t + 56) == 0x3F800000,
+      "model[12..15] = 5, 3, 1");
+
+    test_group("instance_data_layout");
+    assert_eq(INSTANCE_DATA_SIZE, 80, "array_stride 80");
+    var attrs = instance_data_attributes();
+    var k = 0;
+    var ok = 0;
+    while (k < 5) {
+        var a = attrs + k * 32;                   # WGPUVertexAttribute (v29): format +8, offset +16, location +24
+        if (load32(a + 8) == 0x1F && load64(a + 16) == k * 16 && load32(a + 24) == 7 + k) { ok = ok + 1; }
+        k = k + 1;
+    }
+    assert_eq(ok, 5, "5 attributes: the model's 4 columns, then the colour, float32x4 at 7–11");
+    var desc = gpu_pipeline_desc_new(0, "vs_main");
+    assert_eq(gpu_pipeline_desc_vertex_buffer(desc, INSTANCE_DATA_SIZE, GPU_STEP_INSTANCE), 0, "a vertex buffer");
+    assert_eq(load64(desc + 176 + 8), GPU_STEP_INSTANCE, "stepped per instance");
+
+    test_group("instance_data_batch_cast");
+    var batch: u8[240];
+    var i = 0;
+    while (i < 3) {
+        var fx: f64 = f64_from(i);
+        var zero: f64 = 0.0;
+        var one = instance_data_from_translation(fx, zero, zero);
+        memcpy(&batch + i * 80, one, 80);
+        i = i + 1;
+    }
+    assert(load32(&batch + 48) == 0 && load32(&batch + 128) == 0x3F800000 && load32(&batch + 208) == 0x40000000,
+      "three instances, 240 bytes, translations 0, 1, 2");
+    return 0;
+}
+
+# Runs the ported tests and soorat's own.
+fn main() {
+    alloc_init();
+    mr_errors();
+    mr_types();
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

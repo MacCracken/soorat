@@ -351,6 +351,34 @@ fn gm_scenes() {
     assert_eq(SrMeshPipeline_update_shadow_pass(_gm_p, ctx, &sp), 0, "update_shadow_pass");
     assert(gm_clean() == 1, "no error");
 
+    test_group("cyrius: create_terrain_mesh uploads exactly the generated vertices and indices");
+    var ta = arena_allocator_growable(1 << 16);
+    var cfg: u8[32];
+    store64(&cfg, 3);
+    store64(&cfg + 8, 2);
+    store32(&cfg + 16, 0x40C00000);               # world 6 × 4, height scale 1.5
+    store32(&cfg + 20, 0x40800000);
+    store32(&cfg + 24, 0x3FC00000);
+    var hs: u8[48];
+    var hk = 0;
+    while (hk < 12) {
+        store32(&hs + hk * 4, _sr_i64_to_f32(hk % 5));
+        hk = hk + 1;
+    }
+    var tmesh = sr_create_terrain_mesh(ctx, &cfg, &hs, 12, ta);
+    var td: u8[32];
+    sr_generate_terrain(&cfg, &hs, 12, ta, &td);
+    assert(tmesh != 0 && load64(tmesh + 16) == load64(&td + 24) && load64(&td + 24) == 36, "36 indices (3 × 2 cells)");
+    var vbytes = load64(&td + 8) * 48;
+    var back = fl_alloc(vbytes + load64(&td + 24) * 4);
+    assert_eq(gpu_buffer_read(ctx, load64(tmesh), 0, back, vbytes), 0, "the vertex buffer read back");
+    assert_eq(memeq(back, load64(&td), vbytes), 1, "byte for byte the generated vertices");
+    assert_eq(gpu_buffer_read(ctx, load64(tmesh + 8), 0, back, 144), 0, "the index buffer read back");
+    assert_eq(memeq(back, load64(&td + 16), 144), 1, "byte for byte the generated indices");
+    assert(gm_clean() == 1, "no error");
+    fl_free(back);
+    SrMesh_drop(ctx, tmesh);
+
     test_group("cyrius: an empty mesh draws only the clear");
     var m0 = SrMesh_new(ctx, &v, 0, &ix, 0);
     assert(m0 != 0 && load64(m0) == 0 && load64(m0 + 8) == 0, "no buffers");

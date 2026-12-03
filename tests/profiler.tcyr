@@ -1,0 +1,96 @@
+# profiler.tcyr — the ported tests of Rust 1.2.0's src/profiler.rs (M6), all 8. Rust re-exports mabda 1.0's profiler;
+# here it is mabda's own (src/capabilities.cyr's header, ADR 0002 #3), so these exercise mabda 4.5.0's `profiler_*` and
+# `pass_timing_*`. Times are f64 bits. Rust's ProfileScope is mabda's explicit `profile_begin` / `profile_end`.
+
+include "tests/lib.cyr"
+include "src/compute.cyr"
+include "tests/support.cyr"
+
+# 1 when the f64 x is within tol of e.
+fn pf_near(x: f64, e: f64, tol: f64): i64 {
+    var d: f64 = x - e;
+    var zero: f64 = 0.0;
+    if (d < zero) { d = zero - d; }
+    if (d < tol) { return 1; }
+    return 0;
+}
+
+# Runs the ported tests.
+fn main() {
+    alloc_init();
+    var zero: f64 = 0.0;
+
+    test_group("profiler_default");
+    var p = profiler_new();
+    assert_eq(profiler_frame_count(p), 0, "frame_count 0");
+    var sixty: f64 = 60.0;
+    var tenth: f64 = 0.1;
+    assert_eq(pf_near(profiler_fps(p), sixty, tenth), 1, "fps 60");
+
+    test_group("profiler_begin_end");
+    var p2 = profiler_new();
+    profiler_begin_frame(p2);
+    var ms: f64 = profiler_end_frame(p2);
+    assert(ms >= zero, "ms >= 0");
+    assert_eq(profiler_frame_count(p2), 1, "frame_count 1");
+
+    test_group("profiler_fps_updates");
+    var p3 = profiler_new();
+    var i = 0;
+    while (i < 100) {
+        profiler_begin_frame(p3);
+        profiler_end_frame(p3);
+        i = i + 1;
+    }
+    var fps: f64 = profiler_fps(p3);
+    assert(fps > zero, "fps > 0");
+    assert_eq(profiler_frame_count(p3), 100, "frame_count 100");
+
+    test_group("profiler_reset");
+    var p4 = profiler_new();
+    profiler_begin_frame(p4);
+    profiler_end_frame(p4);
+    profiler_reset(p4);
+    assert_eq(profiler_frame_count(p4), 0, "frame_count 0");
+
+    test_group("profiler_end_without_begin");
+    var p5 = profiler_new();
+    var ms5: f64 = profiler_end_frame(p5);
+    assert(ms5 == zero, "0.0 ms");
+
+    test_group("profiler_record_pass");
+    var p6 = profiler_new();
+    profiler_begin_frame(p6);
+    var a: f64 = 0.5;
+    var b: f64 = 2.0;
+    var c: f64 = 0.3;
+    profiler_record_pass(p6, "shadow", 6, a);
+    profiler_record_pass(p6, "pbr", 3, b);
+    profiler_record_pass(p6, "post", 4, c);
+    assert_eq(profiler_pass_count(p6), 3, "3 passes");
+    var total: f64 = profiler_total_pass_time_ms(p6);
+    var want: f64 = 2.8;
+    var thou: f64 = 0.001;
+    assert_eq(pf_near(total, want, thou), 1, "total 2.8 ms");
+
+    test_group("profiler_begin_clears_passes");
+    var p7 = profiler_new();
+    var one: f64 = 1.0;
+    profiler_record_pass(p7, "test", 4, one);
+    profiler_begin_frame(p7);
+    assert_eq(profiler_pass_count(p7), 0, "no passes");
+
+    test_group("pass_timing_fields");
+    var p8 = profiler_new();
+    var d: f64 = 1.5;
+    profiler_record_pass(p8, "shadow", 6, d);
+    var t = profiler_pass(p8, 0);
+    assert(t != 0 && memeq(pass_timing_label(t), "shadow", 6) == 1 && pass_timing_label_len(t) == 6, "label shadow");
+    var dur: f64 = pass_timing_duration_ms(t);
+    assert(dur == d, "duration 1.5");
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

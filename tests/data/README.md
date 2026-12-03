@@ -1,0 +1,10 @@
+# tests/data/
+
+Inputs for the GPU programs that are not golden rows.
+
+- `model_textured.gltf`: `tests/golden/gltf/spec_text_data_uri_image.gltf` (gen_gltf.py's valid quad with one
+  material) with its image replaced by a decodable 2 × 1 PNG, opaque red then blue at alpha 128, the bytes
+  tests/gpu_texture.cyr decodes. tests/gpu_model.cyr loads it with `sr_load_model`. It is valid glTF 2.0: the strict
+  loader (src/gltf_check.cyr) accepts it.
+- `model_external_image.gltf`: the same with its image in an external file (`texture.png`, absent), which the
+  loader leaves as an empty slot: `sr_load_model` gives it a white pixel, as Rust's `load_model` does.
