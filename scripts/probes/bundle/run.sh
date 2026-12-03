@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# soorat M0 probes P4, P5 and P11 (docs/development/soorat-port-plan.md §4 step 1): every command, in order.
+# soorat probes P4, P5 and P11 (M0, plan §4 step 1) and P12 (M6 step 2, handoff.md): every command, in order.
 # Logs go to out/. Needs cyrius 6.7.18, git, python3, and the sibling checkouts under ../../../../ (read only).
 #
 #   scripts/probes/bundle/run.sh            # everything (about 3 minutes on the dev box)
-#   scripts/probes/bundle/run.sh p4|p5|p11  # one probe
+#   scripts/probes/bundle/run.sh p4|p5|p11|p12  # one probe
 #
 # P4  one hisab:        p4_h350/ p4_h341/ p4_nopin/   (names.py p4 is the static cross-check)
 # P5  mabda on 6.7.18:  p5_fold/ p5_dep/
 # P11 the full bundle:  p11_full/ (patched/ and control/ are generated or measurement-only; see below)
+# P12 mabda 4.5.0:      p12_mabda450/
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPOS=$(cd "$HERE/../../../.." && pwd)
@@ -140,10 +141,60 @@ p11() {
     cd "$HERE" || return 1
 }
 
+# P12 (M6 step 2): mabda 4.5.0 as soorat's [deps.mabda]. The compile, the binary with and without DCE, the expanded
+# size, and mabda's static data: the compiler's advisory prints a unit's total only past 128 KiB, so each unit gets a
+# 128 KiB pad (`var _pad: i64[16384];`, 131,072 B, subtracted), and a unit with the same leaves but no mabda
+# (--no-deps, the includes taken from the -v prepend listing) is the baseline.
+p12() {
+    echo "== P12: mabda 4.5.0 as a dependency"
+    cd "$HERE/p12_mabda450" || return 1
+    mkdir -p build
+    cyrius -v deps > "$OUT/p12_deps.log" 2>&1
+    grep -E 'tag 4' "$OUT/p12_deps.log" | sed 's/^/  /'
+    if git -C "$REPOS/mabda" show 4.5.0:dist/mabda.cyr | cmp -s - lib/mabda.cyr; then
+        echo "  lib/mabda.cyr == mabda tag 4.5.0 dist/mabda.cyr ($(sha256sum lib/mabda.cyr | cut -c1-16)…, $(wc -c < lib/mabda.cyr) B)"
+    else
+        echo "  lib/mabda.cyr DIFFERS from mabda tag 4.5.0 dist/mabda.cyr"
+    fi
+    for i in 1 2 3; do logrun "p12_run$i" cyrius -v test --bounds tests/p12_mabda.tcyr; done
+    grep -h 'binary:\|unreachable fns' "$OUT/p12_run1.log" | sed 's/^/  /'
+    # The prepends as includes; with_mabda=0 drops mabda's.
+    gen() {
+        awk -v mab="$2" '
+          /^  stdlib: /            { print "include \"lib/" $2 ".cyr\""; next }
+          /^  stdlib \(test\): /   { print "include \"lib/" $3 ".cyr\""; next }
+          /^  mabda: mabda\.cyr$/  { if (mab == 1) print "include \"lib/mabda.cyr\""; next }
+        ' "$1"
+    }
+    { gen "$OUT/p12_run1.log" 1; cat tests/p12_mabda.tcyr; echo 'var _pad: i64[16384];'; } > build/p12_pad.tcyr
+    { gen "$OUT/p12_run1.log" 0; echo 'var _pad: i64[16384];'; echo 'alloc_init();'; echo 'assert(1 == 1, "baseline");'; echo 'var r = assert_summary();'; } \
+        > build/p12_base.tcyr
+    logrun p12_static cyrius test --no-deps --bounds build/p12_pad.tcyr
+    logrun p12_static_base cyrius test --no-deps --bounds build/p12_base.tcyr
+    local s1 s0
+    s1=$(grep -o 'large static data ([0-9]*' "$OUT/p12_static.log" | grep -o '[0-9]*$')
+    s0=$(grep -o 'large static data ([0-9]*' "$OUT/p12_static_base.log" | grep -o '[0-9]*$')
+    echo "  static data: with mabda $((s1 - 131072)) B, the same leaves without $((s0 - 131072)) B: mabda adds $((s1 - s0)) B" \
+        | tee "$OUT/p12_static_data.log"
+    # A production unit: the test's includes and mabda_main, reachable from main.
+    { sed '/^fn p5_main/,$d' tests/p12_mabda.tcyr
+      echo 'fn main(never) { alloc_init(); if (never == 1) { mabda_main(0, 0); } return 0; }'
+      echo 'var r = main(0);'
+      echo 'sys_exit_group(r);'; } > build/p12_main.cyr
+    for i in 1 2 3; do logrun "p12_build_nodce_run$i" env CYRIUS_DCE=0 cyrius build build/p12_main.cyr build/p12_nodce; done
+    for i in 1 2 3; do logrun "p12_build_dce_run$i" env CYRIUS_DCE=1 cyrius build build/p12_main.cyr build/p12_dce; done
+    ls -l build/p12_nodce build/p12_dce | awk '{print "  " $5 " B  " $9}'
+    local pad
+    pad=$(headroom tests/p12_mabda.tcyr --bounds)
+    echo "  24 MiB cap: largest pad that still preprocesses = $pad B -> expanded unit ~ $((25165824 - pad)) B (±4096)" | tee "$OUT/p12_headroom.log"
+    cd "$HERE" || return 1
+}
+
 case "${1:-all}" in
     p4) p4 ;;
     p5) p5 ;;
     p11) p11 ;;
-    all) p4; p5; p11 ;;
-    *) echo "usage: $0 [p4|p5|p11|all]"; exit 2 ;;
+    p12) p12 ;;
+    all) p4; p5; p11; p12 ;;
+    *) echo "usage: $0 [p4|p5|p11|p12|all]"; exit 2 ;;
 esac

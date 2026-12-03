@@ -65,6 +65,17 @@ may contain Rust. `rust-old/` stays until the port is finished.
    accepted.
 7. **Class G (pixels) gets its own correctness reference at M6.** Rust's renders under `tests/golden/render/` are
    data, not an oracle.
+   - **Decided at M6** (the maintainer, 2026-12-03): analytic and sampled.
+     - **Analytic scenes:** scenes whose every pixel follows exactly from the definitions (flat fills, pixel-aligned
+       coverage under the rasterization rules, blends of 8-bit values) are compared bit for bit. They pin
+       rasterization, depth and blending.
+     - **Lit scenes:** checked at sample pixels against the shading formula evaluated exactly at that pixel, with a
+       tolerance derived from WGSL's floating-point accuracy rules for the operations the shader performs. The
+       tolerance is a derivation recorded with the test, never a measurement and never Rust's distance.
+     - The uploads (vertex, index and uniform bytes) are CPU math and take the Part 0 reference, class A.
+     - `scenes.json` and `scripts/render_ref/derive_camera.py` stay as the scene definitions.
+   - Not chosen: analytic scenes alone (lit shading left to the CPU side), and a CPU reference rasteriser for every
+     scene (the most coverage, the largest build).
 
 ## Consequences
 

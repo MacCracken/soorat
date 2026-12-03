@@ -644,6 +644,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **M4 is complete.** The profiler and capabilities moved to M6: Rust soorat re-exports mabda 1.0's types for both, and
   mabda becomes a dependency there. mabda 4.2.0's profiler lacks pass timings and times an unbegun frame from clock
   zero, filed in mabda (ledger L24).
+- **M6 begins: mabda 4.5.0 as the `gpu` profile's dependency** (2026-12-03; ADR 0002 #63).
+  - `[deps.mabda]` at tag 4.5.0, **optional behind the new `gpu` feature**: the GPU half will be the `[lib.gpu]` profile,
+    its sources including mabda themselves and its tests in their own files. The maintainer chose this over a plain
+    dependency, which is prepended to every compile: probe P12 found mabda and its leaves add 2,208 B of static data,
+    putting the fluids replay 256 B over the 128 KiB advisory. `cyrius deps --features …,gpu` vendors `lib/mabda.cyr`
+    and `lib/hashmap.cyr`; the gate resolves with `gpu`.
+  - **Probe P12** (`scripts/probes/bundle/run.sh p12`, port-parity §1.25): 0 warnings; production binary 999,640 B,
+    602,328 B with DCE; mabda's static data 1,608 B; no name of mabda's clashes with `src/`, the profiles' dependencies
+    or soorat's leaves.
+  - **Class G's correctness reference is decided** (ADR 0003 #7): analytic scenes bit for bit, and lit scenes at sample
+    pixels against the shading formula evaluated exactly, within a tolerance derived from WGSL's accuracy rules.
 
 ### Fixed (M5)
 - The water's normals (`sr_shallow_water_to_mesh`, through `src/viz.cyr`'s height-field builder) took pravash's f64

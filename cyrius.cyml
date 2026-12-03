@@ -38,6 +38,7 @@ physics-debug = ["impetus"]
 acoustics = ["goonj"]
 thermo = ["ushma"]
 fluids = ["pravash"]
+gpu = ["mabda"]
 
 # prakash 2.15.2 (`optics`): Color's spectral conversions (src/color_optics.cyr), and the BRDF LUT's split-sum
 # integration (src/pbr_optics.cyr). Its bundle is 1.19 MB, which is why it is optional.
@@ -77,6 +78,16 @@ optional = true
 git = "https://github.com/MacCracken/pravash.git"
 tag = "2.0.1"
 modules = ["dist/pravash.cyr"]
+optional = true
+
+# mabda 4.5.0 (`gpu`): soorat's only route to the GPU (D3). The GPU half is a profile, `[lib.gpu]` (ADR 0002 #63): a
+# plain dependency is prepended to every compile, and mabda with its leaves would put the fluids replay 256 B over the
+# 128 KiB static-data advisory (probe P12, port-parity §1.25); mabda's README asks for it opt-in. The GPU sources
+# include lib/mmap.cyr, lib/dynlib.cyr and lib/sakshi.cyr, then lib/mabda.cyr, in the order mabda's README gives.
+[deps.mabda]
+git = "https://github.com/MacCracken/mabda.git"
+tag = "4.5.0"
+modules = ["dist/mabda.cyr"]
 optional = true
 
 [test]

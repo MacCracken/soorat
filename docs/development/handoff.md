@@ -45,9 +45,9 @@ We are porting **away from Rust to Cyrius**.
   - P6/MB2-5 passes 8 of 8 with soorat's shaders;
   - P7 uploads, and reads back with `bytes_match=1`;
   - P8 runs 100,000 frames at a flat 109.9 MB RSS and 0 B a frame.
-- **P12 is set up but not measured:** `scripts/probes/bundle/p12_mabda450/` (mabda 4.5.0 as a `[deps.mabda]`
-  dependency). It has its consumer, `tests/p12_mabda.tcyr`, committed in `c137b6f`. Its binary and static-data cost
-  is not recorded yet. That measurement is step 2 of M6.
+- **M6 has begun (2026-12-03, uncommitted):** mabda 4.5.0 is pinned, optional behind the `gpu` feature (ADR 0002
+  #63), probe P12 is measured (port-parity §1.25, `scripts/probes/bundle/run.sh p12`), and class G's reference is
+  decided (ADR 0003 #7). See "Then M6" below.
 - **Each Part 0 bite is committed by the maintainer** (`git log`; the CHANGELOG and port-parity §6 say what each
   changed). **Uncommitted in this tree: Part 0's leftovers removed** (0f, below).
 
@@ -498,21 +498,24 @@ This is large, so take small bites (CLAUDE.md, *Task Sizing*), each gated.
 
 ## Then M6, the GPU core
 
-1. **Pin mabda 4.5.0, or a newer tag if one exists.** Check `git -C ../mabda tag --sort=-creatordate` and its
-   CHANGELOG. 4.5.0 turns about 1,570 integer `var` constants into `const` (S2), and makes the `*_is_*`/`*_has_*`
-   predicates return `bool` (S3), so check soorat's calls against both.
-2. **Finish P12**: write its test and measure mabda's binary cost and static data. For the static data, add a
-   `var _pad: i64[16384];` probe and subtract 131,072 from the reported total. Today's bare test compile has 45,368 B
-   under the 128 KiB advisory. Plan the harness layout before writing code, and re-run the name-collision scan,
-   including the feature profiles' dependencies.
-3. **Decide class G's correctness reference before porting any pixel test.** Rust's renders in
-   `tests/golden/render/` are not an oracle (ADR 0003 #7). `scenes.json` and `derive_camera.py` stay as the scene
-   definitions. Options to put to the maintainer:
-   - scenes whose correct pixels follow analytically (flat fills, exact coverage, known blends);
-   - the shading formulas evaluated exactly at sample pixels, with the GPU tolerance stated;
-   - a CPU reference rasteriser in `scripts/`.
-   The uploads (vertex, index and uniform bytes) are CPU math, so they take the Part 0 reference.
-4. **Port M6** (plan §3.1, §7):
+1. **Pin mabda: done 2026-12-03.** 4.5.0 is the newest tag (its one later commit changes docs and a comment).
+   `[deps.mabda]` is **optional behind the `gpu` feature** (the maintainer's decision, ADR 0002 #63): the GPU half is
+   the `[lib.gpu]` profile, each GPU source includes `lib/mmap.cyr`, `lib/dynlib.cyr`, `lib/sakshi.cyr` and then
+   `lib/mabda.cyr` (mabda's README order), and its tests go in their own files; the CPU core and its tests never see
+   mabda. `cyrius deps --features …,gpu` vendors `lib/mabda.cyr` and `lib/hashmap.cyr`. soorat calls nothing of mabda
+   yet; for the code to come, S2 forbids declaring, assigning or taking `&` of any of mabda's 2,126 `const` names
+   (a local of the same name is fine), and S3's `bool` predicates still read as 0 or 1.
+2. **P12: done 2026-12-03** (port-parity §1.25; `scripts/probes/bundle/run.sh p12`). 0 warnings; test binary
+   1,021,152 B; production 999,640 B, 602,328 B with DCE; mabda's static data 1,608 B (2,208 B with its leaves).
+   The name scan over mabda, `src/`, the profiles' dependencies and 21 leaves finds no clash of mabda's. Static data
+   per test compile: 47–48 KB for the core files, 129,120 B for `parity_fluids` (1,952 B of headroom): that is why
+   mabda can't be a plain dependency.
+3. **Class G's reference: decided 2026-12-03** (ADR 0003 #7): analytic scenes (flat fills, pixel-aligned coverage,
+   8-bit blends) bit for bit; lit scenes at sample pixels against the shading formula evaluated exactly, within a
+   tolerance derived from WGSL's floating-point accuracy rules (recorded with each test, never measured, never
+   Rust's). The uploads take the Part 0 reference, class A. `scenes.json` and `derive_camera.py` stay as the scene
+   definitions.
+4. **Port M6** (plan §3.1, §7), each part in `[lib.gpu]` with its own test files:
    - `texture.rs`, `render_target.rs`, `compute.rs`, then `material.rs`;
    - `pipeline.rs` (sprites), `debug_draw.rs` (lines) and `mesh_pipeline.rs`;
    - `gpu.rs`'s re-export (ADR 0002 #2, #3), and `profiler.rs` and `capabilities.rs` over mabda's `profiler_*` and
@@ -546,9 +549,9 @@ Break none of them.
 ## How to verify (the gate)
 
 ```bash
-cyrius deps --locked --features optics,physics-debug,acoustics,thermo,fluids
+cyrius deps --locked --features optics,physics-debug,acoustics,thermo,fluids,gpu
 cyrius build
-cyrius distlib --check                       # 8 bundles: the core and 7 profiles
+cyrius distlib --check                       # 8 bundles: the core and 7 profiles (9 once [lib.gpu] has a module)
 cyrius test --bounds                         # zero warnings, every file passed
 cyrius fmt --check src/*.cyr tests/*.cyr tests/*.tcyr tests/*.bcyr
 cyrius audit                                 # directly, not through a pipe

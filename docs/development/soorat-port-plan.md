@@ -406,7 +406,7 @@ Finalized at M0 step 2. Each row says how the harness still compares the functio
    - it leaves `bench` out of `[test] stdlib`;
    - it writes undocumented stubs, so `cyrius audit` fails.
 3. **`cyrius.cyml`:**
-   - `[deps]`: mabda, chitra, bayan, prakash, ranga, impetus, pravash, **goonj before ushma** (P4: that order resolves hisab 3.5.0), ushma and selah, with bijli once D7 allows. **agnodrm only behind a `drm` feature**: Rust's `full` excludes `drm`, and agnodrm clashes with sigil when selah is present (P11, L19). The science crates are optional per feature;
+   - `[deps]`: mabda, chitra, bayan, prakash, ranga, impetus, pravash, **goonj before ushma** (P4: that order resolves hisab 3.5.0), ushma and selah, with bijli once D7 allows. **agnodrm only behind a `drm` feature**: Rust's `full` excludes `drm`, and agnodrm clashes with sigil when selah is present (P11, L19). The science crates are optional per feature; *(M6, ADR 0002 #63: mabda too, behind `gpu`, since a plain dependency is prepended to every compile and probe P12 put the fluids replay over the static-data advisory; the GPU half is the `[lib.gpu]` profile)*
    - `[embed]`: the nine shaders;
    - `[lib]`: bundle order;
    - `[build] dce = true`;
@@ -467,7 +467,7 @@ value.
 |---|---|---|
 | **A — correct** | identical bits or integers (NaN matches any NaN) | every golden row: 28,249 in 29 modules, among them colours and their bytes, sRGB tables, f16 packing, indices and counts, glyph lookups, every vertex, normal, UV and matrix, the shadow splits, animation, glTF verdicts and readers, the JSON reading, struct layouts, the BRDF LUT |
 | **Unit tests** | the tolerance stated in the test | the ported Rust tests and soorat's own (`tests/*.tcyr`): properties such as winding against normals, unit normals, white → white, slerp endpoints, the 12 integration tests |
-| **G — image** | decided at M6 (ADR 0003 #7) | the reference scenes in §4 step 6. Rust's renders in `tests/golden/render/` are data, not an oracle; the uploads are CPU math and take class A |
+| **G — image** | analytic scenes bit for bit; lit scenes at sample pixels within a tolerance derived from WGSL's floating-point accuracy rules (ADR 0003 #7, decided 2026-12-03) | the reference scenes in §4 step 6: flat fills, pixel-aligned coverage and 8-bit blends exactly; shading against its formula evaluated exactly at the sampled pixels. Rust's renders in `tests/golden/render/` are data, not an oracle; the uploads are CPU math and take class A |
 
 Retired by ADR 0003 (historical in §6, §14 and port-parity): **B** (≤ 2 ulp, f32 paths kept bit-faithful to Rust),
 **C** (a transcendental's ulp bound, with `.cr.tsv` correctly rounded rows), **E** (Rust's formula in f64 rounded
@@ -544,7 +544,7 @@ Rules:
     refused) and a rotation "unit within the margin of floating-point precision"; image contents aren't decoded
     (port-parity §6.22). The port reads an accessor for its checks only up to 2^26 components and refuses a document
     with a larger one (§6.23); no fixture reaches it.
-- **Class G belongs to one machine.** Its reference, decided at M6, is replayed on the dev box. CI runs the golden
+- **Class G belongs to one machine.** Its reference (analytic and sampled, ADR 0003 #7) is replayed on the dev box. CI runs the golden
   corpus (class A) and the unit tests, and the GPU smoke tests skip without an adapter. Class G is gated per milestone
   locally, as mabda's HW gates are.
 - **A quantized value is quantized from the correct value** (ADR 0003 supersedes D4(a)): a u8 colour is the byte of
@@ -799,7 +799,7 @@ Where the gap matters (sprite batching at scale), the remedies are the sibling o
 | M4 Lighting math and infrastructure | ✅ done 2026-11-15 (parts a–c) | `shadow` 6,972 (1,539 accepted E), `env` 197, `pbr_material` 69, `pbr_optics` 114 (own harness, `optics`; 49 accepted R), `render_graph` 435: all passing; constants `MAX_CASCADES`, `DEFAULT_SHADOW_MAP_SIZE` | 43 of 43 (shadow.rs 23, environment.rs 2, pbr_material.rs 8, render_graph.rs 10) | all 4 `shadow/*` twinned: 5.1–5.9×; splits 16.8× (ganita `pow`); extras `env/face_mip_chain_128_srgb` 1.40 ms, `pbr/brdf_lut_32x32_256` 66.0 ms, `render_graph/order_forward_with_effects` 327 ns | a: shadow math (ADR 0002 #26); the shadow maps and pass are M7. b: environment CPU, the material and the LUT (#27; the LUT adopted from prakash 2.15.2, class R); `create_brdf_lut_texture` to M6. c: the render graph, soorat's own (#28). The profiler and capabilities (mabda's types) moved to M6 with mabda; mabda's profiler gaps are L24 |
 | M5 Science visualization | ✅ done 2026-11-15 (parts a–d; `em` follows in 2.1.0, D7) | `acoustic` 81, `acoustic_render` 752 (own harness, `acoustics`; 564 accepted E), `thermo` 12, `thermo_render` 236 (own harness, `thermo`; 189 accepted E), `fluid` 8, `fluid_render` 143 (own harness, `fluids`; 117 accepted E): all passing | 74 of 74 (acoustic_render.rs 35, thermo_render.rs 24, fluid_render.rs 15); em_render.rs's 37 deferred (D7) | extras `acoustic/ray_paths_64x8` 80.5 µs, `acoustic/portal` 320 ns, `acoustic/coupled_decay_100` 31.2 µs, `acoustic/pressure_slice_32x32` 182 µs, `acoustic/mode_pattern_32x32` 159 µs, `acoustic/balloon_32x64` 1.76 ms, `thermo/grid_32x32` 168 µs, `thermo/flux_32x32` 204 µs, `thermo/network_32` 15.0 µs, `thermo/profile_100` 9.5 µs, `fluid/particles_quads_1000` 303 µs, `fluid/particles_billboards_1000` 278 µs, `fluid/shallow_water_64x64` 476 µs | a: the acoustic types, heat map and the three line renderers on goonj 2.3.2 (ADR 0002 #29); b: the three acoustic meshes (the balloon's lookup in f32); c: the thermal renderers on ushma 2.0.0 (#30); d: the fluid renderers on pravash 2.0.1 (#31). `em` follows in 2.1.0 (D7: bijli 2.0 unshipped). The gate ran on three targets (port-parity §6.9) |
 | MB1–MB5 (mabda) | ✅ done 2026-11-16 in mabda (4.3.0: MB1; 4.3.1: MB2–MB5) | soorat's probes P6/MB1, P6/MB2-5 and P8 pass against the 4.3.1 bundle | — | — | in mabda; HW-verified there. mabda's next releases (4.4.0 compilers + NVIDIA, 4.5.0 textures + language) are its own |
-| M6 GPU core | ☐ | | | | |
+| M6 GPU core | ☐ in progress (2026-12-03) | — | — | — | step 1: mabda 4.5.0 pinned, optional behind `gpu` (ADR 0002 #63); step 2: probe P12 (port-parity §1.25); step 3: class G's reference decided (ADR 0003 #7). Next: part a, `texture`, `render_target`, `compute` in `[lib.gpu]` |
 | M7 Shadows, IBL, PBR | ☐ | | | | |
 | M8 Post, particles, screenshots | ☐ | | | | |
 | M9 Integration | ☐ | | | | |

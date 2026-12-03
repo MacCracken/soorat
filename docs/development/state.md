@@ -42,7 +42,8 @@ Decisions: [ADR 0001](../adr/0001-cyrius-port-with-rust-oracle.md),
 | M5 close: the gate on three targets; `em_render` to 2.1.0 (D7) | ✅ 2026-11-15: **M5 complete**, the CPU track done |
 | MB1–MB5 (mabda) | ✅ 2026-11-16 in mabda 4.3.0 and 4.3.1 |
 | Part 0 (ADR 0003): the corpus re-derived from correctness | 0a ✅ (Rust out of the test path), 0b ✅ (`math`), 0c: `color`, `lights`, `tables`, `color_optics` ✅ 2026-11-18/19, `sprite` ✅ 2026-11-20, `text` and `debug` ✅ 2026-12-01 (M2 done), `primitives`, `viz` and `terrain` ✅ 2026-12-01 (M3 part a done), `animation` ✅ 2026-12-01 (M3 part b done), `pbr_material` and `env` ✅ 2026-12-01, `shadow` ✅ 2026-12-01 (point lights, atlas and defaults; directional matrices; splits: M4 part a done), M5's `acoustic`, `thermo` and `fluid` ✅ 2026-12-01, `fluid_render` ✅ 2026-12-01, `thermo_render` ✅ 2026-12-01, `acoustic_render`'s rays, pressure slices and portals ✅ 2026-12-01, its room modes, balloons and decay curves ✅ 2026-12-02 (`acoustic_render` class A throughout), `pbr_optics` ✅ 2026-12-02 (0c done); 0d ✅ 2026-12-02 (`tables_data` and the GPU layouts); 0e ✅ 2026-12-02 (`render_graph`, `lod`, `json`, and `gltf` against the glTF 2.0 specification; the port's verdicts and reading are the specification's, every `gltf` row passing but bayan's 12); 0f ✅ 2026-12-03 (`constants` from its declarations; every header names its reference; the generator-era wording retired): **Part 0 complete** |
-| M6–M10 | ☐ next: M6, the GPU core (see [handoff.md](handoff.md)) |
+| M6: the GPU core | ☐ in progress: mabda 4.5.0 pinned, optional behind `gpu` (ADR 0002 #63); probe P12 (port-parity §1.25); class G's reference decided (ADR 0003 #7), 2026-12-03 |
+| M7–M10 | ☐ |
 
 **M1.** 13,793 golden rows over nine modules pass:
 - the 1,436 `math` rows hold the correct value since ADR 0003 (Part 0b, 2026-11-18), all bit-identical; Rust 1.2.0
@@ -238,7 +239,7 @@ Declared in `cyrius.cyml` today: the stdlib (`string`, `fmt`, `alloc`, `vec`, `s
 prakash 2.15.2 (optional, `optics`), impetus 2.0.0 (optional, `physics-debug`), goonj 2.3.2 (optional, `acoustics`)
 and ushma 2.0.0 (optional, `thermo`), both with hisab 3.5.0 (goonj declared first, D9), and pravash 2.0.1
 (optional, `fluids`). The `serde` and `gltf` bundles need
-bayan, which their consumers add to their own stdlib leaves. mabda arrives at M6. Each bundle's sidecar (`dist/*.deps`) names the stdlib leaves it needs. Each milestone adds its own; the full list and its order
+bayan, which their consumers add to their own stdlib leaves. mabda 4.5.0 (optional, `gpu`, since M6) is the `[lib.gpu]` profile's dependency, which its sources include after `mmap`, `dynlib` and `sakshi` (ADR 0002 #63). Each bundle's sidecar (`dist/*.deps`) names the stdlib leaves it needs. Each milestone adds its own; the full list and its order
 are in the plan's §4 step 3.
 
 **Open upstream requests** (ledger, plan §10):
@@ -260,9 +261,9 @@ kiran (rendering), salai (editor viewport), joshua (visualization): all still Ru
 
 ## Next
 
-**Part 0 is complete (2026-12-03): every golden row expects the correct value.** Next is the GPU track, **M6 (the
-GPU core)**: mabda 4.4.0 and 4.5.0 have shipped, and soorat's GPU probes pass against 4.5.0. M6 starts by pinning
-mabda, measuring P12 and deciding class G's correctness reference with the maintainer. **The next agent starts from
+**Part 0 is complete (2026-12-03): every golden row expects the correct value.** **M6 (the GPU core) has begun:**
+mabda 4.5.0 is pinned as the `gpu` profile's optional dependency, probe P12 is measured, and class G's reference is
+decided. Next is M6 part a, `texture`, `render_target` and `compute` in `[lib.gpu]`. **The next agent starts from
 [handoff.md](handoff.md).** The `ranga`
 feature cannot be combined with `acoustics` or `thermo` until L18 lands, and `acoustics` with `fluids` warns on
 `logging_init` until L20 does.

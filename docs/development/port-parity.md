@@ -592,6 +592,50 @@ The rows carry f32 inputs (goonj 1.4's), so a near-tie needs an f32 far below it
 
 `validate.py`'s `acoustic_render_extra` holds the 12 rows.
 
+### 1.25 P12: mabda 4.5.0 as soorat's dependency (`bundle/p12_mabda450/`, M6 step 2, 2026-12-03)
+
+**Question.** What does mabda 4.5.0, the newest tag, cost soorat's compiles, and can it be a plain `[deps.mabda]`?
+mabda's one commit since the tag (`d90d61b`) changes docs and one comment, so the tag is the pin.
+
+**Method.** `scripts/probes/bundle/run.sh p12`: P5's minimal consumer (mabda's README `mabda_main`, reachable) under
+`cyrius test --bounds`, three runs, and as a production build with and without DCE; the expanded size by P5's
+bisection; mabda's static data from a 128 KiB pad (`var _pad: i64[16384];`, subtracted), against the same leaves
+without mabda (`--no-deps`, the includes from the `-v` prepend listing). Then each of soorat's 32 test files with the
+pad, and the tightest with mabda and its leaves (`hashmap`, `chrono`, `mmap`, `dynlib`, `sakshi`) included. The
+advisory fires above 131,072 B (`_warn_large_static`, cyrius `src/frontend/parse/fn/def.cyr`).
+
+| | mabda 4.2.0 (P5, `[deps.mabda]`) | mabda 4.5.0 (P12) |
+|---|---|---|
+| `dist/mabda.cyr` | 1,370,812 B | 1,951,301 B (sha256 `349f984d…`) |
+| warnings under `--bounds` | 0 | 0 (the expected lib-shadow notice aside) |
+| test compile | 1.12–1.32 s | 0.78–0.79 s |
+| test binary | 1,515,280 B | 1,021,152 B (1,447 fns unreachable, 413,436 B) |
+| production binary | — | 999,640 B; 602,328 B with DCE |
+| expanded unit | ≈ 3.45 MB | ≈ 2.55 MB |
+| static data | — | 1,608 B (14,112 with, 12,504 without) |
+
+mabda's optional chitra and samvada (L12, shipped in 4.3.0) explain the smaller binary, and S2 (2,126 constants are
+`const`, no storage) the small static data.
+
+**Names.** `names.py shared` over mabda 4.5.0, all of `src/`, prakash, impetus-3d, goonj, hisab, ushma, pravash and
+21 stdlib leaves finds one name defined twice, the known goonj × pravash `logging_init` (L20): mabda shares none.
+`names.py prefixes` finds no `sr_`, `Sr`, `SR_` or `soorat` name in mabda. S2's migration rule (no top-level
+declaration, assignment or `&` of one of the 2,126 names) therefore holds today; S3 (the 34 predicates return
+`bool`, read as 0 or 1) changes nothing for a caller.
+
+**Static data per test compile** (today, with the pad): 47–48 KB for the core files (`parity.tcyr` 48,480 B),
+87,840 B for `parity_features`, 94–95 KB for the acoustics files, 107 KB for the thermo files, and **129,120 B
+for `parity_fluids` and 128,720 B for `fluid_render`**: pravash leaves them 1,952 and 2,352 B of headroom. With
+mabda and its leaves included, `parity_fluids` holds 131,328 B, **256 B over the advisory**, and `fluid_render`
+130,928 B (144 B under); `parity` 50,688 B and `parity_thermo` 109,648 B.
+
+**Decision (layout).** A plain `[deps.mabda]` is prepended to every compile (only an `optional` dependency is
+skipped when no feature is active), so it would put the fluids harness over the advisory, a gate warning. mabda's
+README also asks for it opt-in. **The maintainer chose the GPU half as a profile** (2026-12-03, ADR 0002 #63):
+`[deps.mabda]` optional behind `gpu`, the GPU sources including mabda themselves and bundled as `[lib.gpu]`, with
+their tests in their own files. `cyrius deps --features …,gpu` vendors `lib/mabda.cyr` (identical to the tag) and
+`lib/hashmap.cyr` (identical to the toolchain's, so no existing compile changes), and both locked resolves pass.
+
 ### 1.5 P6, P7 and P8: the GPU path (`scripts/probes/gpu/`)
 
 **Setup.**
