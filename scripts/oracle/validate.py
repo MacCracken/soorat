@@ -22,6 +22,7 @@ floats are IEEE binary64, and an f64 operation on two f32 values rounded once to
 Also checks `constants.tsv` against the literals in rust-old/src, and the format of every module file.
 Stdlib only.
 """
+import base64
 import json as _json
 import decimal
 import itertools
@@ -399,19 +400,21 @@ def math_reference(fn, ins):
 EMITTED = "ADR 0003: "   # the note prefix of a row emitted here (its inputs built in Python), not recorded from Rust
 
 
-def rederive_module(module, expected, derive, extra=(), rename=None, keep=()):
+def rederive_module(module, expected, derive, extra=(), rename=None, keep=(), renote=None):
     """A re-derived module (ADR 0003): every row of tests/golden/<module>.tsv gets the outputs `derive(fn, ins, outs)`
     returns (its correct values, as a token list), class A; the inputs and notes are kept. `extra` rows (fn, inputs,
     an output template, a note starting EMITTED) replace the previously emitted ones at the end of the file. `rename`
-    (fn, inputs) gives a row's name, for rows that wait on a dependency. --write writes the file and removes the
-    module's retired side tables (.e.tsv, .cr.tsv, .r.tsv); the check fails on any difference, or on a side table
-    still present. `keep` names functions whose rows wait for a later bite: they keep their recorded class and
+    (fn, inputs) gives a row's name, for rows that wait on a dependency, and `renote` (fn, inputs, note) its note.
+    --write writes the file and removes the module's retired side tables (.e.tsv, .cr.tsv, .r.tsv); the check fails
+    on any difference, or on a side table still present. `keep` names functions whose rows wait for a later bite: they keep their recorded class and
     outputs, and the module's side tables stay (its check owns them). Returns the failure count."""
     path = os.path.join(GOLDEN, f"{module}.tsv")
     _, body = rows(path)
     body = [r for r in body if not r[4].startswith(EMITTED)] + [[fn, "A", ins, outs, note] for fn, ins, outs, note in extra]
     if rename is not None:
         body = [[rename(fn, ins), cls, ins, outs, note] for fn, cls, ins, outs, note in body]
+    if renote is not None:
+        body = [[fn, cls, ins, outs, renote(fn, ins, note)] for fn, cls, ins, outs, note in body]
     out_rows = [f"{fn}\t{cls}\t{ins}\t{outs}\t{note}" if fn in keep else
                 f"{fn}\tA\t{ins}\t{derive(fn, ins, outs)}\t{note}" for fn, cls, ins, outs, note in body]
     head = [f"# soorat golden corpus, format 1: {module}",
@@ -4179,350 +4182,1356 @@ def animation_reference(fn, ins, outs):
     raise KeyError(fn)
 
 
-# ── gltf (M3 part c): the accepted documents re-derived from the fixture bytes ──────────────────────────────
+# ── gltf (0e): the glTF 2.0 specification's model ─────────────────────────────────────────
+# The expected verdict and outputs of soorat's two loaders come from an independent model of the glTF 2.0
+# specification (https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html; its JSON schemas, with each enum closed as
+# the normative Properties Reference lists it), never from gltf-json (ADR 0003). By the user's decision (2026-12-02),
+# a document that breaks any MUST decidable exactly from its JSON and binary data is refused: the container (GLB 2:
+# header, chunk order and alignment, the BIN chunk), the JSON Encoding rules (RFC 8259, UTF-8; an integer MAY be
+# written 100.0 or 1e2; a duplicate key's later value wins; `extras` any type), the schema (`null` is not an optional
+# property's value), every index in range, and the prose: buffer-view and accessor bounds, alignment and strides, the
+# attribute, index, morph and animation-output type tables, counts per topology, min/max equal to the data, sparse
+# indices increasing, animation inputs increasing and finite, the node hierarchy a forest, skins with a common
+# ancestor, matrices with last row (0, 0, 0, 1) and no zero column or determinant. Not checked: the MUSTs with no
+# exact test ("close to one", "unit within the margin of floating-point precision") and image contents.
+# The readers: a triangle list with positions becomes vertices (position, normal, TEXCOORD_0, COLOR_0; implicit flat
+# normals when NORMAL is absent) and indices; images are their bytes (a view's, a data URL's; external: empty).
+# Normalized integers are c/k rounded once; JSON decimals their binary64, narrowed; a node matrix is decomposed as
+# `Transform::decomposed` does with every step exact. Fixtures: tests/golden/gltf/ (the recorded 146, and
+# scripts/oracle/gen_gltf.py's spec_* families).
 
-def f32_div(a, b):
-    if b == 0.0:
-        if a == 0.0 or math.isnan(a):
-            return math.nan
-        return math.copysign(math.inf, a) * math.copysign(1.0, b)
-    return r32(a / b)
+# ── refusal ────────────────────────────────────────────────────────────────────────────
+
+class GlRefuse(Exception):
+    """The document breaks a glTF 2.0 MUST (or needs what the loader can't read); args[0] says which."""
 
 
-def f32_sqrt(x):
-    return math.nan if math.isnan(x) or x < 0 else r32(math.sqrt(x))
+def _no(cond, why):
+    if cond:
+        raise GlRefuse(why)
 
 
-def f32_max(a, b):
-    if math.isnan(a):
-        return b
-    if math.isnan(b):
-        return a
-    return b if a < b else a
+# ── JSON (RFC 8259 and the spec's JSON Encoding rules) ─────────────────────────────────────
+
+class GlNum:
+    """A JSON number: its decimal text, exact (rule 5: an integer property MAY be written 100.0 or 1e2)."""
+    __slots__ = ("text", "d")
+
+    def __init__(self, text):
+        self.text = text
+        self.d = decimal.Decimal(text)
+
+    def is_int(self):
+        return self.d == self.d.to_integral_value()
+
+    def f64(self):
+        return float(self.text)            # rule 7: the binary64 nearest the decimal (overflow: ±inf)
+
+    def f32(self):
+        return r32(self.f64())            # soorat's f32, narrowed once from that binary64
+
+    def __repr__(self):
+        return f"GlNum({self.text})"
 
 
-class Glb:
-    """A fixture's JSON document (Python's json: decimals correctly rounded to f64) and BIN chunk."""
+def _reject_constant(c):
+    raise GlRefuse(f"{c} is not JSON")
+
+
+def gl_json(raw):
+    """The RFC 8259 document in raw (UTF-8, rule 1): a duplicate key's later value wins (rule 4); numbers as GlNum."""
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise GlRefuse("the JSON is not UTF-8")
+    old = sys.getrecursionlimit()
+    sys.setrecursionlimit(max(old, 200000))
+    try:
+        return _json.loads(text, parse_float=GlNum, parse_int=GlNum, parse_constant=_reject_constant,
+                           object_pairs_hook=dict)
+    except ValueError as e:
+        raise GlRefuse(f"not RFC 8259 JSON ({e})")
+    finally:
+        sys.setrecursionlimit(old)
+
+
+# ── the container (GLB 2 or JSON text) ────────────────────────────────────────────────────
+
+GLB_MAGIC, CHUNK_JSON, CHUNK_BIN = 0x46546C67, 0x4E4F534A, 0x004E4942
+
+
+class GlDoc:
+    def __init__(self, data):
+        self.glb = data[:4] == b"glTF"
+        self.bin = None
+        if self.glb:
+            text = self._glb(data)
+        else:
+            text = data
+        self.root = gl_json(text)
+
+    def _glb(self, data):
+        _no(len(data) < 12, "a GLB header is 12 bytes")
+        _magic, version, length = struct.unpack_from("<III", data, 0)
+        _no(version != 2, f"GLB container version {version} (this loader reads version 2)")
+        _no(length != len(data), f"the GLB header's length {length} is not the file's {len(data)}")
+        chunks, off = [], 12
+        while off < length:
+            _no(length - off < 8, "a chunk header past the end of the GLB")
+            cl, ct = struct.unpack_from("<II", data, off)
+            _no(cl > length - off - 8, "a chunk past the end of the GLB")
+            _no(cl % 4 != 0, "a chunk's end not 4-byte aligned")
+            chunks.append((ct, data[off + 8:off + 8 + cl]))
+            off += 8 + cl
+        _no(not chunks or chunks[0][0] != CHUNK_JSON, "the first chunk is not JSON")
+        for k, (ct, _) in enumerate(chunks[1:], 1):
+            _no(ct == CHUNK_JSON, "a second JSON chunk")
+            _no(ct == CHUNK_BIN and k != 1, "a BIN chunk not second")
+        if len(chunks) > 1 and chunks[1][0] == CHUNK_BIN:
+            self.bin = chunks[1][1]
+        return chunks[0][1]
+
+
+# ── the schema (the published JSON schemas; enums closed as the Properties Reference lists them) ──────────────────
+
+VERSION_RE = r"^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$"
+ID = ("id",)
+COMPONENT_TYPES = (5120, 5121, 5122, 5123, 5125, 5126)
+ACCESSOR_TYPES = ("SCALAR", "VEC2", "VEC3", "VEC4", "MAT2", "MAT3", "MAT4")
+
+
+def _o(child, props, req=(), dep=None):
+    p = {"extensions": ("ext",), "extras": ("any",)}
+    if child:
+        p["name"] = ("str", None, None)
+    p.update(props)
+    return {"props": p, "req": tuple(req), "dep": dep or {}}
+
+
+def _arr(item, lo=None, hi=None, unique=False):
+    return ("arr", item, lo, hi, unique)
+
+
+def _int(lo=None, hi=None, mult=None, enum=None):
+    return ("int", lo, hi, mult, enum)
+
+
+def _num(lo=None, hi=None, xlo=None):
+    return ("num", lo, hi, xlo)
+
+
+def _str(enum=None, pattern=None):
+    return ("str", enum, pattern)
+
+
+_TEXINFO = {"index": ID, "texCoord": _int(0)}
+
+GL_SCHEMA = {
+    "glTF": _o(False, {
+        "extensionsUsed": _arr(_str(), 1, None, True), "extensionsRequired": _arr(_str(), 1, None, True),
+        "accessors": _arr(("obj", "accessor"), 1), "animations": _arr(("obj", "animation"), 1),
+        "asset": ("obj", "asset"), "bufferViews": _arr(("obj", "bufferView"), 1), "buffers": _arr(("obj", "buffer"), 1),
+        "cameras": _arr(("obj", "camera"), 1), "images": _arr(("obj", "image"), 1),
+        "materials": _arr(("obj", "material"), 1), "meshes": _arr(("obj", "mesh"), 1), "nodes": _arr(("obj", "node"), 1),
+        "samplers": _arr(("obj", "sampler"), 1), "scene": ID, "scenes": _arr(("obj", "scene"), 1),
+        "skins": _arr(("obj", "skin"), 1), "textures": _arr(("obj", "texture"), 1)}, ["asset"], {"scene": ["scenes"]}),
+    "accessor": _o(True, {
+        "bufferView": ID, "byteOffset": _int(0), "componentType": _int(enum=COMPONENT_TYPES), "normalized": ("bool",),
+        "count": _int(1), "type": _str(ACCESSOR_TYPES), "max": _arr(_num(), 1, 16), "min": _arr(_num(), 1, 16),
+        "sparse": ("obj", "accessor.sparse")}, ["componentType", "count", "type"], {"byteOffset": ["bufferView"]}),
+    "accessor.sparse": _o(False, {
+        "count": _int(1), "indices": ("obj", "accessor.sparse.indices"), "values": ("obj", "accessor.sparse.values")},
+        ["count", "indices", "values"]),
+    "accessor.sparse.indices": _o(False, {"bufferView": ID, "byteOffset": _int(0),
+                                          "componentType": _int(enum=(5121, 5123, 5125))}, ["bufferView", "componentType"]),
+    "accessor.sparse.values": _o(False, {"bufferView": ID, "byteOffset": _int(0)}, ["bufferView"]),
+    "animation": _o(True, {"channels": _arr(("obj", "animation.channel"), 1),
+                           "samplers": _arr(("obj", "animation.sampler"), 1)}, ["channels", "samplers"]),
+    "animation.channel": _o(False, {"sampler": ID, "target": ("obj", "animation.channel.target")}, ["sampler", "target"]),
+    "animation.channel.target": _o(False, {"node": ID, "path": _str(("translation", "rotation", "scale", "weights"))},
+                                   ["path"]),
+    "animation.sampler": _o(False, {"input": ID, "interpolation": _str(("LINEAR", "STEP", "CUBICSPLINE")), "output": ID},
+                            ["input", "output"]),
+    "asset": _o(False, {"copyright": _str(), "generator": _str(), "version": _str(None, VERSION_RE),
+                        "minVersion": _str(None, VERSION_RE)}, ["version"]),
+    "buffer": _o(True, {"uri": _str(), "byteLength": _int(1)}, ["byteLength"]),
+    "bufferView": _o(True, {"buffer": ID, "byteOffset": _int(0), "byteLength": _int(1), "byteStride": _int(4, 252, 4),
+                            "target": _int(enum=(34962, 34963))}, ["buffer", "byteLength"]),
+    "camera": _o(True, {"orthographic": ("obj", "camera.orthographic"), "perspective": ("obj", "camera.perspective"),
+                        "type": _str(("perspective", "orthographic"))}, ["type"]),
+    "camera.orthographic": _o(False, {"xmag": _num(), "ymag": _num(), "zfar": _num(xlo=0), "znear": _num(0)},
+                              ["xmag", "ymag", "zfar", "znear"]),
+    "camera.perspective": _o(False, {"aspectRatio": _num(xlo=0), "yfov": _num(xlo=0), "zfar": _num(xlo=0),
+                                     "znear": _num(xlo=0)}, ["yfov", "znear"]),
+    "image": _o(True, {"uri": _str(), "mimeType": _str(("image/jpeg", "image/png")), "bufferView": ID}, [],
+                {"bufferView": ["mimeType"]}),
+    "material": _o(True, {
+        "pbrMetallicRoughness": ("obj", "material.pbrMetallicRoughness"), "normalTexture": ("obj", "material.normalTextureInfo"),
+        "occlusionTexture": ("obj", "material.occlusionTextureInfo"), "emissiveTexture": ("obj", "material.textureInfo"),
+        "emissiveFactor": _arr(_num(0, 1), 3, 3), "alphaMode": _str(("OPAQUE", "MASK", "BLEND")), "alphaCutoff": _num(0),
+        "doubleSided": ("bool",)}),
+    "material.pbrMetallicRoughness": _o(False, {
+        "baseColorFactor": _arr(_num(0, 1), 4, 4), "baseColorTexture": ("obj", "material.textureInfo"),
+        "metallicFactor": _num(0, 1), "roughnessFactor": _num(0, 1),
+        "metallicRoughnessTexture": ("obj", "material.textureInfo")}),
+    "material.textureInfo": _o(False, dict(_TEXINFO), ["index"]),
+    "material.normalTextureInfo": _o(False, dict(_TEXINFO, scale=_num()), ["index"]),
+    "material.occlusionTextureInfo": _o(False, dict(_TEXINFO, strength=_num(0, 1)), ["index"]),
+    "mesh": _o(True, {"primitives": _arr(("obj", "mesh.primitive"), 1), "weights": _arr(_num(), 1)}, ["primitives"]),
+    "mesh.primitive": _o(False, {"attributes": ("map", ID, 1), "indices": ID, "material": ID,
+                                 "mode": _int(enum=(0, 1, 2, 3, 4, 5, 6)), "targets": _arr(("map", ID, 0), 1)},
+                         ["attributes"]),
+    "node": _o(True, {"camera": ID, "children": _arr(ID, 1, None, True), "skin": ID, "matrix": _arr(_num(), 16, 16),
+                      "mesh": ID, "rotation": _arr(_num(-1, 1), 4, 4), "scale": _arr(_num(), 3, 3),
+                      "translation": _arr(_num(), 3, 3), "weights": _arr(_num(), 1)}, [],
+               {"skin": ["mesh"], "weights": ["mesh"]}),
+    "sampler": _o(True, {"magFilter": _int(enum=(9728, 9729)),
+                         "minFilter": _int(enum=(9728, 9729, 9984, 9985, 9986, 9987)),
+                         "wrapS": _int(enum=(10497, 33071, 33648)), "wrapT": _int(enum=(10497, 33071, 33648))}),
+    "scene": _o(True, {"nodes": _arr(ID, 1, None, True)}),
+    "skin": _o(True, {"inverseBindMatrices": ID, "skeleton": ID, "joints": _arr(ID, 1, None, True)}, ["joints"]),
+    "texture": _o(True, {"sampler": ID, "source": ID}),
+}
+
+
+def _is_num(v):
+    return isinstance(v, GlNum)
+
+
+def _ukey(v):
+    """JSON Schema's equality for uniqueItems: numbers by value."""
+    if isinstance(v, GlNum):
+        return ("n", v.d.normalize() if v.d else decimal.Decimal(0))
+    if isinstance(v, list):
+        return ("a", tuple(_ukey(x) for x in v))
+    if isinstance(v, dict):
+        return ("o", tuple(sorted((k, _ukey(x)) for k, x in v.items())))
+    return ("v", v)
+
+
+def _val(v, t, path):
+    kind = t[0]
+    if kind == "any":
+        return
+    if kind == "ext":
+        _no(not isinstance(v, dict), f"{path}: not an object")
+        for k, x in v.items():
+            _no(not isinstance(x, dict), f"{path}.{k}: an extension is not an object")
+        return
+    if kind in ("id", "int"):
+        _no(not _is_num(v) or not v.is_int(), f"{path}: not an integer")
+        lo, hi, mult, enum = (0, None, None, None) if kind == "id" else t[1:]
+        _no(lo is not None and v.d < lo, f"{path}: below {lo}")
+        _no(hi is not None and v.d > hi, f"{path}: above {hi}")
+        _no(mult is not None and v.d % mult != 0, f"{path}: not a multiple of {mult}")
+        _no(enum is not None and v.d not in enum, f"{path}: not an allowed value")
+        return
+    if kind == "num":
+        _no(not _is_num(v), f"{path}: not a number")
+        lo, hi, xlo = t[1:]
+        _no(lo is not None and v.d < lo, f"{path}: below {lo}")
+        _no(hi is not None and v.d > hi, f"{path}: above {hi}")
+        _no(xlo is not None and v.d <= xlo, f"{path}: not above {xlo}")
+        return
+    if kind == "str":
+        _no(not isinstance(v, str), f"{path}: not a string")
+        enum, pattern = t[1:]
+        _no(enum is not None and v not in enum, f"{path}: not an allowed value")
+        _no(pattern is not None and not re.search(pattern, v), f"{path}: not a version string")
+        return
+    if kind == "bool":
+        _no(not isinstance(v, bool), f"{path}: not a boolean")
+        return
+    if kind == "arr":
+        _no(not isinstance(v, list), f"{path}: not an array")
+        item, lo, hi, unique = t[1:]
+        _no(lo is not None and len(v) < lo, f"{path}: fewer than {lo} items")
+        _no(hi is not None and len(v) > hi, f"{path}: more than {hi} items")
+        _no(unique and len({_ukey(x) for x in v}) != len(v), f"{path}: items not unique")
+        for i, x in enumerate(v):
+            _val(x, item, f"{path}[{i}]")
+        return
+    if kind == "map":
+        _no(not isinstance(v, dict), f"{path}: not an object")
+        _no(len(v) < t[2], f"{path}: empty")
+        for k, x in v.items():
+            _val(x, t[1], f"{path}.{k}")
+        return
+    if kind == "obj":
+        _no(not isinstance(v, dict), f"{path}: not an object")
+        s = GL_SCHEMA[t[1]]
+        for r in s["req"]:
+            _no(r not in v, f"{path}: no {r}")
+        for k, deps in s["dep"].items():
+            _no(k in v and any(d not in v for d in deps), f"{path}: {k} without {deps}")
+        for k, x in v.items():
+            if k in s["props"]:
+                _val(x, s["props"][k], f"{path}.{k}")
+        if t[1] == "node":
+            _no("matrix" in v and any(k in v for k in ("translation", "rotation", "scale")),
+                f"{path}: a matrix and TRS properties")
+        if t[1] == "image":
+            _no(("uri" in v) == ("bufferView" in v), f"{path}: not exactly one of uri and bufferView")
+        return
+    raise AssertionError(kind)
+
+
+def gl_schema(root):
+    _val(root, ("obj", "glTF"), "$")
+
+
+# ── accessors' layout (§3.6.2) ─────────────────────────────────────────────────────────────
+
+CSIZE = {5120: 1, 5121: 1, 5122: 2, 5123: 2, 5125: 4, 5126: 4}
+CFMT = {5120: "b", 5121: "B", 5122: "h", 5123: "H", 5125: "I", 5126: "f"}
+NCOMP = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4, "MAT2": 4, "MAT3": 9, "MAT4": 16}
+EFFECTIVE = {(5120, False): "sint8", (5120, True): "snorm8", (5121, False): "uint8", (5121, True): "unorm8",
+             (5122, False): "sint16", (5122, True): "snorm16", (5123, False): "uint16", (5123, True): "unorm16",
+             (5125, False): "uint32", (5126, False): "float32"}
+INDEX_TYPES = {"uint8", "uint16", "uint32"}
+RESTART = {"uint8": 255, "uint16": 65535, "uint32": 4294967295}
+NORM = {"snorm8": (127, -127), "unorm8": (255, 0), "snorm16": (32767, -32767), "unorm16": (65535, 0)}
+
+ATTR_TABLE = {"POSITION": ({"VEC3"}, {"float32"}), "NORMAL": ({"VEC3"}, {"float32"}),
+              "TANGENT": ({"VEC4"}, {"float32"}), "TEXCOORD": ({"VEC2"}, {"float32", "unorm8", "unorm16"}),
+              "COLOR": ({"VEC3", "VEC4"}, {"float32", "unorm8", "unorm16"}), "JOINTS": ({"VEC4"}, {"uint8", "uint16"}),
+              "WEIGHTS": ({"VEC4"}, {"float32", "unorm8", "unorm16"})}
+_SNU = {"float32", "snorm8", "snorm16", "unorm8", "unorm16"}
+MORPH_TABLE = {"POSITION": ({"VEC3"}, {"float32"}), "NORMAL": ({"VEC3"}, {"float32"}),
+               "TANGENT": ({"VEC3"}, {"float32"}), "TEXCOORD": ({"VEC2"}, _SNU), "COLOR": ({"VEC3", "VEC4"}, _SNU)}
+OUTPUT_TABLE = {"translation": ("VEC3", {"float32"}), "rotation": ("VEC4", _SNU), "scale": ("VEC3", {"float32"}),
+                "weights": ("SCALAR", _SNU)}
+_INDEXED = ("TEXCOORD", "COLOR", "JOINTS", "WEIGHTS")
+_SEM_RE = re.compile(r"^(TEXCOORD|COLOR|JOINTS|WEIGHTS)_(0|[1-9][0-9]{0,8})$")
+
+
+def semantic(name):
+    """(semantic, set) for a semantic this Specification defines, (None, None) for another name (application-specific,
+    extension-defined, or outside the Specification: allowed); refuses an indexed name without a valid index."""
+    if name in ("POSITION", "NORMAL", "TANGENT"):
+        return name, None
+    if name.startswith(tuple(s + "_" for s in _INDEXED)):
+        m = _SEM_RE.match(name)
+        _no(m is None, f"the attribute {name!r}: not a valid indexed semantic")
+        return m.group(1), int(m.group(2))
+    return None, None
+
+
+def elem_size(ct, typ):
+    cs = CSIZE[ct]
+    if typ.startswith("MAT"):
+        n = int(typ[3])
+        return n * (-(-cs * n // 4) * 4)
+    return cs * NCOMP[typ]
+
+
+def comp_offsets(ct, typ):
+    """Each component's byte offset in an element (column-major matrices, columns padded to 4 bytes)."""
+    cs = CSIZE[ct]
+    if typ.startswith("MAT"):
+        n = int(typ[3])
+        col = -(-cs * n // 4) * 4
+        return [c * col + r * cs for c in range(n) for r in range(n)]
+    return [k * cs for k in range(NCOMP[typ])]
+
+
+def _i(v, dflt=None):
+    return dflt if v is None else int(v.d)
+
+
+def _parse_data_url(uri):
+    """(media type, bytes) of a data: URL (RFC 2397), or None for another IRI or a data: URL that doesn't parse or
+    decode: like an external file, a resource this loader can't resolve (§3.8.3: an image's content is then
+    implementation-dependent; a buffer's data is unavailable)."""
+    if not uri.lower().startswith("data:"):
+        return None
+    head, sep, body = uri[5:].partition(",")
+    if not sep:
+        return None
+    parts = head.split(";")
+    b64 = parts[-1].lower() == "base64"
+    if b64:
+        parts = parts[:-1]
+    media = parts[0].strip().lower() if parts and parts[0] else "text/plain"
+    try:
+        if b64:
+            data = base64.b64decode(body, validate=True)
+        else:
+            data = bytes(int(body[i + 1:i + 3], 16) if c == "%" else ord(c)
+                         for i, c in enumerate(body) if not (i > 0 and "%" in body[max(0, i - 2):i]))
+    except ValueError:
+        return None
+    return media, data
+
+
+# ── the model ─────────────────────────────────────────────────────────────────────────────
+
+def effective(a):
+    return EFFECTIVE.get((_i(a["componentType"]), bool(a.get("normalized", False))))
+
+
+class GlModel:
+    """A glTF 2.0 document checked against every MUST decidable exactly from its JSON and binary data (refusing with
+    GlRefuse), with readers for soorat's loaders."""
 
     def __init__(self, data):
-        self.bin = b""
-        text = data
-        if data[:4] == b"glTF":
-            jl = struct.unpack_from("<I", data, 12)[0]
-            text = data[20:20 + jl]
-            rest = data[20 + jl:]
-            if len(rest) >= 8:
-                bl = struct.unpack_from("<I", rest, 0)[0]
-                self.bin = rest[8:8 + bl]
-        self.doc = _json.loads(text.decode("utf-8").rstrip("\x00 \t\r\n"))
+        self.doc = GlDoc(data)
+        self.r = self.doc.root
+        gl_schema(self.r)
+        self.coll = {k: self.r.get(k, []) for k in ("accessors", "animations", "buffers", "bufferViews", "cameras",
+                                                    "images", "materials", "meshes", "nodes", "samplers", "scenes",
+                                                    "skins", "textures")}
+        self._refs()
+        self._asset_and_extensions()
+        self._buffers()
+        self._uses()
+        self._views()
+        self._accessors()
+        self._meshes()
+        self._hierarchy()
+        self._skins()
+        self._animations()
+        self._cameras()
+        self._materials()
 
-    def coll(self, key):
-        v = self.doc.get(key)
-        return v if isinstance(v, list) else []
+    def c(self, k):
+        return self.coll[k]
 
-    def view_slice(self, vi):
-        v = self.coll("bufferViews")[vi]
-        b = self.coll("buffers")[v["buffer"] & 0xFFFFFFFF]
-        data = self.bin if b.get("uri") is None else b""
-        off = v.get("byteOffset") or 0
-        ln = v["byteLength"]
-        if off > len(data) or ln > len(data) - off:
-            return None
-        return data[off:off + ln]
+    # ── references (§3.3: every index points at an existing element) ──
+    def _refs(self):
+        def chk(v, coll, path, within=None):
+            if v is None:
+                return
+            n = len(within) if within is not None else len(self.c(coll))
+            _no(v.d >= n, f"{path}: index {v.text} out of range ({n} {coll})")
 
-    def items(self, vi, start, count, esize):
-        sl = self.view_slice(vi)
-        if sl is None or count <= 0:
-            return None
-        stride = self.coll("bufferViews")[vi].get("byteStride") or esize
-        span = stride * (count - 1) + esize
-        if start > len(sl) or span > len(sl) - start:
-            return None
-        if stride < esize:
-            raise RuntimeError("stride below the element size")
-        return [sl[start + k * stride:start + k * stride + esize] for k in range(count)]
+        r = self.r
+        chk(r.get("scene"), "scenes", "$.scene")
+        for i, s in enumerate(self.c("scenes")):
+            for k, x in enumerate(s.get("nodes", [])):
+                chk(x, "nodes", f"scenes[{i}].nodes[{k}]")
+        for i, n in enumerate(self.c("nodes")):
+            chk(n.get("camera"), "cameras", f"nodes[{i}].camera")
+            chk(n.get("mesh"), "meshes", f"nodes[{i}].mesh")
+            chk(n.get("skin"), "skins", f"nodes[{i}].skin")
+            for k, x in enumerate(n.get("children", [])):
+                chk(x, "nodes", f"nodes[{i}].children[{k}]")
+        for i, s in enumerate(self.c("skins")):
+            chk(s.get("inverseBindMatrices"), "accessors", f"skins[{i}].inverseBindMatrices")
+            chk(s.get("skeleton"), "nodes", f"skins[{i}].skeleton")
+            for k, x in enumerate(s["joints"]):
+                chk(x, "nodes", f"skins[{i}].joints[{k}]")
+        for i, m in enumerate(self.c("meshes")):
+            for j, p in enumerate(m["primitives"]):
+                for k, x in p["attributes"].items():
+                    chk(x, "accessors", f"meshes[{i}].primitives[{j}].attributes.{k}")
+                chk(p.get("indices"), "accessors", f"meshes[{i}].primitives[{j}].indices")
+                chk(p.get("material"), "materials", f"meshes[{i}].primitives[{j}].material")
+                for t, tg in enumerate(p.get("targets", [])):
+                    for k, x in tg.items():
+                        chk(x, "accessors", f"meshes[{i}].primitives[{j}].targets[{t}].{k}")
+        for i, a in enumerate(self.c("accessors")):
+            chk(a.get("bufferView"), "bufferViews", f"accessors[{i}].bufferView")
+            if "sparse" in a:
+                chk(a["sparse"]["indices"]["bufferView"], "bufferViews", f"accessors[{i}].sparse.indices.bufferView")
+                chk(a["sparse"]["values"]["bufferView"], "bufferViews", f"accessors[{i}].sparse.values.bufferView")
+        for i, v in enumerate(self.c("bufferViews")):
+            chk(v["buffer"], "buffers", f"bufferViews[{i}].buffer")
+        for i, t in enumerate(self.c("textures")):
+            chk(t.get("sampler"), "samplers", f"textures[{i}].sampler")
+            chk(t.get("source"), "images", f"textures[{i}].source")
+        for i, im in enumerate(self.c("images")):
+            chk(im.get("bufferView"), "bufferViews", f"images[{i}].bufferView")
+        for i, m in enumerate(self.c("materials")):
+            for path, ti in self._texinfos(m):
+                chk(ti["index"], "textures", f"materials[{i}].{path}.index")
+        for i, an in enumerate(self.c("animations")):
+            for k, ch in enumerate(an["channels"]):
+                chk(ch["sampler"], "samplers", f"animations[{i}].channels[{k}].sampler", an["samplers"])
+                chk(ch["target"].get("node"), "nodes", f"animations[{i}].channels[{k}].target.node")
+            for k, s in enumerate(an["samplers"]):
+                chk(s["input"], "accessors", f"animations[{i}].samplers[{k}].input")
+                chk(s["output"], "accessors", f"animations[{i}].samplers[{k}].output")
 
-    def read(self, ai, esize):
-        a = self.coll("accessors")[ai]
-        count, bv, off, sp = a["count"], a.get("bufferView"), a.get("byteOffset") or 0, a.get("sparse")
-        if sp is None:
-            return None if bv is None else self.items(bv & 0xFFFFFFFF, off, count, esize)
-        base = self.items(bv & 0xFFFFFFFF, off, count, esize) if bv is not None else [bytes(esize)] * count
-        if base is None:
-            return None
-        si, sv, sc = sp["indices"], sp["values"], sp["count"]
-        isz = {5121: 1, 5123: 2, 5125: 4}[si["componentType"] & 0xFFFFFFFF]
-        ix = self.items(si["bufferView"] & 0xFFFFFFFF, si.get("byteOffset") or 0, sc, isz)
-        vals = self.items(sv["bufferView"] & 0xFFFFFFFF, sv.get("byteOffset") or 0, sc, esize)
-        if ix is None or vals is None:
-            return None
-        nxt = 0
-        out = list(base)
-        for c in range(count):
-            if nxt < sc and int.from_bytes(ix[nxt], "little") == c:
-                out[c] = vals[nxt]
-                nxt += 1
+    @staticmethod
+    def _texinfos(m):
+        out = []
+        pbr = m.get("pbrMetallicRoughness", {})
+        for k in ("baseColorTexture", "metallicRoughnessTexture"):
+            if k in pbr:
+                out.append((f"pbrMetallicRoughness.{k}", pbr[k]))
+        for k in ("normalTexture", "occlusionTexture", "emissiveTexture"):
+            if k in m:
+                out.append((k, m[k]))
         return out
 
+    # ── asset version (§3.2) and extensions (§3.12) ──
+    def _asset_and_extensions(self):
+        asset = self.r["asset"]
 
-R255, R65535, R127, R32767 = (r32(1.0 / k) for k in (255.0, 65535.0, 127.0, 32767.0))
-
-
-def gl_norm(ct, item, c):
-    if ct == 5126:
-        return struct.unpack_from("<f", item, 4 * c)[0]
-    if ct == 5121:
-        return r32(item[c] * R255)
-    if ct == 5123:
-        return r32(struct.unpack_from("<H", item, 2 * c)[0] * R65535)
-    if ct == 5120:
-        return f32_max(r32(struct.unpack_from("<b", item, c)[0] * R127), -1.0)
-    return f32_max(r32(struct.unpack_from("<h", item, 2 * c)[0] * R32767), -1.0)
-
-
-def gl_semantic(k):
-    for pre, kind in (("COLOR_", 4), ("TEXCOORD_", 5), ("JOINTS_", 6), ("WEIGHTS_", 7)):
-        if k.startswith(pre):
-            d = k[len(pre):]
-            d = d[1:] if d.startswith("+") else d
-            return (kind, int(d)) if d.isdigit() and int(d) < 2 ** 32 else (0, 0)
-    return ({"POSITION": 1, "NORMAL": 2, "TANGENT": 3}.get(k, 0), 0)
-
-
-def gl_attr(at, kind, sset=0):
-    found = None
-    for k, v in at.items():
-        if gl_semantic(k) == (kind, sset):
-            found = v & 0xFFFFFFFF
-    return found
-
-
-def gltf_meshes_ref(g):
-    images = []
-    for im in g.coll("images"):
-        if im.get("bufferView") is not None:
-            sl = g.view_slice(im["bufferView"] & 0xFFFFFFFF)
-            images.append(list(sl) if sl is not None else [])
+        def ver(s):
+            a, b = s.split(".")
+            return int(a), int(b)
+        v = ver(asset["version"])
+        if "minVersion" in asset:
+            mv = ver(asset["minVersion"])
+            _no(mv > v, "asset.minVersion is greater than asset.version")
+            _no(mv > (2, 0), f"asset.minVersion {asset['minVersion']}: this loader supports glTF 2.0")
         else:
-            images.append([])
+            _no(v[0] != 2, f"asset.version {asset['version']}: this loader supports glTF 2.0")
+        used = set(self.r.get("extensionsUsed", []))
+        req = self.r.get("extensionsRequired", [])
+        # Each required name must also be in extensionsUsed (§3.12), but this loader supports no extension, so any
+        # required one is refused first.
+        if req:
+            raise GlRefuse(f"the required extension {req[0]} is not supported")
+        missing = sorted(set(self._ext_names(self.r, "glTF")) - used)
+        _no(bool(missing), f"the extension {missing[0] if missing else ''} is not listed in extensionsUsed")
+
+    def _ext_names(self, v, typ):
+        """The extension names used by the glTF objects in v (typed by the schema), extras and extensions excluded."""
+        s = GL_SCHEMA[typ]
+        out = list(v.get("extensions", {}).keys())
+        for k, x in v.items():
+            t = s["props"].get(k)
+            if t is None:
+                continue
+            if t[0] == "obj":
+                out += self._ext_names(x, t[1])
+            elif t[0] == "arr" and t[1][0] == "obj":
+                for y in x:
+                    out += self._ext_names(y, t[1][1])
+        return out
+
+    # ── buffers (§3.6.1) ──
+    def _buffers(self):
+        self.bufdata = []
+        for i, b in enumerate(self.c("buffers")):
+            bl = _i(b["byteLength"])
+            uri = b.get("uri")
+            data = None
+            if uri is None:
+                if self.doc.glb and i == 0:
+                    _no(self.doc.bin is None, "buffers[0] is GLB-stored but the GLB has no BIN chunk")
+                    _no(len(self.doc.bin) < bl, "the BIN chunk is shorter than buffers[0].byteLength")
+                    data = self.doc.bin
+            else:
+                du = _parse_data_url(uri)
+                if du is not None:
+                    _no(du[0] not in ("application/octet-stream", "application/gltf-buffer"),
+                        f"buffers[{i}]: a data URL of media type {du[0]}")
+                    _no(len(du[1]) < bl, f"buffers[{i}]: the data URL holds fewer than byteLength bytes")
+                    data = du[1]
+            self.bufdata.append(None if data is None else data[:bl])
+
+    def view_bytes(self, vi):
+        v = self.c("bufferViews")[vi]
+        data = self.bufdata[_i(v["buffer"])]
+        if data is None:
+            return None
+        off = _i(v.get("byteOffset"), 0)
+        return data[off:off + _i(v["byteLength"])]
+
+    # ── what each accessor and view is used for ──
+    def _uses(self):
+        A = self.c("accessors")
+        self.acc_use = [set() for _ in A]
+        self.view_use = [set() for _ in self.c("bufferViews")]
+        self.attr_views = {}
+        for m in self.c("meshes"):
+            for p in m["primitives"]:
+                if "indices" in p:
+                    self.acc_use[_i(p["indices"])].add("index")
+                for x in p["attributes"].values():
+                    self.acc_use[_i(x)].add("attribute")
+                for tg in p.get("targets", []):
+                    for x in tg.values():
+                        self.acc_use[_i(x)].add("attribute")
+        for s in self.c("skins"):
+            if "inverseBindMatrices" in s:
+                self.acc_use[_i(s["inverseBindMatrices"])].add("ibm")
+        for an in self.c("animations"):
+            for s in an["samplers"]:
+                self.acc_use[_i(s["input"])].add("input")
+                self.acc_use[_i(s["output"])].add("output")
+        for ai, a in enumerate(A):
+            if "bufferView" in a:
+                self.view_use[_i(a["bufferView"])].add(("accessor", ai))
+            if "sparse" in a:
+                self.view_use[_i(a["sparse"]["indices"]["bufferView"])].add(("sparse", ai))
+                self.view_use[_i(a["sparse"]["values"]["bufferView"])].add(("sparse", ai))
+        for ii, im in enumerate(self.c("images")):
+            if "bufferView" in im:
+                self.view_use[_i(im["bufferView"])].add(("image", ii))
+
+    # ── buffer views (§3.6.1.2) ──
+    def _views(self):
+        B = self.c("buffers")
+        for vi, v in enumerate(self.c("bufferViews")):
+            off, ln = _i(v.get("byteOffset"), 0), _i(v["byteLength"])
+            _no(off + ln > _i(B[_i(v["buffer"])]["byteLength"]), f"bufferViews[{vi}] runs past its buffer")
+            stride = _i(v.get("byteStride"))
+            _no(stride is not None and stride > ln, f"bufferViews[{vi}].byteStride exceeds its byteLength")
+            kinds = set()
+            for kind, k in self.view_use[vi]:
+                if kind == "accessor":
+                    u = self.acc_use[k]
+                    if u:          # an accessor nothing uses holds no kind of data
+                        kinds |= {x for x in u if x in ("index", "attribute", "ibm")} or {"other"}
+                else:
+                    kinds.add(kind)
+            for special in ("index", "attribute", "ibm"):
+                _no(special in kinds and len(kinds) > 1, f"bufferViews[{vi}] holds {special} data and other data")
+            _no("image" in kinds and len(self.view_use[vi]) > 1 and any(k != "image" for k, _ in self.view_use[vi]),
+                f"bufferViews[{vi}] is an image's and an accessor's")
+            if "target" in v:
+                t = _i(v["target"])
+                ok = kinds <= {"index"} if t == 34963 else kinds <= {"attribute"}
+                _no(not ok, f"bufferViews[{vi}].target doesn't match its data")
+            if stride is not None:
+                _no(bool(kinds - {"attribute"}), f"bufferViews[{vi}] defines byteStride for non-attribute data")
+            nattr = sum(1 for kind, k in self.view_use[vi] if kind == "accessor" and "attribute" in self.acc_use[k])
+            _no(nattr > 1 and stride is None, f"bufferViews[{vi}] is shared by vertex attributes without byteStride")
+
+    # ── accessors (§3.6.2) ──
+    def _accessors(self):
+        V_ = self.c("bufferViews")
+        self.elems = {}
+        for ai, a in enumerate(self.c("accessors")):
+            ct, typ, cnt = _i(a["componentType"]), a["type"], _i(a["count"])
+            norm = a.get("normalized", False)
+            _no(norm and ct in (5125, 5126), f"accessors[{ai}] is normalized with componentType {ct}")
+            _no(ct == 5125 and self.acc_use[ai] - {"index"}, f"accessors[{ai}]: UNSIGNED_INT outside indices")
+            _no(ct == 5125 and not self.acc_use[ai], f"accessors[{ai}]: UNSIGNED_INT outside indices")
+            cs, size = CSIZE[ct], elem_size(ct, typ)
+            for k in ("min", "max"):
+                _no(k in a and len(a[k]) != NCOMP[typ], f"accessors[{ai}].{k} has {len(a.get(k, []))} components")
+            if "bufferView" in a:
+                v = V_[_i(a["bufferView"])]
+                off, voff = _i(a.get("byteOffset"), 0), _i(v.get("byteOffset"), 0)
+                stride = _i(v.get("byteStride"))
+                st = size if stride is None else stride
+                _no(off % cs or voff % cs, f"accessors[{ai}]: an offset not a multiple of its component size")
+                _no(off + (cnt - 1) * st + size > _i(v["byteLength"]), f"accessors[{ai}] runs past its buffer view")
+                _no(stride is not None and stride < size, f"accessors[{ai}]: byteStride below the element size")
+                if "attribute" in self.acc_use[ai]:
+                    _no(off % 4 or (cs % 4 and stride is None), f"accessors[{ai}]: vertex attribute not 4-byte aligned")
+            if "sparse" in a:
+                sp = a["sparse"]
+                sc = _i(sp["count"])
+                _no(sc > cnt, f"accessors[{ai}].sparse.count exceeds count")
+                si, sv = sp["indices"], sp["values"]
+                ict = _i(si["componentType"])
+                isz = CSIZE[ict]
+                iv, vv = V_[_i(si["bufferView"])], V_[_i(sv["bufferView"])]
+                ioff, voff2 = _i(si.get("byteOffset"), 0), _i(sv.get("byteOffset"), 0)
+                _no(ioff % isz or _i(iv.get("byteOffset"), 0) % isz, f"accessors[{ai}]: sparse indices misaligned")
+                _no(voff2 % cs or _i(vv.get("byteOffset"), 0) % cs, f"accessors[{ai}]: sparse values misaligned")
+                _no(ioff + sc * isz > _i(iv["byteLength"]), f"accessors[{ai}]: sparse indices past their view")
+                _no(voff2 + sc * size > _i(vv["byteLength"]), f"accessors[{ai}]: sparse values past their view")
+            els = self._read_raw(ai)
+            self.elems[ai] = els
+            if els is None:
+                continue
+            if "min" in a or "max" in a:
+                self._bounds(ai, a, els)
+
+    def _read_raw(self, ai):
+        """The accessor's elements (lists of raw component values, sparse applied), or None when a buffer it reads
+        isn't available (external or undefined); checks the sparse indices (strictly increasing, below count)."""
+        a = self.c("accessors")[ai]
+        ct, typ, cnt = _i(a["componentType"]), a["type"], _i(a["count"])
+        offs, fmt = comp_offsets(ct, typ), "<" + CFMT[ct]
+        size = elem_size(ct, typ)
+
+        def elems(data, start, stride, n):
+            return [[struct.unpack_from(fmt, data, start + i * stride + o)[0] for o in offs] for i in range(n)]
+        if "bufferView" in a:
+            vb = self.view_bytes(_i(a["bufferView"]))
+            if vb is None:
+                return None
+            v = self.c("bufferViews")[_i(a["bufferView"])]
+            out = elems(vb, _i(a.get("byteOffset"), 0), _i(v.get("byteStride"), size), cnt)
+        else:
+            out = [[0] * len(offs) for _ in range(cnt)]
+        if "sparse" in a:
+            sp = a["sparse"]
+            sc = _i(sp["count"])
+            ib, vb2 = self.view_bytes(_i(sp["indices"]["bufferView"])), self.view_bytes(_i(sp["values"]["bufferView"]))
+            if ib is None or vb2 is None:
+                return None
+            ict = _i(sp["indices"]["componentType"])
+            idx = [struct.unpack_from("<" + CFMT[ict], ib, _i(sp["indices"].get("byteOffset"), 0) + k * CSIZE[ict])[0]
+                   for k in range(sc)]
+            _no(any(b <= x for x, b in zip(idx, idx[1:])), f"accessors[{ai}]: sparse indices not strictly increasing")
+            _no(any(x >= cnt for x in idx), f"accessors[{ai}]: a sparse index past count")
+            vals = elems(vb2, _i(sp["values"].get("byteOffset"), 0), size, sc)
+            for x, val in zip(idx, vals):
+                out[x] = val
+        return out
+
+    def _bounds(self, ai, a, els):
+        """§3.6.2.5: min/max match the accessed values exactly (integer types, as integers before normalization) or,
+        for floats, after rounding to float32."""
+        ct = _i(a["componentType"])
+        for k, pick in (("min", min), ("max", max)):
+            if k not in a:
+                continue
+            for c, jv in enumerate(a[k]):
+                col = [e[c] for e in els]
+                _no(any(isinstance(x, float) and math.isnan(x) for x in col), f"accessors[{ai}].{k}: NaN data")
+                actual = pick(col)
+                if ct == 5126:
+                    ok = jv.f32() == actual
+                else:
+                    ok = jv.d == actual
+                _no(not ok, f"accessors[{ai}].{k}[{c}] = {jv.text} doesn't match the data ({actual})")
+
+    def eff(self, ai):
+        """The accessor's elements as effective values: floats (normalized integers c/k rounded once to f32, §3.6.2.2),
+        or integers."""
+        a = self.c("accessors")[ai]
+        els = self.elems[ai]
+        if els is None:
+            return None
+        e = effective(a)
+        if e in NORM:
+            k, lo = NORM[e]
+            return [[_rn32_q(_Q(max(c, lo), k)) for c in el] for el in els]
+        return els
+
+    # ── meshes (§3.7.2) ──
+    def _meshes(self):
+        A = self.c("accessors")
+        self.mesh_targets = []
+        for mi, m in enumerate(self.c("meshes")):
+            ntargets = None
+            for pi, p in enumerate(m["primitives"]):
+                where = f"meshes[{mi}].primitives[{pi}]"
+                at = p["attributes"]
+                sets = {}
+                counts = set()
+                for name, x in at.items():
+                    sem, k = semantic(name)
+                    a = A[_i(x)]
+                    counts.add(_i(a["count"]))
+                    if sem is None:
+                        continue
+                    types, comps = ATTR_TABLE[sem]
+                    _no(a["type"] not in types or effective(a) not in comps, f"{where}.attributes.{name}: wrong type")
+                    if k is not None:
+                        sets.setdefault(sem, set()).add(k)
+                    self._finite(_i(x), f"{where}.attributes.{name}")
+                    els = self.elems[_i(x)]
+                    if sem == "POSITION":
+                        _no("min" not in a or "max" not in a, f"{where}: POSITION without min and max")
+                    if sem == "TANGENT" and els is not None:
+                        _no(any(abs(e[3]) != 1.0 for e in els), f"{where}: a TANGENT w that is not ±1")
+                    if sem == "COLOR" and k == 0 and els is not None and effective(a) == "float32":
+                        _no(any(not 0.0 <= c <= 1.0 for e in els for c in e), f"{where}: COLOR_0 outside [0, 1]")
+                    if sem == "WEIGHTS" and els is not None:
+                        _no(any(c < 0 for e in els for c in e), f"{where}: a negative weight")
+                for sem, ks in sets.items():
+                    _no(ks != set(range(len(ks))), f"{where}: {sem}_n indices with a gap")
+                _no(sets.get("JOINTS", set()) != sets.get("WEIGHTS", set()), f"{where}: JOINTS_n without WEIGHTS_n")
+                _no(len(counts) > 1, f"{where}: attribute accessors of different counts")
+                nverts = counts.pop()
+                self._weights(where, at)
+                if "indices" in p:
+                    ia = A[_i(p["indices"])]
+                    _no(ia["type"] != "SCALAR" or effective(ia) not in INDEX_TYPES, f"{where}.indices: wrong type")
+                    iels = self.elems[_i(p["indices"])]
+                    if iels is not None:
+                        _no(any(e[0] >= nverts for e in iels), f"{where}: an index past the vertex count")
+                        _no(any(e[0] == RESTART[effective(ia)] for e in iels), f"{where}: a primitive restart index")
+                    n = _i(ia["count"])
+                else:
+                    n = nverts
+                mode = _i(p.get("mode"), 4)
+                need = {0: n >= 1, 1: n % 2 == 0, 2: n >= 2, 3: n >= 2, 4: n % 3 == 0, 5: n >= 3, 6: n >= 3}[mode]
+                _no(not need, f"{where}: {n} vertices for mode {mode}")
+                tg = p.get("targets")
+                if tg is not None:
+                    _no(ntargets is not None and len(tg) != ntargets, f"meshes[{mi}]: primitives of different morph counts")
+                    ntargets = len(tg)
+                    for t, target in enumerate(tg):
+                        for name, x in target.items():
+                            _no(name not in at, f"{where}.targets[{t}].{name}: not among the attributes")
+                            sem, _k = semantic(name)
+                            a = A[_i(x)]
+                            _no(_i(a["count"]) != nverts, f"{where}.targets[{t}].{name}: a different count")
+                            if sem is None:
+                                continue
+                            _no(sem not in MORPH_TABLE, f"{where}.targets[{t}].{name}: not morphable")
+                            types, comps = MORPH_TABLE[sem]
+                            _no(a["type"] not in types or effective(a) not in comps, f"{where}.targets[{t}].{name}: wrong type")
+                            if sem == "POSITION":
+                                _no("min" not in a or "max" not in a, f"{where}.targets[{t}]: POSITION without min and max")
+                            self._finite(_i(x), f"{where}.targets[{t}].{name}")
+            nt = ntargets or 0
+            self.mesh_targets.append(nt)
+            _no("weights" in m and len(m["weights"]) != nt, f"meshes[{mi}].weights doesn't match its morph targets")
+
+    def _finite(self, ai, where):
+        a = self.c("accessors")[ai]
+        els = self.elems[ai]
+        if _i(a["componentType"]) == 5126 and els is not None:
+            _no(any(not math.isfinite(c) for e in els for c in e), f"{where}: an infinite or NaN value")
+
+    def _weights(self, where, at):
+        """§3.7.3.3: weights unorm-only sum to exactly 1; joints with nonzero weight unique per vertex."""
+        A = self.c("accessors")
+        pairs = []
+        k = 0
+        while f"JOINTS_{k}" in at and f"WEIGHTS_{k}" in at:
+            pairs.append((_i(at[f"JOINTS_{k}"]), _i(at[f"WEIGHTS_{k}"])))
+            k += 1
+        if not pairs:
+            return
+        if any(self.elems[j] is None or self.elems[w] is None for j, w in pairs):
+            return
+        allu = all(effective(A[w]) in ("unorm8", "unorm16") for _j, w in pairs)
+        n = len(self.elems[pairs[0][0]])
+        for vtx in range(n):
+            total, seen = _Q(0), set()
+            for j, w in pairs:
+                e = effective(A[w])
+                for jc, wc in zip(self.elems[j][vtx], self.elems[w][vtx]):
+                    wq = _Q(wc, NORM[e][0]) if e in NORM else _Q(wc)
+                    total += wq
+                    if wq != 0:
+                        _no(jc in seen, f"{where}: a joint repeated with nonzero weight")
+                        seen.add(jc)
+            _no(allu and total != 1, f"{where}: unorm weights that don't sum to 1")
+
+    # ── nodes (§3.5) ──
+    def _hierarchy(self):
+        N = self.c("nodes")
+        self.parent = [None] * len(N)
+        for i, n in enumerate(N):
+            for c in n.get("children", []):
+                c = _i(c)
+                _no(self.parent[c] is not None, f"nodes[{c}] has two parents")
+                self.parent[c] = i
+        for i in range(len(N)):
+            seen, k = set(), i
+            while k is not None:
+                _no(k in seen, f"nodes[{i}]: a cycle in the node hierarchy")
+                seen.add(k)
+                k = self.parent[k]
+        for si, s in enumerate(self.c("scenes")):
+            for x in s.get("nodes", []):
+                _no(self.parent[_i(x)] is not None, f"scenes[{si}]: nodes[{x.text}] is not a root")
+        for i, n in enumerate(N):
+            if "matrix" in n:
+                m = [x.f64() for x in n["matrix"]]
+                _no((m[3], m[7], m[11], m[15]) != (0.0, 0.0, 0.0, 1.0), f"nodes[{i}].matrix: last row not (0, 0, 0, 1)")
+                # no column all zeros (§3.5.2) follows: such a column makes the determinant zero
+                f = [r32(x) for x in m]
+                _no(_det3(f) == 0, f"nodes[{i}].matrix: a zero determinant")
+            if "mesh" in n:
+                nt = self.mesh_targets[_i(n["mesh"])]
+                _no("weights" in n and len(n["weights"]) != nt, f"nodes[{i}].weights doesn't match the morph targets")
+        self.roots = [self._root(i) for i in range(len(N))]
+
+    def _root(self, i):
+        while self.parent[i] is not None:
+            i = self.parent[i]
+        return i
+
+    def ancestors(self, i):
+        out = []
+        while i is not None:
+            out.append(i)
+            i = self.parent[i]
+        return out
+
+    def scene_nodes(self, si):
+        s = self.c("scenes")[si]
+        roots = {_i(x) for x in s.get("nodes", [])}
+        return {i for i in range(len(self.c("nodes"))) if self.roots[i] in roots}
+
+    # ── skins (§3.7.3) ──
+    def _skins(self):
+        A, N = self.c("accessors"), self.c("nodes")
+        for si, s in enumerate(self.c("skins")):
+            js = [_i(x) for x in s["joints"]]
+            _no(len({self.roots[j] for j in js}) > 1, f"skins[{si}]: joints without a common ancestor")
+            if "skeleton" in s:
+                sk = _i(s["skeleton"])
+                _no(any(sk not in self.ancestors(j) for j in js), f"skins[{si}].skeleton is not every joint's ancestor")
+            if "inverseBindMatrices" in s:
+                ai = _i(s["inverseBindMatrices"])
+                a = A[ai]
+                _no(a["type"] != "MAT4" or effective(a) != "float32", f"skins[{si}].inverseBindMatrices: wrong type")
+                _no(_i(a["count"]) < len(js), f"skins[{si}].inverseBindMatrices: fewer than the joints")
+                els = self.elems[ai]
+                if els is not None:
+                    for e in els[:len(js)]:
+                        _no(any(not math.isfinite(c) for c in e), f"skins[{si}]: an infinite or NaN bind matrix")
+                        _no((e[3], e[7], e[11], e[15]) != (0.0, 0.0, 0.0, 1.0), f"skins[{si}]: a bind matrix's last row")
+        for ni, n in enumerate(N):
+            if "skin" not in n:
+                continue
+            s = self.c("skins")[_i(n["skin"])]
+            js = [_i(x) for x in s["joints"]]
+            m = self.c("meshes")[_i(n["mesh"])]
+            for p in m["primitives"]:
+                at = p["attributes"]
+                _no("JOINTS_0" not in at or "WEIGHTS_0" not in at, f"nodes[{ni}]: a skinned primitive without JOINTS_0")
+                k = 0
+                while f"JOINTS_{k}" in at:
+                    els = self.elems[_i(at[f"JOINTS_{k}"])]
+                    if els is not None:
+                        _no(any(c >= len(js) for e in els for c in e), f"nodes[{ni}]: a joint index past the skin's")
+                    k += 1
+            for si2, _sc in enumerate(self.c("scenes")):
+                members = self.scene_nodes(si2)
+                if ni in members:
+                    _no(any(j not in members for j in js), f"nodes[{ni}]: its skin's joints outside its scene")
+
+    # ── animations (§3.11) ──
+    def _animations(self):
+        A, N = self.c("accessors"), self.c("nodes")
+        for ani, an in enumerate(self.c("animations")):
+            targets = set()
+            for ci, ch in enumerate(an["channels"]):
+                where = f"animations[{ani}].channels[{ci}]"
+                t = ch["target"]
+                path = t["path"]
+                s = an["samplers"][_i(ch["sampler"])]
+                if "node" not in t:
+                    continue
+                node = _i(t["node"])
+                _no((node, path) in targets, f"{where}: a target animated twice")
+                targets.add((node, path))
+                nd = N[node]
+                has_morph = "mesh" in nd and self.mesh_targets[_i(nd["mesh"])] > 0
+                if path == "weights":
+                    _no(not has_morph, f"{where}: weights of a node without morph targets")
+                else:
+                    _no("matrix" in nd, f"{where}: {path} of a node with a matrix")
+                oa = A[_i(s["output"])]
+                typ, comps = OUTPUT_TABLE[path]
+                _no(oa["type"] != typ or effective(oa) not in comps, f"{where}: an output of the wrong type for {path}")
+                width = self.mesh_targets[_i(nd["mesh"])] if path == "weights" else 1
+                keys = _i(A[_i(s["input"])]["count"])
+                need = keys * width * (3 if s.get("interpolation", "LINEAR") == "CUBICSPLINE" else 1)
+                _no(_i(oa["count"]) != need, f"{where}: {_i(oa['count'])} outputs for {keys} keyframes")
+            for si, s in enumerate(an["samplers"]):
+                where = f"animations[{ani}].samplers[{si}]"
+                ia = A[_i(s["input"])]
+                _no(ia["type"] != "SCALAR" or effective(ia) != "float32", f"{where}.input: not float scalars")
+                _no("min" not in ia or "max" not in ia, f"{where}.input: no min and max")
+                els = self.elems[_i(s["input"])]
+                if els is not None:
+                    ts = [e[0] for e in els]
+                    _no(any(not math.isfinite(x) for x in ts), f"{where}.input: an infinite or NaN time")
+                    _no(any(x < 0 for x in ts), f"{where}.input: a negative time")
+                    _no(any(b <= x for x, b in zip(ts, ts[1:])), f"{where}.input: times not strictly increasing")
+                _no(s.get("interpolation") == "CUBICSPLINE" and _i(ia["count"]) < 2, f"{where}: CUBICSPLINE with one key")
+                self._finite(_i(s["output"]), f"{where}.output")
+
+    # ── cameras (§3.10) ──
+    def _cameras(self):
+        for i, c in enumerate(self.c("cameras")):
+            t = c["type"]
+            _no(t not in c, f"cameras[{i}]: type {t} without its {t} object")
+            other = "orthographic" if t == "perspective" else "perspective"
+            _no(other in c, f"cameras[{i}]: both projections")
+            if t == "orthographic":
+                o = c["orthographic"]
+                _no(o["xmag"].d == 0 or o["ymag"].d == 0, f"cameras[{i}]: a zero magnification")
+                _no(o["zfar"].d <= o["znear"].d, f"cameras[{i}]: zfar not beyond znear")
+            else:
+                p = c["perspective"]
+                _no("zfar" in p and p["zfar"].d <= p["znear"].d, f"cameras[{i}]: zfar not beyond znear")
+
+    # ── materials (§3.9): a primitive using a texture's set has that TEXCOORD ──
+    def _materials(self):
+        M = self.c("materials")
+        for mi, m in enumerate(self.c("meshes")):
+            for pi, p in enumerate(m["primitives"]):
+                if "material" not in p:
+                    continue
+                for path, ti in self._texinfos(M[_i(p["material"])]):
+                    k = _i(ti.get("texCoord"), 0)
+                    _no(f"TEXCOORD_{k}" not in p["attributes"], f"meshes[{mi}].primitives[{pi}]: no TEXCOORD_{k} for {path}")
+
+
+def _det3(f):
+    """The exact determinant of the upper-left 3x3 of the column-major f32 matrix f (Fractions)."""
+    q = [_Q(x) for x in f]
+    a, b, c = q[0:3], q[4:7], q[8:11]
+    return (a[0] * (b[1] * c[2] - b[2] * c[1]) - b[0] * (a[1] * c[2] - a[2] * c[1]) + c[0] * (a[1] * b[2] - a[2] * b[1]))
+
+
+# ── exact arithmetic for the readers ───────────────────────────────────────────────────────
+
+def _rn32_signed(sign, cmp_abs, est):
+    """sign · (the f32 nearest a value ≥ 0 known through cmp_abs(m) = sign(|v| − m))."""
+    if cmp_abs(_Q(0)) == 0:
+        return 0.0
+    r = _round_by_cmp(cmp_abs, abs(est))
+    return -r if sign < 0 else r
+
+
+def rn32_sqrt(a):
+    """√a rounded once to f32, a ≥ 0 rational."""
+    return _rn32_signed(1, lambda m: _sgn(a, m * m) if m >= 0 else 1, math.sqrt(float(a)))
+
+
+def rn32_over_sqrt(num, t):
+    """num / √t rounded once to f32 (rationals, t > 0)."""
+    s = 1 if num > 0 else -1
+    n2 = num * num
+    return _rn32_signed(s, lambda m: _sgn(n2, m * m * t) if m >= 0 else 1,
+                        float(num) / math.sqrt(float(t)) if num else 0.0)
+
+
+def flat_normal(p0, p1, p2):
+    """The unit normal of the triangle (p0, p1, p2), counter-clockwise front (§3.7.2.1's implicit flat normals): each
+    component of (p1 − p0) × (p2 − p0) / |…| rounded once; (0, 0, 0) for a triangle of zero area, which renders no
+    fragment (its normal is never used)."""
+    a = [_Q(x) for x in p0]
+    u = [_Q(x) - y for x, y in zip(p1, a)]
+    v = [_Q(x) - y for x, y in zip(p2, a)]
+    c = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]]
+    s = c[0] * c[0] + c[1] * c[1] + c[2] * c[2]
+    if s == 0:
+        return [0.0, 0.0, 0.0]
+    return [rn32_over_sqrt(x, s) for x in c]
+
+
+class Rad:
+    """An element of Q(√a0, √a1, √a2) (a_i > 0 rational): Σ c_S·√(Π_{i∈S} a_i) over subsets S (bit masks), exact."""
+
+    def __init__(self, a, terms=None):
+        self.a = a
+        self.t = {k: v for k, v in (terms or {}).items() if v != 0}
+
+    @staticmethod
+    def of(a, q, mask=0):
+        return Rad(a, {mask: _Q(q)})
+
+    def __add__(self, o):
+        o = o if isinstance(o, Rad) else Rad.of(self.a, o)
+        t = dict(self.t)
+        for k, v in o.t.items():
+            t[k] = t.get(k, 0) + v
+        return Rad(self.a, t)
+
+    def __neg__(self):
+        return Rad(self.a, {k: -v for k, v in self.t.items()})
+
+    def __sub__(self, o):
+        return self + (-(o if isinstance(o, Rad) else Rad.of(self.a, o)))
+
+    def __mul__(self, o):
+        if not isinstance(o, Rad):
+            return Rad(self.a, {k: v * o for k, v in self.t.items()})
+        t = {}
+        for k1, v1 in self.t.items():
+            for k2, v2 in o.t.items():
+                c = v1 * v2
+                for i in range(3):
+                    if k1 & k2 & (1 << i):
+                        c *= self.a[i]
+                t[k1 ^ k2] = t.get(k1 ^ k2, 0) + c
+        return Rad(self.a, t)
+
+    def sign(self, n=3):
+        """Exact: sign(P + Q·√a_{n−1}) from sign P, sign Q and sign(P² − Q²·a_{n−1}), recursively."""
+        if n == 0:
+            return _sgn(self.t.get(0, 0), 0)
+        bit = 1 << (n - 1)
+        p = Rad(self.a, {k: v for k, v in self.t.items() if not k & bit})
+        q = Rad(self.a, {k ^ bit: v for k, v in self.t.items() if k & bit})
+        sp, sq = p.sign(n - 1), q.sign(n - 1)
+        if sq == 0 or sp == sq:
+            return sp if sq == 0 else sq
+        if sp == 0:
+            return sq
+        return sp * (p * p - q * q * self.a[n - 1]).sign(n - 1)
+
+    def approx(self):
+        return sum(float(v) * math.sqrt(math.prod(float(self.a[i]) for i in range(3) if k >> i & 1))
+                   for k, v in self.t.items())
+
+
+def _rn32_rad_sqrt_half(t):
+    """√t / 2 rounded once (t ≥ 0 in Q(√a…))."""
+    return _rn32_signed(1, lambda m: (t - 4 * m * m).sign() if m > 0 else (1 if t.sign() > 0 else 0),
+                        math.sqrt(max(t.approx(), 0.0)) / 2)
+
+
+def _rn32_rad_over_sqrt(num, t):
+    """num / (2√t) rounded once (t > 0)."""
+    sn = num.sign()
+    if sn == 0:
+        return 0.0
+    n2 = num * num
+    return _rn32_signed(sn, lambda m: (n2 - t * (4 * m * m)).sign() if m > 0 else 1,
+                        num.approx() / (2 * math.sqrt(t.approx())))
+
+
+def decompose_exact(f):
+    """The node matrix f (16 f32, column-major) decomposed as `Transform::decomposed` does, each output its exact
+    value rounded once: t = column 3; s = the lengths of columns 0-2, the third signed by the 3x3 determinant; the
+    columns divided by s give R, whose quaternion is Shepperd's (the trace branch when tr ≥ 0, else the largest
+    diagonal's), every comparison exact in Q(√|c0|², √|c1|², √|c2|²). A valid matrix has no zero column and a nonzero
+    determinant."""
+    q = [_Q(x) for x in f]
+    cols = [q[4 * c:4 * c + 3] for c in range(3)]
+    A = [sum(x * x for x in col) for col in cols]
+    sig = 1 if _det3(f) > 0 else -1
+    scale = [rn32_sqrt(A[0]), rn32_sqrt(A[1]), sig * rn32_sqrt(A[2])]
+    trans = [f[12], f[13], f[14]]
+
+    def R(c, r):          # f[4c + r] / s_c = (f / A_c)·√A_c
+        return Rad.of(A, cols[c][r] / A[c] * (sig if c == 2 else 1), 1 << c)
+    xx, xy, xz = R(0, 0), R(0, 1), R(0, 2)
+    yx, yy, yz = R(1, 0), R(1, 1), R(1, 2)
+    zx, zy, zz = R(2, 0), R(2, 1), R(2, 2)
+    if (xx + yy + zz).sign() >= 0:
+        t, k, terms = xx + yy + zz + 1, 3, {0: yz - zy, 1: zx - xz, 2: xy - yx}
+    elif (xx - yy).sign() > 0 and (xx - zz).sign() > 0:
+        t, k, terms = xx - yy - zz + 1, 0, {1: yx + xy, 2: xz + zx, 3: yz - zy}
+    elif (yy - zz).sign() > 0:
+        t, k, terms = yy - xx - zz + 1, 1, {2: zy + yz, 0: yx + xy, 3: zx - xz}
+    else:
+        t, k, terms = zz - xx - yy + 1, 2, {0: xz + zx, 1: zy + yz, 3: xy - yx}
+    out = [None] * 4
+    out[k] = _rn32_rad_sqrt_half(t)
+    for idx, num in terms.items():
+        out[idx] = _rn32_rad_over_sqrt(num, t)
+    return trans, out, scale
+
+
+# ── soorat's loaders on the model ─────────────────────────────────────────────────────────
+
+def _need(x, what):
+    _no(x is None, f"{what}: its data is in an external resource, which this loader doesn't read")
+    return x
+
+
+def gl_meshes_ref(g):
+    """load_gltf_meshes: each triangle-list primitive with positions (§3.7.2.1: others are not triangles, or are
+    skipped for want of positions) as vertices (position, normal, TEXCOORD_0, COLOR_0) and indices; images' bytes
+    (a buffer view's, a data URL's; an external or unresolvable image is empty, §3.8.3)."""
+    images = []
+    for im in g.c("images"):
+        if "bufferView" in im:
+            vb = g.view_bytes(_i(im["bufferView"]))
+            images.append(list(vb) if vb is not None else [])
+        else:
+            du = _parse_data_url(im["uri"])
+            images.append(list(du[1]) if du is not None else [])
     meshes = []
-    for mesh in g.coll("meshes"):
-        for p in mesh["primitives"]:
-            if (p.get("mode", 4) & 0xFFFFFFFF) != 4:
+    for m in g.c("meshes"):
+        for p in m["primitives"]:
+            if _i(p.get("mode"), 4) != 4 or "POSITION" not in p["attributes"]:
                 continue
             at = p["attributes"]
-            pos = g.read(gl_attr(at, 1), 12)
-            if not pos:
-                continue
+            pos = _need(g.eff(_i(at["POSITION"])), "POSITION")
             n = len(pos)
-            ix = None
-            if p.get("indices") is not None:
-                ii = p["indices"] & 0xFFFFFFFF
-                isz = {5121: 1, 5123: 2, 5125: 4}[g.coll("accessors")[ii]["componentType"]]
-                r = g.read(ii, isz)
-                if r is not None:
-                    ix = [int.from_bytes(x, "little") for x in r]
-            if ix is None:
-                ix = list(range(n))
-            if any(i >= n for i in ix):
-                continue
-            na = gl_attr(at, 2)
-            nrm = g.read(na, 12) if na is not None else None
-            ua = gl_attr(at, 5, 0)
-            uv, uct = None, 0
-            if ua is not None:
-                uct = g.coll("accessors")[ua]["componentType"]
-                uv = g.read(ua, {5126: 8, 5121: 2, 5123: 4}[uct])
+            ix = [e[0] for e in _need(g.eff(_i(p["indices"])), "indices")] if "indices" in p else list(range(n))
+            uv = _need(g.eff(_i(at["TEXCOORD_0"])), "TEXCOORD_0") if "TEXCOORD_0" in at else None
+            col = _need(g.eff(_i(at["COLOR_0"])), "COLOR_0") if "COLOR_0" in at else None
+            nrm = _need(g.eff(_i(at["NORMAL"])), "NORMAL") if "NORMAL" in at else None
+
+            def vertex(j, normal):
+                c = (list(col[j]) + [1.0])[:4] if col is not None else [1.0, 1.0, 1.0, 1.0]
+                return list(pos[j]) + list(normal) + (list(uv[j]) if uv is not None else [0.0, 0.0]) + c
             vs = []
-            for j in range(n):
-                vs += list(struct.unpack("<3f", pos[j]))
-                vs += list(struct.unpack("<3f", nrm[j])) if nrm and j < len(nrm) else [0.0, 1.0, 0.0]
-                vs += [gl_norm(uct, uv[j], 0), gl_norm(uct, uv[j], 1)] if uv and j < len(uv) else [0.0, 0.0]
-                vs += [1.0, 1.0, 1.0, 1.0]
+            if nrm is not None:
+                for j in range(n):
+                    vs += vertex(j, nrm[j])
+                idx = ix
+            else:
+                for t in range(0, len(ix), 3):
+                    a, b, c = ix[t:t + 3]
+                    fn = flat_normal(pos[a], pos[b], pos[c])
+                    for j in (a, b, c):
+                        vs += vertex(j, fn)
+                idx = list(range(len(ix)))
             mat = p.get("material")
-            meshes.append((vs, ix, None if mat is None else mat & 0xFFFFFFFF))
+            meshes.append((vs, idx, None if mat is None else _i(mat)))
     return meshes, images
 
 
-def gl_f32(v):
-    return r32(float(v))
 
-
-def gl_decompose(m):
-    t = m[12:15]
-    xx, xy, xz, yx, yy, yz, zx, zy, zz = m[0], m[1], m[2], m[4], m[5], m[6], m[8], m[9], m[10]
-
-    def mag(a, b, c):
-        return f32_sqrt(r32(r32(r32(a * a) + r32(b * b)) + r32(c * c)))
-    sx, sy = mag(xx, xy, xz), mag(yx, yy, yz)
-    c1 = r32(r32(yy * zz) - r32(zy * yz))
-    c2 = r32(r32(xy * zz) - r32(zy * xz))
-    c3 = r32(r32(xy * yz) - r32(yy * xz))
-    det = r32(r32(r32(xx * c1) - r32(yx * c2)) + r32(zx * c3))
-    sg = math.nan if math.isnan(det) else math.copysign(1.0, det)
-    sz = r32(sg * mag(zx, zy, zz))
-    rx, ry, rz = f32_div(1.0, sx), f32_div(1.0, sy), f32_div(1.0, sz)
-
-    def mul(a, b):
-        return math.nan if (a == 0 and math.isinf(b)) or (b == 0 and math.isinf(a)) else r32(a * b)
-    xx, xy, xz = mul(xx, rx), mul(xy, rx), mul(xz, rx)
-    yx, yy, yz = mul(yx, ry), mul(yy, ry), mul(yz, ry)
-    zx, zy, zz = mul(zx, rz), mul(zy, rz), mul(zz, rz)
-    tr = r32(r32(xx + yy) + zz)
-    if tr >= 0:
-        s = f32_sqrt(r32(1.0 + tr))
-        w, s2 = r32(0.5 * s), f32_div(0.5, s)
-        x, y, z = r32(r32(yz - zy) * s2), r32(r32(zx - xz) * s2), r32(r32(xy - yx) * s2)
-    elif xx > yy and xx > zz:
-        s = f32_sqrt(r32(r32(r32(xx - yy) - zz) + 1.0))
-        x, s2 = r32(0.5 * s), f32_div(0.5, s)
-        y, z, w = r32(r32(yx + xy) * s2), r32(r32(xz + zx) * s2), r32(r32(yz - zy) * s2)
-    elif yy > zz:
-        s = f32_sqrt(r32(r32(r32(yy - xx) - zz) + 1.0))
-        y, s2 = r32(0.5 * s), f32_div(0.5, s)
-        z, x, w = r32(r32(zy + yz) * s2), r32(r32(yx + xy) * s2), r32(r32(zx - xz) * s2)
-    else:
-        s = f32_sqrt(r32(r32(r32(zz - xx) - yy) + 1.0))
-        z, s2 = r32(0.5 * s), f32_div(0.5, s)
-        x, y, w = r32(r32(xz + zx) * s2), r32(r32(zy + yz) * s2), r32(r32(xy - yx) * s2)
-    return list(t), [x, y, z, w], [sx, sy, sz]
-
-
-def gltf_anims_ref(g):
-    nodes = g.coll("nodes")
-    ident = [1.0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0, 1.0]
+def gl_anims_ref(g):
+    """load_gltf_animations: a skeleton per skin (a joint's parent is its parent node when that is a joint of the
+    skin; a joint below a non-joint node below a joint can't be represented and is refused), its bind matrices
+    (identity when undefined, §3.7.3.1) and local TRS (a matrix decomposed); a clip per animation (name or "unnamed";
+    duration the latest key time of every non-ignored channel, §3.11.3) with the channels that animate a TRS property
+    of a joint of the first skin, keyframes as build_keyframes lays them out (CUBICSPLINE: the values)."""
+    N = g.c("nodes")
     skels, first = [], None
-    for sk in g.coll("skins"):
-        ibm = []
-        if sk.get("inverseBindMatrices") is not None:
-            r = g.read(sk["inverseBindMatrices"] & 0xFFFFFFFF, 64)
-            ibm = [list(struct.unpack("<16f", x)) for x in r] if r else []
-        js = [j & 0xFFFFFFFF for j in sk["joints"]]
-        jon = {}
-        for q, nd in enumerate(js):
-            jon[nd] = q
-        par = [-1] * len(js)
-        for q, nd in enumerate(js):
-            for c in nodes[nd].get("children") or []:
-                if (c & 0xFFFFFFFF) in jon:
-                    par[jon[c & 0xFFFFFFFF]] = q
+    for s in g.c("skins"):
+        js = [_i(x) for x in s["joints"]]
+        jon = {nd: q for q, nd in enumerate(js)}
+        ibm = None
+        if "inverseBindMatrices" in s:
+            ibm = _need(g.eff(_i(s["inverseBindMatrices"])), "inverseBindMatrices")
         joints = []
         for q, nd in enumerate(js):
-            node = nodes[nd]
-            if node.get("matrix") is not None:
-                t, r, s_ = gl_decompose([gl_f32(v) for v in node["matrix"]])
+            par = g.parent[nd]
+            pj = jon.get(par, -1) if par is not None else -1
+            if pj == -1:
+                _no(any(a in jon for a in g.ancestors(nd)[1:]), "a joint whose parent node is not a joint, below a joint")
+            node = N[nd]
+            if "matrix" in node:
+                t, r, sc = decompose_exact([x.f32() for x in node["matrix"]])
             else:
-                t = [gl_f32(v) for v in node.get("translation") or [0, 0, 0]]
-                r = [gl_f32(v) for v in node.get("rotation") or [0, 0, 0, 1]]
-                s_ = [gl_f32(v) for v in node.get("scale") or [1, 1, 1]]
-            joints.append((par[q], ibm[q] if q < len(ibm) else ident, t, r, s_))
+                t = [x.f32() for x in node["translation"]] if "translation" in node else [0.0, 0.0, 0.0]
+                r = [x.f32() for x in node["rotation"]] if "rotation" in node else [0.0, 0.0, 0.0, 1.0]
+                sc = [x.f32() for x in node["scale"]] if "scale" in node else [1.0, 1.0, 1.0]
+            joints.append((pj, list(ibm[q]) if ibm is not None else IDENT16, t, r, sc))
         skels.append(joints)
         if first is None:
             first = jon
     clips = []
-    for an in g.coll("animations"):
+    for an in g.c("animations"):
         chans, dur = [], 0.0
-        for c in an["channels"]:
-            node = c["target"]["node"] & 0xFFFFFFFF
-            ji = (first or {}).get(node)
-            if ji is None:
+        for ch in an["channels"]:
+            t = ch["target"]
+            if "node" not in t:
                 continue
-            prop = {"translation": 0, "rotation": 1, "scale": 2}.get(c["target"]["path"])
-            if prop is None:
+            s = an["samplers"][_i(ch["sampler"])]
+            times = [e[0] for e in _need(g.eff(_i(s["input"])), "an animation input")]
+            dur = max(dur, times[-1])
+            ji = (first or {}).get(_i(t["node"]))
+            prop = {"translation": 0, "rotation": 1, "scale": 2}.get(t["path"])
+            if ji is None or prop is None:
                 continue
-            sm = an["samplers"][c["sampler"] & 0xFFFFFFFF]
-            ti = g.read(sm["input"] & 0xFFFFFFFF, 4)
-            times = [struct.unpack("<f", x)[0] for x in ti] if ti else []
-            oa = sm["output"] & 0xFFFFFFFF
-            oct_, width = (g.coll("accessors")[oa]["componentType"], 4) if prop == 1 else (5126, 3)
-            osz = {5126: 4 * width, 5120: 4, 5121: 4, 5122: 8, 5123: 8}[oct_]
-            ro = g.read(oa, osz)
-            if ro is None:
-                continue
-            vals = [[gl_norm(oct_, x, k) for k in range(width)] for x in ro]
-            if times and math.isfinite(times[-1]):
-                dur = f32_max(dur, times[-1])
-            mode = {"STEP": 1, "CUBICSPLINE": 2}.get(sm.get("interpolation"), 0)
-            chans.append((ji, prop, build_ref(mode, times, width, [v for x in vals for v in x])))
-        clips.append((an.get("name") or "unnamed", dur, chans))
+            vals = _need(g.eff(_i(s["output"])), "an animation output")
+            mode = {"STEP": 1, "CUBICSPLINE": 2}.get(s.get("interpolation"), 0)
+            width = 4 if prop == 1 else 3
+            chans.append((ji, prop, build_ref(mode, times, width, [c for e in vals for c in e])))
+        clips.append((an["name"] if "name" in an else "unnamed", dur, chans))
     return skels, clips
 
 
-def pct_decode(s):
-    out, i = bytearray(), 0
-    while i < len(s):
-        if s[i] == "%":
-            out.append(int(s[i + 1:i + 3], 16))
-            i += 3
-        else:
-            out += s[i].encode()
-            i += 1
-    return out.decode("utf-8")
+# ── gltf: the rows ──────────────────────────────────────────────────────────────────────
+
+def _gl_mesh_tokens(meshes, images):
+    out = [f"i:{len(meshes)}"]
+    for vs, ix, mat in meshes:
+        out += [f"v:{len(vs)}"] + ["g:%08x" % bits(x) for x in vs]
+        out += [f"v:{len(ix)}"] + [f"i:{i}" for i in ix]
+        out.append("n:" if mat is None else f"i:{mat}")
+    out.append(f"i:{len(images)}")
+    for im in images:
+        out += [f"v:{len(im)}"] + [f"i:{b}" for b in im]
+    return " ".join(out)
+
+
+def _gl_anim_tokens(skels, clips):
+    out = [f"i:{len(skels)}"]
+    for joints in skels:
+        out.append(f"i:{len(joints)}")
+        for par, ib, t, r, s_ in joints:
+            out.append(f"i:{par}")
+            for part in (ib, t, r, s_):
+                out += [f"v:{len(part)}"] + ["g:%08x" % bits(x) for x in part]
+    out.append(f"i:{len(clips)}")
+    for name, dur, chans in clips:
+        out += [s_token(name.encode("utf-8")), "g:%08x" % bits(dur), f"i:{len(chans)}"]
+        for ji, prop, keys in chans:
+            out += [f"i:{ji}", f"i:{prop}", f"i:{len(keys)}"]
+            for tm, val in keys:
+                out += ["g:%08x" % bits(tm), f"v:{len(val)}"] + ["g:%08x" % bits(x) for x in val]
+    return " ".join(out)
+
+
+_GL_CACHE = {}
+
+
+def gltf_verdict(fn, name):
+    """(outputs, why) for one loader on one fixture: the tokens, or E:Model and the reason."""
+    key = (fn, name)
+    if key not in _GL_CACHE:
+        with open(os.path.join(GOLDEN, "gltf", name), "rb") as f:
+            data = f.read()
+        try:
+            g = GlModel(data)
+            if fn == "load_gltf_meshes":
+                out = _gl_mesh_tokens(*gl_meshes_ref(g))
+            else:
+                out = _gl_anim_tokens(*gl_anims_ref(g))
+            why = "valid glTF 2.0; loads"
+        except GlRefuse as e:
+            out, why = "E:Model", "refused: " + e.args[0]
+        _GL_CACHE[key] = (out, why)
+    return _GL_CACHE[key]
+
+
+def _gl_base(fn):
+    return fn.split("_bayan")[0]
+
+
+def _gl_name(ins):
+    return s_bytes(ins).decode("utf-8")
+
+
+GLTF_BAYAN = {"dup_key_extras.glb": "duplicate_key", "dup_key_unknown.glb": "duplicate_key",
+              "dup_key_known.glb": "duplicate_key", "spec_ok_duplicate_keys.glb": "duplicate_key",
+              "huge_int.glb": "above_i64", "deep_nesting.glb": "nesting"}
+
+
+def gltf_rename(fn, ins):
+    """A row bayan can't load yet (ADR 0002 #14, L23): a valid document with a duplicate key (the later value wins,
+    JSON Encoding rule 4), an integer above i64::MAX, or nesting deeper than bayan's 128."""
+    why = GLTF_BAYAN.get(_gl_name(ins))
+    return f"{_gl_base(fn)}_bayan_{why}" if why else _gl_base(fn)
+
+
+def gltf_reference(fn, ins, outs):
+    return gltf_verdict(_gl_base(fn), _gl_name(ins))[0]
+
+
+def gltf_note(fn, ins, note):
+    name = _gl_name(ins)
+    lead = EMITTED if note.startswith(EMITTED) else ""
+    return f"{lead}{name}: {gltf_verdict(_gl_base(fn), name)[1]}"
+
+
+def gltf_extra():
+    """The rows of gen_gltf.py's fixtures (spec_*), both loaders each."""
+    names = sorted(n for n in os.listdir(os.path.join(GOLDEN, "gltf")) if n.startswith("spec_"))
+    return [(fn, s_token(n.encode()), "", f"{EMITTED}{n}") for n in names
+            for fn in ("load_gltf_meshes", "load_gltf_animations")]
 
 
 def check_gltf():
-    """Re-derives the accepted glTF documents; returns (rows that differ, the gltf.cr.tsv rows, {verdict: rows})."""
-    path = os.path.join(GOLDEN, "gltf.tsv")
-    if not os.path.exists(path):
-        return 0, [], {}
-    _, body = rows(path)
-    bad, cr, tally = 0, [], {}
-    for fn, _cls, ins, outs, note in body:
-        name = pct_decode(ins[2:])
-        verdict = "refused" if outs.startswith("E:") else ("panics" if outs.startswith("s:panic") else "re-derived")
-        tally[verdict] = tally.get(verdict, 0) + 1
-        if verdict != "re-derived":
-            continue
-        with open(os.path.join(GOLDEN, "gltf", name), "rb") as f:
-            g = Glb(f.read())
-        want = Rd(outs)
-        mine = []
+    """Re-derives every `gltf` row from GlModel (rederive_module) and checks gen_gltf.py's fixtures are current;
+    returns the failure count."""
+    if not os.path.exists(os.path.join(GOLDEN, "gltf.tsv")):
+        return 0
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import gen_gltf
+    stale = 0
+    for name, data in gen_gltf.fixtures():
         try:
-            if fn == "load_gltf_meshes":
-                meshes, images = gltf_meshes_ref(g)
-                ok = want.i() == len(meshes)
-                for vs, ix, mat in meshes:
-                    got_v = want.gs()
-                    mine += vs
-                    ok = ok and same(got_v, vs) and [want.i() for _ in range(int(want.tok("v")))] == ix
-                    t = want.t[want.k]
-                    want.k += 1
-                    ok = ok and (t == "n:" if mat is None else t == f"i:{mat}")
-                ok = ok and want.i() == len(images)
-                for im in images:
-                    ok = ok and [want.i() for _ in range(int(want.tok("v")))] == im
-            else:
-                skels, clips = gltf_anims_ref(g)
-                ok = want.i() == len(skels)
-                for joints in skels:
-                    ok = ok and want.i() == len(joints)
-                    for par, ib, t, r, s_ in joints:
-                        ok = ok and want.i() == par
-                        for part in (ib, t, r, s_):
-                            mine += part
-                            got = want.gs()
-                            if not same(got, part):
-                                ok = ok and (name == "float_stress.glb" and len(got) == len(part))
-                ok = ok and want.i() == len(clips)
-                for cname, dur, chans in clips:
-                    ok = ok and pct_decode(want.tok("s")) == cname and same([want.g()], [dur]) and want.i() == len(chans)
-                    mine.append(dur)
-                    for ji, prop, keys in chans:
-                        ok = ok and want.i() == ji and want.i() == prop and want.i() == len(keys)
-                        for tm, val in keys:
-                            mine.append(tm)
-                            mine += val
-                            ok = ok and same([want.g()], [tm]) and same(want.gs(), val)
-        except (KeyError, IndexError, ValueError, TypeError, RuntimeError, AssertionError) as e:
-            ok = False
-            print(f"gltf: {fn} {name}: the re-derivation failed ({e!r})")
-        if not ok:
-            bad += 1
-            print(f"gltf: {fn} {note}: re-derived outputs differ from the corpus")
-        elif not same(mine, g_values(outs)):
-            cr.append(f"{fn}\t{ins}\t{g_tokens(outs, mine)}\t{note}: joint TRS decimals correctly rounded (bayan) where "
-                      "serde_json misrounds")
-    return bad, cr, tally
+            with open(os.path.join(GOLDEN, "gltf", name), "rb") as f:
+                stale += f.read() != data
+        except FileNotFoundError:
+            stale += 1
+    if stale:
+        print(f"gltf: {stale} fixtures differ from scripts/oracle/gen_gltf.py's (run it)")
+    failures = stale + rederive_module(
+        "gltf", "each verdict and output from the glTF 2.0 specification (scripts/oracle/validate.py's GlModel): a "
+        "document breaking a MUST decidable from its JSON and binary data is refused (E:Model), as is one beyond the "
+        "loaders (external buffer data, a joint under a non-joint under a joint); numbers exact, rounded once (a "
+        "normalized integer c/k, a JSON decimal's binary64 narrowed, a matrix's decomposition, flat normals); "
+        "`_bayan_` rows wait on bayan", gltf_reference, gltf_extra(), rename=gltf_rename, renote=gltf_note)
+    _, body = rows(os.path.join(GOLDEN, "gltf.tsv"))
+    loads = sum(1 for r in body if not r[3].startswith("E:"))
+    print(f"gltf: {len(body)} rows from the glTF 2.0 model, {loads} loading and {len(body) - loads} refused; "
+          f"{sum(1 for r in body if '_bayan_' in r[0])} wait on bayan")
+    return failures
 
 
 # ── shadow (M4 part a): the matrices and splits in f64 once (E), the atlas exact (A) ─────────────────────────
@@ -8398,17 +9407,13 @@ def main():
     failures += check_env()
     failures += check_pbr()
     failures += check_shadow()
-    glbad, glcr, gltally = check_gltf()
-    failures += glbad
+    failures += check_gltf()
     failures += check_animation()
     failures += check_acoustic()
     failures += check_thermo()
     flbad, flerows, flgain = check_fluid()
     failures += flbad
-    sides = sides_e + [
-        ("gltf.cr.tsv", "correctly rounded rows (ADR 0002 #14): Rust 1.2.0's glTF animations with each JSON decimal read "
-         "correctly rounded (the decimal's f64, narrowed), where serde_json misrounds", glcr),
-    ]
+    sides = sides_e
     for name, what, side_rows in sides:
         side_path = os.path.join(GOLDEN, name)
         text = side_table(name, what, side_rows, plat)
@@ -8442,8 +9447,6 @@ def main():
             if int(outs[2:]) != val:
                 failures += 1
                 print(f"constants: {name} = {outs[2:]} in the corpus, {val} in rust-old/src")
-
-    print("gltf: " + ", ".join(f"{v} {k}" for k, v in sorted(gltally.items())) + " (refusals and panics are the oracle's)")
 
     print("validate:", "ok" if failures == 0 else f"{failures} failure(s)")
     return 1 if failures else 0

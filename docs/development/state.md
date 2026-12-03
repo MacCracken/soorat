@@ -40,7 +40,7 @@ Decisions: [ADR 0001](../adr/0001-cyrius-port-with-rust-oracle.md),
 | M5 part d: fluid renderers (`fluids`, pravash) | ✅ 2026-11-15 (below) |
 | M5 close: the gate on three targets; `em_render` to 2.1.0 (D7) | ✅ 2026-11-15: **M5 complete**, the CPU track done |
 | MB1–MB5 (mabda) | ✅ 2026-11-16 in mabda 4.3.0 and 4.3.1 |
-| Part 0 (ADR 0003): the corpus re-derived from correctness | 0a ✅ (Rust out of the test path), 0b ✅ (`math`), 0c: `color`, `lights`, `tables`, `color_optics` ✅ 2026-11-18/19, `sprite` ✅ 2026-11-20, `text` and `debug` ✅ 2026-12-01 (M2 done), `primitives`, `viz` and `terrain` ✅ 2026-12-01 (M3 part a done), `animation` ✅ 2026-12-01 (M3 part b done), `pbr_material` and `env` ✅ 2026-12-01, `shadow` ✅ 2026-12-01 (point lights, atlas and defaults; directional matrices; splits: M4 part a done), M5's `acoustic`, `thermo` and `fluid` ✅ 2026-12-01, `fluid_render` ✅ 2026-12-01, `thermo_render` ✅ 2026-12-01, `acoustic_render`'s rays, pressure slices and portals ✅ 2026-12-01, its room modes, balloons and decay curves ✅ 2026-12-02 (`acoustic_render` class A throughout), `pbr_optics` ✅ 2026-12-02 (0c done); 0d ✅ 2026-12-02 (`tables_data` and the GPU layouts); 0e: `render_graph`, `lod` and `json` ✅ 2026-12-02, `gltf` next; 0f ☐ |
+| Part 0 (ADR 0003): the corpus re-derived from correctness | 0a ✅ (Rust out of the test path), 0b ✅ (`math`), 0c: `color`, `lights`, `tables`, `color_optics` ✅ 2026-11-18/19, `sprite` ✅ 2026-11-20, `text` and `debug` ✅ 2026-12-01 (M2 done), `primitives`, `viz` and `terrain` ✅ 2026-12-01 (M3 part a done), `animation` ✅ 2026-12-01 (M3 part b done), `pbr_material` and `env` ✅ 2026-12-01, `shadow` ✅ 2026-12-01 (point lights, atlas and defaults; directional matrices; splits: M4 part a done), M5's `acoustic`, `thermo` and `fluid` ✅ 2026-12-01, `fluid_render` ✅ 2026-12-01, `thermo_render` ✅ 2026-12-01, `acoustic_render`'s rays, pressure slices and portals ✅ 2026-12-01, its room modes, balloons and decay curves ✅ 2026-12-02 (`acoustic_render` class A throughout), `pbr_optics` ✅ 2026-12-02 (0c done); 0d ✅ 2026-12-02 (`tables_data` and the GPU layouts); 0e ✅ 2026-12-02 (`render_graph`, `lod`, `json`, and `gltf` against the glTF 2.0 specification; the port's spec loader is to come: 337 `gltf` rows pending in `tests/gltf_pending.txt`); 0f ☐ |
 | M6–M10 | ☐ (after Part 0: see [handoff.md](handoff.md)) |
 
 **M1.** 13,793 golden rows over nine modules pass:
@@ -89,6 +89,10 @@ field by field. 292 golden rows over 146 fixtures:
 - 266 identical to Rust 1.2.0;
 - 1 correctly rounded (`float_stress`'s decimals);
 - 25 named under ADR #14: 11 inputs that panic Rust, and bayan's 6 differences from serde_json, filed as L23.
+
+Since Part 0e (ADR 0002 #62) the rows are the glTF 2.0 specification's, every invalid asset refused (the user's
+decision): 748 rows over 374 fixtures (146 recorded, 228 from `scripts/oracle/gen_gltf.py`). The port still mirrors
+gltf-json: it passes 399, and 337 wait in `tests/gltf_pending.txt` for its spec-loader bites; 12 wait on bayan.
 
 `validate.py` re-derives every accepted document. All 63 M3 Rust tests and 81 items are ported. Loading `rich.glb` takes
 389 µs for both loaders, and the profile adds ~479 KB to a binary. Measurements: `port-parity.md` §4.8.
@@ -189,17 +193,17 @@ so the cross-target builds use `--locked`.
   `src/crmath_ext.cyr` are vendored (`scripts/vendor_crmath.py`). `src/main.cyr` is still the scaffold's smoke program.
 - **Port machinery (M0):**
   - `scripts/oracle/`: `validate.py` (the correctness reference, ADR 0003), `gen_layout.py` and `gen_tables.py`. The
-    Rust generator that recorded the corpus is deleted. `tests/golden/` holds 29 modules and 27,653 rows, one side-table
-    row (`gltf.cr.tsv`, correctly rounded; no class E or R is left), and the glTF fixtures in `tests/golden/gltf/`.
+    Rust generator that recorded the corpus is deleted. `tests/golden/` holds 29 modules and 28,109 rows, no side table
+    (no class C, E or R is left), and the glTF fixtures in `tests/golden/gltf/`.
     Re-derived from correctness: `math` (1,436 rows), `color` (3,439, 42 of them emitted), `lights` (1,077, 11 emitted),
     `tables` (5,259, 44 emitted), `color_optics` (1,762, 58 emitted), `sprite` (653, 15 emitted), `text` (492, 13
     emitted), `debug` (163, 12 emitted), `debug_collider` (60), `primitives` (35, 7 emitted), `viz` (654, 55 emitted),
     `terrain` (17, 7 emitted), `animation` (1,844, 67 emitted), `pbr_material` (69), `env` (214, 17 emitted), `shadow`
     (7,027, 55 emitted), `acoustic` (82, 1 emitted), `thermo` (24, 12 emitted), `fluid` (22, 14 emitted), `fluid_render`
     (169, 26 emitted), `thermo_render` (309, 73 emitted), `acoustic_render` (875, 123 emitted), `pbr_optics` (132, 18
-    emitted) `layout` (19, from WGSL's layout rules), `render_graph` (435, from its contract), `lod` (776, 6 emitted)
-    and `json` (299, 2 emitted). The rest (`constants` and `gltf`, 310 rows) still expect the Rust-recorded outputs
-    (Part 0, handoff.md);
+    emitted) `layout` (19, from WGSL's layout rules), `render_graph` (435, from its contract), `lod` (776, 6 emitted),
+    `json` (299, 2 emitted) and `gltf` (748 from the glTF 2.0 specification, 456 emitted). The rest (`constants`, 18
+    rows) still expect the Rust-recorded outputs (Part 0f, handoff.md);
   - `tests/parity.tcyr` with `parity_core.cyr`, `ulp.cyr` and the generated `layout_probe.cyr`: the replay;
   - `scripts/render_ref/`: the class-G scene definitions. The Rust renderer is deleted, and its renders in
     `tests/golden/render/` are not an oracle (ADR 0003);

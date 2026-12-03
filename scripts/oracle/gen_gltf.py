@@ -1,0 +1,1041 @@
+#!/usr/bin/env python3
+"""gen_gltf.py — the glTF fixtures that check soorat's loaders against the glTF 2.0 specification (Part 0e, ADR 0003).
+
+    python3 -I -B scripts/oracle/gen_gltf.py .           # write tests/golden/gltf/spec_*.glb and spec_*.gltf
+    python3 -I -B scripts/oracle/gen_gltf.py . --check   # fail if a file differs from what this script writes
+
+These are inputs only: every expected output comes from scripts/oracle/validate.py's glTF 2.0 model. Each family is a
+valid base document plus variants, the valid ones covering what the loaders read and the invalid ones each breaking one
+MUST of the specification (the fixture's name says which), so a verdict is tested on its own rather than masked by
+another violation in a shared base. Deterministic: the bytes depend only on this file.
+"""
+
+import copy
+import json
+import os
+import struct
+import sys
+
+ROOT = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else ".")
+CHECK = "--check" in sys.argv
+OUT = os.path.join(ROOT, "tests", "golden", "gltf")
+
+
+def f32(x):
+    return struct.unpack("<f", struct.pack("<f", x))[0]
+
+
+# ── JSON text with full control over its form ─────────────────────────────────────────────
+
+class Raw:
+    """JSON text emitted verbatim (a number written 3.0 or 1e0, a decimal with many digits)."""
+
+    def __init__(self, text):
+        self.text = text
+
+
+class Pairs:
+    """An object written from (key, value) pairs in order, duplicate keys allowed."""
+
+    def __init__(self, pairs):
+        self.pairs = pairs
+
+
+def jtext(v):
+    if isinstance(v, Raw):
+        return v.text
+    if isinstance(v, Pairs):
+        return "{" + ", ".join(f"{json.dumps(k)}: {jtext(x)}" for k, x in v.pairs) + "}"
+    if isinstance(v, dict):
+        return "{" + ", ".join(f"{json.dumps(k)}: {jtext(x)}" for k, x in v.items()) + "}"
+    if isinstance(v, list):
+        return "[" + ", ".join(jtext(x) for x in v) + "]"
+    if v is None:
+        return "null"
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, int):
+        return str(v)
+    if isinstance(v, float):
+        r = repr(v)
+        return r[:-2] if r.endswith(".0") else r
+    if isinstance(v, str):
+        return json.dumps(v)
+    raise TypeError(type(v))
+
+
+def pretty(doc):
+    """One top-level member per line."""
+    if isinstance(doc, Pairs):
+        return jtext(doc) + "\n"
+    return "{\n" + ",\n".join(f"  {json.dumps(k)}: {jtext(v)}" for k, v in doc.items()) + "\n}\n"
+
+
+# ── documents and their binary buffer ─────────────────────────────────────────────────────
+
+CT_FMT = {5120: "b", 5121: "B", 5122: "h", 5123: "H", 5125: "I", 5126: "f"}
+NCOMP = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4, "MAT4": 16}
+
+
+class Builder:
+    def __init__(self):
+        self.doc = {"asset": {"version": "2.0", "generator": "soorat scripts/oracle/gen_gltf.py"}}
+        self.bin = bytearray()
+
+    def coll(self, key):
+        return self.doc.setdefault(key, [])
+
+    def add(self, key, obj):
+        self.coll(key).append(obj)
+        return len(self.doc[key]) - 1
+
+    def blob(self, data, align=4):
+        while len(self.bin) % align:
+            self.bin.append(0)
+        off = len(self.bin)
+        self.bin += data
+        return off
+
+    def view(self, data, stride=None, target=None):
+        v = {"buffer": 0, "byteOffset": self.blob(data), "byteLength": len(data)}
+        if stride is not None:
+            v["byteStride"] = stride
+        if target is not None:
+            v["target"] = target
+        return self.add("bufferViews", v)
+
+    def acc(self, view, ct, typ, count, offset=None, norm=False, mn=None, mx=None):
+        a = {"bufferView": view, "componentType": ct, "count": count, "type": typ}
+        if offset:
+            a["byteOffset"] = offset
+        if norm:
+            a["normalized"] = True
+        if mn is not None:
+            a["min"], a["max"] = mn, mx
+        return self.add("accessors", a)
+
+    def data(self, ct, typ, elems, target=None, norm=False, bounds=False, stride=None):
+        """A view of elems (lists of components; tightly packed, or each padded to stride) and its accessor; bounds
+        adds min and max."""
+        fmt = "<" + CT_FMT[ct]
+        raw = b"".join(b"".join(struct.pack(fmt, c) for c in e).ljust(stride or 0, b"\0") for e in elems)
+        v = self.view(raw, stride=stride, target=target)
+        mn = mx = None
+        if bounds:
+            cols = list(zip(*elems))
+            conv = f32 if ct == 5126 else int
+            mn, mx = [conv(min(c)) for c in cols], [conv(max(c)) for c in cols]
+        return self.acc(v, ct, typ, len(elems), norm=norm, mn=mn, mx=mx)
+
+    def finish(self):
+        if self.bin:
+            self.doc["buffers"] = [{"byteLength": len(self.bin)}]
+        # the asset member first, then the rest in the order they were added
+        return self.doc, bytes(self.bin)
+
+
+def glb(doc, binary, extra_chunks=()):
+    js = pretty(doc).encode("utf-8")
+    js += b" " * (-len(js) % 4)
+    chunks = [(0x4E4F534A, js)]
+    if binary is not None and len(binary):
+        chunks.append((0x004E4942, binary + b"\0" * (-len(binary) % 4)))
+    chunks += list(extra_chunks)
+    body = b"".join(struct.pack("<II", len(d), t) + d for t, d in chunks)
+    return struct.pack("<III", 0x46546C67, 2, 12 + len(body)) + body
+
+
+# ── family 1: spec_ok, a document using every object type, and its variants ───────────────
+
+PNG_BYTES = bytes([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) + b"soorat image bytes (not decoded)"
+
+
+def base_ok():
+    b = Builder()
+    pos = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.25, 1.0]]
+    nrm = [[0.0, 1.0, 0.0]] * 4
+    uv = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [0.5, 0.75]]
+    a_pos = b.data(5126, "VEC3", pos, target=34962, bounds=True)
+    a_nrm = b.data(5126, "VEC3", nrm, target=34962)
+    a_uv = b.data(5126, "VEC2", uv, target=34962)
+    a_idx = b.data(5123, "SCALAR", [[0], [2], [1], [1], [2], [3]], target=34963)
+    img_view = b.view(PNG_BYTES)
+    b.add("meshes", {"name": "quad", "primitives": [{"attributes": {"POSITION": a_pos, "NORMAL": a_nrm,
+                                                                    "TEXCOORD_0": a_uv}, "indices": a_idx,
+                                                     "material": 0, "mode": 4}]})
+    b.add("materials", {"name": "m", "pbrMetallicRoughness": {
+        "baseColorFactor": [1.0, 0.5, 0.25, 1.0], "baseColorTexture": {"index": 0, "texCoord": 0},
+        "metallicFactor": 0.0, "roughnessFactor": 0.5, "metallicRoughnessTexture": {"index": 0}},
+        "normalTexture": {"index": 0, "scale": 1.5}, "occlusionTexture": {"index": 0, "strength": 0.5},
+        "emissiveTexture": {"index": 0}, "emissiveFactor": [0.0, 0.1, 0.2], "alphaMode": "MASK",
+        "alphaCutoff": 0.5, "doubleSided": True, "extensions": {"EXT_soorat_probe": {"note": "ignored"}}})
+    b.add("textures", {"sampler": 0, "source": 0})
+    b.add("samplers", {"magFilter": 9729, "minFilter": 9987, "wrapS": 33071, "wrapT": 33648})
+    b.add("images", {"bufferView": img_view, "mimeType": "image/png", "name": "embedded"})
+    b.add("cameras", {"type": "perspective", "perspective": {"yfov": 0.8, "znear": 0.01, "zfar": 100.0,
+                                                             "aspectRatio": 1.5}})
+    b.add("cameras", {"type": "orthographic", "orthographic": {"xmag": 1.0, "ymag": 1.0, "zfar": 100.0,
+                                                               "znear": 0.0}})
+    b.add("nodes", {"name": "mesh", "mesh": 0, "translation": [1.0, 2.0, 3.0], "rotation": [0.0, 0.0, 0.0, 1.0],
+                    "scale": [1.0, 1.0, 1.0]})
+    b.add("nodes", {"camera": 0, "children": [2]})
+    b.add("nodes", {"camera": 1, "matrix": [0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+                                            4.0, 5.0, 6.0, 1.0]})
+    b.add("scenes", {"name": "s", "nodes": [0, 1]})
+    b.doc["scene"] = 0
+    b.doc["extensionsUsed"] = ["EXT_soorat_probe"]
+    b.doc["extras"] = {"author": "soorat"}
+    return b.finish()
+
+
+def _set(path, value):
+    def f(d):
+        o = d
+        for k in path[:-1]:
+            o = o[k]
+        if value is _DEL:
+            del o[path[-1]]
+        else:
+            o[path[-1]] = value
+    return f
+
+
+_DEL = object()
+
+OK_VALID = {
+    # valid by the JSON Encoding rules and the schema, though serde or gltf-json read them otherwise
+    "int_as_decimal": [_set(["accessors", 0, "count"], Raw("4.0")), _set(["meshes", 0, "primitives", 0, "indices"],
+                                                                         Raw("3e0")),
+                       _set(["bufferViews", 0, "byteOffset"], Raw("0.0e5"))],
+    "extras_any": [_set(["extras"], [1, "two", None]), _set(["nodes", 0, "extras"], None),
+                   _set(["materials", 0, "extras"], 3.5), _set(["meshes", 0, "extras"], "text"),
+                   _set(["scenes", 0, "extras"], False)],
+    "extensions_empty": [_set(["nodes", 0, "extensions"], {}), _set(["meshes", 0, "primitives", 0, "extensions"], {})],
+    "version_21": [_set(["asset", "version"], "2.1")],
+    "min_version_20": [_set(["asset", "minVersion"], "2.0"), _set(["asset", "version"], "3.0")],
+    "unknown_members": [_set(["nodes", 0, "futureProperty"], {"x": [1, 2]}), _set(["mystery"], 7)],
+    "app_attribute": [_set(["meshes", 0, "primitives", 0, "attributes", "_TEMPERATURE"], 2)],
+    "mode_explicit_default": [_set(["meshes", 0, "primitives", 0, "mode"], 4)],
+    "no_scene": [_set(["scene"], _DEL)],
+    "image_uri": [_set(["images", 0], {"uri": "textures/albedo.png"})],
+    "camera_infinite": [_set(["cameras", 0, "perspective", "zfar"], _DEL)],
+}
+
+OK_INVALID = {
+    # each breaks one MUST (the schema, a reference, or the prose)
+    "null_name": [_set(["nodes", 0, "name"], None)],
+    "null_sparse": [_set(["accessors", 0, "sparse"], None)],
+    "null_count": [_set(["accessors", 0, "count"], None)],
+    "count_fraction": [_set(["accessors", 0, "count"], Raw("4.5"))],
+    "count_zero": [_set(["accessors", 2, "count"], 0)],
+    "extensions_array": [_set(["nodes", 0, "extensions"], [])],
+    "extensions_null": [_set(["nodes", 0, "extensions"], None)],
+    "extension_not_object": [_set(["materials", 0, "extensions", "EXT_soorat_probe"], 1)],
+    "extension_unlisted": [_set(["extensionsUsed"], _DEL)],
+    "extensions_used_empty": [_set(["extensionsUsed"], [])],
+    "extensions_used_dup": [_set(["extensionsUsed"], ["EXT_soorat_probe", "EXT_soorat_probe"])],
+    "extension_required": [_set(["extensionsRequired"], ["EXT_soorat_probe"])],
+    "required_not_used": [_set(["extensionsRequired"], ["KHR_other"])],
+    "version_3": [_set(["asset", "version"], "3.0")],
+    "version_bad": [_set(["asset", "version"], "2.0.1")],
+    "min_version_21": [_set(["asset", "minVersion"], "2.1"), _set(["asset", "version"], "2.1")],
+    "min_version_above": [_set(["asset", "minVersion"], "2.0"), _set(["asset", "version"], "1.0")],
+    "alpha_mode": [_set(["materials", 0, "alphaMode"], "GLASS")],
+    "base_color_len3": [_set(["materials", 0, "pbrMetallicRoughness", "baseColorFactor"], [1.0, 1.0, 1.0])],
+    "emissive_above_1": [_set(["materials", 0, "emissiveFactor"], [0.0, 1.5, 0.0])],
+    "metallic_negative": [_set(["materials", 0, "pbrMetallicRoughness", "metallicFactor"], -0.5)],
+    "texcoord_missing": [_set(["materials", 0, "normalTexture", "texCoord"], 1)],
+    "texture_index_oob": [_set(["materials", 0, "occlusionTexture", "index"], 1)],
+    "texture_source_oob": [_set(["textures", 0, "source"], 4)],
+    "sampler_mag": [_set(["samplers", 0, "magFilter"], 9987)],
+    "sampler_wrap": [_set(["samplers", 0, "wrapS"], 10)],
+    "image_no_mime": [_set(["images", 0, "mimeType"], _DEL)],
+    "image_mime_gif": [_set(["images", 0, "mimeType"], "image/gif")],
+    "image_both": [_set(["images", 0, "uri"], "x.png")],
+    "image_neither": [_set(["images", 0], {"name": "nothing"})],
+    "camera_no_projection": [_set(["cameras", 0, "perspective"], _DEL)],
+    "camera_both": [_set(["cameras", 1, "perspective"], {"yfov": 1.0, "znear": 0.1})],
+    "camera_type": [_set(["cameras", 0, "type"], "fisheye")],
+    "camera_zero_xmag": [_set(["cameras", 1, "orthographic", "xmag"], 0.0)],
+    "camera_zfar_near": [_set(["cameras", 0, "perspective", "zfar"], 0.005)],
+    "camera_yfov_zero": [_set(["cameras", 0, "perspective", "yfov"], 0.0)],
+    "node_camera_oob": [_set(["nodes", 1, "camera"], 2)],
+    "node_matrix_and_trs": [_set(["nodes", 2, "translation"], [0.0, 0.0, 0.0])],
+    "node_rotation_len3": [_set(["nodes", 0, "rotation"], [0.0, 0.0, 1.0])],
+    "node_rotation_above_1": [_set(["nodes", 0, "rotation"], [0.0, 0.0, 1.25, 0.0])],
+    "matrix_last_row": [_set(["nodes", 2, "matrix", 3], 0.5)],
+    "matrix_zero_column": [_set(["nodes", 2, "matrix"], [0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0,
+                                                         0.0, 0.0, 1.0, 0.0, 4.0, 5.0, 6.0, 1.0])],
+    "matrix_singular": [_set(["nodes", 2, "matrix"], [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0,
+                                                      0.0, 0.0, 1.0, 0.0, 4.0, 5.0, 6.0, 1.0])],
+    "children_dup": [_set(["nodes", 1, "children"], [2, 2])],
+    "two_parents": [_set(["nodes", 0, "children"], [2])],
+    "cycle": [_set(["nodes", 2, "children"], [1]), _set(["scenes", 0, "nodes"], [0])],
+    "scene_not_root": [_set(["scenes", 0, "nodes"], [0, 1, 2])],
+    "scene_nodes_dup": [_set(["scenes", 0, "nodes"], [0, 0])],
+    "scene_oob": [_set(["scene"], 1)],
+    "scene_without_scenes": [_set(["scenes"], _DEL)],
+    "mode_7": [_set(["meshes", 0, "primitives", 0, "mode"], 7)],
+    "index_wraps": [_set(["meshes", 0, "primitives", 0, "indices"], 4294967299)],
+    "material_wraps": [_set(["meshes", 0, "primitives", 0, "material"], 4294967296)],
+    "component_type": [_set(["accessors", 2, "componentType"], 5124)],
+    "accessor_type": [_set(["accessors", 2, "type"], "MAT5")],
+    "normalized_float": [_set(["accessors", 1, "normalized"], True)],
+    "normalized_string": [_set(["accessors", 1, "normalized"], "no")],
+    "offset_without_view": [_set(["accessors", 3, "byteOffset"], 0), _set(["accessors", 3, "bufferView"], _DEL)],
+    "stride_253": [_set(["bufferViews", 0, "byteStride"], 253)],
+    "stride_2": [_set(["bufferViews", 0, "byteStride"], 2)],
+    "stride_odd": [_set(["bufferViews", 0, "byteStride"], 14)],
+    "stride_on_indices": [_set(["bufferViews", 3, "byteStride"], 4)],
+    "target_mismatch": [_set(["bufferViews", 3, "target"], 34962)],
+    "target_invalid": [_set(["bufferViews", 0, "target"], 1)],
+    "target_on_image": [_set(["bufferViews", 4, "target"], 34962)],
+    "view_past_buffer": [_set(["bufferViews", 4, "byteLength"], 4096)],
+    "buffer_oob": [_set(["bufferViews", 0, "buffer"], 1)],
+    "buffer_no_length": [_set(["buffers", 0, "byteLength"], _DEL)],
+    "accessor_past_view": [_set(["accessors", 0, "count"], 5)],
+    "accessor_misaligned": [_set(["accessors", 3, "byteOffset"], 1), _set(["accessors", 3, "count"], 2)],
+    "indices_float": [_set(["accessors", 3, "componentType"], 5126), _set(["accessors", 3, "count"], 1)],
+    "indices_vec2": [_set(["accessors", 3, "type"], "VEC2"), _set(["accessors", 3, "count"], 1)],
+    "indices_count": [_set(["accessors", 3, "count"], 2)],
+    "position_no_bounds": [_set(["accessors", 0, "min"], _DEL), _set(["accessors", 0, "max"], _DEL)],
+    "position_bounds_wrong": [_set(["accessors", 0, "max"], [1.0, 0.5, 1.0])],
+    "position_bounds_len2": [_set(["accessors", 0, "min"], [0.0, 0.0])],
+    "position_bounds_string": [_set(["accessors", 0, "max"], "1")],
+    "attribute_counts": [_set(["accessors", 2, "count"], 3)],
+    "attribute_oob": [_set(["meshes", 0, "primitives", 0, "attributes", "NORMAL"], 9)],
+    "texcoord_leading_zero": [_set(["meshes", 0, "primitives", 0, "attributes"],
+                                   {"POSITION": 0, "NORMAL": 1, "TEXCOORD_00": 2})],
+    "texcoord_plus": [_set(["meshes", 0, "primitives", 0, "attributes"], {"POSITION": 0, "NORMAL": 1, "TEXCOORD_+0": 2})],
+    "texcoord_gap": [_set(["meshes", 0, "primitives", 0, "attributes"], {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2,
+                                                                          "TEXCOORD_2": 2})],
+    "texcoord_vec3": [_set(["meshes", 0, "primitives", 0, "attributes"], {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 0})],
+    "normal_vec2": [_set(["meshes", 0, "primitives", 0, "attributes"], {"POSITION": 0, "NORMAL": 2, "TEXCOORD_0": 2})],
+    "attributes_empty": [_set(["meshes", 0, "primitives", 0, "attributes"], {})],
+    "attribute_nested": [_set(["meshes", 0, "primitives", 0, "attributes", "_X"], {"a": 0})],
+    "primitives_empty": [_set(["meshes", 0, "primitives"], [])],
+    "morph_oob": [_set(["meshes", 0, "primitives", 0, "targets"], [{"POSITION": 7}])],
+    "morph_not_attribute": [_set(["meshes", 0, "primitives", 0, "targets"], [{"TANGENT": 1}])],
+    "mesh_weights_no_targets": [_set(["meshes", 0, "weights"], [0.5])],
+    "name_number": [_set(["meshes", 0, "name"], 5)],
+    "asset_missing": [_set(["asset"], _DEL)],
+    "asset_version_number": [_set(["asset", "version"], 2)],
+    "root_array_empty": [_set(["samplers"], [])],
+}
+
+
+# ── family 2: the meshes the loader reads ────────────────────────────────────────────────
+
+def _quad(b, extra=None, idx=True, ct=5123, mode=4, mat=None):
+    pos = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.25, 1.0]]
+    at = {"POSITION": b.data(5126, "VEC3", pos, target=34962, bounds=True)}
+    at.update(extra or {})
+    p = {"attributes": at, "mode": mode}
+    if idx:
+        p["indices"] = b.data(ct, "SCALAR", [[0], [2], [1], [1], [2], [3]], target=34963)
+    if mat is not None:
+        p["material"] = mat
+    return p
+
+
+def mesh_flat():
+    """No NORMAL: implicit flat normals (§3.7.2.1); indexed, non-indexed, a zero-area triangle, tilted planes."""
+    b = Builder()
+    prims = [_quad(b)]
+    tri = [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 3.0, 1.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0], [2.0, 2.0, 2.0]]
+    prims.append({"attributes": {"POSITION": b.data(5126, "VEC3", tri, target=34962, bounds=True)}})
+    skew = [[f32(0.1), f32(0.2), f32(0.3)], [f32(1.7), f32(-0.4), f32(2.9)], [f32(-3.3), f32(5.1), f32(0.7)]]
+    prims.append({"attributes": {"POSITION": b.data(5126, "VEC3", skew, target=34962, bounds=True)}})
+    b.add("meshes", {"primitives": prims})
+    return b.finish()
+
+
+UNORM8 = [3, 6, 7, 12, 13, 14, 15, 24, 25, 26, 0, 255]       # c · f32(1/255) misses c/255 rounded once on most
+UNORM16 = [257, 261, 265, 269, 273, 277, 281, 285, 0, 65535, 1, 32768]
+
+
+def mesh_unorm():
+    """TEXCOORD_0 and COLOR_0 as normalized integers: each value c/255 or c/65535 rounded once (§3.6.2.2)."""
+    b = Builder()
+    n = 6
+    pos = [[float(i), float(i % 2), float(i // 2)] for i in range(n)]
+    prims = []
+    for ct, vals in ((5121, UNORM8), (5123, UNORM16)):
+        fmt = "<" + CT_FMT[ct]
+        st = 4 if ct == 5121 else 8
+        uv_raw = b"".join(struct.pack(fmt + CT_FMT[ct], vals[2 * i], vals[2 * i + 1]).ljust(st, b"\0") for i in range(n))
+        uv = b.acc(b.view(uv_raw, stride=st, target=34962), ct, "VEC2", n, norm=True)
+        cw = 4
+        col_raw = b"".join(struct.pack("<" + CT_FMT[ct] * cw, *[vals[(i + k) % len(vals)] for k in range(cw)])
+                           .ljust(4 * (2 if ct == 5123 else 1), b"\0") for i in range(n))
+        col = b.acc(b.view(col_raw, stride=4 * (2 if ct == 5123 else 1), target=34962), ct, "VEC4", n, norm=True)
+        at = {"POSITION": b.data(5126, "VEC3", pos, target=34962, bounds=True),
+              "NORMAL": b.data(5126, "VEC3", [[0.0, 0.0, 1.0]] * n, target=34962), "TEXCOORD_0": uv, "COLOR_0": col}
+        prims.append({"attributes": at, "indices": b.data(5121, "SCALAR", [[0], [1], [2], [3], [4], [5]],
+                                                          target=34963)})
+    rgb = [[0.25, 0.5, 1.0]] * n
+    at = {"POSITION": b.data(5126, "VEC3", pos, target=34962, bounds=True),
+          "NORMAL": b.data(5126, "VEC3", [[0.0, 0.0, 1.0]] * n, target=34962),
+          "COLOR_0": b.data(5126, "VEC3", rgb, target=34962)}
+    prims.append({"attributes": at})
+    b.add("meshes", {"primitives": prims})
+    return b.finish()
+
+
+def mesh_layout():
+    """Interleaved attributes (one view, byteStride 32), u8/u16/u32 indices, a sparse POSITION over a view and a sparse
+    TEXCOORD_0 over zeros, every topology (only triangle lists are read), a primitive without POSITION (skipped)."""
+    b = Builder()
+    n = 4
+    inter = b""
+    pos = [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0], [2.0, 2.0, 0.5]]
+    for i in range(n):
+        inter += struct.pack("<3f3f2f", *pos[i], 0.0, 0.0, 1.0, 0.25 * i, 1.0 - 0.25 * i)
+    v = b.view(inter, stride=32, target=34962)
+    a_pos = b.acc(v, 5126, "VEC3", n, mn=[0.0, 0.0, 0.0], mx=[2.0, 2.0, 0.5])
+    a_nrm = b.acc(v, 5126, "VEC3", n, offset=12)
+    a_uv = b.acc(v, 5126, "VEC2", n, offset=24)
+    prims = []
+    for ct in (5121, 5123, 5125):
+        prims.append({"attributes": {"POSITION": a_pos, "NORMAL": a_nrm, "TEXCOORD_0": a_uv},
+                      "indices": b.data(ct, "SCALAR", [[0], [1], [2], [2], [1], [3]], target=34963)})
+    # sparse POSITION: base positions with element 2 replaced; bounds after substitution
+    base = b.data(5126, "VEC3", pos, target=34962)
+    sp_pos = copy.deepcopy(b.doc["accessors"][base])
+    si = b.view(struct.pack("<H", 2) + b"\0\0")
+    sv = b.view(struct.pack("<3f", 0.0, 3.0, -1.0))
+    sp_pos["sparse"] = {"count": 1, "indices": {"bufferView": si, "componentType": 5123},
+                        "values": {"bufferView": sv}}
+    sp_pos["min"], sp_pos["max"] = [0.0, 0.0, -1.0], [2.0, 3.0, 0.5]
+    a_sp = b.add("accessors", sp_pos)
+    si2 = b.view(struct.pack("<BB", 1, 3) + b"\0\0")
+    sv2 = b.view(struct.pack("<4f", 0.5, 0.5, 1.0, 1.0))
+    a_zero_uv = b.add("accessors", {"componentType": 5126, "count": n, "type": "VEC2", "sparse": {
+        "count": 2, "indices": {"bufferView": si2, "componentType": 5121}, "values": {"bufferView": sv2}}})
+    prims.append({"attributes": {"POSITION": a_sp, "TEXCOORD_0": a_zero_uv}, "material": 0,
+                  "indices": b.data(5123, "SCALAR", [[0], [1], [2], [2], [1], [3]], target=34963)})
+    for mode, cnt in ((0, 4), (1, 4), (2, 4), (3, 4), (5, 4), (6, 4)):
+        prims.append({"attributes": {"POSITION": a_pos, "NORMAL": a_nrm}, "mode": mode})
+    prims.append({"attributes": {"NORMAL": a_nrm, "TEXCOORD_0": a_uv},
+                  "indices": b.data(5123, "SCALAR", [[0], [1], [2], [2], [1], [3]], target=34963)})
+    b.add("meshes", {"primitives": prims[:4]})
+    b.add("meshes", {"primitives": prims[4:]})
+    b.add("materials", {"name": "plain"})
+    return b.finish()
+
+
+def mesh_morph_skin():
+    """A morph-target mesh and a skinned mesh (JOINTS_0/WEIGHTS_0, unorm8 weights summing to 255): valid, and the
+    loader reads their base attributes."""
+    b = Builder()
+    pos = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
+    a_pos = b.data(5126, "VEC3", pos, target=34962, bounds=True)
+    a_nrm = b.data(5126, "VEC3", [[0.0, 0.0, 1.0]] * 3, target=34962)
+    d = [[0.0, 0.0, 0.5], [0.0, 0.0, 0.25], [0.0, 0.0, 0.0]]
+    a_d = b.data(5126, "VEC3", d, target=34962, bounds=True)
+    b.add("meshes", {"primitives": [{"attributes": {"POSITION": a_pos, "NORMAL": a_nrm}, "targets": [{"POSITION": a_d}]}],
+                     "weights": [0.5]})
+    a_j = b.data(5121, "VEC4", [[0, 1, 0, 0], [1, 0, 0, 0], [0, 1, 0, 0]], target=34962, stride=4)
+    a_w = b.data(5121, "VEC4", [[128, 127, 0, 0], [255, 0, 0, 0], [3, 252, 0, 0]], target=34962, norm=True, stride=4)
+    a_pos2 = b.data(5126, "VEC3", pos, target=34962, bounds=True)
+    b.add("meshes", {"primitives": [{"attributes": {"POSITION": a_pos2, "JOINTS_0": a_j, "WEIGHTS_0": a_w}}]})
+    ibm = [1.0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0, 1.0]
+    a_ibm = b.data(5126, "MAT4", [ibm, ibm])
+    b.add("nodes", {"mesh": 0, "weights": [0.25]})
+    b.add("nodes", {"mesh": 1, "skin": 0})
+    b.add("nodes", {"children": [3]})
+    b.add("nodes", {"translation": [0.0, 1.0, 0.0]})
+    b.add("skins", {"joints": [2, 3], "inverseBindMatrices": a_ibm, "skeleton": 2})
+    b.add("scenes", {"nodes": [0, 1, 2]})
+    return b.finish()
+
+
+MESH_INVALID = {
+    # (base, edits): a mesh MUST broken
+    "index_past_vertices": (mesh_flat, lambda d, bn: _patch_index(d, bn, 0, 7)),
+    "index_restart": (mesh_flat, lambda d, bn: _patch_index(d, bn, 0, 65535)),
+    "triangles_count": (mesh_flat, lambda d, bn: _set(["accessors", 1, "count"], 5)(d)),
+    "nan_position": (mesh_flat, lambda d, bn: _patch_f32(d, bn, 2, 0, float("nan"))),
+    "uv_snorm": (mesh_unorm, lambda d, bn: _set(["accessors", 0, "componentType"], 5120)(d)),
+    "uv_not_aligned": (mesh_unorm, lambda d, bn: _set(["bufferViews", 0, "byteStride"], _DEL)(d)),
+    "color_above_1": (mesh_unorm, lambda d, bn: _patch_f32(d, bn, len(d["accessors"]) - 1, 0, 1.5)),
+    "shared_view_no_stride": (mesh_layout, lambda d, bn: _set(["bufferViews", 0, "byteStride"], _DEL)(d)),
+    "stride_below_element": (mesh_layout, lambda d, bn: _set(["bufferViews", 0, "byteStride"], 8)(d)),
+    "sparse_not_increasing": (mesh_layout, lambda d, bn: _patch_sparse(d, bn)),
+    "sparse_count_above": (mesh_layout, lambda d, bn: _set(["accessors", 8, "sparse", "count"], 5)(d)),
+    "sparse_bounds_unsubstituted": (mesh_layout, lambda d, bn: _set(["accessors", 7, "max"], [2.0, 2.0, 0.5])(d)),
+    "weights_sum": (mesh_morph_skin, lambda d, bn: _patch_u8(d, bn, 4, 0, 100)),
+    "joints_without_weights": (mesh_morph_skin, lambda d, bn: _set(["meshes", 1, "primitives", 0, "attributes",
+                                                                    "WEIGHTS_0"], _DEL)(d)),
+    "skin_needs_joints": (mesh_morph_skin, lambda d, bn: _set(["nodes", 1, "mesh"], 0)(d)),
+    "joint_index_past_skin": (mesh_morph_skin, lambda d, bn: _patch_u8(d, bn, 3, 1, 2)),
+    "morph_count": (mesh_morph_skin, lambda d, bn: _set(["accessors", 2, "count"], 2)(d)),
+    "morph_no_bounds": (mesh_morph_skin, lambda d, bn: _set(["accessors", 2, "min"], _DEL)(d)),
+    "node_weights_count": (mesh_morph_skin, lambda d, bn: _set(["nodes", 0, "weights"], [0.25, 0.75])(d)),
+    "uint32_attribute": (mesh_layout, lambda d, bn: _set(["meshes", 0, "primitives", 0, "attributes", "_ID"],
+                                                         5)(d)),
+}
+
+
+def _acc_byte(d, ai, el, comp):
+    a = d["accessors"][ai]
+    v = d["bufferViews"][a["bufferView"]]
+    cs = {5120: 1, 5121: 1, 5122: 2, 5123: 2, 5125: 4, 5126: 4}[a["componentType"]]
+    size = cs * NCOMP[a["type"]]
+    return v["byteOffset"] + a.get("byteOffset", 0) + el * v.get("byteStride", size) + comp * cs
+
+
+def _patch_index(d, bn, prim_acc, value):
+    off = _acc_byte(d, 1, 0, 0)
+    bn[off:off + 2] = struct.pack("<H", value)
+
+
+def _patch_f32(d, bn, ai, el, value):
+    off = _acc_byte(d, ai, el, 0)
+    bn[off:off + 4] = struct.pack("<f", value)
+
+
+def _patch_u8(d, bn, ai, el, value):
+    off = _acc_byte(d, ai, el, 0)
+    bn[off] = value
+
+
+def _patch_sparse(d, bn):
+    a = d["accessors"][8]
+    v = d["bufferViews"][a["sparse"]["indices"]["bufferView"]]
+    bn[v["byteOffset"]:v["byteOffset"] + 2] = bytes([3, 1])
+
+
+# ── family 3: skins and animations ──────────────────────────────────────────────────────
+
+S8 = [9, 13, 18, 26, 36, 52, 72, 104, -104, -128, 127, 0]     # snorm8 values where c · f32(1/127) misses
+S16 = [-32672, -32544, -32416, -32288, 32767, -32768, 1, 0]
+
+
+def anim():
+    """A five-joint skin under a non-joint armature node, bind matrices, and clips: translation (float), rotations as
+    float, snorm8, unorm8, snorm16, unorm16, LINEAR, STEP and CUBICSPLINE, a channel on a non-joint node that ends
+    last (it sets the duration, §3.11.3), an unnamed clip and one named ""."""
+    b = Builder()
+
+    def times(ts):
+        return b.data(5126, "SCALAR", [[f32(t)] for t in ts], bounds=True)
+    t3 = times([0.0, 0.5, 1.25])
+    t2 = times([0.0, 1.0])
+    t_late = times([0.25, 2.5])
+    tr = b.data(5126, "VEC3", [[0.0, 0.0, 0.0], [f32(0.1), 1.0, 0.0], [2.0, f32(0.3), -1.0]])
+    q8 = b.data(5120, "VEC4", [S8[0:4], S8[4:8], S8[8:12]], norm=True)
+    qu8 = b.data(5121, "VEC4", [UNORM8[0:4], UNORM8[4:8], UNORM8[8:12]], norm=True)
+    q16 = b.data(5122, "VEC4", [S16[0:4], S16[4:8], S16[0:4]], norm=True)
+    qu16 = b.data(5123, "VEC4", [UNORM16[0:4], UNORM16[4:8], UNORM16[8:12]], norm=True)
+    cub = b.data(5126, "VEC4", [[0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.1, 0.0],
+                                [0.0, 0.0, -0.1, 0.0], [0.0, 0.0, f32(0.6), f32(0.8)], [0.0, 0.0, 0.0, 0.0]])
+    sc = b.data(5126, "VEC3", [[1.0, 1.0, 1.0], [f32(1.5), 2.0, f32(0.7)]])
+    step = b.data(5126, "VEC3", [[0.0, 1.0, 0.0], [0.0, 2.0, 0.0], [0.0, 3.0, 0.0]])
+    ibm = []
+    for k in range(5):
+        ibm.append([1.0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0, 1.0, 0, -float(k), 0.0, f32(0.5) * k, 1.0])
+    a_ibm = b.data(5126, "MAT4", ibm)
+    b.add("nodes", {"name": "armature", "children": [1], "translation": [0.0, 0.0, 5.0]})
+    b.add("nodes", {"name": "hip", "children": [2, 3], "translation": [0.0, 1.0, 0.0]})
+    b.add("nodes", {"name": "spine", "children": [4], "rotation": [0.0, f32(0.6), 0.0, f32(0.8)]})
+    b.add("nodes", {"name": "leg", "scale": [1.0, 2.0, f32(0.5)]})
+    b.add("nodes", {"name": "head", "translation": [f32(0.1), f32(0.2), f32(0.3)], "rotation": [0.0, 0.0, 0.0, 1.0],
+                    "scale": [f32(1.1), 1.0, 1.0], "children": [5]})
+    b.add("nodes", {"name": "hat (not a joint)"})
+    b.add("skins", {"joints": [1, 2, 3, 4], "inverseBindMatrices": a_ibm, "skeleton": 0})
+    b.add("scenes", {"nodes": [0]})
+    samplers = [{"input": t3, "output": tr}, {"input": t3, "output": q8}, {"input": t3, "output": qu8,
+                                                                          "interpolation": "STEP"},
+                {"input": t3, "output": q16}, {"input": t3, "output": qu16},
+                {"input": t2, "output": cub, "interpolation": "CUBICSPLINE"}, {"input": t2, "output": sc},
+                {"input": t_late, "output": sc}, {"input": t3, "output": step, "interpolation": "STEP"}]
+    chans = [(0, 1, "translation"), (1, 1, "rotation"), (2, 2, "rotation"), (3, 3, "rotation"), (5, 4, "rotation"),
+             (6, 3, "scale"), (7, 5, "scale"), (8, 4, "translation")]
+    b.add("animations", {"name": "walk", "samplers": samplers,
+                         "channels": [{"sampler": s, "target": {"node": n, "path": p}} for s, n, p in chans]})
+    b.add("animations", {"samplers": [{"input": t2, "output": sc}, {"input": t3, "output": qu16}],
+                         "channels": [{"sampler": 0, "target": {"node": 3, "path": "scale"}},
+                                      {"sampler": 1, "target": {"path": "rotation"}},
+                                      {"sampler": 1, "target": {"node": 4, "path": "rotation"}}]})
+    b.add("animations", {"name": "", "samplers": [{"input": t2, "output": sc}],
+                         "channels": [{"sampler": 0, "target": {"node": 2, "path": "scale"}}]})
+    return b.finish()
+
+
+def _rot_z(deg):
+    import math
+    c, s = math.cos(math.radians(deg)), math.sin(math.radians(deg))
+    return [f32(c), f32(s), 0.0, 0.0, f32(-s), f32(c), 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+
+
+def matrix_joints():
+    """Joints given by matrices, each decomposed exactly: identity; the 120° permutation (trace exactly 0); the three
+    180° turns (each diagonal branch); a mirror (negative determinant); rotations by 30° and 75° in f32 (columns not
+    exactly unit); a 3-4-5 rotation with scale 5 (rational); a 45° rotation with non-uniform scale."""
+    import math
+    mats = [
+        [1.0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0, 1.0],
+        [0, 1.0, 0, 0, 0, 0, 1.0, 0, 1.0, 0, 0, 0, 1.0, 2.0, 3.0, 1.0],
+        [1.0, 0, 0, 0, 0, -1.0, 0, 0, 0, 0, -1.0, 0, 0, 0, 0, 1.0],
+        [-1.0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0, -1.0, 0, 0, 0, 0, 1.0],
+        [-1.0, 0, 0, 0, 0, -1.0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0, 1.0],
+        [-2.0, 0, 0, 0, 0, 2.0, 0, 0, 0, 0, 2.0, 0, 0, 0, 0, 1.0],
+        _rot_z(30) + [f32(0.5), f32(-0.25), 7.0, 1.0],
+        _rot_z(75) + [0.0, 0.0, 0.0, 1.0],
+        [3.0, 4.0, 0, 0, -4.0, 3.0, 0, 0, 0, 0, 5.0, 0, 0, 0, 0, 1.0],
+    ]
+    c, s = math.cos(math.radians(45)), math.sin(math.radians(45))
+    sx, sy, sz = 2.0, 3.0, 0.5
+    mats.append([f32(sx), 0, 0, 0, 0, f32(sy * c), f32(sy * s), 0, 0, f32(-sz * s), f32(sz * c), 0, 0, 0, 0, 1.0])
+    b = Builder()
+    for m in mats:
+        b.add("nodes", {"matrix": [float(x) for x in m]})
+    root = b.add("nodes", {"children": list(range(len(mats)))})
+    b.add("skins", {"joints": list(range(len(mats)))})
+    b.add("scenes", {"nodes": [root]})
+    return b.finish()
+
+
+def float_stress():
+    """64 joints whose TRS decimals sit beside f32 midpoints: each reads as its binary64 (JSON rule 7), then narrows
+    to f32 once; where the binary64 is the midpoint itself, ties go to even."""
+    import random
+    rng = random.Random(20261202)
+    b = Builder()
+    from decimal import Decimal, getcontext
+    getcontext().prec = 60
+
+    def near_mid(lo, hi):
+        x = f32(rng.uniform(lo, hi))
+        bx = struct.unpack("<I", struct.pack("<f", x))[0]
+        nx = struct.unpack("<f", struct.pack("<I", bx + (1 if x >= 0 else -1)))[0] if x != 0 else 1e-45
+        mid = (Decimal(x) + Decimal(nx)) / 2
+        k = rng.choice([-1, 1]) * Decimal(rng.choice([1, 3, 7])) * Decimal(10) ** rng.randint(-26, -19) * abs(mid)
+        return Raw(format(mid + k, ".25e"))
+    joints = []
+    for i in range(64):
+        node = {"translation": [near_mid(-100, 100) for _ in range(3)],
+                "rotation": [near_mid(-0.99, 0.99) for _ in range(4)],
+                "scale": [near_mid(0.01, 10) for _ in range(3)]}
+        joints.append(b.add("nodes", node))
+    root = b.add("nodes", {"children": joints})
+    b.add("skins", {"joints": joints})
+    b.add("scenes", {"nodes": [root]})
+    return b.finish()
+
+
+ANIM_INVALID = {
+    "input_no_bounds": (anim, lambda d, bn: _set(["accessors", 0, "min"], _DEL)(d)),
+    "input_bounds_wrong": (anim, lambda d, bn: _set(["accessors", 0, "max"], [1.5])(d)),
+    "input_unorm8": (anim, lambda d, bn: _set(["animations", 0, "samplers", 0, "input"], 5)(d)),
+    "times_not_increasing": (anim, lambda d, bn: _patch_f32(d, bn, 0, 1, 1.25) or
+                             _set(["accessors", 0, "max"], [1.25])(d)),
+    "time_negative": (anim, lambda d, bn: _patch_f32(d, bn, 0, 0, -0.5) or _set(["accessors", 0, "min"], [-0.5])(d)),
+    "time_nan": (anim, lambda d, bn: _patch_f32(d, bn, 0, 2, float("nan"))),
+    "output_count": (anim, lambda d, bn: _set(["animations", 0, "samplers", 0, "input"], 1)(d)),
+    "cubic_count": (anim, lambda d, bn: _set(["animations", 0, "samplers", 5, "output"], 4)(d)),
+    "translation_unorm8": (anim, lambda d, bn: _set(["accessors", 3, "componentType"], 5121)(d) or
+                           _set(["accessors", 3, "normalized"], True)(d)),
+    "rotation_vec3": (anim, lambda d, bn: _set(["animations", 0, "samplers", 1, "output"], 3)(d)),
+    "rotation_not_normalized": (anim, lambda d, bn: _set(["accessors", 4, "normalized"], _DEL)(d)),
+    "target_twice": (anim, lambda d, bn: _set(["animations", 0, "channels", 1, "target", "node"], 2)(d)),
+    "weights_no_morph": (anim, lambda d, bn: _set(["animations", 0, "channels", 0, "target", "path"], "weights")(d)),
+    "path_unknown": (anim, lambda d, bn: _set(["animations", 0, "channels", 0, "target", "path"], "color")(d)),
+    "interpolation_unknown": (anim, lambda d, bn: _set(["animations", 0, "samplers", 0, "interpolation"], "SMOOTH")(d)),
+    "channel_sampler_oob": (anim, lambda d, bn: _set(["animations", 0, "channels", 0, "sampler"], 9)(d)),
+    "channels_empty": (anim, lambda d, bn: _set(["animations", 2, "channels"], [])(d)),
+    "output_nan": (anim, lambda d, bn: _patch_f32(d, bn, 3, 1, float("inf"))),
+    "joints_dup": (anim, lambda d, bn: _set(["skins", 0, "joints"], [1, 2, 2, 4])(d)),
+    "joints_no_common_ancestor": (anim, lambda d, bn: _set(["skins", 0, "joints"], [1, 2, 3, 4, 6])(d) or
+                                  _set(["nodes"], d["nodes"] + [{}])(d) or _set(["skins", 0, "skeleton"], _DEL)(d)),
+    "skeleton_not_ancestor": (anim, lambda d, bn: _set(["skins", 0, "skeleton"], 3)(d)),
+    "ibm_type": (anim, lambda d, bn: _set(["skins", 0, "inverseBindMatrices"], 8)(d)),
+    "ibm_count": (anim, lambda d, bn: _set(["accessors", 11, "count"], 3)(d)),
+    "ibm_last_row": (anim, lambda d, bn: _patch_f32_comp(d, bn, 11, 1, 15, 2.0)),
+    "matrix_animated": (matrix_joints, lambda d, bn: _add_anim_on(d, bn, 0)),
+}
+
+
+def _patch_f32_comp(d, bn, ai, el, comp, value):
+    off = _acc_byte(d, ai, el, comp)
+    bn[off:off + 4] = struct.pack("<f", value)
+
+
+def _add_anim_on(d, bn, node):
+    """Appends an input/output pair and a clip translating node: invalid when the node has a matrix."""
+    t_off = len(bn) + (-len(bn) % 4)
+    raw = struct.pack("<2f", 0.0, 1.0) + struct.pack("<6f", 0, 0, 0, 1, 1, 1)
+    bn += b"\0" * (-len(bn) % 4) + raw
+    d["buffers"] = [{"byteLength": len(bn)}]
+    nv = len(d.setdefault("bufferViews", []))
+    d["bufferViews"] += [{"buffer": 0, "byteOffset": t_off, "byteLength": 8},
+                         {"buffer": 0, "byteOffset": t_off + 8, "byteLength": 24}]
+    na = len(d.setdefault("accessors", []))
+    d["accessors"] += [{"bufferView": nv, "componentType": 5126, "count": 2, "type": "SCALAR", "min": [0.0],
+                        "max": [1.0]}, {"bufferView": nv + 1, "componentType": 5126, "count": 2, "type": "VEC3"}]
+    d["animations"] = [{"samplers": [{"input": na, "output": na + 1}],
+                        "channels": [{"sampler": 0, "target": {"node": node, "path": "translation"}}]}]
+
+
+def joint_intermediate():
+    """A joint below a non-joint node below a joint: the skeleton can't represent the middle node's transform, so the
+    loader refuses it (valid glTF, beyond soorat's skeleton)."""
+    b = Builder()
+    b.add("nodes", {"children": [1]})
+    b.add("nodes", {"translation": [0.0, 1.0, 0.0], "children": [2]})
+    b.add("nodes", {"rotation": [0.0, 0.0, f32(0.6), f32(0.8)]})
+    b.add("skins", {"joints": [0, 2]})
+    b.add("scenes", {"nodes": [0]})
+    return b.finish()
+
+
+# ── containers ─────────────────────────────────────────────────────────────────────────
+
+def containers(doc, binary):
+    """GLB and text containers of spec_ok: (name, bytes)."""
+    ok = glb(doc, binary)
+    out = [("glb_unknown_chunk.glb", glb(doc, binary, [(0x5A595857, b"\x01\x02\x03\x04")]))]
+    js = pretty(doc).encode() + b"   "
+    js_nul = pretty(doc).encode()
+    js_nul += b"\0" * (-len(js_nul) % 4 or 4)
+    out.append(("glb_json_nul_padded.glb", _glb_chunks([(0x4E4F534A, js_nul), (0x004E4942, binary)])))
+    bad_len = bytearray(ok)
+    bad_len[8:12] = struct.pack("<I", len(ok) + 4)
+    out.append(("glb_length_long.glb", bytes(bad_len)))
+    out.append(("glb_trailing.glb", ok[:8] + struct.pack("<I", len(ok) + 4) + ok[12:] + b"\0\0\0\0"))
+    short_bin = dict(copy.deepcopy(doc))
+    short_bin["buffers"] = [{"byteLength": len(binary) + 8}]
+    out.append(("glb_bin_short.glb", glb(short_bin, binary)))
+    out.append(("glb_bin_first.glb", _glb_chunks([(0x004E4942, binary), (0x4E4F534A, _pad(js))])))
+    out.append(("glb_two_json.glb", _glb_chunks([(0x4E4F534A, _pad(js)), (0x4E4F534A, _pad(js)), (0x004E4942, binary)])))
+    out.append(("glb_bin_after_unknown.glb", _glb_chunks([(0x4E4F534A, _pad(js)), (0x5A595857, b"abcd"),
+                                                          (0x004E4942, binary)])))
+    v1 = bytearray(ok)
+    v1[4:8] = struct.pack("<I", 1)
+    out.append(("glb_version_1.glb", bytes(v1)))
+    # text: the same document with its buffer as a data URL, and variants
+    import base64
+    tdoc = copy.deepcopy(doc)
+    tdoc["buffers"] = [{"byteLength": len(binary), "uri": "data:application/octet-stream;base64," +
+                        base64.b64encode(binary).decode()}]
+    out.append(("text_data_uri.gltf", pretty(tdoc).encode()))
+    g2 = copy.deepcopy(tdoc)
+    g2["buffers"][0]["uri"] = "data:application/gltf-buffer;base64," + base64.b64encode(binary).decode()
+    g2["images"] = [{"uri": "data:image/png;base64," + base64.b64encode(PNG_BYTES).decode()}]
+    out.append(("text_data_uri_image.gltf", pretty(g2).encode()))
+    g3 = copy.deepcopy(tdoc)
+    g3["buffers"][0]["uri"] = "data:text/plain;base64," + base64.b64encode(binary).decode()
+    out.append(("text_data_uri_media.gltf", pretty(g3).encode()))
+    g4 = copy.deepcopy(tdoc)
+    g4["buffers"][0]["uri"] = "data:application/octet-stream;base64," + base64.b64encode(binary[:-8]).decode()
+    out.append(("text_data_uri_short.gltf", pretty(g4).encode()))
+    g5 = copy.deepcopy(tdoc)
+    g5["buffers"][0]["uri"] = "geometry.bin"
+    out.append(("text_external_buffer.gltf", pretty(g5).encode()))
+    g6 = copy.deepcopy(tdoc)
+    g6["buffers"].append({"byteLength": 16, "uri": "unused.bin"})
+    out.append(("text_external_unused.gltf", pretty(g6).encode()))
+    out.append(("text_nan.gltf", pretty(tdoc).replace('"yfov": 0.8', '"yfov": NaN').encode()))
+    out.append(("text_trailing_comma.gltf", pretty(tdoc).replace('"scene": 0', '"scene": 0,').encode()))
+    out.append(("text_lone_cr_ws.gltf", pretty(tdoc).replace("\n", "\r").encode()))
+    tjs = _pad(pretty(tdoc).encode())
+    out.append(("glb_data_uri_no_bin.glb", _glb_chunks([(0x4E4F534A, tjs)])))
+    out.append(("glb_chunk_past_end.glb", _glb_raw([(0x4E4F534A, tjs)], struct.pack("<II", 64, 0x5A595857) + bytes(8))))
+    out.append(("glb_chunk_unaligned.glb", _glb_chunks([(0x4E4F534A, tjs), (0x5A595857, b"abcde")])))
+    out.append(("glb_json_typed_bin.glb", _glb_chunks([(0x004E4942, tjs)])))
+    out.append(("glb_two_json_data_uri.glb", _glb_chunks([(0x4E4F534A, tjs), (0x4E4F534A, tjs)])))
+    out.append(("glb_bin_third_data_uri.glb", _glb_chunks([(0x4E4F534A, tjs), (0x5A595857, b"abcd"),
+                                                           (0x004E4942, binary)])))
+    ext = copy.deepcopy(tdoc)
+    ext["buffers"].append({"byteLength": 64, "uri": "sparse.bin"})
+    nb = len(ext["bufferViews"])
+    ext["bufferViews"] += [{"buffer": 1, "byteOffset": 0, "byteLength": 10},
+                           {"buffer": 1, "byteOffset": 12, "byteLength": 20}]
+    ext["accessors"].append({"componentType": 5126, "count": 4, "type": "SCALAR", "sparse": {
+        "count": 5, "indices": {"bufferView": nb, "componentType": 5123}, "values": {"bufferView": nb + 1}}})
+    out.append(("text_sparse_count_external.gltf", pretty(ext).encode()))
+    return out
+
+
+def _pad(js):
+    return js + b" " * (-len(js) % 4)
+
+
+def _glb_chunks(chunks):
+    return _glb_raw(chunks, b"")
+
+
+def _glb_raw(chunks, tail):
+    """A GLB of chunks, then the raw bytes tail (a malformed chunk), the header's length the whole file's."""
+    body = b"".join(struct.pack("<II", len(d), t) + d for t, d in chunks) + tail
+    return struct.pack("<III", 0x46546C67, 2, 12 + len(body)) + body
+
+
+# ── isolating variants: each breaks one MUST that no other fixture breaks alone ─────────────────
+
+def _view(d, bn, raw, stride=None, target=None, buffer=0):
+    """Appends raw to the GLB-stored buffer as a new view: its index."""
+    bn += b"\0" * (-len(bn) % 4)
+    off = len(bn)
+    bn += raw
+    d["buffers"][0]["byteLength"] = len(bn)
+    v = {"buffer": buffer, "byteOffset": off, "byteLength": len(raw)}
+    if stride is not None:
+        v["byteStride"] = stride
+    if target is not None:
+        v["target"] = target
+    d["bufferViews"].append(v)
+    return len(d["bufferViews"]) - 1
+
+
+def _acc(d, view, ct, typ, count, **kw):
+    a = {} if view is None else {"bufferView": view}
+    a.update({"componentType": ct, "count": count, "type": typ})
+    a.update(kw)
+    d["accessors"].append(a)
+    return len(d["accessors"]) - 1
+
+
+def _attr(d, name, ai, prim=0):
+    d["meshes"][0]["primitives"][prim]["attributes"][name] = ai
+
+
+def _pad_attr(d, bn, ct, typ, size, stride):
+    """An application-specific attribute (`_PAD`, no type table) of 4 elements on its own strided view."""
+    raw = bytes(3 * stride + size)
+    _attr(d, "_PAD", _acc(d, _view(d, bn, raw, stride=stride), ct, typ, 4))
+
+
+def _unused_sparse(d, bn, idx_raw, idx_off, val_raw, val_off, count=2):
+    iv, vv = _view(d, bn, idx_raw), _view(d, bn, val_raw)
+    sp = {"count": count, "indices": {"bufferView": iv, "componentType": 5123}, "values": {"bufferView": vv}}
+    if idx_off:
+        sp["indices"]["byteOffset"] = idx_off
+    if val_off:
+        sp["values"]["byteOffset"] = val_off
+    _acc(d, None, 5126, "SCALAR", 4, sparse=sp)
+
+
+def _index_view_shared(d, bn):
+    """An animation input read from the index view (target removed): index data and animation data in one view."""
+    del d["bufferViews"][3]["target"]
+    t = struct.unpack("<f", bytes([0, 0, 2, 0]))[0]
+    ai = _acc(d, 3, 5126, "SCALAR", 1, min=[t], max=[t])
+    ao = _acc(d, _view(d, bn, struct.pack("<3f", 1.0, 2.0, 3.0)), 5126, "VEC3", 1)
+    d["animations"] = [{"samplers": [{"input": ai, "output": ao}],
+                        "channels": [{"sampler": 0, "target": {"node": 0, "path": "translation"}}]}]
+
+
+def _points_strided(d, bn):
+    """A POINTS primitive of one vertex on a 12-byte view whose byteStride (16) exceeds its byteLength."""
+    v = _view(d, bn, struct.pack("<3f", 0.5, 0.5, 0.5), stride=16, target=34962)
+    a = _acc(d, v, 5126, "VEC3", 1, min=[0.5, 0.5, 0.5], max=[0.5, 0.5, 0.5])
+    d["meshes"][0]["primitives"].append({"attributes": {"POSITION": a}, "mode": 0})
+
+
+def _anim_input(d, bn, ct, vals, mn, mx, sampler=0):
+    fmt = "<" + CT_FMT[ct] * len(vals)
+    a = _acc(d, _view(d, bn, struct.pack(fmt, *vals)), ct, "SCALAR", len(vals), min=mn, max=mx)
+    d["animations"][0]["samplers"][sampler]["input"] = a
+
+
+def _cubic_one_key(d, bn):
+    _anim_input(d, bn, 5126, [0.0], [0.0], [0.0], sampler=5)
+    d["animations"][0]["samplers"][5]["output"] = _acc(d, _view(d, bn, bytes(48)), 5126, "VEC4", 3)
+
+
+def _weights_no_mesh(d, bn):
+    d["animations"][0]["channels"][0]["target"]["path"] = "weights"
+    d["animations"][0]["samplers"][0]["output"] = _acc(d, _view(d, bn, bytes(12)), 5126, "SCALAR", 3)
+
+
+def _morph_second_prim(d, bn):
+    p = copy.deepcopy(d["meshes"][0]["primitives"][0])
+    p["targets"] = p["targets"] * 2
+    d["meshes"][0]["primitives"].append(p)
+    del d["meshes"][0]["weights"]          # no weights array, so only the morph counts disagree
+    del d["nodes"][0]["weights"]
+
+
+def _morph_target_count(d, bn):
+    v = d["accessors"][2]["bufferView"]
+    a = _acc(d, v, 5126, "VEC3", 2, min=[0.0, 0.0, 0.25], max=[0.0, 0.0, 0.5])
+    d["meshes"][0]["primitives"][0]["targets"][0]["POSITION"] = a
+
+
+def _morph_normal_vec4(d, bn):
+    a = _acc(d, _view(d, bn, bytes(48), target=34962), 5126, "VEC4", 3)
+    d["meshes"][0]["primitives"][0]["targets"][0]["NORMAL"] = a
+
+
+def restart_u8():
+    """256 vertices, so the u8 index 255 (the primitive restart value) is in range."""
+    b = Builder()
+    pos = [[float(i), float(i % 3), float(i % 5)] for i in range(256)]
+    a = b.data(5126, "VEC3", pos, target=34962, bounds=True)
+    i = b.data(5121, "SCALAR", [[0], [1], [254]], target=34963)
+    b.add("meshes", {"primitives": [{"attributes": {"POSITION": a}, "indices": i}]})
+    return b.finish()
+
+
+def skin_float():
+    """A skinned triangle with float WEIGHTS_0 (no exact-sum rule) and u8 JOINTS_0."""
+    b = Builder()
+    pos = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
+    a_pos = b.data(5126, "VEC3", pos, target=34962, bounds=True)
+    a_j = b.data(5121, "VEC4", [[0, 1, 0, 0]] * 3, target=34962, stride=4)
+    a_w = b.data(5126, "VEC4", [[0.75, 0.25, 0.0, 0.0]] * 3, target=34962)
+    b.add("meshes", {"primitives": [{"attributes": {"POSITION": a_pos, "JOINTS_0": a_j, "WEIGHTS_0": a_w}}]})
+    b.add("nodes", {"mesh": 0, "skin": 0})
+    b.add("nodes", {"children": [2]})
+    b.add("nodes", {})
+    b.add("skins", {"joints": [1, 2]})
+    b.add("scenes", {"nodes": [0, 1]})
+    return b.finish()
+
+
+ISOLATED = {
+    # (base, edit, valid?): every rule of validate.py's GlModel that no other fixture breaks alone
+    "stride_256": (base_ok, lambda d, bn: _pad_attr(d, bn, 5121, "VEC2", 2, 256), False),
+    "stride_6": (base_ok, lambda d, bn: _pad_attr(d, bn, 5121, "VEC2", 2, 6), False),
+    "stride_below_element_u16": (base_ok, lambda d, bn: _pad_attr(d, bn, 5123, "VEC4", 8, 4), False),
+    "alpha_cutoff_string": (base_ok, lambda d, bn: _set(["materials", 0, "alphaCutoff"], "0.5")(d), False),
+    "double_sided_string": (base_ok, lambda d, bn: _set(["materials", 0, "doubleSided"], "yes")(d), False),
+    "children_number": (base_ok, lambda d, bn: _set(["nodes", 1, "children"], 2)(d), False),
+    "base_color_len5": (base_ok, lambda d, bn: _set(["materials", 0, "pbrMetallicRoughness", "baseColorFactor"],
+                                                    [1.0, 1.0, 1.0, 1.0, 1.0])(d), False),
+    "attributes_array": (base_ok, lambda d, bn: _set(["meshes", 0, "primitives", 0, "attributes"], [0])(d), False),
+    "image_data_url_malformed": (base_ok, lambda d, bn: _set(["images", 0], {"uri": "data:image/png;base64AAAA"})(d),
+                                 True),
+    "stride_above_length": (base_ok, _points_strided, False),
+    "index_view_shared": (base_ok, _index_view_shared, False),
+    "image_view_accessor": (base_ok, lambda d, bn: _acc(d, 4, 5121, "SCALAR", 4), False),
+    "attributes_share_view": (base_ok, lambda d, bn: _attr(d, "_POS2", _acc(d, 0, 5126, "VEC3", 4)), False),
+    "normalized_float_unused": (base_ok, lambda d, bn: _acc(d, 0, 5126, "VEC3", 4, normalized=True), False),
+    "uint32_attribute_own_view": (base_ok, lambda d, bn: _attr(d, "_ID", _acc(d, _view(d, bn, bytes(16)), 5125,
+                                                                                "SCALAR", 4)), False),
+    "uint32_unused": (base_ok, lambda d, bn: _acc(d, _view(d, bn, bytes(4)), 5125, "SCALAR", 1), False),
+    "offset_misaligned_unused": (base_ok, lambda d, bn: _acc(d, 3, 5123, "SCALAR", 1, byteOffset=1), False),
+    "sparse_indices_misaligned": (base_ok, lambda d, bn: _unused_sparse(d, bn, bytes([0, 1, 0, 3, 0, 0]), 1,
+                                                                        struct.pack("<2f", 0.5, 1.5), 0), False),
+    "sparse_values_misaligned": (base_ok, lambda d, bn: _unused_sparse(d, bn, struct.pack("<2H", 1, 3), 0,
+                                                                       bytes(12), 2), False),
+    "sparse_indices_past_view": (base_ok, lambda d, bn: _unused_sparse(d, bn, struct.pack("<H", 1), 0,
+                                                                       struct.pack("<2f", 0.5, 1.5), 0), False),
+    "sparse_values_past_view": (base_ok, lambda d, bn: _unused_sparse(d, bn, struct.pack("<2H", 1, 3), 0,
+                                                                      struct.pack("<f", 0.5), 0), False),
+    "sparse_index_past_count": (base_ok, lambda d, bn: _unused_sparse(d, bn, struct.pack("<2H", 1, 4), 0,
+                                                                      struct.pack("<2f", 0.5, 1.5), 0), False),
+    "bounds_nan": (base_ok, lambda d, bn: _acc(d, _view(d, bn, struct.pack("<2f", 1.0, float("nan"))), 5126, "SCALAR",
+                                               2, min=[1.0], max=[1.0]), False),
+    "tangent": (base_ok, lambda d, bn: _attr(d, "TANGENT", _acc(d, _view(d, bn, struct.pack(
+        "<16f", *([1.0, 0.0, 0.0, 1.0] * 2 + [1.0, 0.0, 0.0, -1.0] * 2)), target=34962), 5126, "VEC4", 4)), True),
+    "tangent_w": (base_ok, lambda d, bn: _attr(d, "TANGENT", _acc(d, _view(d, bn, struct.pack(
+        "<16f", *([1.0, 0.0, 0.0, 1.0] * 3 + [1.0, 0.0, 0.0, 0.5])), target=34962), 5126, "VEC4", 4)), False),
+    "attribute_counts_indexed": (base_ok, lambda d, bn: _set(["accessors", 2, "count"], 3)(d) or
+                                 _set(["accessors", 3, "count"], 3)(d), False),
+    "camera_ortho_zfar": (base_ok, lambda d, bn: _set(["cameras", 1, "orthographic", "zfar"], 1.0)(d) or
+                          _set(["cameras", 1, "orthographic", "znear"], 2.0)(d), False),
+    "index_restart_u8": (restart_u8, lambda d, bn: _patch_u8_at(d, bn, 1, 2, 255), False),
+    "skin_float": (skin_float, lambda d, bn: None, True),
+    "weight_negative": (skin_float, lambda d, bn: _patch_f32_comp(d, bn, 2, 1, 0, 1.25) or
+                        _patch_f32_comp(d, bn, 2, 1, 1, -0.25), False),
+    "joints_unpaired": (mesh_morph_skin, lambda d, bn: _set(["nodes", 1, "skin"], _DEL)(d) or
+                        _set(["meshes", 1, "primitives", 0, "attributes", "WEIGHTS_0"], _DEL)(d), False),
+    "joint_repeated": (mesh_morph_skin, lambda d, bn: _patch_u8_at(d, bn, 3, 0, 0, comp=1), False),
+    "morph_counts_primitives": (mesh_morph_skin, _morph_second_prim, False),
+    "morph_target_count": (mesh_morph_skin, _morph_target_count, False),
+    "morph_joints": (mesh_morph_skin, lambda d, bn: _set(["meshes", 1, "primitives", 0, "targets"],
+                                                         [{"JOINTS_0": 3}])(d), False),
+    "morph_normal_vec4": (mesh_morph_skin, _morph_normal_vec4, False),
+    "skin_scene": (mesh_morph_skin, lambda d, bn: _set(["scenes"], [{"nodes": [0, 1]}, {"nodes": [2]}])(d), False),
+    "ibm_infinite": (anim, lambda d, bn: _patch_f32_comp(d, bn, 11, 0, 0, float("inf")), False),
+    "stride_ibm": (anim, lambda d, bn: _set(["bufferViews", d["accessors"][11]["bufferView"], "byteStride"], 64)(d),
+                   False),
+    "weights_no_mesh": (anim, _weights_no_mesh, False),
+    "input_uint8": (anim, lambda d, bn: _anim_input(d, bn, 5121, [0, 1, 2], [0], [2]), False),
+    "time_infinite": (anim, lambda d, bn: _anim_input(d, bn, 5126, [0.0, 0.5, float("inf")], [0.0], [Raw("1e39")]),
+                      False),
+    "cubic_one_key": (anim, _cubic_one_key, False),
+}
+
+
+def _patch_u8_at(d, bn, ai, el, value, comp=0):
+    off = _acc_byte(d, ai, el, comp)
+    bn[off] = value
+
+
+# ── the fixture list ──────────────────────────────────────────────────────────────────────
+
+def _variant(base, edits, name):
+    doc, binary = base()
+    doc = copy.deepcopy(doc)
+    bn = bytearray(binary)
+    for e in edits:
+        e(doc, bn)
+    return name, glb(doc, bytes(bn))
+
+
+def fixtures():
+    out = []
+    doc, binary = base_ok()
+    out.append(("spec_ok.glb", glb(doc, binary)))
+    for k, edits in OK_VALID.items():
+        out.append(_variant(base_ok, [lambda d, bn, e=e: e(d) for e in edits], f"spec_ok_{k}.glb"))
+    for k, edits in OK_INVALID.items():
+        out.append(_variant(base_ok, [lambda d, bn, e=e: e(d) for e in edits], f"spec_bad_{k}.glb"))
+    # a duplicate key's later value wins (JSON Encoding rule 4): the earlier ones here would be invalid
+    dup = Pairs([("asset", {"version": "1.0"})] + [(k, v) for k, v in doc.items() if k != "accessors"] +
+                [("accessors", [Pairs([("count", 99)] + list(doc["accessors"][0].items()))] + doc["accessors"][1:])])
+    out.append(("spec_ok_duplicate_keys.glb", glb(dup, binary)))
+    for name, data in containers(doc, binary):
+        out.append((f"spec_{name}", data))
+    for fn, name in ((mesh_flat, "mesh_flat"), (mesh_unorm, "mesh_unorm"), (mesh_layout, "mesh_layout"),
+                     (mesh_morph_skin, "mesh_morph_skin"), (anim, "anim"), (matrix_joints, "matrix_joints"),
+                     (float_stress, "float_stress"), (joint_intermediate, "joint_intermediate")):
+        d, bn = fn()
+        out.append((f"spec_{name}.glb", glb(d, bn)))
+    for k, (base, edit) in MESH_INVALID.items():
+        out.append(_variant(base, [edit], f"spec_bad_{k}.glb"))
+    for k, (base, edit) in ANIM_INVALID.items():
+        out.append(_variant(base, [edit], f"spec_bad_{k}.glb"))
+    for k, (base, edit, valid) in ISOLATED.items():
+        out.append(_variant(base, [edit], f"spec_{'ok' if valid else 'bad'}_{k}.glb"))
+    return out
+
+
+def main():
+    os.makedirs(OUT, exist_ok=True)
+    bad = 0
+    files = fixtures()
+    names = [n for n, _ in files]
+    assert len(names) == len(set(names)), "duplicate fixture names"
+    for name, data in files:
+        path = os.path.join(OUT, name)
+        if CHECK:
+            try:
+                with open(path, "rb") as f:
+                    if f.read() != data:
+                        bad += 1
+                        print(f"{name}: differs from gen_gltf.py's (run without --check)")
+            except FileNotFoundError:
+                bad += 1
+                print(f"{name}: missing (run without --check)")
+        else:
+            with open(path, "wb") as f:
+                f.write(data)
+    have = {n for n in os.listdir(OUT) if n.startswith("spec_")}
+    stale = sorted(have - set(names))
+    for n in stale:
+        if CHECK:
+            bad += 1
+            print(f"{n}: not written by gen_gltf.py")
+        else:
+            os.remove(os.path.join(OUT, n))
+    print(f"gen_gltf: {len(files)} fixtures {'checked' if CHECK else 'written'}" + (f", {bad} differ" if bad else ""))
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

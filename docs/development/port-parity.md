@@ -2530,3 +2530,52 @@ all 297 recorded rows (the four `_bayan_` rows keep waiting on bayan under their
 the reading: a 26-digit decimal 8·10^-25 above the f32 midpoint 1 + 2^-24, whose binary64 is that midpoint and narrows
 to even (1), and the integer 2^60 + 2^36 + 1, which rounds once, up (its binary64 would be the midpoint, down). The port
 passes both, and a port that took integers through f64 fails the second. No change.
+
+### 6.22 Part 0e: the glTF loaders against the glTF 2.0 specification (2026-12-02)
+
+**The oracle.** `validate.py`'s `GlModel` is an independent model of the glTF 2.0 specification: the published JSON
+schemas, each enum closed as the normative Properties Reference lists it (the schemas' `anyOf` admits any value, for
+extensions), and the prose's MUSTs. The specification defines valid assets but not a loader's answer to an invalid
+one, so the user decided it (2026-12-02): **every invalid asset is refused**, as far as a MUST can be decided exactly
+from the JSON and the binary data. Not checked: the two MUSTs with no exact test ("close to one" for a matrix's
+normalized determinant, beyond refusing zero; "unit within the margin of floating-point precision" for rotations) and
+image contents. The loaders also refuse what they can't read: buffer data in an external file, and a joint below a
+non-joint node below a joint (its middle transform has no place in `SrSkeleton`). A valid document reads per the
+specification:
+- **JSON Encoding:** an integer MAY be written `100.0` or `1e2` (rule 5); a duplicate key's later value wins (rule 4);
+  `extras` may have any type; a number is its binary64 (rule 7), then narrowed once to soorat's f32.
+- **Implicit flat normals** (§3.7.2.1) where NORMAL is absent: each triangle gets its own three vertices with the
+  exact unit normal of (p1 − p0) × (p2 − p0), rounded once; a zero-area triangle, which renders no fragment, gets
+  (0, 0, 0). COLOR_0 is the vertex colour (alpha 1 for VEC3); data URLs are decoded; an unknown chunk after BIN is
+  ignored; an image the loader can't resolve (an external file, a `data:` URL that doesn't parse) is empty (§3.8.3:
+  implementation-dependent).
+- **Normalized integers** are c/255, c/65535, max(c, −127)/127 or max(c, −32767)/32767 rounded once (§3.6.2.2). Rust's
+  `c · f32(1/255)` differs on 126 of the 256 bytes, 16 signed bytes, 512 unsigned shorts and 1,536 signed shorts.
+- **A node matrix** is decomposed as `Transform::decomposed` does (column lengths, the third signed by the determinant,
+  Shepperd's quaternion of the normalized columns), every step exact: comparisons and roundings in Q(√|c0|², √|c1|²,
+  √|c2|²), whose signs come from recursive conjugates (`GlRad`). Cross-checked against float64: within 0.475 f32 ulp.
+- **A clip's duration** is the latest key of every non-ignored channel (§3.11.3: the timeline runs to the maximum input
+  of every used sampler), including channels on non-joint nodes, which the clip itself drops.
+
+**The fixtures.** Of the 146 recorded fixtures only 9 are valid: most were written to exercise gltf-json and share bases
+that break a MUST (`schema_ok` writes `"sparse": null`; the `anim_*` base has an unused UNSIGNED_INT accessor and inputs
+without min/max). `scripts/oracle/gen_gltf.py` writes 228 more, deterministically: valid bases (`spec_ok` with every
+object type; meshes with flat normals, normalized attributes, interleaved views, sparse accessors and every topology;
+morph and skinned meshes; a skin with clips over every rotation encoding and interpolation; matrix joints through every
+Shepperd branch; 64 joints of decimals beside f32 midpoints) and variants, valid ones pinning the specification's
+leniencies (31 valid in all) and 197 invalid ones, each written to break one MUST, so a verdict is tested on its own.
+A mutation sweep disables each of the model's 125 refusals in turn, and each changes at least one row's verdict.
+The first sweep found 54 that changed none: 48 broken only alongside another rule (now each has a fixture breaking it
+alone); 5 implied by others and removed (the root an object, which the schema checks; `extensionsRequired` within
+`extensionsUsed`, since any required extension is refused; a second check of strides and targets on non-vertex views,
+which two other rules make; a stride a multiple of the component size, which the specification calls redundant; a zero
+matrix column, which makes the determinant zero); and a `data:` URL that doesn't parse, now read as a resource the
+loader can't resolve, like an external file, rather than as an invalid asset.
+
+**The result.** 748 rows, 78 loading. Rust 1.2.0 was right on 163 of its 292 rows and wrong on 129: 105 invalid
+documents it loaded, 13 panics (all on invalid documents), 6 valid documents it refused and 5 it read otherwise
+(flat normals). The port still checks what gltf-json checked: it passes 399 rows, and the 337 it doesn't are listed in
+`tests/gltf_pending.txt` (pending, not replayed) until its spec-loader bites; 12 rows wait on bayan (`_bayan_`:
+duplicate keys, an integer above i64::MAX, nesting deeper than 128). `gltf.cr.tsv` is retired: the decimals it held
+are the composition rule's, and its fixture (`float_stress.glb`, rotations outside [−1, 1]) is invalid;
+`spec_float_stress.glb` replaces it.

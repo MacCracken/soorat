@@ -207,6 +207,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `src/viz.cyr`'s height-field builder, which gains a common height scale. **Changed:** a shallow-water dx past f32's
     range now builds its mesh (vertices at ±∞) where it returned none. `fluid/particles_quads_1000` 280 → 319 µs,
     `fluid/particles_billboards_1000` 258 → 453 µs, `fluid/shallow_water_64x64` 451 → 488 µs.
+  - **`gltf` re-derived from the glTF 2.0 specification** (Part 0e; ADR 0002 #62): `validate.py`'s `GlModel`, an
+    independent model of the specification (its JSON schemas, enums closed by the Properties Reference, and the
+    prose's MUSTs). By the user's decision every invalid asset is refused, as far as a MUST is decidable exactly from
+    the JSON and binary data; a valid one reads per the specification (implicit flat normals, COLOR_0, data URLs,
+    normalized integers c/k rounded once, a matrix decomposed with every step exact). `scripts/oracle/gen_gltf.py`
+    writes 228 fixtures (31 valid, 197 invalid, each breaking one MUST) beside the 146 recorded, of which 9 are valid:
+    748 rows. Rust 1.2.0 was right on 163 of its 292 rows (105 invalid documents loaded, 13 panics, 6 valid ones
+    refused, 5 read otherwise). `gltf.cr.tsv` is retired. The port, still gltf-json's, passes 399 rows; the 337 it
+    doesn't wait in `tests/gltf_pending.txt` for its spec-loader bites, and 12 wait on bayan.
   - **`json` re-derived from RFC 8259 and serde's derive** (Part 0e): `validate.py`'s `json_reference`, each number
     through bayan's typed result (an integer exactly, a float the binary64 nearest it) then `as f32`. Rust 1.2.0 was
     right on all 297 recorded rows; 2 emitted rows pin the number reading; no port change.

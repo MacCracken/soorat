@@ -18,6 +18,7 @@ python3 -I -B scripts/oracle/validate.py .                                      
 python3 -I -B scripts/oracle/validate.py . --write                                 # (re)write the .e.tsv, .cr.tsv and .r.tsv side tables
 python3 -I -B scripts/oracle/gen_layout.py . [--check]                              # (re)write src/layout.cyr, tests/layout_probe.cyr, golden/layout.tsv
 python3 -I -B scripts/oracle/gen_tables.py . [--check]                              # (re)write src/tables_data.cyr
+python3 -I -B scripts/oracle/gen_gltf.py . [--check]                                # (re)write tests/golden/gltf/spec_*
 cyrius test --bounds tests/parity.tcyr                                             # replay the corpus against the port
 ```
 
@@ -64,7 +65,7 @@ turn.
 | `fluid_render` | M5 | 163 | the `fluids` renderers on pravash 1.3.0's types, any f64 (`f:`): `particles_to_quads` (no particles, every colour mode, zero and NaN maxima, an inexact speed ratio, odd values in each mode, 40 random), `particles_to_billboards` (no particles, a turned camera, skew and zero bases, odd values in each mode, 40 random), `shallow_water_to_mesh` (one column or row, dx 0, negative, NaN, past and below f32, short heights, non-finite heights, flat and centred surfaces, 30 random) (E). **Re-derived (Part 0c, 2026-12-01)**: class A from `fluid_render_reference` (exact end to end: the casts, the heat map and `heightfield_mesh` the functions' own steps; pravash's `speed()` correctly rounded), with 20 emitted rows (probe P27's near-ties, the heat map's exact branches, zero signs, non-finite and signed y scales, P21's normal ties under y_scale −1); Rust 1.2.0 was wrong on 120 of 143 recorded rows, the f64-once port on 75 (ADR 0002 #52). `fluid_render.e.tsv` is retired. Replayed by tests/parity_fluids.tcyr |
 | `render_graph` | M4 | 435 | `RenderGraph` driven by scripts of its public calls (add, depend, enable), with the order, the counts and passes queried along the way: the four starting graphs and changes to the forward ones, Rust's ten tests, cycles, missing and disabled dependencies, escaped names, a 300-pass chain, a 100-pass fan-in and 400 random scripts (A). `validate.py` re-derives every row with an independent model |
 | `pbr_optics` | M4 | 132 | the `optics` half: `MaterialUniforms::from_ior` over every IOR edge, and `generate_brdf_lut` at sizes 0 … 32 and 0 … 128 samples. Re-derived (ADR 0003, ADR 0002 #60): F0 and each LUT byte from prakash's formula evaluated exactly and rounded once to f64, then soorat's step; the LUT is prakash 2.15.2's (#27), its class-R table folded in; 18 emitted rows. Replayed by tests/parity_features.tcyr |
-| `gltf` | M3 | 292 | `load_gltf_meshes` and `load_gltf_animations` on 146 fixtures written to `tests/golden/gltf/` (a row's input names its file): probe P9's 51, and variants for the schema, sparse accessors, matrix joints and the reader's rules. `E:Model` for an error, `s:panic` where Rust panics (ADR 0002 #14). `gltf.cr.tsv`: 1 row (correctly rounded decimals). `validate.py` re-derives the accepted documents |
+| `gltf` | M3 | 748 | `load_gltf_meshes` and `load_gltf_animations` on 374 fixtures in `tests/golden/gltf/` (a row's input names its file): the 146 recorded (probe P9's 51 and variants) and `gen_gltf.py`'s 228 `spec_*`. Re-derived (ADR 0003, Part 0e, ADR 0002 #62) by `validate.py`'s `GlModel`, a model of the glTF 2.0 specification: a document breaking a MUST decidable from its JSON and binary data is `E:Model`; a valid one reads per the specification. `_bayan_` rows wait on bayan |
 | `animation` | M3 | 1,844 | `Joint` and `JointUniforms` defaults, `set_joints` (A); slerp across the 0.9995 switch (each side ± 3 ulp), random and near-switch pairs, degenerate quaternions (E); brackets, linear and rotation interpolation on 14 tracks (duplicate, unsorted, NaN and infinite times, keys an ulp apart) at every key, midpoint and edge (A, rotation E); sampler pairing for every mode (A); local and world transforms and joint matrices of chains of 1–130 joints, leaf-first, cyclic and random (E); clip sampling with wrapped, non-finite and huge times, odd durations, STEP rotations and the bench clip (E). `animation.e.tsv`: 520 rows. **Partly re-derived (Part 0c, 2026-12-01)**: `bracket`, `interpolate_keyframes`, `local_transform`, the world transforms, the joint matrices and the copies are class A from `animation_reference` (t and the lerp from the exact quotient, the entries from math's exact `compose_trs`, the chains in exact dyadic rationals), with 39 emitted rows (probe P22's brackets, lerp near-ties and cancelling rotations, the guard, a cancelling lerp; chains that cancel, pass or tie a midpoint, exact zeros, ∞, a seeded per-axis chain). Rust 1.2.0 was wrong on 83 lerps, 58 local transforms and 13 of 14 chains per function (ADR 0002 #43, #44). **`slerp` and `interpolate_rotation` too (part 3)**: class A from `slerp_exact` (Fractions where the weights' ratio is rational, decimal at growing precision elsewhere), with 25 emitted rows (probe P23's cancellations, exact and signed zeros, the guard's edge); Rust was wrong on 283 slerps and 129 rotation tracks (#45). **`sample` too (part 4)**: class A from `sample_exact` (the time wrapped exactly), 3 emitted wraps; Rust was wrong on 23 rows (#46). `animation.e.tsv` is retired. 1,844 rows, 67 emitted |
 | `tables` | M1 | 5,259 | `environment`'s f16 and sRGB conversions, through the oracle hooks. f16 ⇄ f32 (A, 64 values a row): every subnormal half, every exponent's mantissa edges, every rounding midpoint ± 1 ulp, NaN payloads. sRGB: dense grids, each knee ± 2 ulp. The 256-entry decode table, which `gen_tables.py` turns into `src/tables_data.cyr`. **Re-derived (Part 0c, 2026-11-19)**: class A from `tables_reference`, the sRGB curves with the standard's exact constants and the table at each byte's exact b / 255; `tables.cr.tsv` is folded in, plus 44 emitted rows (probe P14's 15 exceptions, the overflow edge, the extremes). Rust 1.2.0 was wrong on 3,255 sRGB rows and 214 table entries (ADR 0002 #35) |
 
@@ -133,12 +134,12 @@ rounded once to f32 **is** the f32 operation (f64 carries more than 2·24 + 2 bi
 - derives the class-E outputs: the same formula with the f32 inputs and constants widened exactly, no
   intermediate rounding, and the result rounded once.
 
-It re-derives every module's rows but `layout`'s (gen_layout.py writes and checks those), the glTF documents from their fixture
-bytes; checks `constants` against `rust-old/src`; and writes the side tables:
-- class E: none is left (the last, `acoustic_render.e.tsv`, retired with the decay curves, 2026-12-02);
-- correctly rounded, where a glibc f32 function misrounds (ADR 0002 #16): `gltf.cr.tsv` (a JSON decimal serde_json
-  misreads, #14). The re-derived modules' are folded into their rows (ADR 0003);
-- adopted (class R): none is left (`pbr_optics.r.tsv` retired, #60).
+It re-derives every module's rows but `layout`'s (gen_layout.py writes and checks those), and checks `constants` against
+`rust-old/src`. No side table is left:
+- class E: the last, `acoustic_render.e.tsv`, retired with the decay curves (2026-12-02);
+- correctly rounded (ADR 0002 #16): the last, `gltf.cr.tsv`, retired with `gltf` (#62); the others are folded into
+  their rows (ADR 0003);
+- adopted (class R): the last, `pbr_optics.r.tsv`, retired (#60).
 
 A row whose Rust outputs use a glibc f32 transcendental re-derives with that function correctly rounded or 1 ulp off
 (per call where the calls are independent), or it fails. f16
@@ -148,6 +149,15 @@ rows are checked against Python's IEEE half (`struct` format `e`).
 
 `src/tables_data.cyr` is generated from `tables.tsv`'s `srgb8_decode_table` row: Rust's own 256 values, written as
 `store32` lines that fill a static table at load. `--check` (CI) fails when it is stale.
+
+## `gen_gltf.py`
+
+The glTF fixtures `tests/golden/gltf/spec_*` are generated, deterministically: valid base documents (one using every
+object type, meshes, morph and skinned meshes, a skin with clips, matrix joints, decimals beside f32 midpoints) and
+variants, the valid ones pinning the specification's leniencies (an integer written `4.0`, `extras` of any type, a
+duplicate key, an unknown chunk, data URLs) and each invalid one written to break one MUST, so a verdict is tested on
+its own. Inputs only: `validate.py`'s `GlModel` gives every expected output, and its check fails when a fixture is
+stale. `--check` (CI) does the same alone.
 
 ## `gen_layout.py`
 
