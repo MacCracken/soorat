@@ -678,6 +678,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
       a padded storage buffer read back, a texture copy read back byte for byte). Three mutations each fail it.
     - **Speed:** `texture/cache_lookup_1000` (new) 18.2–19.2 µs for 1,000 hits; not yet in a recorded run (the machine
       was loaded).
+  - **M6 part a, third bite: `Texture::from_pixel_buffer` and the `ranga` profile** (port-parity §7.3; ADR 0002 #66).
+    `[lib.ranga]` is the `gpu` profile plus `src/texture_ranga.cyr` on ranga 2.4.0 (probe P32: +1,112 B of static data,
+    about 10 KB with DCE). Rust's RGBA8-only check, then `from_rgba`; tests/texture_ranga.tcyr refuses the other five
+    formats, tests/gpu_ranga.cyr uploads an RGBA8 buffer on the device. The feature is ranga's implicit one
+    (`--features gpu,ranga`): cyrius 6.7.18 never activates a dependency through an explicit feature of its own name,
+    filed as L29. **Part a is complete.**
 
 ### Fixed (M5)
 - The water's normals (`sr_shallow_water_to_mesh`, through `src/viz.cyr`'s height-field builder) took pravash's f64

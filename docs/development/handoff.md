@@ -24,8 +24,8 @@ We are porting **away from Rust to Cyrius**.
 
 - **Rust 1.2.0** (tag `1.2.0`) is frozen in `rust-old/` as the functionality reference.
 - **The Cyrius port (2.0.0) has M0–M5 ported, the whole CPU track, and Part 0 is complete** (2026-12-03). The
-  maintainer's last commit is `2778864` ("m6 pta", part a's first bite); part a's second bite (texture, the GPU
-  harness) is uncommitted in this tree.
+  maintainer's last commit is `2778864` ("m6 pta", part a's first bite); part a's second and third bites (texture,
+  the GPU harness, the ranga profile) are uncommitted in this tree.
   - **Every golden row expects the correct value** (ADR 0003): 28,249 rows in 29 modules, all class A, compared bit
     for bit. 26,975 sit on the inputs the deleted Rust generator chose, and 1,274 were emitted for edges and
     near-ties. Each header names its reference: `validate.py`, or `gen_layout.py` for `layout`. No side table is left.
@@ -50,7 +50,7 @@ We are porting **away from Rust to Cyrius**.
   #63), probe P12 is measured (port-parity §1.25, `scripts/probes/bundle/run.sh p12`), and class G's reference is
   decided (ADR 0003 #7). See "Then M6" below.
 - **Each Part 0 bite is committed by the maintainer** (`git log`; the CHANGELOG and port-parity §6 say what each
-  changed). **Uncommitted in this tree: M6 part a's second bite** (below).
+  changed). **Uncommitted in this tree: M6 part a's second and third bites** (below).
 
 ## Part 0: correctness becomes the oracle (complete 2026-12-03)
 
@@ -527,10 +527,13 @@ This is large, so take small bites (CLAUDE.md, *Task Sizing*), each gated.
        `scripts/gpu_test.sh`**: `tests/gpu_<name>.cyr` programs built like mabda's consumers and run on the device,
        logging to `build/logs/gpu-*.log` first. It needs mabda's checkout beside this one with its static
        wgpu-native; CI can't run it, so it is the maintainer's dev-box gate.
-     - **Left in part a:** `Texture::from_pixel_buffer` in a `ranga` profile over `gpu` (the maintainer's call:
-       later in M6, measured as P31 measured chitra; ranga can't combine with acoustics or thermo until L18).
-       `CubemapTexture` is mabda's own (`gpu_texture_create_cube`, `gpu_texture_write_layer_level` per face), as
-       the other re-exports. `texture/cache_lookup_1000` still needs a quiet full bench run to be recorded.
+     - **Part a, third bite: done 2026-12-03** (port-parity §7.3, ADR 0002 #66): `Texture::from_pixel_buffer` in
+       the `[lib.ranga]` profile (`gpu` plus `src/texture_ranga.cyr`; probe P32), its tests their own files
+       (ranga can't share a compile with hisab, L18). The feature is ranga's implicit one: the gate resolves
+       `--features …,gpu,ranga`, since an explicit `ranga = ["ranga", …]` never activates the dependency
+       (L29, filed in cyrius). `CubemapTexture` is mabda's own. **Part a is complete.**
+     - **Still to do from part a:** record `texture/cache_lookup_1000` in a quiet full bench run.
+     - **Next: `material.rs`**, then part b (`pipeline.rs`, `debug_draw.rs`, `mesh_pipeline.rs`).
    - `pipeline.rs` (sprites), `debug_draw.rs` (lines) and `mesh_pipeline.rs`;
    - `gpu.rs`'s re-export (ADR 0002 #2, #3), and `profiler.rs` and `capabilities.rs` over mabda's `profiler_*` and
      `gpu_caps_*`;
@@ -563,9 +566,9 @@ Break none of them.
 ## How to verify (the gate)
 
 ```bash
-cyrius deps --locked --features optics,physics-debug,acoustics,thermo,fluids,gpu
+cyrius deps --locked --features optics,physics-debug,acoustics,thermo,fluids,gpu,ranga
 cyrius build
-cyrius distlib --check                       # 9 bundles: the core and 8 profiles
+cyrius distlib --check                       # 10 bundles: the core and 9 profiles
 cyrius test --bounds                         # zero warnings, every file passed
 cyrius fmt --check src/*.cyr tests/*.cyr tests/*.tcyr tests/*.bcyr
 cyrius audit                                 # directly, not through a pipe

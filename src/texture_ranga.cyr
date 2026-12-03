@@ -1,0 +1,21 @@
+# texture_ranga.cyr — the item behind Rust 1.2.0's `ranga` feature (M6 part a): Texture::from_pixel_buffer, a texture
+# from a ranga PixelBuffer.
+#
+# **OPTIONAL**, as Rust gates it behind `ranga`: bundled by the `[lib.ranga]` profile, which is the `gpu` profile plus
+# this file (ADR 0002 #66). It includes ranga 2.4.0 itself. ranga's four colour functions clash with hisab's (L18), so
+# this profile can't share a compile with `acoustics` or `thermo`; its tests are their own files.
+#
+# **The buffer is ranga's Cyrius type** (plan §2.5): `pixel_buffer_format`, `_data`, `_len`, `_width`, `_height`, its
+# format one of ranga's PF_* ids. Only PF_RGBA8 is taken, as in Rust; another format is Err(SR_ERR_TEXTURE) before any
+# GPU call (Rust's message names the format; a code carries none, ADR 0002 #1).
+
+include "lib/ranga.cyr"
+
+# A texture from the RGBA8 PixelBuffer buffer (SrTexture_from_rgba, sRGB-encoded colour, the default sampler): Ok(an
+# SrTexture to free with SrTexture_drop) or Err(SR_ERR_TEXTURE) for another pixel format or a refused upload. Mirrors
+# `Texture::from_pixel_buffer`.
+fn SrTexture_from_pixel_buffer(device, queue, buffer, label): Result {
+    if (pixel_buffer_format(buffer) != PF_RGBA8) { return Err(SR_ERR_TEXTURE); }
+    return SrTexture_from_rgba(device, queue, pixel_buffer_data(buffer), pixel_buffer_len(buffer),
+      pixel_buffer_width(buffer), pixel_buffer_height(buffer), label);
+}

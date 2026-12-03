@@ -1,0 +1,39 @@
+# texture_ranga.tcyr — Texture::from_pixel_buffer (src/texture_ranga.cyr, the `ranga` profile; M6 part a). Rust 1.2.0
+# has no test for it, so these are soorat's own: every pixel format but RGBA8 is refused before any GPU call (a device
+# of 0 is never touched). tests/gpu_ranga.cyr uploads an RGBA8 buffer on a device (scripts/gpu_test.sh). Its own file,
+# since ranga can't share a compile with hisab (L18).
+
+include "tests/lib.cyr"
+include "src/compute.cyr"
+include "src/texture.cyr"
+include "src/texture_ranga.cyr"
+
+# 1 when from_pixel_buffer refuses a 2 × 2 buffer of format f with Err(SR_ERR_TEXTURE), before any GPU call.
+fn refused(f): i64 {
+    var err[8];
+    store64(&err, 0);
+    var b = pixel_buffer_zeroed(2, 2, f, &err);
+    if (b == 0) { return 0; }
+    var t, v = SrTexture_from_pixel_buffer(0, 0, b, "refused");
+    pixel_buffer_free(b);
+    if (is_err_result(t) == 1 && v == SR_ERR_TEXTURE) { return 1; }
+    return 0;
+}
+
+# Runs the from_pixel_buffer tests.
+fn main() {
+    alloc_init();
+
+    test_group("cyrius: from_pixel_buffer takes RGBA8 only (Rust's format check)");
+    assert_eq(refused(PF_ARGB8), 1, "ARGB8");
+    assert_eq(refused(PF_RGB8), 1, "RGB8");
+    assert_eq(refused(PF_YUV420P), 1, "YUV420p");
+    assert_eq(refused(PF_NV12), 1, "NV12");
+    assert_eq(refused(PF_RGBAF32), 1, "RgbaF32");
+
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

@@ -3,13 +3,14 @@
 # Logs go to out/. Needs cyrius 6.7.18, git, python3, and the sibling checkouts under ../../../../ (read only).
 #
 #   scripts/probes/bundle/run.sh            # everything (about 3 minutes on the dev box)
-#   scripts/probes/bundle/run.sh p4|p5|p11|p12|p31  # one probe
+#   scripts/probes/bundle/run.sh p4|p5|p11|p12|p31|p32  # one probe
 #
 # P4  one hisab:        p4_h350/ p4_h341/ p4_nopin/   (names.py p4 is the static cross-check)
 # P5  mabda on 6.7.18:  p5_fold/ p5_dep/
 # P11 the full bundle:  p11_full/ (patched/ and control/ are generated or measurement-only; see below)
 # P12 mabda 4.5.0:      p12_mabda450/
 # P31 chitra 1.4.1:     p31_chitra/
+# P32 ranga 2.4.0:      p32_ranga/
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPOS=$(cd "$HERE/../../../.." && pwd)
@@ -235,12 +236,56 @@ p31() {
     cd "$HERE" || return 1
 }
 
+# P32 (M6 part a): ranga 2.4.0, which Texture::from_pixel_buffer reads, on soorat's own stdlib leaves; P31's method.
+p32() {
+    echo "== P32: ranga 2.4.0 as the ranga profile's dependency"
+    cd "$HERE/p32_ranga" || return 1
+    mkdir -p build
+    cyrius -v deps > "$OUT/p32_deps.log" 2>&1
+    grep -E 'tag [0-9]' "$OUT/p32_deps.log" | sed 's/^/  /'
+    wc -c lib/ranga.cyr | sed 's/^/  /'
+    for i in 1 2 3; do logrun "p32_run$i" cyrius -v test --bounds tests/p32_ranga.tcyr; done
+    grep -h 'binary:\|unreachable fns' "$OUT/p32_run1.log" | sed 's/^/  /'
+    gen() {
+        awk -v dep="$2" '
+          /^  stdlib: /            { print "include \"lib/" $2 ".cyr\""; next }
+          /^  stdlib \(test\): /   { print "include \"lib/" $3 ".cyr\""; next }
+          /^  ranga: ranga\.cyr$/  { if (dep == 1) print "include \"lib/ranga.cyr\""; next }
+        ' "$1"
+    }
+    { gen "$OUT/p32_run1.log" 1; cat tests/p32_ranga.tcyr; echo 'var _pad: i64[16384];'; } > build/p32_pad.tcyr
+    { gen "$OUT/p32_run1.log" 0; echo 'var _pad: i64[16384];'; echo 'alloc_init();'; echo 'assert(1 == 1, "baseline");'; echo 'var r = assert_summary();'; } \
+        > build/p32_base.tcyr
+    logrun p32_static cyrius test --no-deps --bounds build/p32_pad.tcyr
+    logrun p32_static_base cyrius test --no-deps --bounds build/p32_base.tcyr
+    local s1 s0
+    s1=$(grep -o 'large static data ([0-9]*' "$OUT/p32_static.log" | grep -o '[0-9]*$')
+    s0=$(grep -o 'large static data ([0-9]*' "$OUT/p32_static_base.log" | grep -o '[0-9]*$')
+    echo "  static data: with ranga $((s1 - 131072)) B, the same leaves without $((s0 - 131072)) B: ranga adds $((s1 - s0)) B" \
+        | tee "$OUT/p32_static_data.log"
+    { echo 'fn main(): i64 { alloc_init(); var e[8]; var b = pixel_buffer_zeroed(2, 1, PF_RGBA8, &e); if (b == 0) { return 1; }'
+      echo '    if (pixel_buffer_format(b) != PF_RGBA8 || pixel_buffer_len(b) != 8) { return 2; } return 0; }'
+      echo 'var r = main();'
+      echo 'sys_exit_group(r);'; } > build/p32_main.cyr
+    { gen "$OUT/p32_run1.log" 0 | grep -v '"lib/assert.cyr"\|"lib/bench.cyr"'
+      echo 'fn main(): i64 { alloc_init(); return 0; }'
+      echo 'var r = main();'
+      echo 'sys_exit_group(r);'; } > build/p32_main_base.cyr
+    for i in 1 2 3; do logrun "p32_build_dce_run$i" env CYRIUS_DCE=1 cyrius build build/p32_main.cyr build/p32_dce; done
+    logrun p32_build_nodce env CYRIUS_DCE=0 cyrius build build/p32_main.cyr build/p32_nodce
+    logrun p32_build_base_dce env CYRIUS_DCE=1 cyrius build --no-deps build/p32_main_base.cyr build/p32_base_dce
+    ls -l build/p32_nodce build/p32_dce build/p32_base_dce | awk '{print "  " $5 " B  " $9}'
+    ./build/p32_dce; echo "  run: exit $? (0 = an RGBA8 PixelBuffer of 8 bytes)"
+    cd "$HERE" || return 1
+}
+
 case "${1:-all}" in
     p4) p4 ;;
     p5) p5 ;;
     p11) p11 ;;
     p12) p12 ;;
     p31) p31 ;;
-    all) p4; p5; p11; p12; p31 ;;
-    *) echo "usage: $0 [p4|p5|p11|p12|p31|all]"; exit 2 ;;
+    p32) p32 ;;
+    all) p4; p5; p11; p12; p31; p32 ;;
+    *) echo "usage: $0 [p4|p5|p11|p12|p31|p32|all]"; exit 2 ;;
 esac

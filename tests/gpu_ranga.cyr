@@ -1,0 +1,52 @@
+# gpu_ranga.cyr — Texture::from_pixel_buffer on a real device (scripts/gpu_test.sh ranga; the `ranga` profile, M6 part
+# a): an RGBA8 ranga PixelBuffer becomes a texture of its size, inside a validation error scope that must report wgpu's
+# NoError, and an RGB8 one is refused. Its own program, as ranga can't share a compile with hisab (L18).
+
+include "tests/lib.cyr"
+include "src/compute.cyr"
+include "src/texture.cyr"
+include "src/texture_ranga.cyr"
+
+# The launcher's entry. Exit code: failed assertions, or 77 without an adapter.
+fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
+    wgpu_ffi_init_table(fn_table_ptr);
+    if (preinit_ptr == 0) {
+        println("gpu_ranga: no adapter");
+        return 77;
+    }
+    var rt, ctx = gpu_context_from_preinit(preinit_ptr);
+    if (ctx == 0) {
+        println("gpu_ranga: no context");
+        return 77;
+    }
+    var device = gpu_ctx_device(ctx);
+    var queue = gpu_ctx_queue(ctx);
+
+    test_group("gpu: from_pixel_buffer uploads an RGBA8 PixelBuffer");
+    var err[8];
+    store64(&err, 0);
+    var b = pixel_buffer_zeroed(3, 2, PF_RGBA8, &err);
+    assert(b != 0, "a 3 x 2 RGBA8 buffer");
+    var px: u8[4];
+    store32(&px, 0xFF0000FF);                     # r 255, g 0, b 0, a 255 (little-endian)
+    assert_eq(pixel_buffer_set_rgba(b, 1, 1, &px), 1, "a red texel at (1, 1)");
+    wgpu_device_push_error_scope(device, WGPU_ERROR_FILTER_VALIDATION);
+    var t, v = SrTexture_from_pixel_buffer(device, queue, b, "gpu_ranga");
+    assert(is_ok(t) == 1, "Ok");
+    var w, h = SrTexture_size(v);
+    assert(w == 3 && h == 2, "size (3, 2)");
+    var msg: u8[512];
+    memset(&msg, 0, 512);
+    assert_eq(wgpu_device_pop_error_scope(device, &msg, 512), WGPU_ERROR_TYPE_NO_ERROR, "no validation error");
+    SrTexture_drop(v);
+    pixel_buffer_free(b);
+
+    test_group("gpu: from_pixel_buffer refuses RGB8");
+    var c = pixel_buffer_zeroed(3, 2, PF_RGB8, &err);
+    var t2, v2 = SrTexture_from_pixel_buffer(device, queue, c, "gpu_ranga_rgb8");
+    assert(is_err_result(t2) == 1 && v2 == SR_ERR_TEXTURE, "Err(Texture)");
+    pixel_buffer_free(c);
+
+    gpu_context_release(ctx);
+    return assert_summary();
+}

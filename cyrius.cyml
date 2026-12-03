@@ -39,6 +39,9 @@ acoustics = ["goonj"]
 thermo = ["ushma"]
 fluids = ["pravash"]
 gpu = ["mabda", "chitra"]
+# `ranga` is ranga's own implicit feature (an optional dependency names one, as Cargo's does), enabled with `gpu`:
+# `--features gpu,ranga`. An explicit `ranga = ["ranga", …]` would never activate it: cyrius 6.7.18 expands a feature's
+# members and reads the same name inside it as a cycle (L29).
 
 # prakash 2.15.2 (`optics`): Color's spectral conversions (src/color_optics.cyr), and the BRDF LUT's split-sum
 # integration (src/pbr_optics.cyr). Its bundle is 1.19 MB, which is why it is optional.
@@ -97,6 +100,16 @@ optional = true
 git = "https://github.com/MacCracken/chitra.git"
 tag = "1.4.1"
 modules = ["dist/chitra.cyr"]
+optional = true
+
+# ranga 2.4.0 (`ranga`, with `gpu`): Texture::from_pixel_buffer reads a ranga PixelBuffer
+# (src/texture_ranga.cyr), the one item behind Rust's `ranga` feature. Probe P32 (port-parity §1.27): +1,112 B of static
+# data, about 10 KB with DCE. Its four colour functions clash with hisab's (L18), so the `ranga` profile can't share a
+# compile with `acoustics` or `thermo` until L18 lands; its tests are their own files (ADR 0002 #66).
+[deps.ranga]
+git = "https://github.com/MacCracken/ranga.git"
+tag = "2.4.0"
+modules = ["dist/ranga.cyr"]
 optional = true
 
 [test]
@@ -441,4 +454,41 @@ modules = [
     "src/fluid.cyr",
     "src/compute.cyr",
     "src/texture.cyr",
+]
+
+# `ranga` (ADR 0002 #66): the gpu profile plus Texture::from_pixel_buffer, which src/texture_ranga.cyr includes ranga for.
+[lib.ranga]
+modules = [
+    "src/error.cyr",
+    "src/log.cyr",
+    "src/mathx.cyr",
+    "src/crmath.cyr",
+    "src/tables_data.cyr",
+    "src/tables.cyr",
+    "src/math.cyr",
+    "src/crsum.cyr",
+    "src/crf32.cyr",
+    "src/layout.cyr",
+    "src/color.cyr",
+    "src/lights.cyr",
+    "src/lod.cyr",
+    "src/sprite.cyr",
+    "src/batch.cyr",
+    "src/text.cyr",
+    "src/ui.cyr",
+    "src/debug_geom.cyr",
+    "src/viz.cyr",
+    "src/primitives.cyr",
+    "src/terrain.cyr",
+    "src/animation.cyr",
+    "src/shadow_math.cyr",
+    "src/env_cpu.cyr",
+    "src/pbr_material.cyr",
+    "src/render_graph.cyr",
+    "src/acoustic.cyr",
+    "src/thermo.cyr",
+    "src/fluid.cyr",
+    "src/compute.cyr",
+    "src/texture.cyr",
+    "src/texture_ranga.cyr",
 ]

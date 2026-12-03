@@ -654,6 +654,23 @@ sankoch zlib bundle it brings; production binaries with and without DCE against 
 leaves. **Decision** (the maintainer, 2026-12-03): chitra joins the `gpu` feature, `gpu = ["mabda", "chitra"]`. A GPU
 test compile then holds about 64 KB of static data.
 
+### 1.27 P32: ranga 2.4.0 as the ranga profile's dependency (`bundle/p32_ranga/`, M6 part a, 2026-12-03)
+
+**Question.** What does ranga, which `Texture::from_pixel_buffer` reads, cost a soorat compile? **Method.**
+`scripts/probes/bundle/run.sh p32`, P31's: a 2 × 1 RGBA8 `PixelBuffer` made and read (format, size, bytes) on soorat's
+own stdlib leaves; the static data against the same leaves without ranga; production binaries with and without DCE.
+
+| | |
+|---|---|
+| `dist/ranga.cyr` | 415,180 B (ranga 2.4.0 `de54123`) |
+| warnings under `--bounds` | 0; the buffer reads back RGBA8, 2 × 1, 8 bytes |
+| static data | 1,112 B (15,008 with, 13,896 without) |
+| production binary | 59,200 B with DCE against 49,064 without ranga (+10,136 B); 575,296 B without DCE |
+
+`names.py` finds ranga's four colour functions defined in hisab too (`premultiply_alpha`, `unpremultiply_alpha`,
+`srgb_to_linear`, `linear_to_srgb`: L18, as P11 found) and nothing shared with mabda, chitra, sankoch-zlib or `src/`.
+**Decision** (the maintainer chose the timing, 2026-12-03): the `ranga` profile over `gpu`, its tests their own files.
+
 ### 1.5 P6, P7 and P8: the GPU path (`scripts/probes/gpu/`)
 
 **Setup.**
@@ -2963,4 +2980,21 @@ padding; and a 4 × 4 texture-to-texture copy read back byte for byte.
 
 **Ledgers.** Rust tests 325 → 330 ported (`texture.rs` 5 of 5); surface 501 → 529 ported (with lib.rs's
 re-exports), `texture::validate_dimensions` and `CubemapTexture` mabda's own, `from_pixel_buffer` pending.
+
+### 7.3 Part a, third bite: Texture::from_pixel_buffer and the `ranga` profile (2026-12-03)
+
+**The profile.** `[lib.ranga]` is the `gpu` profile plus `src/texture_ranga.cyr`, which includes ranga 2.4.0
+(`dist/soorat-ranga.cyr`, 15,722 lines; ADR 0002 #66). ranga can't share a compile with hisab (L18), so its tests are
+their own files.
+
+**The feature.** A first manifest said `ranga = ["ranga", "mabda", "chitra"]`, and `cyrius deps --features …,ranga`
+skipped ranga silently. cyrius 6.7.18's `_dep_feature_expand` reads `ranga` inside the feature as the feature again, a
+cycle, so the dependency of that name never activates (filed as L29 in cyrius). The optional dependency's implicit
+feature does activate it, so the manifest has no explicit `ranga` entry and the gate resolves `--features …,gpu,ranga`.
+
+**from_pixel_buffer.** Rust's: RGBA8 only, then `from_rgba` on the buffer's data, width and height. Rust has no test for
+it. tests/texture_ranga.tcyr refuses the five other formats before any GPU call (5 assertions); tests/gpu_ranga.cyr
+uploads a 3 × 2 RGBA8 buffer on the Radeon, size (3, 2) and no validation error, and refuses RGB8 (6 assertions).
+
+**Part a is complete:** `texture.rs`, `render_target.rs` and `compute.rs` are ported or recorded as mabda's own.
 

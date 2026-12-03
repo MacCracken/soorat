@@ -1,0 +1,22 @@
+# P32 "ranga as the ranga profile's dependency" (M6 part a, Texture::from_pixel_buffer): ranga 2.4.0 as a [deps.ranga]
+# dependency, on soorat's own stdlib leaves, so the measured cost is what ranga adds to a soorat compile.
+#   cd scripts/probes/bundle/p32_ranga && cyrius deps && cyrius test --bounds tests/p32_ranga.tcyr
+[package]
+name = "soorat-probes-p32-ranga"
+version = "0.0.0"
+description = "soorat M6 probe P32: ranga 2.4.0 ([deps.ranga] git tag) on cyrius 6.7.18, a minimal PixelBuffer consumer"
+license = "GPL-3.0-only"
+language = "cyrius"
+cyrius = "6.7.18"
+
+[deps]
+stdlib = ["string", "fmt", "alloc", "vec", "str", "syscalls", "io", "args", "math", "ganita", "tagged", "result",
+    "freelist", "sakshi", "fnptr"]
+
+[deps.ranga]
+git = "https://github.com/MacCracken/ranga.git"
+tag = "2.4.0"
+modules = ["dist/ranga.cyr"]
+
+[test]
+stdlib = ["assert", "bench"]

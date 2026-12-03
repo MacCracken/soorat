@@ -1,0 +1,21 @@
+# P32 "ranga as the ranga profile's dependency" (M6 part a). A minimal consumer of ranga 2.4.0's PixelBuffer, as
+# Texture::from_pixel_buffer reads one: a 2 × 1 RGBA8 buffer, its format, size and bytes. The measurement is the
+# compile's diagnostics under --bounds, the binary, and (run.sh p32) the static data ranga adds.
+#   cyrius test --bounds tests/p32_ranga.tcyr
+
+fn p32_main(): i64 {
+    test_group("ranga 2.4.0: an RGBA8 PixelBuffer");
+    var err[8];
+    store64(&err, 0);
+    var b = pixel_buffer_zeroed(2, 1, PF_RGBA8, &err);
+    assert(b != 0 && load64(&err) == RG_ERR_NONE, "made");
+    assert(pixel_buffer_format(b) == PF_RGBA8, "Rgba8");
+    assert(pixel_buffer_width(b) == 2 && pixel_buffer_height(b) == 1, "2 x 1");
+    assert(pixel_buffer_len(b) == 8 && pixel_buffer_data(b) != 0, "8 bytes");
+    pixel_buffer_free(b);
+    return 0;
+}
+
+alloc_init();
+p32_main();
+var r = assert_summary();
