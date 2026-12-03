@@ -6,7 +6,10 @@
 # docs/stdlib-integration.md; scripts/probes/gpu/build.sh is the same recipe): compiled as an object by cycc, the
 # stdlib's libc-named globals localized, and linked with mabda's C launcher and its static wgpu-native. cycc gets the
 # unit directly, so the stdlib leaves cyrius would prepend (cyrius.cyml's [deps] and [test] stdlib, in order) are
-# written as includes, with thread_local, which the launcher calls; the program includes the rest itself.
+# written as includes, with thread_local, which the launcher calls; the program includes the rest itself. cycc doesn't
+# read [embed] either, so the unit carries the module cbt would generate ahead of the program (the cyrius guide,
+# "Embedding data files"): for each `NAME = "path"`, `fn NAME(): i64 { return "…"; }` with the file's bytes escaped
+# (printable ASCII as itself except `"` and `\`, every other byte `\xHH`) and `fn NAME_len(): i64 { return N; }`.
 #
 # The launcher is the pinned tag's (`git show`), so the program and the launcher always agree with lib/mabda.cyr.
 # A program that finds no adapter exits 77; that counts as a failure here, because this gate runs on the dev box.
@@ -42,6 +45,18 @@ for sec in ("deps", "test"):
 out.append("thread_local")
 print(" ".join(dict.fromkeys(out)))
 ')
+# The [embed] module: build/gpu/embeds.cyr.
+python3 -I - "$OUT/embeds.cyr" <<'PY'
+import re, sys
+text = open("cyrius.cyml", encoding="utf-8").read()
+m = re.search(r"^\[embed\]\n((?:(?!\[).*\n)*)", text, re.M)
+out = []
+for name, path in re.findall(r'^([A-Za-z_][A-Za-z0-9_]*) = "([^"]+)"', m.group(1) if m else "", re.M):
+    data = open(path, "rb").read()
+    lit = "".join(chr(b) if 0x20 <= b <= 0x7E and b not in (0x22, 0x5C) else "\\x%02x" % b for b in data)
+    out.append(f'fn {name}(): i64 {{ return "{lit}"; }}\nfn {name}_len(): i64 {{ return {len(data)}; }}\n')
+open(sys.argv[1], "w", encoding="ascii").write("".join(out))
+PY
 LOCALIZE="-L memcpy -L memset -L memchr -L strlen -L strchr -L strstr -L memeq -L atoi -L print_num -L println"
 
 names=${*:-$(for f in tests/gpu_*.cyr; do basename "$f" .cyr | sed 's/^gpu_//'; done)}
@@ -53,6 +68,7 @@ for n in $names; do
     {
         echo "object;"
         for l in $LEAVES; do echo "include \"lib/$l.cyr\""; done
+        echo "include \"$OUT/embeds.cyr\""
         echo "include \"$src\""
     } > "$OUT/$n.unit.cyr"
     if ! cycc < "$OUT/$n.unit.cyr" > "$OUT/$n.o" 2> "$OUT/$n.cycc.log"; then

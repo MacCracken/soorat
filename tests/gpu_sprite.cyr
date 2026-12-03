@@ -1,0 +1,537 @@
+# gpu_sprite.cyr — the sprite pipeline on a real device (scripts/gpu_test.sh sprite; M6 part b), on mabda's @public
+# API: Rust 1.2.0's three sprite smoke tests (tests/gpu_smoke.rs), then soorat's own, with mabda's error channel clear
+# after each.
+#
+# **Class G, analytic (ADR 0003 #7).** Every image here is compared whole, bit for bit, with the image its definition
+# gives, computed by `gs_model` in integers, apart from the pipeline and the batch code:
+# - **coverage**: sprites sit on whole pixels, so a pixel is covered when its centre (x + ½, y + ½) lies inside the
+#   sprite's rectangle, never on an edge, whatever the rasterizer's tie rule or its sub-pixel precision (a projected
+#   edge is off its integer by a few f32 ulps at most, far inside the ½ pixel to the nearest centre);
+# - **values**: every channel a texture, a tint, a clear or a blend produces is 0 or 1, which every conversion maps
+#   exactly (unorm8 0 and 255 are 0.0 and 1.0; 0.0 and 1.0 convert back to 0 and 255, Vulkan's "if r is an integer,
+#   that integer must be returned"; sRGB's transfer function fixes 0 and 1), and alpha blending with source alpha 0
+#   or 1 keeps or replaces the destination: so no rounding rule is ever exercised;
+# - **sampling**: nearest filtering at pixel centres, whose UVs lie ≥ 1/(2·size) from any texel boundary.
+# The scenes use RGBA8 (linear) targets and linear textures, except Rust's tinted quad, which keeps its sRGB target
+# and texture (sRGB of 0 and 1 is exact too).
+
+include "tests/lib.cyr"
+include "src/compute.cyr"
+include "src/texture.cyr"
+include "src/sprite_pipeline.cyr"
+
+var _gs_ctx = 0;
+
+# 1 when mabda's error channel is clear, else 0 (its message printed); then clears it.
+fn gs_clean(): i64 {
+    if (gpu_last_error() == GPU_ERR_NONE) { return 1; }
+    print("    mabda: ", 11);
+    println(gpu_last_error_message());
+    gpu_error_clear();
+    return 0;
+}
+
+# n as f32 bits (n a small integer, so exact).
+fn gs_f(n): i64 {
+    return _sr_i64_to_f32(n);
+}
+
+# The colour with each channel 0 or 1 (the integers r, g, b, a), into out.
+fn gs_color(r, g, b, a, out) {
+    SrColor_new(r * 0x3F800000, g * 0x3F800000, b * 0x3F800000, a * 0x3F800000, out);
+    return out;
+}
+
+# ── The model ────────────────────────────────────────────────────────────────────────
+
+# A scene's sprites for the model, at most 16: x, y, w, h (integers), the tint's channels (0 or 1 each), the texture
+# id and the z-order. Row i is 9 words at _gs_rows + i·72.
+var _gs_rows: u8[1152];
+var _gs_nrows = 0;
+
+# The 2 × 2 checker's texels (RGBA8, row-major from the top): white, black / black, white.
+var _GS_CHECKER: u8[16];
+
+# The texel of texture id at (tx, ty), as RGBA8 bytes in a u32 (little-endian): id 0 white, id 1 the checker, any other
+# the fallback, opaque black.
+fn gs_texel(id, tx, ty): i64 {
+    if (id == 0) { return 0xFFFFFFFF; }
+    if (id == 1) { return load32(&_GS_CHECKER + (ty * 2 + tx) * 4); }
+    return 0xFF000000;
+}
+
+# Adds a sprite to the model's scene (only), after the rows already there.
+fn gs_row(x, y, w, h, r, g, bl, a, id, z) {
+    var row = &_gs_rows + _gs_nrows * 72;
+    store64(row, x);
+    store64(row + 8, y);
+    store64(row + 16, w);
+    store64(row + 24, h);
+    store64(row + 32, r);
+    store64(row + 40, g);
+    store64(row + 48, bl);
+    store64(row + 56, a);
+    store64(row + 64, id * 0x10000 + (z + 0x8000));
+    _gs_nrows = _gs_nrows + 1;
+    return 0;
+}
+
+# Adds a sprite to the model's scene and to the batch b, in push order.
+fn gs_sprite(b, x, y, w, h, r, g, bl, a, id, z) {
+    gs_row(x, y, w, h, r, g, bl, a, id, z);
+    var s: u8[72];
+    var c: u8[16];
+    SrSprite_new(gs_f(x), gs_f(y), gs_f(w), gs_f(h), &s);
+    SrSprite_with_color(&s, gs_color(r, g, bl, a, &c));
+    SrSprite_with_texture(&s, id);
+    SrSprite_with_z_order(&s, z);
+    SrSpriteBatch_push(b, &s);
+    return 0;
+}
+
+# Paints model row i over the w × h image img: each covered pixel takes texel × tint, blended with alpha 0 or 1.
+fn gs_paint(img, w, h, i) {
+    var row = &_gs_rows + i * 72;
+    var x0 = load64(row);
+    var y0 = load64(row + 8);
+    var sw = load64(row + 16);
+    var sh = load64(row + 24);
+    var id = load64(row + 64) / 0x10000;
+    var py = 0;
+    while (py < h) {
+        var px = 0;
+        while (px < w) {
+            if (px >= x0 && px < x0 + sw && py >= y0 && py < y0 + sh) {
+                # u·2 at the centre is (2(px − x0) + 1)/sw: the checker texel is its integer part.
+                var t = gs_texel(id, (2 * (px - x0) + 1) / sw, (2 * (py - y0) + 1) / sh);
+                var a = ((t >> 24) & 0xFF) * load64(row + 56);
+                if (a == 255) {
+                    var r = (t & 0xFF) * load64(row + 32);
+                    var g = ((t >> 8) & 0xFF) * load64(row + 40);
+                    var bl = ((t >> 16) & 0xFF) * load64(row + 48);
+                    store32(img + (py * w + px) * 4, r | (g << 8) | (bl << 16) | 0xFF000000);
+                }
+            }
+            px = px + 1;
+        }
+        py = py + 1;
+    }
+    return 0;
+}
+
+# The model's image of the scene: w × h RGBA8 at img, the clear (a u32 of bytes) everywhere, then each row painted in
+# z order, ascending, rows of equal z in push order (sort_by_z is stable).
+fn gs_model(img, w, h, clear) {
+    var i = 0;
+    while (i < w * h) {
+        store32(img + i * 4, clear);
+        i = i + 1;
+    }
+    var z = 0;
+    while (z < 0x10000) {
+        var next = 0x10000;
+        var k = 0;
+        while (k < _gs_nrows) {
+            var zk = load64(&_gs_rows + k * 72 + 64) % 0x10000;
+            if (zk == z) { gs_paint(img, w, h, k); }
+            if (zk > z && zk < next) { next = zk; }
+            k = k + 1;
+        }
+        z = next;
+    }
+    return 0;
+}
+
+# 1 when target rt (w × h, RGBA8) reads back exactly as img; else 0, the first differing pixels printed.
+fn gs_image_is(rt, w, h, img): i64 {
+    var n = w * h * 4;
+    var got = fl_alloc(n);
+    memset(got, 0x55, n);
+    if (gpu_render_target_read(_gs_ctx, rt, got, n) != 0) {
+        fl_free(got);
+        return 0;
+    }
+    var bad = 0;
+    var i = 0;
+    while (i < w * h) {
+        if (load32(got + i * 4) != load32(img + i * 4)) {
+            if (bad < 4) {
+                print("    pixel (", 11);
+                print_num(i % w);
+                print(", ", 2);
+                print_num(i / w);
+                print("): got ", 7);
+                fmt_hex(load32(got + i * 4));
+                print(" want ", 6);
+                fmt_hex(load32(img + i * 4));
+                println("");
+            }
+            bad = bad + 1;
+        }
+        i = i + 1;
+    }
+    fl_free(got);
+    if (bad == 0) { return 1; }
+    return 0;
+}
+
+# 1 when out holds the statistics (draw_calls, triangles, sprites).
+fn gs_stats_are(s, calls, tris, sprites): i64 {
+    if (load32(s) == calls && load32(s + 4) == tris && load32(s + 8) == sprites) { return 1; }
+    print("    stats: ", 11);
+    print_num(load32(s));
+    print(" ", 1);
+    print_num(load32(s + 4));
+    print(" ", 1);
+    print_num(load32(s + 8));
+    println("");
+    return 0;
+}
+
+# A w × h texture of the n texels (u32 RGBA8 each) at px, linear (MABDA_TEXFMT_RGBA8): an SrTexture, or 0.
+fn gs_linear(px, w, h): i64 {
+    var t, v = SrTexture_from_rgba_linear(_gs_ctx, px, w * h * 4, w, h, sr_create_default_sampler(_gs_ctx));
+    if (is_ok(t) != 1) { return 0; }
+    return v;
+}
+
+# ── Rust's smoke tests ───────────────────────────────────────────────────────────────
+
+# Rust's sprite_pipeline_renders_tinted_quad, then the whole image.
+fn gs_tinted_quad() {
+    var ctx = _gs_ctx;
+    test_group("sprite_pipeline_renders_tinted_quad");
+    gpu_error_clear();
+    var rt = gpu_render_target_create(ctx, 32, 32, MABDA_TEXFMT_RGBA8_SRGB, 1);
+    var pt, p = SrSpritePipeline_new(ctx, MABDA_TEXFMT_RGBA8_SRGB);
+    assert(rt != 0 && is_ok(pt) == 1, "a target and a pipeline");
+    if (rt == 0 || is_ok(pt) != 1) { return 0; }
+    assert_eq(SrSpritePipeline_update_projection(p, ctx, gs_f(32), gs_f(32)), 1, "projection 32 x 32");
+    var wt, white = SrTexture_white_pixel(ctx);
+    var lt, layout = SrSpritePipeline_texture_bind_group_layout(p);
+    assert(is_ok(wt) == 1 && is_ok(lt) == 1, "a white texture and the layout");
+    var bg = SrTexture_bind_group(white, ctx, layout);
+    var b = SrSpriteBatch_new();
+    _gs_nrows = 0;
+    gs_sprite(b, 8, 8, 16, 16, 1, 0, 0, 1, 0, 0);
+    var s: u8[16];
+    assert_eq(SrSpritePipeline_draw(p, ctx, rt, b, bg, SR_COLOR_BLACK, &s), 0, "draw");
+    assert_eq(gs_stats_are(&s, 1, 2, 1), 1, "(sprites, draw_calls) = (1, 1), 2 triangles");
+    var px: u8[4096];
+    memset(&px, 0x55, 4096);
+    assert_eq(gpu_render_target_read(ctx, rt, &px, 4096), 0, "read back");
+    assert_eq(load32(&px + (16 * 32 + 16) * 4), 0xFF0000FF, "sprite center [255, 0, 0, 255]");
+    assert_eq(load32(&px + (2 * 32 + 2) * 4), 0xFF000000, "cleared background [0, 0, 0, 255]");
+    var img: u8[4096];
+    gs_model(&img, 32, 32, 0xFF000000);
+    assert_eq(gs_image_is(rt, 32, 32, &img), 1, "class G: every pixel, the sRGB target and texture");
+    assert(gs_clean() == 1, "no error");
+    SrSpriteBatch_drop(b);
+    gpu_bind_group_release(ctx, bg);
+    SrTexture_drop(ctx, white);
+    SrSpritePipeline_drop(ctx, p);
+    gpu_render_target_release(ctx, rt);
+    return 0;
+}
+
+# Rust's sprite_draw_batched_over_limit_does_not_overrun.
+fn gs_over_limit() {
+    var ctx = _gs_ctx;
+    test_group("sprite_draw_batched_over_limit_does_not_overrun");
+    gpu_error_clear();
+    var rt = gpu_render_target_create(ctx, 8, 8, MABDA_TEXFMT_RGBA8_SRGB, 1);
+    var pt, p = SrSpritePipeline_new(ctx, MABDA_TEXFMT_RGBA8_SRGB);
+    if (rt == 0 || is_ok(pt) != 1) {
+        assert(0 == 1, "a target and a pipeline");
+        return 0;
+    }
+    var wt, white = SrTexture_white_pixel(ctx);
+    var lt, layout = SrSpritePipeline_texture_bind_group_layout(p);
+    var fallback = SrTexture_bind_group(white, ctx, layout);
+    var cache = SrTextureCache_new();
+    var b = SrSpriteBatch_new();
+    var sp: u8[72];
+    var i = 0;
+    while (i < SR_MAX_SPRITES_PER_BATCH + 500) {
+        SrSprite_new(0, 0, 0x3F800000, 0x3F800000, &sp);
+        SrSprite_with_texture(&sp, i % 3);
+        SrSpriteBatch_push(b, &sp);
+        i = i + 1;
+    }
+    var params: u8[40];
+    store64(&params, rt);
+    store64(&params + 8, b);
+    store64(&params + 16, cache);
+    store64(&params + 24, fallback);
+    store64(&params + 32, 0);
+    var s: u8[16];
+    assert_eq(SrSpritePipeline_draw_batched(p, ctx, &params, &s), 0, "draw_batched");
+    assert_eq(load32(&s + 8), SR_MAX_SPRITES_PER_BATCH, "stats.sprites == MAX_SPRITES_PER_BATCH");
+    assert_eq(load32(&s), SR_MAX_SPRITES_PER_BATCH, "a draw call per sprite: the ids alternate");
+    var px: u8[256];
+    assert_eq(gpu_render_target_read(ctx, rt, &px, 256), 0, "flushed and read back");
+    assert(gs_clean() == 1, "no validation error");
+    SrSpriteBatch_drop(b);
+    SrTextureCache_drop(cache, ctx);
+    gpu_bind_group_release(ctx, fallback);
+    SrTexture_drop(ctx, white);
+    SrSpritePipeline_drop(ctx, p);
+    gpu_render_target_release(ctx, rt);
+    return 0;
+}
+
+# 1 when b's GPU capacities are (vertices, indices).
+fn gs_caps_are(b, v, i): i64 {
+    if (load64(b + 16) == v && load64(b + 24) == i) { return 1; }
+    print("    capacities: ", 16);
+    print_num(load64(b + 16));
+    print(" ", 1);
+    print_num(load64(b + 24));
+    println("");
+    return 0;
+}
+
+# Rust's sprite_buffers_grow_across_frames, with the capacities each step leaves (grow: the need or ×1.5).
+fn gs_buffers_grow() {
+    var ctx = _gs_ctx;
+    test_group("sprite_buffers_grow_across_frames");
+    gpu_error_clear();
+    var rt = gpu_render_target_create(ctx, 8, 8, MABDA_TEXFMT_RGBA8_SRGB, 1);
+    var pt, p = SrSpritePipeline_new(ctx, MABDA_TEXFMT_RGBA8_SRGB);
+    if (rt == 0 || is_ok(pt) != 1) {
+        assert(0 == 1, "a target and a pipeline");
+        return 0;
+    }
+    var wt, white = SrTexture_white_pixel(ctx);
+    var lt, layout = SrSpritePipeline_texture_bind_group_layout(p);
+    var bg = SrTexture_bind_group(white, ctx, layout);
+    var bufs = SrSpriteBuffers_new(ctx, 1);
+    assert(bufs != 0 && gs_caps_are(bufs, 4, 6) == 1, "new(1): 4 vertices, 6 indices");
+    var b = SrSpriteBatch_new();
+    var sp: u8[72];
+    var steps: i64[5];
+    steps[0] = 1;
+    steps[1] = 3;
+    steps[2] = 7;
+    steps[3] = 40;
+    steps[4] = 41;
+    var vcaps: i64[5];
+    vcaps[0] = 4;
+    vcaps[1] = 12;
+    vcaps[2] = 28;
+    vcaps[3] = 160;
+    vcaps[4] = 240;                               # 164 needed, 160 × 1.5 more
+    var icaps: i64[5];
+    icaps[0] = 6;
+    icaps[1] = 18;
+    icaps[2] = 42;
+    icaps[3] = 240;
+    icaps[4] = 360;
+    var k = 0;
+    while (k < 5) {
+        while (SrSpriteBatch_len(b) < steps[k]) {
+            SrSprite_new(0, 0, 0x40000000, 0x40000000, &sp);
+            SrSpriteBatch_push(b, &sp);
+        }
+        assert_eq(SrSpriteBuffers_prepare(bufs, ctx, b), 0, "prepare");
+        var s: u8[16];
+        assert_eq(SrSpritePipeline_draw_with_buffers(p, ctx, rt, bufs, bg, 0, &s), 0, "draw_with_buffers");
+        assert_eq(load32(&s + 8), steps[k], "stats.sprites == n");
+        assert_eq(SrSpriteBuffers_index_count(bufs), steps[k] * 6, "index_count 6n");
+        assert_eq(gs_caps_are(bufs, vcaps[k], icaps[k]), 1, "the capacities");
+        k = k + 1;
+    }
+    var px: u8[256];
+    assert_eq(gpu_render_target_read(ctx, rt, &px, 256), 0, "read back");
+    assert(gs_clean() == 1, "no error");
+
+    test_group("cyrius: the index capacity rounds up to even (its bytes a multiple of 4)");
+    var odd = SrSpriteBuffers_new(ctx, 3);
+    assert(odd != 0 && gs_caps_are(odd, 12, 18) == 1, "new(3): 12, 18");
+    SrSpriteBatch_clear(b);
+    while (SrSpriteBatch_len(b) < 4) {
+        SrSprite_new(0, 0, 0x40000000, 0x40000000, &sp);
+        SrSpriteBatch_push(b, &sp);
+    }
+    assert_eq(SrSpriteBuffers_prepare(odd, ctx, b), 0, "prepare 4 sprites");
+    assert_eq(gs_caps_are(odd, 18, 28), 1, "vertices 12 x 1.5 = 18; indices 18 x 1.5 = 27, then 28");
+    assert(gs_clean() == 1, "no error");
+    SrSpriteBuffers_drop(ctx, odd);
+
+    test_group("cyrius: new(0) makes no buffer until prepare needs one");
+    var zero = SrSpriteBuffers_new(ctx, 0);
+    assert(zero != 0 && gs_caps_are(zero, 0, 0) == 1 && load64(zero) == 0, "no buffers");
+    var s0: u8[16];
+    assert_eq(SrSpritePipeline_draw_with_buffers(p, ctx, rt, zero, bg, 0, &s0), 0, "nothing to draw");
+    assert_eq(SrSpriteBuffers_prepare(zero, ctx, b), 0, "prepare 4 sprites");
+    assert_eq(gs_caps_are(zero, 16, 24), 1, "the need: 16, 24");
+    assert(gs_clean() == 1, "no error");
+    SrSpriteBuffers_drop(ctx, zero);
+
+    SrSpriteBuffers_drop(ctx, bufs);
+    SrSpriteBatch_drop(b);
+    gpu_bind_group_release(ctx, bg);
+    SrTexture_drop(ctx, white);
+    SrSpritePipeline_drop(ctx, p);
+    gpu_render_target_release(ctx, rt);
+    return 0;
+}
+
+# ── soorat's own ──────────────────────────────────────────────────────────────────────
+
+# The analytic scene through draw_batched: two textures from the cache and the fallback for an id it lacks, z order
+# against push order, overlap, a sprite of alpha 0, one clipped by two edges.
+fn gs_batched_scene() {
+    var ctx = _gs_ctx;
+    test_group("cyrius: class G, a 48 x 40 scene through draw_batched, every pixel");
+    gpu_error_clear();
+    var rt = gpu_render_target_create(ctx, 48, 40, MABDA_TEXFMT_RGBA8, 1);
+    var pt, p = SrSpritePipeline_new(ctx, MABDA_TEXFMT_RGBA8);
+    if (rt == 0 || is_ok(pt) != 1) {
+        assert(0 == 1, "a target and a pipeline");
+        return 0;
+    }
+    assert_eq(SrSpritePipeline_update_projection(p, ctx, gs_f(48), gs_f(40)), 1, "projection 48 x 40");
+    var lt, layout = SrSpritePipeline_texture_bind_group_layout(p);
+    var wpx: u8[4];
+    store32(&wpx, 0xFFFFFFFF);
+    var bpx: u8[4];
+    store32(&bpx, 0xFF000000);
+    var white = gs_linear(&wpx, 1, 1);
+    var checker = gs_linear(&_GS_CHECKER, 2, 2);
+    var black = gs_linear(&bpx, 1, 1);
+    assert(white != 0 && checker != 0 && black != 0, "three linear textures");
+    var cache = SrTextureCache_new();
+    SrTextureCache_insert(cache, ctx, 0, white, layout);
+    SrTextureCache_insert(cache, ctx, 1, checker, layout);
+    var fallback = SrTexture_bind_group(black, ctx, layout);
+    var b = SrSpriteBatch_new();
+    _gs_nrows = 0;
+    gs_sprite(b, 4, 4, 16, 16, 1, 0, 0, 1, 0, 0);        # red
+    gs_sprite(b, 12, 8, 20, 12, 0, 1, 0, 1, 0, 1);       # green, z 1: drawn after every z-0 sprite
+    gs_sprite(b, 30, 20, 16, 16, 1, 1, 0, 1, 1, 0);      # the checker tinted yellow
+    gs_sprite(b, 0, 30, 48, 10, 1, 1, 1, 0, 0, 0);       # white at alpha 0: leaves what is under it
+    gs_sprite(b, 40, 0 - 4, 16, 12, 1, 0, 1, 1, 0, 0);   # magenta, past the top and right edges
+    gs_sprite(b, 20, 24, 12, 12, 0, 1, 1, 1, 1, 0 - 1);  # the checker tinted cyan, z -1: drawn first
+    gs_sprite(b, 2, 34, 6, 4, 1, 1, 1, 1, 7, 2);         # id 7, not cached: the fallback, black
+    assert_eq(SrSpriteBatch_sort_by_z(b), 1, "sort_by_z");
+    var clear: u8[16];
+    gs_color(0, 0, 1, 1, &clear);
+    var params: u8[40];
+    store64(&params, rt);
+    store64(&params + 8, b);
+    store64(&params + 16, cache);
+    store64(&params + 24, fallback);
+    store64(&params + 32, &clear);
+    var s: u8[16];
+    assert_eq(SrSpritePipeline_draw_batched(p, ctx, &params, &s), 0, "draw_batched");
+    # Runs by texture after the sort: [cyan 1] [red 0] [yellow 1] [alpha-0, magenta, green 0] [fallback 7].
+    assert_eq(gs_stats_are(&s, 5, 14, 7), 1, "5 draw calls, 14 triangles, 7 sprites");
+    var img = fl_alloc(48 * 40 * 4);
+    gs_model(img, 48, 40, 0xFFFF0000);
+    assert_eq(gs_image_is(rt, 48, 40, img), 1, "every pixel the model's");
+    assert(gs_clean() == 1, "no error");
+    fl_free(img);
+    SrSpriteBatch_drop(b);
+    SrTextureCache_drop(cache, ctx);
+    gpu_bind_group_release(ctx, fallback);
+    SrTexture_drop(ctx, black);
+    SrSpritePipeline_drop(ctx, p);
+    gpu_render_target_release(ctx, rt);
+    return 0;
+}
+
+# draw with a clear and no sprites; draw_with_buffers over what is there; draw_into_pass in a pass of the caller's;
+# a refused projection keeping the previous one.
+fn gs_other_draws() {
+    var ctx = _gs_ctx;
+    test_group("cyrius: class G, the clear alone, then draws loading what is there");
+    gpu_error_clear();
+    var rt = gpu_render_target_create(ctx, 24, 16, MABDA_TEXFMT_RGBA8, 1);
+    var pt, p = SrSpritePipeline_new(ctx, MABDA_TEXFMT_RGBA8);
+    if (rt == 0 || is_ok(pt) != 1) {
+        assert(0 == 1, "a target and a pipeline");
+        return 0;
+    }
+    assert_eq(SrSpritePipeline_update_projection(p, ctx, gs_f(24), gs_f(16)), 1, "projection 24 x 16");
+    var lt, layout = SrSpritePipeline_texture_bind_group_layout(p);
+    var checker = gs_linear(&_GS_CHECKER, 2, 2);
+    var bg = SrTexture_bind_group(checker, ctx, layout);
+    var empty = SrSpriteBatch_new();
+    var magenta: u8[16];
+    gs_color(1, 0, 1, 1, &magenta);
+    var s: u8[16];
+    assert_eq(SrSpritePipeline_draw(p, ctx, rt, empty, bg, &magenta, &s), 0, "draw: the clear only");
+    assert_eq(gs_stats_are(&s, 0, 0, 0), 1, "nothing drawn");
+    var img: u8[1536];
+    _gs_nrows = 0;
+    gs_model(&img, 24, 16, 0xFFFF00FF);
+    assert_eq(gs_image_is(rt, 24, 16, &img), 1, "magenta everywhere");
+
+    var b = SrSpriteBatch_new();
+    gs_sprite(b, 2, 2, 8, 8, 1, 1, 1, 1, 1, 0);           # the checker, untinted
+    var bufs = SrSpriteBuffers_new(ctx, 4);
+    assert_eq(SrSpriteBuffers_prepare(bufs, ctx, b), 0, "prepare");
+    assert_eq(SrSpritePipeline_draw_with_buffers(p, ctx, rt, bufs, bg, 0, &s), 0, "draw_with_buffers, loading");
+    assert_eq(gs_stats_are(&s, 1, 2, 1), 1, "1 draw call, 2 triangles, 1 sprite");
+    gs_model(&img, 24, 16, 0xFFFF00FF);
+    assert_eq(gs_image_is(rt, 24, 16, &img), 1, "the checker over the magenta clear");
+
+    test_group("cyrius: class G, draw_into_pass records into the caller's pass");
+    var b2 = SrSpriteBatch_new();
+    gs_sprite(b2, 14, 6, 8, 8, 0, 1, 1, 1, 1, 0);         # the checker tinted cyan
+    var pd = gpu_pass_desc_new();
+    gpu_pass_desc_color(pd, rt, GPU_LOAD_LOAD, 0);
+    var pass = gpu_render_pass_begin_desc(ctx, pd);
+    assert(pass != 0, "the caller's pass");
+    assert_eq(SrSpritePipeline_draw_into_pass(p, ctx, pass, b2, bg), 0, "draw_into_pass");
+    assert_eq(gpu_render_pass_end(ctx, pass), 0, "the caller ends it, its buffers already released");
+    gs_model(&img, 24, 16, 0xFFFF00FF);
+    assert_eq(gs_image_is(rt, 24, 16, &img), 1, "both sprites over the clear");
+
+    test_group("cyrius: a refused projection keeps the one before (ADR 0002 #68)");
+    assert_eq(SrSpritePipeline_update_projection(p, ctx, 0x7FC00000, gs_f(16)), 0, "NaN width refused");
+    assert_eq(SrSpritePipeline_update_projection(p, ctx, gs_f(24), 0x7F800000), 0, "infinite height refused");
+    assert_eq(SrSpritePipeline_draw(p, ctx, rt, b2, bg, &magenta, &s), 0, "draw again, cleared");
+    _gs_nrows = 0;
+    gs_row(14, 6, 8, 8, 0, 1, 1, 1, 1, 0);                # b2's sprite alone
+    gs_model(&img, 24, 16, 0xFFFF00FF);
+    assert_eq(gs_image_is(rt, 24, 16, &img), 1, "drawn at 24 x 16 still");
+    assert(gs_clean() == 1, "no error");
+    SrSpriteBuffers_drop(ctx, bufs);
+    SrSpriteBatch_drop(b);
+    SrSpriteBatch_drop(b2);
+    SrSpriteBatch_drop(empty);
+    gpu_bind_group_release(ctx, bg);
+    SrTexture_drop(ctx, checker);
+    SrSpritePipeline_drop(ctx, p);
+    gpu_render_target_release(ctx, rt);
+    return 0;
+}
+
+# The launcher's entry: the context from its pre-init, then every check. Exit code: failed assertions, or 77 without
+# an adapter.
+fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
+    wgpu_ffi_init_table(fn_table_ptr);
+    if (preinit_ptr == 0) {
+        println("gpu_sprite: no adapter");
+        return 77;
+    }
+    var rt, ctx = gpu_context_from_preinit(preinit_ptr);
+    if (ctx == 0) {
+        println("gpu_sprite: no context");
+        return 77;
+    }
+    _gs_ctx = ctx;
+    store32(&_GS_CHECKER, 0xFFFFFFFF);
+    store32(&_GS_CHECKER + 4, 0xFF000000);
+    store32(&_GS_CHECKER + 8, 0xFF000000);
+    store32(&_GS_CHECKER + 12, 0xFFFFFFFF);
+    gs_tinted_quad();
+    gs_over_limit();
+    gs_buffers_grow();
+    gs_batched_scene();
+    gs_other_draws();
+    gpu_context_release(ctx);
+    return assert_summary();
+}

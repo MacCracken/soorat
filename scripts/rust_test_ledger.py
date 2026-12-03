@@ -97,7 +97,7 @@ FILES = {
     "src/drm.rs": ("M9", ["tests/drm.tcyr"]),
     "src/egui_bridge.rs": ("—", []),
     "tests/integration.rs": ("M2", ["tests/integration.tcyr"]),
-    "tests/gpu_smoke.rs": ("M6", ["tests/gpu_smoke.tcyr"]),
+    "tests/gpu_smoke.rs": ("M6", ["tests/gpu_sprite.cyr"]),   # one GPU program per pipeline (scripts/gpu_test.sh)
     "tests/oracle.rs": ("—", []),
     "tests/shaders.rs": ("—", []),
 }

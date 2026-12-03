@@ -1,0 +1,150 @@
+# sprite_pipeline.tcyr — the ported tests of Rust 1.2.0's src/pipeline.rs that need no device (M6 part b), 2 of its
+# 18 (tests/batch.tcyr has the other 16, the batch functions pipeline.rs re-exports). Then soorat's own: the
+# projection's every entry and its size check, the buffers' growth, the structs' sizes, the embedded shader, and the
+# draws that return before any GPU call. tests/gpu_sprite.cyr runs the pipeline on a device (scripts/gpu_test.sh
+# sprite).
+#
+# Every expected projection entry is the exact quotient ±2/w rounded once to the nearest f32, ties to even, derived
+# with Python's Fraction (rational arithmetic, rounded by hand to 24 bits, no float in between), not from Rust's
+# output: Rust's test checks four entries within f32::EPSILON.
+
+include "tests/lib.cyr"
+include "src/compute.cyr"
+include "src/texture.cyr"
+include "src/sprite_pipeline.cyr"
+include "tests/support.cyr"
+
+# 1 when the 16 f32 at m are (a, 0, 0, 0, 0, b, 0, 0, 0, 0, −0.5, 0, −1, 1, 0.5, 1), bit for bit.
+fn sp_is_projection(m, a, b): i64 {
+    var want: u8[64];
+    memset(&want, 0, 64);
+    store32(&want, a);
+    store32(&want + 20, b);
+    store32(&want + 40, 0xBF000000);
+    store32(&want + 48, 0xBF800000);
+    store32(&want + 52, 0x3F800000);
+    store32(&want + 56, 0x3F000000);
+    store32(&want + 60, 0x3F800000);
+    return memeq(m, &want, 64);
+}
+
+# 1 when the projection of w × h (f32 bits) is written with 2/w = a and −2/h = b.
+fn sp_proj(w, h, a, b): i64 {
+    var m: u8[64];
+    memset(&m, 0x55, 64);
+    if (_sr_sprite_projection(w, h, &m) != 1) { return 0; }
+    return sp_is_projection(&m, a, b);
+}
+
+# 1 when the projection of w × h is refused and its output left as it was.
+fn sp_refused(w, h): i64 {
+    var m: u8[64];
+    memset(&m, 0x55, 64);
+    if (_sr_sprite_projection(w, h, &m) != 0) { return 0; }
+    var i = 0;
+    while (i < 64) {
+        if (load8(&m + i) != 0x55) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# The projection tests.
+fn sp_projection() {
+    test_group("orthographic_projection_values");
+    var m: u8[64];
+    assert_eq(_sr_sprite_projection(0x44480000, 0x44160000, &m), 1, "800 x 600 written");
+    assert_eq(load32(&m), 0x3B23D70A, "[0] = 2/800 rounded once");
+    assert_eq(load32(&m + 20), 0xBB5A740E, "[5] = -2/600 rounded once");
+    assert_eq(load32(&m + 48), 0xBF800000, "[12] = -1");
+    assert_eq(load32(&m + 52), 0x3F800000, "[13] = 1");
+    assert_eq(sp_is_projection(&m, 0x3B23D70A, 0xBB5A740E), 1, "all 16 entries");
+
+    test_group("cyrius: the projection is +-2/size rounded once, the rest exact");
+    assert_eq(sp_proj(0x3F800000, 0x3F800000, 0x40000000, 0xC0000000), 1, "1 x 1: 2 and -2 exact");
+    assert_eq(sp_proj(0x40400000, 0x40E00000, 0x3F2AAAAB, 0xBE924925), 1, "3 x 7");
+    assert_eq(sp_proj(0x44F00000, 0x44870000, 0x3A888889, 0xBAF2B9D6), 1, "1920 x 1080");
+    assert_eq(sp_proj(0x44800000, 0x42C80000, 0x3B000000, 0xBCA3D70A), 1, "1024 (exact) x 100");
+    assert_eq(sp_proj(0x3F400000, 0x41480000, 0x402AAAAB, 0xBE23D70A), 1, "0.75 x 12.5");
+    assert_eq(sp_proj(0x43A6A000, 0x7F7FFFFF, 0x3BC4A83C, 0x80400000), 1, "333.25 x f32::MAX (-2/MAX subnormal)");
+    assert_eq(sp_proj(0x00000001, 0x3F800000, 0x7F800000, 0xC0000000), 1, "the least subnormal: 2/w overflows to inf");
+
+    test_group("cyrius: a size not positive and finite is refused, nothing written (ADR 0002 #68)");
+    assert_eq(sp_refused(0, 0x3F800000), 1, "width +0");
+    assert_eq(sp_refused(0x3F800000, 0x80000000), 1, "height -0");
+    assert_eq(sp_refused(0xBF800000, 0x3F800000), 1, "width -1");
+    assert_eq(sp_refused(0x3F800000, 0xFF7FFFFF), 1, "height -f32::MAX");
+    assert_eq(sp_refused(0x7FC00000, 0x3F800000), 1, "width NaN (Rust writes a NaN matrix)");
+    assert_eq(sp_refused(0x3F800000, 0xFFC00001), 1, "height -NaN");
+    assert_eq(sp_refused(0x7F800000, 0x3F800000), 1, "width +inf (Rust writes 2/inf = 0)");
+    assert_eq(sp_refused(0x3F800000, 0xFF800000), 1, "height -inf");
+    assert_eq(_sr_viewport_side_ok(0x7F7FFFFF), 1, "f32::MAX is a size");
+    assert_eq(_sr_viewport_side_ok(0x100000001), 1, "only the low 32 bits are the f32");
+    return 0;
+}
+
+# The statistics, sizes, growth and embed tests.
+fn sp_types() {
+    test_group("frame_stats_default");
+    var s: u8[16];
+    memset(&s, 0x77, 16);
+    SrFrameStats_default(&s);
+    assert(load32(&s) == 0 && load32(&s + 4) == 0 && load32(&s + 8) == 0, "draw_calls, triangles, sprites 0");
+    assert_eq(load32(&s + 12), 0x77777777, "12 bytes, nothing past them");
+
+    test_group("cyrius: the structs' sizes");
+    assert_eq(sizeof(SrFrameStats), 12, "FrameStats: three u32");
+    assert_eq(sizeof(SrSpriteBatchDrawParams), 40, "SpriteBatchDrawParams: five words");
+    assert_eq(sizeof(SrSpritePipeline), 48, "SpritePipeline");
+    assert_eq(sizeof(SrSpriteBuffers), 56, "SpriteBuffers");
+
+    test_group("cyrius: buffers grow to the need or x1.5, whichever is more");
+    assert_eq(_sr_sprite_grow(0, 4), 4, "from empty");
+    assert_eq(_sr_sprite_grow(4, 12), 12, "the need");
+    assert_eq(_sr_sprite_grow(160, 164), 240, "x1.5");
+    assert_eq(_sr_sprite_grow(10, 11), 15, "x1.5 of an even cap");
+    assert_eq(_sr_sprite_grow(9, 10), 13, "9 + 9/2 (integer)");
+    assert_eq(_sr_sprite_grow(1, 1), 1, "1 + 0");
+
+    test_group("cyrius: the embedded shader is shaders/sprite.wgsl");
+    assert_eq(SR_WGSL_SPRITE_len(), 942, "942 bytes");
+    assert_eq(memeq(SR_WGSL_SPRITE(), "// Sprite vertex + fragment shader.", 35), 1, "its first line");
+    assert_eq(load8(SR_WGSL_SPRITE() + 942), 0, "NUL-terminated");
+    return 0;
+}
+
+# The draws that return before any GPU call: nothing to draw and nothing to clear.
+fn sp_early() {
+    test_group("cyrius: an empty batch without a clear colour draws nothing and touches no GPU object");
+    var b = SrSpriteBatch_new();
+    var s: u8[16];
+    memset(&s, 0x77, 16);
+    assert_eq(SrSpritePipeline_draw(0, 0, 0, b, 0, 0, &s), 0, "draw: 0");
+    assert(load32(&s) == 0 && load32(&s + 8) == 0, "zero statistics");
+    var params: u8[40];
+    memset(&params, 0, 40);
+    store64(&params + 8, b);
+    memset(&s, 0x77, 16);
+    assert_eq(SrSpritePipeline_draw_batched(0, 0, &params, &s), 0, "draw_batched: 0");
+    assert(load32(&s) == 0 && load32(&s + 4) == 0, "zero statistics");
+    assert_eq(SrSpritePipeline_draw_into_pass(0, 0, 0, b, 0), 0, "draw_into_pass: 0");
+    var bufs: u8[56];
+    memset(&bufs, 0, 56);
+    assert_eq(SrSpritePipeline_draw_with_buffers(0, 0, 0, &bufs, 0, 0, 0), 0, "draw_with_buffers, no indices: 0");
+    assert_eq(SrSpriteBuffers_index_count(&bufs), 0, "index_count 0");
+    SrSpriteBatch_drop(b);
+    return 0;
+}
+
+# Runs the ported pipeline tests and soorat's own.
+fn main() {
+    alloc_init();
+    sp_projection();
+    sp_types();
+    sp_early();
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

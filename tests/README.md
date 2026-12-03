@@ -18,7 +18,9 @@ files and the fuzz harness is `soorat.fcyr`. Tests that the port carries over fr
   isn't.
 - A Rust test that the port doesn't carry gets a reason in `REASONS`: `n/a: …` if it is never ported, `deferred: …` if
   it comes after 2.0.0. The reason cites the plan or ADR 0002.
-- GPU tests print a notice and exit 0 when there is no adapter, as Rust's do (plan §1.1).
+- GPU tests are programs, `tests/gpu_<name>.cyr` (one per GPU module or pipeline; `tests/gpu_smoke.rs`'s tests map
+  to them), run on a device by `sh scripts/gpu_test.sh`, not by `cyrius test`. Without an adapter a program exits
+  77, which the dev-box gate counts as a failure (Rust's skip and pass).
 
 `python3 -I -B scripts/rust_test_ledger.py .` prints the ledger, and `--write` writes
 `docs/development/rust-test-ledger.md`.

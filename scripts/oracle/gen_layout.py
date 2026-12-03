@@ -10,8 +10,9 @@ TABLE lists every GPU-facing `#[repr(C)]` type of Rust 1.2.0 with its fields' Cy
 GPU's, by an independent model (`model_rows`): a uniform or storage type is laid out by WGSL's memory layout rules
 (alignment and size of scalars, vectors, matrices, arrays and structs; the uniform address space's constraints) on
 its shader struct, as declared in SHADER_STRUCTS; a vertex type by its attributes' formats packed in order
-(VERTEX_FORMATS: WebGPU's offsets and stride, each format checked against the shader's `@location` input). While
-rust-old/ exists, SHADER_STRUCTS is checked member for member against its .wgsl files, the shaders M6 ports. Before
+(VERTEX_FORMATS: WebGPU's offsets and stride, each format checked against the shader's `@location` input). SHADER_STRUCTS
+is checked member for member against the shaders: soorat's own in shaders/ (M6 ports them there, verbatim), and
+rust-old/src's for one not ported yet. Before
 writing anything the script lays the table out (packed, no padding: every field is 4-byte aligned already) and checks
 every size and offset against the model. The written files:
 - **src/layout.cyr**: the struct declarations. Cyrius has no array fields, so `joints: [[f32; 16]; 128]` becomes the
@@ -77,7 +78,7 @@ SIZES = {"f32": 4, "u32": 4}
 # ── The correct layout (ADR 0003): WGSL's memory layout, and the vertex formats ─────────────────────────────────────
 
 # The shader structs each uniform or storage type is bound to: (shader file, struct) → its members (name, WGSL type),
-# copied from the shaders (rust-old/src/*.wgsl, which M6 ports; checked against them while they exist). LightUniforms
+# copied from the shaders (shaders/*.wgsl, rust-old/src's until M6 ports each; checked against them). LightUniforms
 # and CascadeUniforms are bound by no shader there: their members are their Rust fields' WGSL types ([f32; 4] a
 # vec4<f32>, [f32; 16] a mat4x4<f32>, [[f32; 16]; 4] an array<mat4x4<f32>, 4>), file None.
 SHADER_STRUCTS = {
@@ -270,23 +271,35 @@ def _wgsl_members(path, struct):
     return out
 
 
+def shader_path(file):
+    """The shader a layout is checked against: soorat's own (shaders/<file>, once M6 has ported it), else rust-old/src's
+    while rust-old/ exists; None when neither is there."""
+    for d in (os.path.join(ROOT, "shaders"), os.path.join(ROOT, "rust-old", "src")):
+        if os.path.isfile(os.path.join(d, file)):
+            return os.path.join(d, file)
+    return None
+
+
 def check_shaders(structs=None, vformats=None):
-    """SHADER_STRUCTS and VERTEX_FORMATS against rust-old/src's shaders, while rust-old/ exists: each struct's members
-    and types, and each vertex attribute's format against its `@location` input's type."""
+    """SHADER_STRUCTS and VERTEX_FORMATS against the shaders (shader_path): each struct's members and types, and each
+    vertex attribute's format against its `@location` input's type. A shader that is nowhere is a problem."""
     problems = []
-    src = os.path.join(ROOT, "rust-old", "src")
-    if not os.path.isdir(src):
-        return problems
     for (file, name), members in (structs or SHADER_STRUCTS).items():
         if file is None:
             continue
-        got = _wgsl_members(os.path.join(src, file), name)
+        if shader_path(file) is None:
+            problems.append(f"{file}: not in shaders/ or rust-old/src")
+            continue
+        got = _wgsl_members(shader_path(file), name)
         if got is None or [(m, t) for m, t, _l in got] != [(m, t.replace(" ", "")) for m, t in members]:
             problems.append(f"{file}: struct {name} differs from SHADER_STRUCTS ({got})")
     for name, (file, attrs) in (vformats or VERTEX_FORMATS).items():
         if file is None:
             continue
-        got = _wgsl_members(os.path.join(src, file), "VertexInput")
+        if shader_path(file) is None:
+            problems.append(f"{file}: not in shaders/ or rust-old/src")
+            continue
+        got = _wgsl_members(shader_path(file), "VertexInput")
         want, loc = [], 0
         for f, fmt, n in attrs:
             for k in range(n):
@@ -325,16 +338,16 @@ def self_test():
     if [u.split(": ")[1] for u in uni] != ["B.e", "B.f", "B.g"]:
         problems.append(f"WGSL rules: B in the uniform address space breaks the constraints at e (A at 40), f (at 64, "
                         f"inside A's 16-rounded end 72) and g (stride 24): {uni}")
-    if os.path.isdir(os.path.join(ROOT, "rust-old", "src")):   # the shader checks see a wrong declaration
-        bad = dict(SHADER_STRUCTS)
-        bad[("gpu_particles.wgsl", "Particle")] = [("position", "vec3<f32>"), ("velocity", "vec4<f32>"),
-                                                   ("color", "vec4<f32>")]
-        badv = dict(VERTEX_FORMATS)
-        badv["Vertex2D"] = ("sprite.wgsl", [("position", "float32x3", 1), ("tex_coords", "float32x2", 1),
-                                            ("color", "float32x4", 1)])
-        found = check_shaders(bad, badv)
-        if len(found) != 2:
-            problems.append(f"shader checks: a wrong struct and a wrong vertex format should give 2 problems ({found})")
+    # The shader checks see a wrong declaration, in a ported shader (sprite.wgsl) and in one not ported yet.
+    bad = dict(SHADER_STRUCTS)
+    bad[("gpu_particles.wgsl", "Particle")] = [("position", "vec3<f32>"), ("velocity", "vec4<f32>"),
+                                               ("color", "vec4<f32>")]
+    badv = dict(VERTEX_FORMATS)
+    badv["Vertex2D"] = ("sprite.wgsl", [("position", "float32x3", 1), ("tex_coords", "float32x2", 1),
+                                        ("color", "float32x4", 1)])
+    found = check_shaders(bad, badv)
+    if len(found) != 2:
+        problems.append(f"shader checks: a wrong struct and a wrong vertex format should give 2 problems ({found})")
     return problems
 
 

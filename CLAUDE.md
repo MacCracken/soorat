@@ -23,7 +23,8 @@ soorat is being ported to Cyrius. Plan of record: `docs/development/soorat-port-
 `docs/development/state.md`. **Picking the port up? Start with `docs/development/handoff.md`.**
 
 **Layout.**
-- The **repository root is the Cyrius project**: `cyrius.cyml`, `src/`, `tests/`.
+- The **repository root is the Cyrius project**: `cyrius.cyml`, `src/`, `tests/`, and `shaders/` (Rust's WGSL,
+  verbatim, each embedded by `[embed]` as its pipeline is ported; M6).
 - **`rust-old/` is the frozen Rust 1.2.0 source: the functionality reference, not the oracle** (ADR 0003).
   - It says *what* to port: the surface, the behaviour, the tests. **Never edit it**, and **never delete it until the
     port is finished.**

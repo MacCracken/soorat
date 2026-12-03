@@ -16,6 +16,13 @@ entry = "src/main.cyr"
 output = "build/soorat"
 dce = true
 
+# The WGSL shaders, Rust 1.2.0's verbatim (port plan §2.6), each `NAME()` / `NAME_len()` (the cyrius guide, "Embedding
+# data files"), added as each pipeline is ported; a GPU profile carries the ones it calls (`[lib.gpu] embed`). Every
+# compile carries every embed, the CPU tests' too, in cycc's string pool: string literals are not static data, so the
+# 128 KiB advisory doesn't count them. scripts/gpu_test.sh generates the same functions for the GPU programs.
+[embed]
+SR_WGSL_SPRITE = "shaders/sprite.wgsl"
+
 # stdlib leaves, vendored into lib/ by `cyrius deps` and prepended to every compile:
 #   math / ganita — f64_sqrt and the f32 tier (f32_to / f32_from, ganita_f32_*), port plan §9.1
 #   sakshi        — tracing's events (src/log.cyr), port plan §1.1
@@ -30,7 +37,7 @@ stdlib = ["string", "fmt", "alloc", "vec", "str", "syscalls", "io", "args", "mat
 # file outside `[lib]`, bundled by its `[lib.<feature>]` profile (dist/soorat-<feature>.cyr) and including its
 # dependency itself; a consumer that wants it takes that bundle and declares the dependency (ranga's `spectral`).
 # The repository's tests use every feature, so CI resolves them all:
-# `cyrius deps --features optics,physics-debug,acoustics,thermo,fluids`.
+# `cyrius deps --features optics,physics-debug,acoustics,thermo,fluids,gpu,ranga`.
 [features]
 default = []
 optics = ["prakash"]
@@ -455,7 +462,9 @@ modules = [
     "src/compute.cyr",
     "src/texture.cyr",
     "src/material.cyr",
+    "src/sprite_pipeline.cyr",
 ]
+embed = ["SR_WGSL_SPRITE"]
 
 # `ranga` (ADR 0002 #66): the gpu profile plus Texture::from_pixel_buffer, which src/texture_ranga.cyr includes ranga for.
 [lib.ranga]
@@ -493,4 +502,6 @@ modules = [
     "src/texture.cyr",
     "src/material.cyr",
     "src/texture_ranga.cyr",
+    "src/sprite_pipeline.cyr",
 ]
+embed = ["SR_WGSL_SPRITE"]

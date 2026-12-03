@@ -693,6 +693,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     field: mabda's record holds it); `copy_texture_to_texture` is mabda's `gpu_texture_copy_rect`; the storage buffers
     lose their queue parameter and labels. The GPU tests use public calls too and now read every upload back byte for
     byte (37 + 8 + 12 assertions on the Radeon).
+  - **M6 part b, first bite: the sprite pipeline** (port-parity §7.6; ADR 0002 #68, #69). `src/sprite_pipeline.cyr` in
+    `[lib.gpu]` and `[lib.ranga]`, on mabda's public render tier: `SrSpritePipeline` (`new`,
+    `texture_bind_group_layout`, `update_projection`, `draw`, `draw_with_buffers`, `draw_batched`, `draw_into_pass`),
+    `SrSpriteBuffers` (×1.5 growth), `SrFrameStats` and `SrSpriteBatchDrawParams`. The draws return 0 or SR_ERR_OTHER
+    and write their statistics at `out`, where Rust's can't fail (wgpu panics).
+    - **Shaders:** Rust's `sprite.wgsl` is in `shaders/`, verbatim, embedded as `SR_WGSL_SPRITE` (`[embed]`, carried by
+      both GPU profiles). `scripts/gpu_test.sh` generates the same embed module for the GPU programs, and
+      `gen_layout.py`'s cross-check reads soorat's shaders where they're ported.
+    - **A Rust defect** (#68): `update_projection` skipped only a zero or negative size, so a NaN size wrote a NaN matrix
+      and an infinite one a degenerate matrix. The port skips any side that is not a positive finite f32.
+    - **Class G's first scenes** (ADR 0003 #7, analytic): every pixel against an integer model of the definitions
+      (coverage by pixel centres; channels of 0 and 1, which every conversion maps exactly; alpha 0 or 1). A 48 × 40
+      scene through `draw_batched` (two cached textures and the fallback, z order against push order, overlap, alpha 0,
+      edge clipping), the clear alone, draws loading the target, `draw_into_pass` in the caller's pass, and Rust's
+      tinted quad on its sRGB target. Rust's `sprite_grid` scene needs the sampled half's tolerance (sRGB, translucent
+      blends).
+    - **Tests:** tests/sprite_pipeline.tcyr (Rust's 2 tests and soorat's own, 45 assertions: every projection entry
+      exact over 14 sizes, 8 refusals), tests/gpu_sprite.cyr on the Radeon (Rust's 3 smoke tests and the scenes, 76
+      assertions). 17 mutations each fail it.
 
 ### Fixed (M5)
 - The water's normals (`sr_shallow_water_to_mesh`, through `src/viz.cyr`'s height-field builder) took pravash's f64

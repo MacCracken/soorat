@@ -3043,3 +3043,72 @@ caught it.
 copy check and `sr_copy_texture_to_texture`, and the texture's TEXTURE_BINDING | COPY_DST usage (now mabda's public
 superset).
 
+
+### 7.6 Part b, first bite: the sprite pipeline and class G's first scenes (2026-12-03)
+
+**What.** `src/sprite_pipeline.cyr` in `[lib.gpu]` and `[lib.ranga]`, Rust's `pipeline.rs` on mabda's @public render
+tier (ADR 0002 #69): `SrSpritePipeline` (`new`, `texture_bind_group_layout`, `update_projection`, `draw`,
+`draw_with_buffers`, `draw_batched`, `draw_into_pass`, `drop`), `SrSpriteBuffers` (`new`, `prepare` with ×1.5 growth,
+`index_count`, `drop`), `SrFrameStats` and `SrSpriteBatchDrawParams`. The pipeline is Rust's: group 0 the projection
+(vertex stage), group 1 the texture and its sampler (fragment stage), mabda's 2D vertex preset, alpha blending
+(`GPU_BLEND_ALPHA` is wgpu's `ALPHA_BLENDING`, checked in mabda's preset table), no depth. A draw builds its pass from one
+reusable pass descriptor (`gpu_pass_desc_reset`, `GPU_LOAD_CLEAR` or `GPU_LOAD_LOAD` for Rust's `Option<Color>`).
+
+**The shader.** Rust's `sprite.wgsl` is in `shaders/`, byte for byte, embedded as `SR_WGSL_SPRITE` (`[embed]`, carried
+by both GPU profiles: port plan §2.6). Every compile carries every embed, the CPU tests' too, in cycc's string pool,
+which the static-data advisory doesn't count. `scripts/gpu_test.sh` compiles with cycc, which doesn't read `[embed]`, so
+it writes the module cbt would (`build/gpu/embeds.cyr`, cbt's escaping) ahead of each GPU program. `gen_layout.py`'s
+cross-check now reads each shader from `shaders/` once it's there and from `rust-old/src` until then: a `vec3` written
+into `shaders/sprite.wgsl`'s colour input is reported, and the self-test's wrong declarations cover a ported shader and
+one not ported yet.
+
+**A Rust defect** (ADR 0002 #68): `update_projection`'s guard skips a zero or negative size only, so a NaN size writes a
+NaN matrix and an infinite one a degenerate matrix. The port skips any side that is not a positive finite f32 and keeps
+the previous projection; 2/w and −2/h are one correctly rounded f32 division each.
+
+**Class G's first scenes, analytic** (ADR 0003 #7). tests/gpu_sprite.cyr compares every pixel of each image with an
+integer model of the definitions (`gs_model`), written apart from the pipeline and the batch code. Its premises make
+every byte mandated, so no rounding rule is exercised:
+- **coverage**: sprites sit on whole pixels, so a pixel is covered when its centre lies inside the rectangle, and no
+  centre lies on an edge: the projected edge is off its integer by a few f32 ulps at most (2/w inexact for a width that
+  isn't a power of two), far inside the ½ pixel to the nearest centre, whatever the rasterizer's tie rule or sub-pixel
+  precision;
+- **values**: every channel of every texture, tint and clear is 0 or 1. unorm8's 0 and 255 are 0.0 and 1.0, 0.0 and 1.0
+  convert back to 0 and 255 (Vulkan: a value that is an integer must convert to it), sRGB's transfer function fixes 0
+  and 1, and alpha blending with a source alpha of 0 or 1 keeps or replaces the destination;
+- **sampling**: nearest filtering at pixel centres, whose UVs lie at least 1/(2·size) from a texel boundary; the
+  checker texel is ⌊(2(p − x) + 1)/w⌋.
+
+The scenes:
+- a 48 × 40 RGBA8 scene through `draw_batched`: two textures from the cache, the fallback for an id the cache lacks,
+  z order against push order (−1, 0, 1, 2), overlap, a white sprite at alpha 0 over the clear and the checker, and a
+  sprite past two edges. That is 7 sprites in 5 draw calls, the runs by texture after the stable sort;
+- the clear alone (`draw` with an empty batch and a colour);
+- `draw_with_buffers` loading the target;
+- `draw_into_pass` in a pass the test begins and ends, its buffers released before the pass ends;
+- after a refused projection, a draw at the previous size;
+- Rust's tinted quad, whole, on its sRGB target and texture.
+
+Rust's `sprite_grid` corpus scene (scenes.json) is not analytic: an sRGB atlas, translucent tints and a rotated sprite
+exercise the sRGB conversions and 8-bit blend rounding, which the specifications bound but don't fix. It waits for the
+sampled half's tolerance derivation.
+
+**Tests.**
+- tests/sprite_pipeline.tcyr: Rust's `orthographic_projection_values` (all 16 entries bit for bit, where Rust checks 4
+  within f32::EPSILON) and `frame_stats_default`, plus soorat's own: 8 projections over 14 sizes (f32::MAX, the least
+  subnormal), 8 refusals that leave the output untouched, the growth rule, the struct sizes, the embedded shader (942
+  bytes, NUL-terminated), and the draws that return before any GPU call. 45 assertions.
+- tests/gpu_sprite.cyr on the Radeon: Rust's three sprite smoke tests and the scenes above, 76 assertions. The
+  capacities after each `prepare` follow the rule: 4/6, 12/18, 28/42, 160/240, then 240/360 by ×1.5; new(3) → 18/28, the
+  index count rounded up to even; new(0) makes no buffer until 16/24.
+- **17 mutations each fail it** (failed assertions in brackets):
+  - the projection: y flipped (6), the translation dropped (6), no uniform write (6), an infinite side accepted (2);
+  - the pass: blending off (1), the clear ignored (7), a load that clears (2);
+  - draw_batched: always the fallback (1), runs from index 0 (1), no final run (3);
+  - the counts: draw half the indices (3), draw_with_buffers 3 short (2), statistics swapped (1);
+  - the uploads: half the vertex bytes (6), prepare without its vertex write (2);
+  - the buffers: no ×1.5 (2), no even rounding (1).
+
+**Ledgers.** Rust tests 331 → 336 (pipeline.rs's 2, gpu_smoke.rs's 3: `rust_test_ledger.py` maps gpu_smoke.rs to the
+GPU programs, one per pipeline). Surface 534 → 559 ported (pipeline.rs's 22 and lib.rs's 3 re-exports). No bench: the
+draws' CPU work is the batch's, benched since M2 (`pipeline/batch_to_vertices_*`), and the rest is the GPU's.

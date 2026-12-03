@@ -540,8 +540,17 @@ This is large, so take small bites (CLAUDE.md, *Task Sizing*), each gated.
        the render tier part b needs (`gpu_shader_module_create`, `gpu_pipeline_desc_*`, `gpu_render_pipeline_create_desc`,
        `gpu_render_pass_*`, `gpu_render_target_*`) is public, and scripts/probes/gpu/src/p6_mb1.cyr shows each of
        soorat's pipelines built through it, with a sprite drawn and read back.
-     - **Next: part b**, `pipeline.rs` (sprites), `debug_draw.rs` (lines) and `mesh_pipeline.rs`: the first
-       pixels, so class G's analytic scenes (ADR 0003 #7) arrive with them.
+     - **Part b, first bite: the sprite pipeline, done 2026-12-03** (port-parity §7.6, ADR 0002 #68, #69):
+       `src/sprite_pipeline.cyr` in both GPU profiles; Rust's `sprite.wgsl` verbatim in `shaders/`, embedded as
+       `SR_WGSL_SPRITE` (`[embed]`; `scripts/gpu_test.sh` writes the same module for cycc); `gen_layout.py`'s
+       cross-check reads `shaders/` first. Class G's first analytic scenes are in tests/gpu_sprite.cyr: every pixel
+       against `gs_model`, an integer model whose premises (pixel-aligned sprites, channels 0 and 1, alpha 0 or 1,
+       nearest sampling at centres) make every byte mandated. Reuse it for the line pipeline's flat lines.
+     - **Next: part b's line pipeline** (`debug_draw.rs`'s `LinePipeline`, with depth), then `mesh_pipeline.rs`. Copy
+       each shader verbatim into `shaders/` with its `[embed]` entry and the profiles' `embed` lists.
+     - **Waiting on the sampled half:** Rust's `sprite_grid` scene (scenes.json) isn't analytic (an sRGB atlas,
+       translucent tints, a rotated sprite); it needs the tolerance derived from the sRGB conversion and blending
+       rules, which the lit scenes derive anyway.
    - `pipeline.rs` (sprites), `debug_draw.rs` (lines) and `mesh_pipeline.rs`;
    - `gpu.rs`'s re-export (ADR 0002 #2, #3), and `profiler.rs` and `capabilities.rs` over mabda's `profiler_*` and
      `gpu_caps_*`;
