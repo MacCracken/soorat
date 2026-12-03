@@ -1,0 +1,103 @@
+# gpu_particles.tcyr — Rust 1.2.0's five src/gpu_particles.rs tests (M8 part c), and soorat's own checks that need no
+# device: the instance conversion (sr_particles_to_instances) and the system's record. tests/gpu_particles.cyr runs the
+# system on a device (scripts/gpu_test.sh particles), with class G's derived particle scene.
+
+include "tests/lib.cyr"
+include "src/compute.cyr"
+include "src/texture.cyr"
+include "src/sprite_pipeline.cyr"
+include "src/mesh_pipeline.cyr"
+include "src/shadow.cyr"
+include "src/environment.cyr"
+include "src/hdr.cyr"
+include "src/postprocess.cyr"
+include "src/ssao.cyr"
+include "src/gpu_particles.cyr"
+include "tests/support.cyr"
+
+# Runs the ported tests and soorat's own.
+fn main() {
+    alloc_init();
+    var p: u8[48];
+
+    test_group("gpu_particle_size");
+    assert_eq(sizeof(SrGpuParticle), 48, "3 · vec4");
+
+    test_group("sim_params_size");
+    assert_eq(sizeof(SrSimParams), 16, "3 f32 + 1 u32");
+
+    test_group("gpu_particle_default");
+    SrGpuParticle_default(&p);
+    assert_eq(load32(&p + 12), 0x3F800000, "alive: life 1.0");
+    var white = 1;
+    var k = 0;
+    while (k < 4) {
+        if (load32(&p + 32 + k * 4) != 0x3F800000) { white = 0; }
+        k = k + 1;
+    }
+    assert_eq(white, 1, "colour [1, 1, 1, 1]");
+
+    test_group("sim_params_default");
+    var sp: u8[16];
+    SrSimParams_default(&sp);
+    assert_eq(_sr_f32_lt(load32(&sp + 4), 0), 1, "gravity_y < 0");
+    assert(_sr_f32_lt(0, load32(&sp + 8)) == 1 && _sr_f32_lt(load32(&sp + 8), 0x3F800000) == 1, "0 < damping < 1");
+
+    test_group("gpu_particle_bytemuck");
+    assert_eq(sizeof(SrGpuParticle), 48, "its bytes are the 48 the shader reads");
+
+    test_group("cyrius: MAX_PARTICLES, the step's default and the embedded shader");
+    assert_eq(SR_MAX_PARTICLES, 4194240, "65,535 · 64");
+    assert_eq(load32(&sp), 0x3C888889, "delta_time 1/60 rounded once");
+    assert_eq(SR_WGSL_GPU_PARTICLES_len(), 1572, "1572 bytes");
+    assert_eq(memeq(SR_WGSL_GPU_PARTICLES(), "// GPU particle simulation compute shader.", 42), 1, "its first line");
+
+    test_group("cyrius: the instance conversion keeps the alive (life above 0: not 0, −0, negative or NaN)");
+    var ps: u8[288];
+    var lives: u8[48];
+    store64(&lives, 0x3F800000);                  # 1: alive
+    store64(&lives + 8, 0);                       # +0: dead
+    store64(&lives + 16, 0x80000000);             # −0: dead
+    store64(&lives + 24, 0xBF800000);             # −1: dead
+    store64(&lives + 32, 0x7FC00000);             # NaN: dead
+    store64(&lives + 40, 1);                      # the least subnormal: alive
+    var i = 0;
+    while (i < 6) {
+        SrGpuParticle_default(&ps + i * 48);
+        store32(&ps + i * 48, 0x40000000 + i);      # x
+        store32(&ps + i * 48 + 4, 0x40400000);      # y 3
+        store32(&ps + i * 48 + 8, 0xC0800000);      # z −4
+        store32(&ps + i * 48 + 12, load64(&lives + i * 8));
+        store32(&ps + i * 48 + 28, 0x3F000000);     # size ½
+        store32(&ps + i * 48 + 32, 0x3E800000);     # red ¼
+        i = i + 1;
+    }
+    var out: u8[480];
+    memset(&out, 0x55, 480);
+    assert_eq(sr_particles_to_instances(&ps, 6, &out), 2, "two alive");
+    assert(load32(&out + 48) == 0x40000000 && load32(&out + 80 + 48) == 0x40000005, "particles 0 and 5, in order");
+    assert(load32(&out + 52) == 0x40400000 && load32(&out + 56) == 0xC0800000, "the translation is the position");
+    assert(load32(&out) == 0x3F000000 && load32(&out + 20) == 0x3F000000 && load32(&out + 40) == 0x3F000000,
+      "the size on the diagonal");
+    assert(load32(&out + 60) == 0x3F800000 && load32(&out + 4) == 0 && load32(&out + 44) == 0, "the rest the identity");
+    assert(load32(&out + 64) == 0x3E800000 && load32(&out + 76) == 0x3F800000, "the colour copied");
+
+    test_group("cyrius: the record; live_count clamps; without a context nothing is made");
+    assert_eq(sizeof(SrGpuParticleSystem), 56, "SrGpuParticleSystem: seven words");
+    assert_eq(SrGpuParticleSystem_new(0, 16), 0, "new without a context");
+    gpu_error_clear();
+    var rec: u8[56];
+    memset(&rec, 0, 56);
+    store64(&rec + 40, 128);
+    store64(&rec + 32, 10000);
+    assert_eq(SrGpuParticleSystem_live_count(&rec), 128, "particle_count 10,000 clamped to the capacity 128");
+    store64(&rec + 32, 100);
+    assert_eq(SrGpuParticleSystem_live_count(&rec), 100, "100 kept");
+    assert_eq(SrGpuParticleSystem_capacity(&rec), 128, "capacity");
+    assert_eq(SrGpuParticleSystem_drop(0, 0), 0, "dropping 0 is a no-op");
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

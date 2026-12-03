@@ -1,0 +1,166 @@
+# gpu_particles.cyr — Rust 1.2.0's src/gpu_particles.rs, its GPU half (M8 part c): GpuParticleSystem. The CPU half
+# (GpuParticle's and SimParams' Defaults, MAX_PARTICLES, the instance conversion) is src/particle_params.cyr's (core);
+# the layouts are src/layout.cyr's.
+#
+# **OPTIONAL**: the `[lib.gpu]` profile (ADR 0002 #63), on mabda's @public API and its compute tier (#65, #69; ADR 0002
+# #81). The system is Rust's: Rust's gpu_particles.wgsl verbatim (shaders/gpu_particles.wgsl, embedded as
+# SR_WGSL_GPU_PARTICLES), its `cs_update` compute pipeline over one bind group (the particles, a read-write storage
+# buffer, and the simulation parameters, a 16-byte uniform), a particle buffer of capacity × 48 bytes (STORAGE |
+# COPY_DST | COPY_SRC, so it reads back) and a parameters buffer. A step dispatches ⌈count/64⌉ workgroups of the
+# shader's 64; with no particles it dispatches nothing (Rust's zero-workgroup dispatch is a no-op; mabda refuses one).
+#
+# Rust's `new` can't fail (wgpu panics); here it is 0 when mabda refuses a step or memory runs out. Its tracing events
+# are sakshi events (src/log.cyr), without their fields (ADR 0002 #17).
+
+# A GPU particle system: the compute pipeline, the particle and parameter buffers, their bind group and layout, the
+# particle count (public, as Rust's: `live_count` clamps it to the capacity) and the capacity. Mirrors
+# `GpuParticleSystem`.
+struct SrGpuParticleSystem {
+    compute_pipeline; particle_buffer; params_buffer; compute_bind_group; particle_count; capacity; layout;
+}
+
+# Releases what s holds that is not 0, then s itself.
+fn _sr_gps_free(ctx, s) {
+    if (load64(s + 24) != 0) { gpu_bind_group_release(ctx, load64(s + 24)); }
+    if (load64(s + 8) != 0) { gpu_buffer_release(ctx, load64(s + 8)); }
+    if (load64(s + 16) != 0) { gpu_buffer_release(ctx, load64(s + 16)); }
+    if (load64(s) != 0) { gpu_compute_pipeline_release(ctx, load64(s)); }
+    if (load64(s + 48) != 0) { gpu_bind_group_layout_release(ctx, load64(s + 48)); }
+    fl_free(s);
+    return 0;
+}
+
+# Releases the system s and everything it owns (s may be 0). Rust's Drop.
+fn SrGpuParticleSystem_drop(ctx, s) {
+    if (s == 0) { return 0; }
+    return _sr_gps_free(ctx, s);
+}
+
+# Creates s's layout, pipeline, buffers and bind group for its capacity: 1, or 0 when mabda refuses one.
+fn _sr_gps_build(ctx, s): i64 {
+    var l = gpu_bind_group_layout_new();
+    if (l == 0) { return 0; }
+    gpu_bgl_storage(l, 0, GPU_STAGE_COMPUTE, 0, 0, 0);
+    gpu_bgl_uniform(l, 1, GPU_STAGE_COMPUTE, 0, 0);
+    store64(s + 48, gpu_bind_group_layout_create(ctx, l));
+    if (load64(s + 48) == 0) { return 0; }
+    var m = gpu_shader_module_create(ctx, SR_WGSL_GPU_PARTICLES(), SR_WGSL_GPU_PARTICLES_len());
+    if (m == 0) { return 0; }
+    var cd = gpu_compute_desc_new(m, "cs_update");
+    if (cd != 0 && gpu_compute_desc_bind_group_layout(cd, 0, load64(s + 48)) == 0) {
+        store64(s, gpu_compute_pipeline_create_desc(ctx, cd));
+    }
+    gpu_shader_module_release(ctx, m);
+    if (load64(s) == 0) { return 0; }
+    var storage = GPU_BUFFER_USAGE_STORAGE | GPU_BUFFER_USAGE_COPY_DST | GPU_BUFFER_USAGE_COPY_SRC;
+    store64(s + 8, gpu_buffer_create(ctx, load64(s + 40) * 48, storage));
+    store64(s + 16, gpu_buffer_create(ctx, 16, GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST));
+    if (load64(s + 8) == 0 || load64(s + 16) == 0) { return 0; }
+    var g = gpu_bind_group_new(load64(s + 48));
+    if (g == 0) { return 0; }
+    gpu_bg_buffer(g, 0, load64(s + 8), 0, 0);
+    gpu_bg_buffer(g, 1, load64(s + 16), 0, 0);
+    store64(s + 24, gpu_bind_group_create(ctx, g));
+    if (load64(s + 24) == 0) { return 0; }
+    return 1;
+}
+
+# A particle system of capacity particles (a u32, clamped to 1 … SR_MAX_PARTICLES: a zero-size storage binding is
+# invalid, and more would pass the dispatch limit), its count 0: the SrGpuParticleSystem, freed with
+# SrGpuParticleSystem_drop, or 0 when mabda refuses a step or memory runs out. Mirrors `GpuParticleSystem::new`.
+fn SrGpuParticleSystem_new(ctx, capacity): i64 {
+    var c = capacity & 0xFFFFFFFF;
+    if (c < 1) { c = 1; }
+    if (c > SR_MAX_PARTICLES) { c = SR_MAX_PARTICLES; }
+    _sr_debug("soorat::gpu_particles: creating gpu particle system");
+    var s = fl_alloc(sizeof(SrGpuParticleSystem));
+    if (s == 0) { return 0; }
+    memset(s, 0, sizeof(SrGpuParticleSystem));
+    store64(s + 40, c);
+    if (_sr_gps_build(ctx, s) == 0) {
+        _sr_gps_free(ctx, s);
+        return 0;
+    }
+    return s;
+}
+
+# The particle count a step simulates and a readback returns: particle_count (as a u32) clamped to the capacity.
+# Mirrors `GpuParticleSystem::live_count`.
+#must_use
+fn SrGpuParticleSystem_live_count(s): i64 {
+    var n = load64(s + 32) & 0xFFFFFFFF;
+    if (n > load64(s + 40)) { n = load64(s + 40); }
+    return n;
+}
+
+# The buffer's capacity in particles. Mirrors `GpuParticleSystem::capacity`.
+#must_use
+fn SrGpuParticleSystem_capacity(s): i64 {
+    return load64(s + 40);
+}
+
+# Uploads the n particles at particles (SrGpuParticle), at most the capacity: particle_count becomes min(n, capacity),
+# and that many are written from the buffer's start. 0, or SR_ERR_OTHER when the write is refused. Mirrors
+# `GpuParticleSystem::upload`.
+fn SrGpuParticleSystem_upload(s, ctx, particles, n): i64 {
+    var c = n;
+    if (c < 0) { c = 0; }
+    if (c > load64(s + 40)) { c = load64(s + 40); }
+    store64(s + 32, c);
+    if (c == 0) { return 0; }
+    if (gpu_buffer_write(ctx, load64(s + 8), 0, particles, c * 48) != 0) { return SR_ERR_OTHER; }
+    return 0;
+}
+
+# Runs one simulation step with the parameters at params (an SrSimParams; its particle_count is replaced by
+# live_count): the parameters written, then ⌈count/64⌉ workgroups of `cs_update` dispatched (none for no particles).
+# 0, or SR_ERR_OTHER when mabda refuses a step. Mirrors `GpuParticleSystem::simulate_with_params`.
+fn SrGpuParticleSystem_simulate_with_params(s, ctx, params): i64 {
+    var sp: u8[16];
+    memcpy(&sp, params, 12);
+    var n = SrGpuParticleSystem_live_count(s);
+    store32(&sp + 12, n);
+    if (gpu_buffer_write(ctx, load64(s + 16), 0, &sp, 16) != 0) { return SR_ERR_OTHER; }
+    var wg = (n + _SR_PARTICLE_WORKGROUP - 1) / _SR_PARTICLE_WORKGROUP;
+    if (wg == 0) { return 0; }
+    var cp = gpu_compute_pass_begin(ctx);
+    if (cp == 0) { return SR_ERR_OTHER; }
+    var bad = 0;
+    if (gpu_compute_pass_set_pipeline(ctx, cp, load64(s)) != 0) { bad = 1; }
+    if (gpu_compute_pass_set_bind_group(ctx, cp, 0, load64(s + 24), 0, 0) != 0) { bad = 1; }
+    if (gpu_compute_pass_dispatch(ctx, cp, wg, 1, 1) != 0) { bad = 1; }
+    if (gpu_compute_pass_end(ctx, cp) != 0) { bad = 1; }
+    if (bad == 1) { return SR_ERR_OTHER; }
+    return 0;
+}
+
+# Runs one simulation step of delta_time (f32 bits) with SimParams' default gravity and damping. 0, or SR_ERR_OTHER.
+# Mirrors `GpuParticleSystem::simulate`.
+fn SrGpuParticleSystem_simulate(s, ctx, delta_time): i64 {
+    _sr_debug("soorat::gpu_particles: simulating particles");
+    var sp: u8[16];
+    SrSimParams_default(&sp);
+    store32(&sp, delta_time);
+    return SrGpuParticleSystem_simulate_with_params(s, ctx, &sp);
+}
+
+# Reads the live particles back and returns the instance data of those alive (sr_particles_to_instances: the position
+# as translation, the size on the diagonal, the colour), into an array from the allocator a (the caller's frame arena:
+# Rust's Vecs are freed, the global `alloc` never frees; ADR 0002 #74), its address stored at out. Returns how many;
+# none (out 0) for no live particles, and none with Rust's warning when the readback fails. Mirrors
+# `GpuParticleSystem::to_instance_data`.
+fn SrGpuParticleSystem_to_instance_data(s, ctx, a, out): i64 {
+    _sr_debug("soorat::gpu_particles: reading particle instance data");
+    store64(out, 0);
+    var n = SrGpuParticleSystem_live_count(s);
+    if (n == 0) { return 0; }
+    var raw = alloc_via(a, n * 48);
+    var inst = alloc_via(a, n * 80);
+    if (raw == 0 || inst == 0) { return 0; }
+    if (gpu_buffer_read(ctx, load64(s + 8), 0, raw, n * 48) != 0) {
+        _sr_warn("soorat::gpu_particles: particle readback failed");
+        return 0;
+    }
+    store64(out, inst);
+    return sr_particles_to_instances(raw, n, inst);
+}

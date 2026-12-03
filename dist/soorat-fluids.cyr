@@ -15392,6 +15392,74 @@ fn SrSsaoUniforms_new(radius, bias, intensity, sample_count, out) {
     return out;
 }
 
+# --- particle_params.cyr ---
+
+# particle_params.cyr — the CPU half of Rust 1.2.0's src/gpu_particles.rs (M8 part c): GpuParticle's and SimParams'
+# Defaults, MAX_PARTICLES, and the conversion `GpuParticleSystem::to_instance_data` applies to the particles it reads
+# back. The layouts are src/layout.cyr's (M1); the GPU object is src/gpu_particles.cyr's.
+#
+# **Precision** (ADR 0003): SimParams' default time step is 1/60 rounded once (Rust's `1.0 / 60.0`, a correctly rounded
+# f32 quotient, the same); every other value is a literal or a copy.
+
+# The compute shader's workgroup size (gpu_particles.wgsl's `@workgroup_size(64)`). Mirrors `WORKGROUP_SIZE`.
+var _SR_PARTICLE_WORKGROUP = 64;
+
+# The most particles a system holds: 65,535 workgroups of 64, the per-dimension dispatch limit. Mirrors
+# `MAX_PARTICLES`.
+var SR_MAX_PARTICLES = 65535 * 64;
+
+# A default particle into out (an SrGpuParticle, 48 bytes): position (0, 0, 0) with life 1, velocity 0 with size 0.1,
+# colour white. Mirrors `impl Default for GpuParticle`.
+fn SrGpuParticle_default(out) {
+    memset(out, 0, 48);
+    store32(out + 12, 0x3F800000);
+    store32(out + 28, 0x3DCCCCCD);
+    var k = 32;
+    while (k < 48) {
+        store32(out + k, 0x3F800000);
+        k = k + 4;
+    }
+    return out;
+}
+
+# Default simulation parameters into out (an SrSimParams, 16 bytes): delta_time 1/60 (rounded once), gravity_y −9.81,
+# damping 0.98 (the velocity factor per 1/60 s), particle_count 0. Mirrors `impl Default for SimParams`.
+fn SrSimParams_default(out) {
+    store32(out, 0x3C888889);
+    store32(out + 4, 0xC11CF5C3);
+    store32(out + 8, 0x3F7AE148);
+    store32(out + 12, 0);
+    return out;
+}
+
+# The instance data of the n particles at particles (SrGpuParticle) that are alive (life, position.w, above 0: NaN and
+# ±0 are not), into out (SrInstanceData, 80 bytes each): model the identity with the position as its translation and
+# the size (velocity.w) on its diagonal's first three entries, colour the particle's. Returns how many it wrote. The
+# conversion `GpuParticleSystem::to_instance_data` applies (Rust's `filter` and `map`).
+fn sr_particles_to_instances(particles, n, out): i64 {
+    var m = 0;
+    var i = 0;
+    while (i < n) {
+        var p = particles + i * 48;
+        var life = load32(p + 12);
+        if (_sr_f32_lt(0, life) == 1) {
+            var d = out + m * 80;
+            _sr_mat4_set_identity(d);
+            store32(d + 48, load32(p));
+            store32(d + 52, load32(p + 4));
+            store32(d + 56, load32(p + 8));
+            var s = load32(p + 28);
+            store32(d, s);
+            store32(d + 20, s);
+            store32(d + 40, s);
+            memcpy(d + 64, p + 32, 16);
+            m = m + 1;
+        }
+        i = i + 1;
+    }
+    return m;
+}
+
 # --- render_graph.cyr ---
 
 # render_graph.cyr — Rust 1.2.0's src/render_graph.rs (M4 part c): named render passes with dependencies, ordered for

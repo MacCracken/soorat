@@ -50,9 +50,13 @@ alloc_init();
 
 include "tests/parity_core.cyr"
 
-# ── constants (each with its module; MAX_PARTICLES waits for gpu_particles, M8) ──────
+# ── constants (each with its module) ─────────────────────────────────────────────────
 
 fn _par_constants(fp, fl): i64 {
+    if (_par_eq(fp, fl, "const::MAX_PARTICLES") == 1) {
+        _par_got_i(SR_MAX_PARTICLES);
+        return 1;
+    }
     if (_par_eq(fp, fl, "const::MAX_QUADS") == 1) {
         _par_got_i(SR_MAX_QUADS);
         return 1;
@@ -1420,6 +1424,14 @@ fn _par_post(fp, fl): i64 {
     }
     if (_par_eq(fp, fl, "SsaoUniforms::default") == 1) {
         _par_got_g32s(SrSsaoUniforms_default(u), 36);
+        return 1;
+    }
+    if (_par_eq(fp, fl, "GpuParticle::default") == 1) {
+        _par_got_g32s(SrGpuParticle_default(u), 12);
+        return 1;
+    }
+    if (_par_eq(fp, fl, "SimParams::default") == 1) {
+        _par_got_g32s(SrSimParams_default(u), 4);
         return 1;
     }
     return 0;

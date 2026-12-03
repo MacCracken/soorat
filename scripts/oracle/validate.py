@@ -1223,6 +1223,10 @@ def post_reference(fn, ins, outs):
         else:
             r, b, it, n = 0.5, r32(0.025), 1.0, 16
         vals = [r, b, it, _rn32_q(_Q(n))] + _MESH_ID + _MESH_ID
+    elif fn == "GpuParticle::default":
+        vals = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, r32(0.1), 1.0, 1.0, 1.0, 1.0]
+    elif fn == "SimParams::default":
+        vals = [_rn32_q(_Q(1, 60)), r32(-9.81), r32(0.98), 0.0]   # particle_count 0: its u32 bits are +0's
     else:
         raise ValueError(f"post: {fn}: no reference")
     return f"v:{len(vals)} " + " ".join(_gt(v) for v in vals)
@@ -1257,6 +1261,8 @@ def post_extra():
                        (math.inf, 0, "an infinite exposure copied")):
         rows.append(("PostProcessUniforms::new", f"{_gt(e)} i:{m}", "v:4", f"{EMITTED}{what}"))
     rows.append(("SsaoUniforms::default", "-", "v:36", f"{EMITTED}the default SSAO (radius ½, 16 samples)"))
+    rows.append(("GpuParticle::default", "-", "v:12", f"{EMITTED}the default particle (alive, white, size 0.1)"))
+    rows.append(("SimParams::default", "-", "v:4", f"{EMITTED}the default step: 1/60 rounded once, −9.81, 0.98, no count"))
     for r, b, it, n, what in ((1.0, r32(0.01), 2.0, 32, "Rust's ssao_uniforms_new"), (0.5, r32(0.025), 1.0, 0, "no samples"),
                               (2.0, 0.0, 0.5, 16777217, "2^24 + 1 samples: rounds to 2^24"),
                               (1.0, 0.0, 1.0, 16777219, "2^24 + 3: rounds to 2^24 + 4"),

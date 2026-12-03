@@ -35,6 +35,17 @@ ulps; so `sample_z >= sample_pos.z + bias` fails by the bias (0.025) at least, w
 ±π is unbounded by WGSL; a NaN or ∞ makes every comparison false too). The occlusion stays exactly 0, and the output is
 1.0 − (0 / count) · intensity: WGSL's 0 / count may be a signed subnormal, so the stored f16 is 1 or a neighbour.
 
+**Particles** (`gpu_particles.wgsl`'s `cs_update`, M8 part c): each step of each live particle (life above 0, decided
+at every step by the inputs' choice) takes `v.y += gravity·dt`, k = 1 for dt ≤ 0, 0 for damping ≤ 0, else
+pow(damping, dt·60) (inherited from exp2(y·log2(x))), `v *= (k, k, k, 1)`, `p.xyz += v.xyz·dt` and `life -= dt`; a dead
+particle is untouched. The intervals carry from step to step (a device's step-k result is some f32 in its range).
+Rust's `particle_damping_is_frame_rate_independent` is three single steps (`gpk_damping`); the scene (`gpk_scene`) six
+particles over five steps of `simulate(1/60)`'s defaults (gravity −9.81, damping 0.98): one dies in step 3, two start
+dead. The exact values (real arithmetic, pow in 60-digit decimal) must lie in the ranges. WGSL bounds `log2` near 1
+only absolutely (2^-21), so k = pow(0.98, ~1) is uncertain by a few ulps a step, which five steps carry through the
+velocities into the positions: the ranges reach about 125 f32 ulps (the self-check refuses past 256), still far inside
+what a wrong formula would move.
+
 **The rules** are gen_lit.py's (its docstring): WGSL's accuracy table (correctly rounded ops to either neighbouring f32,
 `/` 2.5 ULP, literals either neighbour, reassociation bounded), the stores to either neighbouring f16, no blending (the
 pipelines write their colour). Each scene also carries its exact value (real arithmetic, the literals exact), which its
@@ -45,7 +56,9 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from gen_lit import (I, Q, DELTA, rnd, widen, lit, chain, add_all, sub, div, clamp, f16_down, f16_up, f16_bits,  # noqa
-                     ulp16, _mul)
+                     ulp16, _mul, pow_, f32_down, f32_up, bits32, ulp32)
+import struct
+from decimal import Decimal, getcontext
 
 ROOT = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else ".")
 CHECK = "--check" in sys.argv
@@ -175,6 +188,109 @@ def scenes():
 NAMES = ["reinhard", "aces", "composite", "bright", "temp", "output", "ssao"]
 
 
+# ── particles ────────────────────────────────────────────────────────────────────────
+
+def f32q(x):
+    """The f32 nearest the float x, as an exact rational."""
+    return Q(struct.unpack("<f", struct.pack("<f", x))[0])
+
+
+DT60 = f32q(1.0 / 60.0)                # Rust's `1.0 / 60.0`: 1/60 rounded once (SimParams' default)
+GRAVITY, DAMPING = f32q(-9.81), f32q(0.98)
+
+
+def _dpow(b, e):
+    """b^e for rationals b > 0, e, in 60-digit decimal, as a rational."""
+    getcontext().prec = 60
+    db = Decimal(b.numerator) / Decimal(b.denominator)
+    de = Decimal(e.numerator) / Decimal(e.denominator)
+    return Q((de * db.ln()).exp())
+
+
+def step(p, dt, g, damping):
+    """One cs_update of particle p (pos, vel, col: lists of four intervals); a dead one is returned as it is."""
+    pos, vel, col = p
+    life = pos[3]
+    if life.hi <= 0:
+        return p
+    assert life.lo > 0, f"a life straddles 0: {life}"
+    vy = add_all([vel[1], rnd(_mul(I(g), I(dt)))])
+    if dt <= 0:
+        k = I(1)
+    elif damping <= 0:
+        k = I(0)
+    else:
+        k = pow_(I(damping), rnd(_mul(I(dt), I(60))))
+    v = [rnd(_mul(vel[0], k)), rnd(_mul(vy, k)), rnd(_mul(vel[2], k)), vel[3]]
+    newpos = [add_all([pos[i], rnd(_mul(v[i], I(dt)))]) for i in range(3)] + [add_all([life, I(-dt)])]
+    return (newpos, v, col)
+
+
+def step_exact(p, dt, g, damping):
+    pos, vel, col = p
+    if pos[3] <= 0:
+        return p
+    vy = vel[1] + g * dt
+    k = Q(1) if dt <= 0 else (Q(0) if damping <= 0 else _dpow(damping, dt * 60))
+    v = [vel[0] * k, vy * k, vel[2] * k, vel[3]]
+    return ([pos[i] + v[i] * dt for i in range(3)] + [pos[3] - dt], v, col)
+
+
+def particle(pos, vel, col):
+    return [f32q(x) for x in pos], [f32q(x) for x in vel], [f32q(x) for x in col]
+
+
+DAMP_CASES = [(1.0 / 60.0, 0.5), (1.0 / 30.0, 0.25), (0.0, 1.0)]          # Rust's (dt, expected factor)
+SCENE = [particle((0, 0, 0, 10), (1, 2, -0.5, 0.1), (0.25, 0.5, 0.75, 1)),
+         particle((1.5, -2, 3, 0.04), (-0.5, 4, 1, 0.5), (1, 0, 0, 1)),
+         particle((5, 5, 5, 0), (1, 1, 1, 0.2), (0, 1, 0, 1)),
+         particle((-1, -1, -1, -1), (2, 2, 2, 0.3), (0, 0, 1, 1)),
+         particle((10, 20, 30, 1), (0, 0, 0, 1), (1, 1, 1, 0.5)),
+         particle((0.125, -0.25, 0.5, 2), (-3, 0.5, 7, 0.25), (0.5, 0.5, 0.5, 0.5))]
+STEPS = 5
+
+
+def f32_range(iv):
+    """An interval of f32 values as (lo bits, hi bits)."""
+    return (f32_down(iv.lo), f32_up(iv.hi))
+
+
+def particles():
+    """Rust's damping cases and the scene: their f32 ranges, and problems if an exact value lies outside."""
+    problems = []
+    damp = []
+    for dt_f, factor in DAMP_CASES:
+        dt = f32q(dt_f)
+        p = ([I(0), I(0), I(0), I(10)], [I(1), I(0), I(0), I(f32q(0.1))], [I(1)] * 4)
+        r = step(p, dt, Q(0), Q(1, 2))
+        ex = step_exact(([Q(0), Q(0), Q(0), Q(10)], [Q(1), Q(0), Q(0), f32q(0.1)], [Q(1)] * 4), dt, Q(0), Q(1, 2))
+        lo, hi = f32_range(r[0][0])
+        if not lo <= ex[0][0] <= hi:
+            problems.append(f"damping dt {dt_f}: exact x {float(ex[0][0])} outside [{float(lo)}, {float(hi)}]")
+        damp.append((dt, lo, hi, ex[0][0]))
+    state = [([I(x) for x in pos], [I(x) for x in vel], [I(x) for x in col]) for pos, vel, col in SCENE]
+    exact = [(list(pos), list(vel), list(col)) for pos, vel, col in SCENE]
+    for _ in range(STEPS):
+        state = [step(p, DT60, GRAVITY, DAMPING) for p in state]
+        exact = [step_exact(p, DT60, GRAVITY, DAMPING) for p in exact]
+    ranges = []
+    for k, (p, e) in enumerate(zip(state, exact)):
+        vals = p[0] + p[1] + p[2]
+        evals = e[0] + e[1] + e[2]
+        for i, (iv, ev) in enumerate(zip(vals, evals)):
+            lo, hi = f32_range(iv)
+            if not lo <= ev <= hi:
+                problems.append(f"particle {k} value {i}: exact {float(ev)} outside [{float(lo)}, {float(hi)}]")
+            if hi > lo and (hi - lo) / ulp32(max(abs(lo), abs(hi))) > 256:
+                problems.append(f"particle {k} value {i}: {float((hi - lo) / ulp32(hi))} f32 ULPs, too wide")
+            ranges.append((lo, hi))
+    return damp, ranges, problems
+
+
+def f32b(q):
+    return bits32(float(q))
+
+
 def render(out):
     lines = ["# post_cases.cyr — generated by scripts/oracle/gen_post.py; do not edit (regenerate: python3 -I -B",
              "# scripts/oracle/gen_post.py .). The post-chain scenes of tests/gpu_post.cyr: their inputs (f16 bits) and the f16",
@@ -209,13 +325,43 @@ def render(out):
     return "\n".join(lines)
 
 
+def render_particles(damp, ranges):
+    lines = ["# Rust's damping case k (0: dt 1/60, 1: dt 1/30, 2: dt 0) into out, 3 words: dt (f32 bits) and the f32 range",
+             "# (lo, hi bits, signed f32) of the particle's x after one step.",
+             "fn gpk_damping(k, out) {"]
+    for k, (dt, lo, hi, ex) in enumerate(damp):
+        lines.append(f"    if (k == {k}) {{")
+        lines.append(f"        # exact x {float(ex):.9g}")
+        lines.append(f"        store64(out, 0x{f32b(dt):08X});")
+        lines.append(f"        store64(out + 8, 0x{f32b(lo):08X});")
+        lines.append(f"        store64(out + 16, 0x{f32b(hi):08X});")
+        lines += ["        return out;", "    }"]
+    lines += ["    return 0;", "}", "",
+              f"# The scene's {len(SCENE)} particles (SrGpuParticle, 48 bytes each) into out.",
+              "fn gpk_scene_input(out) {"]
+    for k, (pos, vel, col) in enumerate(SCENE):
+        for i, v in enumerate(pos + vel + col):
+            lines.append(f"    store32(out + {k * 48 + i * 4}, 0x{f32b(v):08X});")
+    lines += ["    return out;", "}", "",
+              f"# The scene's f32 ranges after {STEPS} steps of simulate(1/60) into out: for each particle and each of its 12",
+              "# values (position, life, velocity, size, colour), lo then hi (signed f32 bits), 2 words.",
+              "fn gpk_scene_ranges(out) {"]
+    for i, (lo, hi) in enumerate(ranges):
+        lines.append(f"    store64(out + {i * 16}, 0x{f32b(lo):08X});")
+        lines.append(f"    store64(out + {i * 16 + 8}, 0x{f32b(hi):08X});")
+    lines += ["    return out;", "}", ""]
+    return "\n".join(lines)
+
+
 def main():
     out, problems = scenes()
+    damp, pranges, pproblems = particles()
+    problems += pproblems
     for p in problems:
         print("gen_post:", p)
     if problems:
         return 1
-    text = render(out)
+    text = render(out) + "\n" + render_particles(damp, pranges)
     if CHECK:
         with open(OUT, encoding="utf-8") as f:
             if f.read() != text:
@@ -226,6 +372,9 @@ def main():
     with open(OUT, "w", encoding="utf-8") as f:
         f.write(text)
     print(f"gen_post: wrote {os.path.relpath(OUT, ROOT)}")
+    for dt, lo, hi, ex in damp:
+        print(f"  damping dt {float(dt):.6g}: x in [{float(lo):.9g}, {float(hi):.9g}] ∋ {float(ex):.9g}")
+    print(f"  scene: {len(pranges)} values, widest {max(float((h - l) / ulp32(max(abs(l), abs(h)))) for l, h in pranges):.1f} ulps")
     for (name, region), (ranges, exact) in out.items():
         print(f"  {name} {region}:", "  ".join(f"[{float(lo):.6g}, {float(hi):.6g}]∋{float(e):.6g}"
                                                for (lo, hi), e in zip(ranges, exact + [1])))

@@ -199,3 +199,257 @@ fn gpo_range(s, r, out) {
     }
     return 0;
 }
+
+# Rust's damping case k (0: dt 1/60, 1: dt 1/30, 2: dt 0) into out, 3 words: dt (f32 bits) and the f32 range
+# (lo, hi bits, signed f32) of the particle's x after one step.
+fn gpk_damping(k, out) {
+    if (k == 0) {
+        # exact x 0.00833333347
+        store64(out, 0x3C888889);
+        store64(out + 8, 0x3C08887E);
+        store64(out + 16, 0x3C088893);
+        return out;
+    }
+    if (k == 1) {
+        # exact x 0.00833333317
+        store64(out, 0x3D088889);
+        store64(out + 8, 0x3C088876);
+        store64(out + 16, 0x3C088898);
+        return out;
+    }
+    if (k == 2) {
+        # exact x 0
+        store64(out, 0x00000000);
+        store64(out + 8, 0x00000000);
+        store64(out + 16, 0x00000000);
+        return out;
+    }
+    return 0;
+}
+
+# The scene's 6 particles (SrGpuParticle, 48 bytes each) into out.
+fn gpk_scene_input(out) {
+    store32(out + 0, 0x00000000);
+    store32(out + 4, 0x00000000);
+    store32(out + 8, 0x00000000);
+    store32(out + 12, 0x41200000);
+    store32(out + 16, 0x3F800000);
+    store32(out + 20, 0x40000000);
+    store32(out + 24, 0xBF000000);
+    store32(out + 28, 0x3DCCCCCD);
+    store32(out + 32, 0x3E800000);
+    store32(out + 36, 0x3F000000);
+    store32(out + 40, 0x3F400000);
+    store32(out + 44, 0x3F800000);
+    store32(out + 48, 0x3FC00000);
+    store32(out + 52, 0xC0000000);
+    store32(out + 56, 0x40400000);
+    store32(out + 60, 0x3D23D70A);
+    store32(out + 64, 0xBF000000);
+    store32(out + 68, 0x40800000);
+    store32(out + 72, 0x3F800000);
+    store32(out + 76, 0x3F000000);
+    store32(out + 80, 0x3F800000);
+    store32(out + 84, 0x00000000);
+    store32(out + 88, 0x00000000);
+    store32(out + 92, 0x3F800000);
+    store32(out + 96, 0x40A00000);
+    store32(out + 100, 0x40A00000);
+    store32(out + 104, 0x40A00000);
+    store32(out + 108, 0x00000000);
+    store32(out + 112, 0x3F800000);
+    store32(out + 116, 0x3F800000);
+    store32(out + 120, 0x3F800000);
+    store32(out + 124, 0x3E4CCCCD);
+    store32(out + 128, 0x00000000);
+    store32(out + 132, 0x3F800000);
+    store32(out + 136, 0x00000000);
+    store32(out + 140, 0x3F800000);
+    store32(out + 144, 0xBF800000);
+    store32(out + 148, 0xBF800000);
+    store32(out + 152, 0xBF800000);
+    store32(out + 156, 0xBF800000);
+    store32(out + 160, 0x40000000);
+    store32(out + 164, 0x40000000);
+    store32(out + 168, 0x40000000);
+    store32(out + 172, 0x3E99999A);
+    store32(out + 176, 0x00000000);
+    store32(out + 180, 0x00000000);
+    store32(out + 184, 0x3F800000);
+    store32(out + 188, 0x3F800000);
+    store32(out + 192, 0x41200000);
+    store32(out + 196, 0x41A00000);
+    store32(out + 200, 0x41F00000);
+    store32(out + 204, 0x3F800000);
+    store32(out + 208, 0x00000000);
+    store32(out + 212, 0x00000000);
+    store32(out + 216, 0x00000000);
+    store32(out + 220, 0x3F800000);
+    store32(out + 224, 0x3F800000);
+    store32(out + 228, 0x3F800000);
+    store32(out + 232, 0x3F800000);
+    store32(out + 236, 0x3F000000);
+    store32(out + 240, 0x3E000000);
+    store32(out + 244, 0xBE800000);
+    store32(out + 248, 0x3F000000);
+    store32(out + 252, 0x40000000);
+    store32(out + 256, 0xC0400000);
+    store32(out + 260, 0x3F000000);
+    store32(out + 264, 0x40E00000);
+    store32(out + 268, 0x3E800000);
+    store32(out + 272, 0x3F000000);
+    store32(out + 276, 0x3F000000);
+    store32(out + 280, 0x3F000000);
+    store32(out + 284, 0x3F000000);
+    return out;
+}
+
+# The scene's f32 ranges after 5 steps of simulate(1/60) into out: for each particle and each of its 12
+# values (position, life, velocity, size, colour), lo then hi (signed f32 bits), 2 words.
+fn gpk_scene_ranges(out) {
+    store64(out + 0, 0x3DA0B203);
+    store64(out + 8, 0x3DA0B22F);
+    store64(out + 16, 0x3DF18212);
+    store64(out + 24, 0x3DF18264);
+    store64(out + 32, 0xBD20B22F);
+    store64(out + 40, 0xBD20B203);
+    store64(out + 48, 0x411EAAA2);
+    store64(out + 56, 0x411EAAB1);
+    store64(out + 64, 0x3F676731);
+    store64(out + 72, 0x3F676787);
+    store64(out + 80, 0x3F84E066);
+    store64(out + 88, 0x3F84E0B9);
+    store64(out + 96, 0xBEE76787);
+    store64(out + 104, 0xBEE76731);
+    store64(out + 112, 0x3DCCCCCD);
+    store64(out + 120, 0x3DCCCCCD);
+    store64(out + 128, 0x3E800000);
+    store64(out + 136, 0x3E800000);
+    store64(out + 144, 0x3F000000);
+    store64(out + 152, 0x3F000000);
+    store64(out + 160, 0x3F400000);
+    store64(out + 168, 0x3F400000);
+    store64(out + 176, 0x3F800000);
+    store64(out + 184, 0x3F800000);
+    store64(out + 192, 0x3FBCED1D);
+    store64(out + 200, 0x3FBCED28);
+    store64(out + 208, 0xBFE96F2C);
+    store64(out + 216, 0xBFE96F1D);
+    store64(out + 224, 0x404312D8);
+    store64(out + 232, 0x404312E3);
+    store64(out + 240, 0xBC23D718);
+    store64(out + 248, 0xBC23D704);
+    store64(out + 256, 0xBEF0F211);
+    store64(out + 264, 0xBEF0F1DC);
+    store64(out + 272, 0x4052CAAF);
+    store64(out + 280, 0x4052CAEC);
+    store64(out + 288, 0x3F70F1DC);
+    store64(out + 296, 0x3F70F211);
+    store64(out + 304, 0x3F000000);
+    store64(out + 312, 0x3F000000);
+    store64(out + 320, 0x3F800000);
+    store64(out + 328, 0x3F800000);
+    store64(out + 336, 0x00000000);
+    store64(out + 344, 0x00000000);
+    store64(out + 352, 0x00000000);
+    store64(out + 360, 0x00000000);
+    store64(out + 368, 0x3F800000);
+    store64(out + 376, 0x3F800000);
+    store64(out + 384, 0x40A00000);
+    store64(out + 392, 0x40A00000);
+    store64(out + 400, 0x40A00000);
+    store64(out + 408, 0x40A00000);
+    store64(out + 416, 0x40A00000);
+    store64(out + 424, 0x40A00000);
+    store64(out + 432, 0x00000000);
+    store64(out + 440, 0x00000000);
+    store64(out + 448, 0x3F800000);
+    store64(out + 456, 0x3F800000);
+    store64(out + 464, 0x3F800000);
+    store64(out + 472, 0x3F800000);
+    store64(out + 480, 0x3F800000);
+    store64(out + 488, 0x3F800000);
+    store64(out + 496, 0x3E4CCCCD);
+    store64(out + 504, 0x3E4CCCCD);
+    store64(out + 512, 0x00000000);
+    store64(out + 520, 0x00000000);
+    store64(out + 528, 0x3F800000);
+    store64(out + 536, 0x3F800000);
+    store64(out + 544, 0x00000000);
+    store64(out + 552, 0x00000000);
+    store64(out + 560, 0x3F800000);
+    store64(out + 568, 0x3F800000);
+    store64(out + 576, 0xBF800000);
+    store64(out + 584, 0xBF800000);
+    store64(out + 592, 0xBF800000);
+    store64(out + 600, 0xBF800000);
+    store64(out + 608, 0xBF800000);
+    store64(out + 616, 0xBF800000);
+    store64(out + 624, 0xBF800000);
+    store64(out + 632, 0xBF800000);
+    store64(out + 640, 0x40000000);
+    store64(out + 648, 0x40000000);
+    store64(out + 656, 0x40000000);
+    store64(out + 664, 0x40000000);
+    store64(out + 672, 0x40000000);
+    store64(out + 680, 0x40000000);
+    store64(out + 688, 0x3E99999A);
+    store64(out + 696, 0x3E99999A);
+    store64(out + 704, 0x00000000);
+    store64(out + 712, 0x00000000);
+    store64(out + 720, 0x00000000);
+    store64(out + 728, 0x00000000);
+    store64(out + 736, 0x3F800000);
+    store64(out + 744, 0x3F800000);
+    store64(out + 752, 0x3F800000);
+    store64(out + 760, 0x3F800000);
+    store64(out + 768, 0x41200000);
+    store64(out + 776, 0x41200000);
+    store64(out + 784, 0x419FB016);
+    store64(out + 792, 0x419FB025);
+    store64(out + 800, 0x41F00000);
+    store64(out + 808, 0x41F00000);
+    store64(out + 816, 0x3F6AAAA0);
+    store64(out + 824, 0x3F6AAAB3);
+    store64(out + 832, 0x00000000);
+    store64(out + 840, 0x00000000);
+    store64(out + 848, 0xBF450DB4);
+    store64(out + 856, 0xBF450D7E);
+    store64(out + 864, 0x00000000);
+    store64(out + 872, 0x00000000);
+    store64(out + 880, 0x3F800000);
+    store64(out + 888, 0x3F800000);
+    store64(out + 896, 0x3F800000);
+    store64(out + 904, 0x3F800000);
+    store64(out + 912, 0x3F800000);
+    store64(out + 920, 0x3F800000);
+    store64(out + 928, 0x3F800000);
+    store64(out + 936, 0x3F800000);
+    store64(out + 944, 0x3F000000);
+    store64(out + 952, 0x3F000000);
+    store64(out + 960, 0xBDE21687);
+    store64(out + 968, 0xBDE2160B);
+    store64(out + 976, 0xBE7FC480);
+    store64(out + 984, 0xBE7FC46B);
+    store64(out + 992, 0x3F864DDF);
+    store64(out + 1000, 0x3F864DF7);
+    store64(out + 1008, 0x3FF5554A);
+    store64(out + 1016, 0x3FF5555D);
+    store64(out + 1024, 0xC02D8DA6);
+    store64(out + 1032, 0xC02D8D63);
+    store64(out + 1040, 0xBEA2B3EE);
+    store64(out + 1048, 0xBEA2B3BB);
+    store64(out + 1056, 0x40CA7A4B);
+    store64(out + 1064, 0x40CA7A97);
+    store64(out + 1072, 0x3E800000);
+    store64(out + 1080, 0x3E800000);
+    store64(out + 1088, 0x3F000000);
+    store64(out + 1096, 0x3F000000);
+    store64(out + 1104, 0x3F000000);
+    store64(out + 1112, 0x3F000000);
+    store64(out + 1120, 0x3F000000);
+    store64(out + 1128, 0x3F000000);
+    store64(out + 1136, 0x3F000000);
+    store64(out + 1144, 0x3F000000);
+    return out;
+}

@@ -824,6 +824,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     has no single-channel format, so the occlusion renders into Rgba8 or Rgba16Float (L30, filed in mabda).
     tests/gpu_post.cyr adds class G's flat unoccluded plane (every pixel 1 within an f16 step) and Rust's
     `post_processing_and_debug_pipelines_build_and_run` (71 assertions in all); tests/ssao.tcyr holds Rust's 4 tests.
+  - **M8 part c: gpu_particles** (port-parity §9.3; ADR 0002 #81). **`src/particle_params.cyr`** (new, core: the
+    Defaults, `SR_MAX_PARTICLES`, the instance conversion) and **`src/gpu_particles.cyr`** (new, every GPU profile:
+    GpuParticleSystem on mabda's compute tier over `shaders/gpu_particles.wgsl` verbatim). The `MAX_PARTICLES` golden row,
+    pending since M0, now replays. tests/gpu_particles.cyr checks six particles after five steps against ranges
+    `gen_post.py` derives, and Rust's two particle smoke tests (38 assertions); tests/gpu_particles.tcyr holds Rust's 5
+    tests. 8 of 8 mutations fail it.
 
 ### Fixed (M6)
 - **`face_mip_chain`'s NaN sign depended on the CPU** (ADR 0002 #48). An f16 level whose taps include a NaN, or both

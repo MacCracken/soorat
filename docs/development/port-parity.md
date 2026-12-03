@@ -3727,3 +3727,39 @@ and line pipelines; ssao.rs's 4 unit tests are in tests/ssao.tcyr. tests/gpu_pos
 - the golden rows catch a wrong sample count, since the flat plane's output doesn't depend on the uniforms.
 
 A reference claiming half occlusion, applied to both the derivation and the exact value, fails on the device.
+
+### 9.3 Part c: gpu_particles (2026-12-03)
+
+**The port** (ADR 0002 #81):
+- **`src/particle_params.cyr`** (new, core) holds GpuParticle's and SimParams' Defaults, `SR_MAX_PARTICLES` and
+  `sr_particles_to_instances`, the conversion `to_instance_data` applies.
+- **`src/gpu_particles.cyr`** (new, in every GPU profile) holds GpuParticleSystem, on mabda's compute tier, over Rust's
+  `gpu_particles.wgsl` verbatim.
+- **Golden rows:** the Defaults join the `post` module (76 rows), and the `constants` row `MAX_PARTICLES`, pending since
+  M0, now replays.
+
+**Class G, particles after five steps** (tests/gpu_particles.cyr, ranges from `gen_post.py`):
+- **The derivation:** each step is the shader's arithmetic under WGSL's rules, `pow` through `exp2(y·log2(x))`, the
+  intervals carried from step to step.
+- **The scene:** six particles under `simulate(1/60)`'s defaults (gravity −9.81, damping 0.98). One dies in step 3, two
+  start dead, and every alive-or-dead check is decided.
+- **The checks:** every one of the 72 values read back from the particle buffer lies in its range, and
+  `to_instance_data` returns the three alive with their positions as translations.
+- **The ranges' width:** up to 124 f32 ulps. WGSL bounds `log2` near 1 only absolutely (2^-21), so the factor
+  pow(0.98, ~1) carries a few ulps a step.
+
+**Rust's tests:**
+- **`particle_damping_is_frame_rate_independent`:** checked against derived ranges instead of its 1e-6.
+- **`particle_system_simulates_and_reads_back`:** with the out-of-range count, which must be clamped.
+- **The 5 unit tests:** in tests/gpu_particles.tcyr.
+
+All of gpu_smoke's 9 tests are now ported.
+
+**Mutation.** All 8 mutants fail a test:
+- `simulate` dropping gravity;
+- the parameters' count left unclamped;
+- floor instead of ceiling for the workgroups;
+- a short upload;
+- the alive filter taking life 0;
+- the size missing from the diagonal (the CPU test);
+- in the reference, applied to both the derivation and the exact value: damping per dt·30, and gravity on x.

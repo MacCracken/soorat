@@ -1,0 +1,215 @@
+# gpu_particles.cyr — gpu_particles.rs's GPU half on a real device (scripts/gpu_test.sh particles; M8 part c), on
+# mabda's @public API and compute tier, with mabda's error channel clear after each check:
+# - Rust's `particle_system_simulates_and_reads_back` and `particle_damping_is_frame_rate_independent`
+#   (tests/gpu_smoke.rs); the second's x checked against the f32 range scripts/oracle/gen_post.py derives under WGSL's
+#   rules (tests/post_cases.cyr, `gpk_damping`), where Rust's test allows 1e-6;
+# - **Class G** (the plan's "particles after N steps"): six particles over five steps of simulate(1/60), every value
+#   read back from the particle buffer inside its derived range (`gpk_scene_ranges`): one particle dies in step 3, two
+#   start dead and stay untouched; then to_instance_data returns the three alive, their translations the positions read
+#   back;
+# - the capacity's and the upload's clamps, and an empty system's step.
+
+include "tests/lib.cyr"
+include "src/compute.cyr"
+include "src/texture.cyr"
+include "src/sprite_pipeline.cyr"
+include "src/mesh_pipeline.cyr"
+include "src/shadow.cyr"
+include "src/environment.cyr"
+include "src/hdr.cyr"
+include "src/postprocess.cyr"
+include "src/ssao.cyr"
+include "src/gpu_particles.cyr"
+include "tests/post_cases.cyr"
+
+var _gk_ctx = 0;
+
+# 1 when mabda's error channel is clear, else 0 (its message printed); then clears it.
+fn gk_clean(): i64 {
+    if (gpu_last_error() == GPU_ERR_NONE) { return 1; }
+    print("    mabda: ", 11);
+    println(gpu_last_error_message());
+    gpu_error_clear();
+    return 0;
+}
+
+# A key that orders the f32 bits b by value (−0 and +0 both 0).
+fn gk_key(b): i64 {
+    var x = b & 0xFFFFFFFF;
+    if (x >= 0x80000000) { return 0 - (x & 0x7FFFFFFF); }
+    return x;
+}
+
+# 1 when the f32 bits b lie in the signed range [lo, hi], else 0.
+fn gk_in(b, lo, hi): i64 {
+    var k = gk_key(b);
+    if (k < gk_key(lo) || k > gk_key(hi)) { return 0; }
+    return 1;
+}
+
+# Rust's `particle_system_simulates_and_reads_back`.
+fn gk_rust_readback() {
+    var ctx = _gk_ctx;
+    var a = arena_allocator_growable(1 << 16);
+    test_group("particle_system_simulates_and_reads_back");
+    var s0 = SrGpuParticleSystem_new(ctx, 0);
+    assert(s0 != 0 && SrGpuParticleSystem_capacity(s0) == 1, "clamped to capacity 1");
+    SrGpuParticleSystem_drop(ctx, s0);
+    var s = SrGpuParticleSystem_new(ctx, 128);
+    assert(s != 0, "capacity 128");
+    if (s == 0) { return 0; }
+    var ps: u8[4800];
+    var i = 0;
+    while (i < 100) {
+        SrGpuParticle_default(&ps + i * 48);
+        i = i + 1;
+    }
+    assert_eq(SrGpuParticleSystem_upload(s, ctx, &ps, 100), 0, "upload 100 defaults");
+    store64(s + 32, 10000);                       # out of range: must be clamped, not overrun
+    assert_eq(SrGpuParticleSystem_simulate(s, ctx, 0x3C888889), 0, "simulate 1/60");
+    var inst = 0;
+    var n = SrGpuParticleSystem_to_instance_data(s, ctx, a, &inst);
+    assert(n <= 128 && n > 0, "at most 128 instances");
+    assert(gk_clean() == 1, "no error");
+    SrGpuParticleSystem_drop(ctx, s);
+    return 0;
+}
+
+# Rust's `particle_damping_is_frame_rate_independent`, against the derived range.
+fn gk_rust_damping() {
+    var ctx = _gk_ctx;
+    var a = arena_allocator_growable(1 << 16);
+    test_group("particle_damping_is_frame_rate_independent");
+    var k = 0;
+    while (k < 3) {
+        var c: u8[24];
+        gpk_damping(k, &c);
+        var s = SrGpuParticleSystem_new(ctx, 1);
+        var p: u8[48];
+        SrGpuParticle_default(&p);
+        store32(&p + 12, 0x41200000);             # life 10
+        store32(&p + 16, 0x3F800000);             # velocity (1, 0, 0), size 0.1
+        assert_eq(SrGpuParticleSystem_upload(s, ctx, &p, 1), 0, "upload one particle");
+        var sp: u8[16];
+        store32(&sp, load64(&c));                 # dt
+        store32(&sp + 4, 0);                      # gravity 0
+        store32(&sp + 8, 0x3F000000);             # damping ½
+        store32(&sp + 12, 1);
+        assert_eq(SrGpuParticleSystem_simulate_with_params(s, ctx, &sp), 0, "one step");
+        var inst = 0;
+        assert_eq(SrGpuParticleSystem_to_instance_data(s, ctx, a, &inst), 1, "one instance");
+        assert_eq(gk_in(load32(inst + 48), load64(&c + 8), load64(&c + 16)), 1, "x = v·damping^(dt·60)·dt, in range");
+        SrGpuParticleSystem_drop(ctx, s);
+        k = k + 1;
+    }
+    assert(gk_clean() == 1, "no error");
+    return 0;
+}
+
+# Class G: the derived scene (the header).
+fn gk_scene() {
+    var ctx = _gk_ctx;
+    var a = arena_allocator_growable(1 << 16);
+    test_group("cyrius: class G, six particles after five steps of simulate(1/60), every value in its derived range");
+    var s = SrGpuParticleSystem_new(ctx, 8);
+    assert(s != 0, "capacity 8");
+    if (s == 0) { return 0; }
+    var ps: u8[288];
+    gpk_scene_input(&ps);
+    assert_eq(SrGpuParticleSystem_upload(s, ctx, &ps, 6), 0, "upload six");
+    var step = 0;
+    while (step < 5) {
+        assert_eq(SrGpuParticleSystem_simulate(s, ctx, 0x3C888889), 0, "a step");
+        step = step + 1;
+    }
+    var got: u8[288];
+    memset(&got, 0x55, 288);
+    assert_eq(gpu_buffer_read(ctx, load64(s + 8), 0, &got, 288), 0, "read the particle buffer back");
+    var r: u8[1152];
+    gpk_scene_ranges(&r);
+    var bad = 0;
+    var i = 0;
+    while (i < 72) {
+        var b = load32(&got + i * 4);
+        if (gk_in(b, load64(&r + i * 16), load64(&r + i * 16 + 8)) == 0) {
+            if (bad < 4) {
+                print("    particle ", 13);
+                print_num(i / 12);
+                print(" value ", 7);
+                print_num(i % 12);
+                print(": f32 ", 6);
+                fmt_hex(b);
+                println("");
+            }
+            bad = bad + 1;
+        }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "all 72 values");
+    var inst = 0;
+    assert_eq(SrGpuParticleSystem_to_instance_data(s, ctx, a, &inst), 3, "three alive: particles 0, 4 and 5");
+    var same = 1;
+    var j = 0;
+    while (j < 3) {
+        var src = 0;
+        if (j == 1) { src = 4; }
+        if (j == 2) { src = 5; }
+        if (memeq(inst + j * 80 + 48, &got + src * 48, 12) != 1) { same = 0; }
+        j = j + 1;
+    }
+    assert_eq(same, 1, "each instance's translation the position read back");
+    assert(gk_clean() == 1, "no error");
+    SrGpuParticleSystem_drop(ctx, s);
+    return 0;
+}
+
+# The clamps and the empty system.
+fn gk_clamps() {
+    var ctx = _gk_ctx;
+    var a = arena_allocator_growable(1 << 12);
+    test_group("cyrius: upload clamps to the capacity; an empty system's step dispatches nothing");
+    var s = SrGpuParticleSystem_new(ctx, 8);
+    var ps: u8[480];
+    var i = 0;
+    while (i < 10) {
+        SrGpuParticle_default(&ps + i * 48);
+        i = i + 1;
+    }
+    assert_eq(SrGpuParticleSystem_upload(s, ctx, &ps, 10), 0, "upload 10 into 8");
+    assert_eq(load64(s + 32), 8, "particle_count 8");
+    var e = SrGpuParticleSystem_new(ctx, 4);
+    assert_eq(SrGpuParticleSystem_simulate(e, ctx, 0x3C888889), 0, "no particles: no dispatch, no error");
+    var inst = 0;
+    assert_eq(SrGpuParticleSystem_to_instance_data(e, ctx, a, &inst), 0, "no instances");
+    assert_eq(inst, 0, "out 0");
+    var big = SrGpuParticleSystem_new(ctx, 0xFFFFFFFF);
+    assert(big == 0 || SrGpuParticleSystem_capacity(big) == SR_MAX_PARTICLES, "u32::MAX clamped to MAX_PARTICLES");
+    gpu_error_clear();
+    SrGpuParticleSystem_drop(ctx, big);
+    assert(gk_clean() == 1, "no error");
+    SrGpuParticleSystem_drop(ctx, s);
+    SrGpuParticleSystem_drop(ctx, e);
+    return 0;
+}
+
+# The launcher's entry. Exit code: failed assertions, or 77 without an adapter.
+fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
+    wgpu_ffi_init_table(fn_table_ptr);
+    if (preinit_ptr == 0) {
+        println("gpu_particles: no adapter");
+        return 77;
+    }
+    var rt0, ctx = gpu_context_from_preinit(preinit_ptr);
+    if (ctx == 0) {
+        println("gpu_particles: no context");
+        return 77;
+    }
+    _gk_ctx = ctx;
+    gpu_error_clear();
+    gk_rust_readback();
+    gk_rust_damping();
+    gk_scene();
+    gk_clamps();
+    gpu_context_release(ctx);
+    return assert_summary();
+}

@@ -26,12 +26,11 @@ We are porting **away from Rust to Cyrius**.
 - **The Cyrius port (2.0.0) has M0–M7 ported: the CPU track, the GPU core, and shadows with image-based lighting. Part
   0 is complete** (2026-12-03). The maintainer's last commit is `a37a1f0` ("b3c", class G's lit scenes). M6's rest and
   close (port-parity §7.11–§7.12) and all of M7 (§8) are uncommitted.
-  - **Every golden row expects the correct value** (ADR 0003): 28,469 rows in 31 modules (`mesh` joined at M6, `post` at M8), all class A, compared bit
-    for bit. 26,975 sit on the inputs the deleted Rust generator chose, and 1,494 were emitted for edges and
-    near-ties (1,274 at Part 0's close, `mesh`'s 142 and four NaN-sign rows at M6, `post`'s 74 at M8). Each header names its reference: `validate.py`, or `gen_layout.py` for `layout`. No side table is left.
-  - **The port passes every row but 24 pending:** 16 `_bayan_` rows (`json` 4, ADR 0002 #19; `gltf` 12, L23) and 7
-    `_prakash` rows (L26, L27) wait on their dependencies under their own names, and `MAX_PARTICLES` waits for
-    `gpu_particles` (M8).
+  - **Every golden row expects the correct value** (ADR 0003): 28,471 rows in 31 modules (`mesh` joined at M6, `post` at M8), all class A, compared bit
+    for bit. 26,975 sit on the inputs the deleted Rust generator chose, and 1,496 were emitted for edges and
+    near-ties (1,274 at Part 0's close, `mesh`'s 142 and four NaN-sign rows at M6, `post`'s 76 at M8). Each header names its reference: `validate.py`, or `gen_layout.py` for `layout`. No side table is left.
+  - **The port passes every row but 23 pending:** 16 `_bayan_` rows (`json` 4, ADR 0002 #19; `gltf` 12, L23) and 7
+    `_prakash` rows (L26, L27) wait on their dependencies under their own names (`MAX_PARTICLES` replays since M8).
   - Rust 1.2.0's defects are ADR 0002 #32–#62; port-parity §6.10–§6.26 give each module's numbers. Probe P2 found
     Rust's f32 matrix math correctly rounded on only 37–78 % of its outputs.
   - The Rust-test ledger counts 502 tests: 380 ported, 32 n/a, 40 deferred and 50 pending (M8 35, M9 15). This is
@@ -651,11 +650,16 @@ d, the screenshot core; e, the `screenshot` profile.
 - **Part b: done 2026-12-03** (port-parity §9.2, ADR 0002 #80): `src/ssao.cyr`, SsaoUniforms in
   `src/post_uniforms.cyr`, tests/ssao.tcyr, the flat-plane scene and Rust's second post smoke test in
   tests/gpu_post.cyr; L30 (single-channel formats) filed in mabda, the occlusion in Rgba8/Rgba16Float meanwhile.
-- **Next: part c, gpu_particles.** `SrGpuParticle_default`, `SrSimParams_default`, `SR_MAX_PARTICLES` (the pending
-  `constants` golden row), `SrGpuParticleSystem` (`new`, `upload`, `simulate`, `simulate_with_params`, `live_count`,
-  `capacity`, `to_instance_data`) over `gpu_particles.wgsl` (a compute pipeline: src/compute.cyr's patterns), Rust's 5
-  unit tests and gpu_smoke's two particle tests; class G derives each step's result under WGSL's rules (`pow` through
-  `exp2(y·log2(x))`, gen_lit's kit) and checks the read-back particles.
+- **Part c: done 2026-12-03** (port-parity §9.3, ADR 0002 #81): `src/particle_params.cyr` (core),
+  `src/gpu_particles.cyr` on mabda's compute tier, tests/gpu_particles.tcyr and tests/gpu_particles.cyr; the
+  `MAX_PARTICLES` row replays; gpu_smoke's 9 tests all ported.
+- **Next: part d, the screenshot core.** `ScreenshotFormat` (`extension`), `encode_pixels` (PNG, JPEG, BMP through
+  selah 1.0.1's private encoders, vendored as D8's stand-in for L9: `_sl_png_encode`, `_sl_jpeg_encode`,
+  `_sl_bmp_encode`, with an `UPSTREAM(L9)` marker), `capture_render_target` (a render target's readback), `save_to_file`;
+  Rust's 10 screenshot.rs tests (some may be the `screenshot` feature's: part e). The oracle (ADR 0003 #7's M8
+  decision): PNG and BMP decoded back exactly by an independent stdlib decoder in `scripts/oracle` (zlib and the PNG and
+  BMP specifications), JPEG equal to the vendored encoder's own output, valid, and decoding (chitra) to its size.
+  Measure the vendored encoders' binary cost first.
 
 ## The maintainer's standing rules
 

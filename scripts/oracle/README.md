@@ -7,14 +7,14 @@ function's mathematics evaluated exactly (or at high precision for roots and tra
 output type, or, for non-numeric behaviour, what the governing specification requires.
 
 **Where the corpus stands (Part 0 closed, 2026-12-03).** Every expected output in `tests/golden/*.tsv` is the correct
-value, class A, compared bit for bit: 28,469 rows in 31 modules (29 at Part 0's close; `mesh` joined at M6, `post` at M8). Each
+value, class A, compared bit for bit: 28,471 rows in 31 modules (29 at Part 0's close; `mesh` joined at M6, `post` at M8). Each
 module's header names its reference
 (`validate.py`, or `gen_layout.py` for `layout`) and how to regenerate it. The Rust generator that first recorded the
 corpus (`src/m_*.rs`, a cargo crate driving `rust-old/`) is deleted; its source is in git history at `3fee87b`. Its
-inputs stay (ADR 0003 #5: an input is valid whoever chose it), and 1,494 rows were emitted here (1,274 by Part 0's
-close; `mesh`'s 142 and four NaN-sign rows in `env` at M6; `post`'s 74 at M8) for the edges and
+inputs stay (ADR 0003 #5: an input is valid whoever chose it), and 1,496 rows were emitted here (1,274 by Part 0's
+close; `mesh`'s 142 and four NaN-sign rows in `env` at M6; `post`'s 76 at M8) for the edges and
 near-ties its grids missed. Rust 1.2.0's defects, module by module, are ADR 0002 #32–#62. 23 rows wait on a
-dependency under their own names, `_bayan_` (16) and `_prakash` (7), and `MAX_PARTICLES` waits for its module (M8).
+dependency under their own names, `_bayan_` (16) and `_prakash` (7); `MAX_PARTICLES` replays since M8.
 
 ```sh
 python3 -I -B scripts/oracle/validate.py .                # check every row against the reference
