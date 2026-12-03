@@ -602,10 +602,20 @@ skinned pipeline, and the plan's skinned scene is dropped. Anything else with fr
 - **Part a, shadow's GPU half: done 2026-12-03** (port-parity §8.1, ADR 0002 #76): `src/shadow.cyr` in all four GPU
   profiles, `shaders/shadow.wgsl` (`SR_WGSL_SHADOW`); tests/shadow.tcyr and tests/gpu_shadow.cyr (its depth model,
   `gs_model`'s windows, is the pattern for depth checks).
-- **Next: part b**, environment.rs's GPU half: `SrEnvironmentMap` (`from_faces` in RGBA8 sRGB, `from_faces_hdr` in
-  RGBA16F, `solid_color`; each face and mip level from M4's `sr_face_mip_chain`, written with
-  `gpu_texture_write_layer_level`), `SrIblBindGroup` (`new`, `layout`); environment.rs's two `size_of` tests are n/a
-  like M6's. Then part c: the shadowed and IBL scenes, Rust's two smoke tests, the skinned shader.
+- **Part b, environment's GPU half: done 2026-12-03** (port-parity §8.2, ADR 0002 #77): `src/environment.cyr`;
+  tests/environment.tcyr (environment.rs's two type tests) and tests/gpu_environment.cyr. A cube's face and level read
+  back through `gpu_texture_view_create(ctx, tex, GPU_VIEW_2D, level, 1, face, 1)` and `gpu_texture_read`. M7's
+  surface is all ported.
+- **Next: part c**, class G's scenes and the last two Rust tests (gpu_smoke's):
+  - the shadowed scene: an occluder over a receiver through `SrShadowPipeline` and the mesh pipeline, one directional
+    light; checked pixels at least 2 shadow texels from every shadow edge; shadowed pixels exactly 0 under a black IBL,
+    lit ones in ranges from `scripts/oracle/gen_lit.py` (extend it: the shadow factor 9/9 through WGSL's `/`);
+  - the IBL sphere: `from_faces_hdr` uniform cubes and a uniform LUT, metallic 1 and roughness 1, so the colour is
+    the same at every interior pixel; one derived range;
+  - `pbr_mesh_with_shadow_and_ibl_renders` (Rust's: a sphere with shadow and IBL, the centre not black and a corner the
+    black clear);
+  - `skinned_pbr_shader_compiles_for_backend`: `shaders/pbr_skinned.wgsl` verbatim and embedded, an auto-layout
+    pipeline (no group layouts) over `GPU_VERTEX_LAYOUT_SKINNED_3D`.
 
 
 ## The maintainer's standing rules

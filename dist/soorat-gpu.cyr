@@ -17093,6 +17093,22 @@ fn SrMeshPipeline_drop(ctx, p) {
     return _sr_mp_free(ctx, p);
 }
 
+# Fills the mabda bind group layout descriptor l with the image-based lighting group's entries, the fragment stage's:
+# the irradiance cube, the prefiltered cube and the 2D BRDF LUT at bindings 0, 2 and 4 (filterable float), each with a
+# filtering sampler after it. The mesh pipeline's group 3 and src/environment.cyr's SrIblBindGroup_layout share it, as
+# Rust's `IblBindGroup::layout` matches pbr.wgsl's group 3.
+fn _sr_ibl_layout_fill(l) {
+    var b = 0;
+    while (b < 6) {
+        var view = GPU_VIEW_CUBE;
+        if (b == 4) { view = GPU_VIEW_2D; }
+        gpu_bgl_texture(l, b, GPU_STAGE_FRAGMENT, GPU_SAMPLE_FLOAT, view, 0);
+        gpu_bgl_sampler(l, b + 1, GPU_STAGE_FRAGMENT, GPU_SAMPLER_FILTERING);
+        b = b + 2;
+    }
+    return l;
+}
+
 # Creates p's four bind group layouts (Rust's groups 0–3): 1, or 0 when mabda refuses one.
 fn _sr_mp_layouts(ctx, p): i64 {
     var vf = GPU_STAGE_VERTEX | GPU_STAGE_FRAGMENT;
@@ -17109,14 +17125,7 @@ fn _sr_mp_layouts(ctx, p): i64 {
     gpu_bgl_sampler(l1, 1, GPU_STAGE_FRAGMENT, GPU_SAMPLER_FILTERING);
     gpu_bgl_texture(l2, 0, GPU_STAGE_FRAGMENT, GPU_SAMPLE_DEPTH, GPU_VIEW_2D, 0);
     gpu_bgl_sampler(l2, 1, GPU_STAGE_FRAGMENT, GPU_SAMPLER_COMPARISON);
-    var b = 0;
-    while (b < 6) {                                                     # irradiance, prefiltered, BRDF LUT
-        var view = GPU_VIEW_CUBE;
-        if (b == 4) { view = GPU_VIEW_2D; }
-        gpu_bgl_texture(l3, b, GPU_STAGE_FRAGMENT, GPU_SAMPLE_FLOAT, view, 0);
-        gpu_bgl_sampler(l3, b + 1, GPU_STAGE_FRAGMENT, GPU_SAMPLER_FILTERING);
-        b = b + 2;
-    }
+    _sr_ibl_layout_fill(l3);
     store64(p + _SR_MP_ULAYOUT, gpu_bind_group_layout_create(ctx, l0));
     store64(p + _SR_MP_MLAYOUT, gpu_bind_group_layout_create(ctx, l1));
     store64(p + _SR_MP_SLAYOUT, gpu_bind_group_layout_create(ctx, l2));
@@ -17854,4 +17863,182 @@ fn SrMeshPipeline_create_shadow_bind_group(p, ctx, shadow_map): Result {
     var bg = gpu_bind_group_create(ctx, g);
     if (bg == 0) { return Err(SR_ERR_OTHER); }
     return Ok(bg);
+}
+
+# --- environment.cyr ---
+
+# environment.cyr — Rust 1.2.0's src/environment.rs, its GPU half (M7 part b): EnvironmentMap (a cube map with its
+# full mip chain) and IblBindGroup. The CPU half (the faces' codecs, the box filter and the CPU mip chain) is
+# src/env_cpu.cyr's (M4).
+#
+# **OPTIONAL**: the `[lib.gpu]` profile (ADR 0002 #63), after src/mesh_pipeline.cyr (the IBL layout's entries,
+# `_sr_ibl_layout_fill`) and src/texture.cyr (the BRDF LUT's SrTexture), on mabda's @public API (#65, #69; ADR 0002
+# #77).
+# An environment map is a mabda cube texture (`gpu_texture_create_cube`), whose record carries its cube view, so
+# SrEnvironmentMap has no `view` field (as SrTexture, #65). mabda gives a cube Rust's TEXTURE_BINDING | COPY_DST plus
+# COPY_SRC and RENDER_ATTACHMENT, so each face and level can be read back through a one-level view.
+#
+# **from_faces** is Rust's, in its order: the checks first, before any GPU call (a zero size, the device's
+# max_texture_dimension_2d, each face's exact byte count), then a cube of the full mip chain (`sr_mip_level_count`);
+# each face's level 0 is its bytes, and each later level is src/env_cpu.cyr's `sr_face_mip_chain` of that face (each
+# level the exact average of the decoded face, encoded once: ADR 0002 #48), written with
+# `gpu_texture_write_layer_level`. The chain's buffers come from the caller's allocator a (its frame arena), as
+# sr_generate_brdf_lut's do (#74): Rust frees its Vecs, and the global `alloc` never frees. The sampler is Rust's:
+# linear magnification, minification and mip filtering (mabda's GPU_FILTER_LINEAR covers all three), clamped to the
+# edge.
+# mabda's launcher creates the device with WebGPU's default limits, so the limit is 8192, MABDA_MAX_TEXTURE_DIM_2D;
+# mabda has no device-limits query to read it from.
+# UPSTREAM(L28): mabda:docs/development/issues/2026-12-03-device-limits-query.md
+#
+# Rust's Err(RenderError::Texture(..)) is Err(SR_ERR_TEXTURE); its message isn't carried (ADR 0002 #1). Rust's tracing
+# events are sakshi events (src/log.cyr), without their fields (ADR 0002 #17).
+
+# A cube map for image-based lighting: its mabda cube texture (6 faces +X, −X, +Y, −Y, +Z, −Z, the full mip chain), its
+# sampler and its size. Mirrors `EnvironmentMap`.
+struct SrEnvironmentMap { texture; sampler; size; }
+
+# Releases the environment map e, its texture and its sampler (e may be 0). Rust's Drop.
+fn SrEnvironmentMap_drop(ctx, e) {
+    if (e == 0) { return 0; }
+    gpu_texture_release(ctx, load64(e));
+    gpu_sampler_object_release(ctx, load64(e + 8));
+    fl_free(e);
+    return 0;
+}
+
+# Writes the face's levels 1 … mips − 1 (sr_face_mip_chain of the len bytes at face, encoding enc, from the allocator
+# a) into layer f of the cube tex: 0, or 1 when an allocation fails or mabda refuses a write.
+fn _sr_env_chain(ctx, tex, f, enc, face, len, size, mips, a): i64 {
+    var lv: u8[320];
+    var n = sr_face_mip_chain(enc, face, len, size, mips, a, &lv);
+    if (n < 0) { return 1; }
+    var i = 0;
+    while (i < n) {
+        var o = &lv + i * 24;
+        if (gpu_texture_write_layer_level(ctx, tex, f, i + 1, load64(o + 8), load64(o + 16)) != 0) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# The cube map of the six faces at faces (six (bytes, length) pairs, 96 bytes: Rust's `[&[u8]; 6]`, in the order +X,
+# −X, +Y, −Y, +Z, −Z), each size × size texels of the encoding enc (SR_FACE_SRGB8 for MABDA_TEXFMT_RGBA8_SRGB,
+# SR_FACE_F16 for MABDA_TEXFMT_RGBA16F), with its full mip chain. Mirrors `EnvironmentMap::from_faces_with_format`.
+fn _sr_env_from_faces(ctx, faces, size, enc, fmt, a): Result {
+    var s = size & 0xFFFFFFFF;
+    if (s == 0) { return Err(SR_ERR_TEXTURE); }
+    if (s > MABDA_MAX_TEXTURE_DIM_2D) { return Err(SR_ERR_TEXTURE); }
+    var expected = s * s * sr_face_bytes_per_texel(enc);
+    var f = 0;
+    while (f < 6) {
+        if (load64(faces + f * 16 + 8) != expected) { return Err(SR_ERR_TEXTURE); }
+        f = f + 1;
+    }
+    var mips = sr_mip_level_count(s, s);
+    _sr_debug("soorat::environment: creating environment map");
+    var e = fl_alloc(sizeof(SrEnvironmentMap));
+    if (e == 0) { return Err(SR_ERR_TEXTURE); }
+    var tex = gpu_texture_create_cube(ctx, s, fmt, mips);
+    if (tex == 0) {
+        fl_free(e);
+        return Err(SR_ERR_TEXTURE);
+    }
+    var bad = 0;
+    f = 0;
+    while (f < 6 && bad == 0) {
+        var bytes = load64(faces + f * 16);
+        if (gpu_texture_write_layer_level(ctx, tex, f, 0, bytes, expected) != 0) { bad = 1; }
+        if (bad == 0) { bad = _sr_env_chain(ctx, tex, f, enc, bytes, expected, s, mips, a); }
+        f = f + 1;
+    }
+    var smp = 0;
+    if (bad == 0) { smp = gpu_sampler_object_create(ctx, GPU_FILTER_LINEAR, GPU_ADDRESS_CLAMP, GPU_COMPARE_NONE); }
+    if (bad == 1 || smp == 0) {
+        gpu_texture_release(ctx, tex);
+        fl_free(e);
+        return Err(SR_ERR_TEXTURE);
+    }
+    store64(e, tex);
+    store64(e + 8, smp);
+    store64(e + 16, s);
+    return Ok(e);
+}
+
+# The cube map of six RGBA8 sRGB faces (faces: six (bytes, length) pairs, +X, −X, +Y, −Y, +Z, −Z, each size × size × 4
+# bytes), with its full mip chain (the chain's buffers from the allocator a). Ok(the SrEnvironmentMap, freed with
+# SrEnvironmentMap_drop), or Err(SR_ERR_TEXTURE) for a zero size, one past the device's 8192, a face of another length,
+# a refused texture, write or sampler, or a failed allocation. Mirrors `EnvironmentMap::from_faces`.
+fn SrEnvironmentMap_from_faces(ctx, faces, size, a): Result {
+    return _sr_env_from_faces(ctx, faces, size, SR_FACE_SRGB8, MABDA_TEXFMT_RGBA8_SRGB, a);
+}
+
+# The cube map of six RGBA16 float faces (linear HDR; each size × size × 8 bytes), as SrEnvironmentMap_from_faces.
+# Mirrors `EnvironmentMap::from_faces_hdr`.
+fn SrEnvironmentMap_from_faces_hdr(ctx, faces, size, a): Result {
+    return _sr_env_from_faces(ctx, faces, size, SR_FACE_F16, MABDA_TEXFMT_RGBA16F, a);
+}
+
+# A 1 × 1 sRGB cube map whose six faces are the RGBA8 colour at color (4 bytes): a uniform ambient. Ok(the
+# SrEnvironmentMap) or Err(SR_ERR_TEXTURE). A 1 × 1 cube has one level, so no allocator is needed. Mirrors
+# `EnvironmentMap::solid_color`.
+fn SrEnvironmentMap_solid_color(ctx, color): Result {
+    var faces: u8[96];
+    var f = 0;
+    while (f < 6) {
+        store64(&faces + f * 16, color);
+        store64(&faces + f * 16 + 8, 4);
+        f = f + 1;
+    }
+    return SrEnvironmentMap_from_faces(ctx, &faces, 1, 0);
+}
+
+# ── IblBindGroup ─────────────────────────────────────────────────────────────────────
+
+# The image-based lighting bind group: the irradiance map, the prefiltered map and the BRDF LUT with their samplers.
+# Mirrors `IblBindGroup`.
+struct SrIblBindGroup { bind_group; }
+
+# The IBL bind group in layout (group 3's: SrIblBindGroup_layout, or the mesh pipeline's
+# SrMeshPipeline_ibl_bind_group_layout) of irradiance_map and prefiltered_map (SrEnvironmentMap) and brdf_lut (an
+# SrTexture), each with its own sampler, at bindings 0 … 5: the SrIblBindGroup, freed with SrIblBindGroup_drop, or 0
+# when mabda refuses the group or memory runs out (Rust's can't fail: wgpu panics). Mirrors `IblBindGroup::new`.
+fn SrIblBindGroup_new(ctx, layout, irradiance_map, prefiltered_map, brdf_lut): i64 {
+    var r = fl_alloc(sizeof(SrIblBindGroup));
+    if (r == 0) { return 0; }
+    var g = gpu_bind_group_new(layout);
+    if (g == 0) {
+        fl_free(r);
+        return 0;
+    }
+    gpu_bg_texture(g, 0, load64(irradiance_map));
+    gpu_bg_sampler(g, 1, load64(irradiance_map + 8));
+    gpu_bg_texture(g, 2, load64(prefiltered_map));
+    gpu_bg_sampler(g, 3, load64(prefiltered_map + 8));
+    gpu_bg_texture(g, 4, load64(brdf_lut));
+    gpu_bg_sampler(g, 5, load64(brdf_lut + 8));
+    var bg = gpu_bind_group_create(ctx, g);
+    if (bg == 0) {
+        fl_free(r);
+        return 0;
+    }
+    store64(r, bg);
+    return r;
+}
+
+# Releases r's bind group and r (r may be 0). Rust's Drop.
+fn SrIblBindGroup_drop(ctx, r) {
+    if (r == 0) { return 0; }
+    gpu_bind_group_release(ctx, load64(r));
+    fl_free(r);
+    return 0;
+}
+
+# The IBL bind group layout: two filterable float cubes and a filterable float 2D texture at bindings 0, 2 and 4, each
+# with a filtering sampler after it, all seen by the fragment stage (the mesh pipeline's group 3, from the same
+# entries). The layout (release with gpu_bind_group_layout_release), or 0 when mabda refuses it. Mirrors
+# `IblBindGroup::layout`.
+fn SrIblBindGroup_layout(ctx): i64 {
+    var l = gpu_bind_group_layout_new();
+    if (l == 0) { return 0; }
+    return gpu_bind_group_layout_create(ctx, _sr_ibl_layout_fill(l));
 }

@@ -787,6 +787,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     - **Tests:** tests/shadow.tcyr (21 assertions, no device) and tests/gpu_shadow.cyr on the Radeon (55). Every texel
       of the shadow pass is checked against WebGPU's biased fragment depth, including the slope bias. 11 of 12
       mutations fail it; the constant bias lies inside the interpolation allowance and can't be seen.
+  - **M7 part b: environment's GPU half** (port-parity §8.2; ADR 0002 #77). **`src/environment.cyr`** (new, in every
+    GPU profile): `SrEnvironmentMap` (`from_faces` sRGB, `from_faces_hdr`, `solid_color`; each face's CPU mip chain from
+    `sr_face_mip_chain`) and `SrIblBindGroup` (`new`, `layout`). The IBL layout's entries are now one helper,
+    `_sr_ibl_layout_fill`, shared with the mesh pipeline's group 3.
+    - **Tests:** tests/environment.tcyr (environment.rs's two type tests; 13 assertions) and tests/gpu_environment.cyr
+      on the Radeon (38): every face and level read back exactly, the refusals, the sRGB format shown by sampling, and
+      both layouts' groups drawn with. 10 of 11 mutations fail it; the 11th is equivalent.
 
 ### Fixed (M6)
 - **`face_mip_chain`'s NaN sign depended on the CPU** (ADR 0002 #48). An f16 level whose taps include a NaN, or both

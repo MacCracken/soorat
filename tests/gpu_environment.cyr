@@ -1,0 +1,363 @@
+# gpu_environment.cyr — environment.rs's GPU half on a real device (scripts/gpu_test.sh environment; M7 part b), on
+# mabda's @public API, with mabda's error channel clear after each check: EnvironmentMap (from_faces, from_faces_hdr,
+# solid_color) and IblBindGroup (new, layout).
+#
+# **The uploads** are read back exactly, every face at every level, through a one-level, one-layer view
+# (`gpu_texture_view_create`, then `gpu_texture_read`, which reads a view from its base). Level 0 of each face is its
+# bytes; level i is src/env_cpu.cyr's `sr_face_mip_chain` of that face, class A (the `env` corpus's `face_mip_chain`
+# rows, each level the exact average of the decoded face, encoded once). Each face differs, so a face written to the
+# wrong layer shows.
+#
+# **The bind group** is drawn with (class G, analytic, as tests/gpu_mesh.cyr): HDR environment maps of zeros and a zero
+# LUT make every image-based lighting term an exact 0 (each sampled value an exact 0: a filtered sum of zeros), and with
+# no lights pbr.wgsl's colour is exactly (0, 0, 0), its alpha base_color.a, 1 here. So a covered pixel is opaque black
+# and the rest the white clear.
+
+include "tests/lib.cyr"
+include "src/compute.cyr"
+include "src/texture.cyr"
+include "src/sprite_pipeline.cyr"
+include "src/mesh_pipeline.cyr"
+include "src/shadow.cyr"
+include "src/environment.cyr"
+
+var _ge_ctx = 0;
+
+# 1 when mabda's error channel is clear, else 0 (its message printed); then clears it.
+fn ge_clean(): i64 {
+    if (gpu_last_error() == GPU_ERR_NONE) { return 1; }
+    print("    mabda: ", 11);
+    println(gpu_last_error_message());
+    gpu_error_clear();
+    return 0;
+}
+
+# Fills six size × size faces of encoding enc at buf (each face's bytes after the last's) and the six (bytes, length)
+# pairs at faces: every face different. sRGB bytes vary over 0 … 255; f16 halves lie in [1, 2) (0x3C00 … 0x3DFF) or are
+# their negatives, so a level's average is well inside f16's range.
+fn ge_faces(enc, size, buf, faces) {
+    var bpt = sr_face_bytes_per_texel(enc);
+    var flen = size * size * bpt;
+    var f = 0;
+    while (f < 6) {
+        var p = buf + f * flen;
+        var k = 0;
+        while (k < size * size) {
+            var c = 0;
+            while (c < 4) {
+                var v = 37 * f + 11 * k + 53 * c + (k * k) % 7;
+                if (enc == SR_FACE_F16) {
+                    var h = 0x3C00 + (v * 29) % 512;
+                    if ((v % 5) == 0) { h = h | 0x8000; }
+                    store16(p + k * 8 + c * 2, h);
+                } else {
+                    store8(p + k * 4 + c, v & 0xFF);
+                }
+                c = c + 1;
+            }
+            k = k + 1;
+        }
+        store64(faces + f * 16, p);
+        store64(faces + f * 16 + 8, flen);
+        f = f + 1;
+    }
+    return 0;
+}
+
+# The number of bytes, over every face and level, where the cube of map e (size × size, encoding enc, built from faces)
+# differs from the faces at level 0 and their sr_face_mip_chain at the levels after (the chain's buffers from a);
+# −1 when a view or read is refused.
+fn ge_cube_misses(e, enc, size, faces, a): i64 {
+    var ctx = _ge_ctx;
+    var bpt = sr_face_bytes_per_texel(enc);
+    var mips = sr_mip_level_count(size, size);
+    var got: u8[512];
+    var lv: u8[320];
+    var bad = 0;
+    var f = 0;
+    while (f < 6) {
+        var face = load64(faces + f * 16);
+        var flen = load64(faces + f * 16 + 8);
+        sr_face_mip_chain(enc, face, flen, size, mips, a, &lv);
+        var m = 0;
+        while (m < mips) {
+            var ls = size >> m;
+            if (ls < 1) { ls = 1; }
+            var n = ls * ls * bpt;
+            var want = face;
+            if (m > 0) { want = load64(&lv + (m - 1) * 24 + 8); }
+            var v = gpu_texture_view_create(ctx, load64(e), GPU_VIEW_2D, m, 1, f, 1);
+            if (v == 0) { return 0 - 1; }
+            memset(&got, 0x5A, 512);
+            if (gpu_texture_read(ctx, v, &got, n) != 0) { return 0 - 1; }
+            gpu_texture_view_release(ctx, v);
+            var i = 0;
+            while (i < n) {
+                if (load8(&got + i) != load8(want + i)) { bad = bad + 1; }
+                i = i + 1;
+            }
+            m = m + 1;
+        }
+        f = f + 1;
+    }
+    return bad;
+}
+
+# ── The checks ───────────────────────────────────────────────────────────────────────
+
+# from_faces (8 × 8 sRGB, 4 levels), from_faces_hdr (4 × 4 f16, 3 levels) and solid_color, each read back exactly.
+fn ge_uploads() {
+    var ctx = _ge_ctx;
+    var a = arena_allocator_growable(1 << 16);
+    var buf: u8[1536];
+    var faces: u8[96];
+
+    test_group("cyrius: from_faces uploads every face and its CPU mip chain (8 × 8 sRGB: 4 levels)");
+    ge_faces(SR_FACE_SRGB8, 8, &buf, &faces);
+    var st, e = SrEnvironmentMap_from_faces(ctx, &faces, 8, a);
+    assert(is_ok(st) == 1, "Ok(the map)");
+    if (is_ok(st) == 1) {
+        assert_eq(load64(e + 16), 8, "size 8");
+        assert_eq(ge_cube_misses(e, SR_FACE_SRGB8, 8, &faces, a), 0, "6 faces × 4 levels, every byte");
+        SrEnvironmentMap_drop(ctx, e);
+    }
+    assert(ge_clean() == 1, "no error");
+
+    test_group("cyrius: from_faces_hdr uploads every face and its CPU mip chain (4 × 4 f16: 3 levels)");
+    ge_faces(SR_FACE_F16, 4, &buf, &faces);
+    var ht, h = SrEnvironmentMap_from_faces_hdr(ctx, &faces, 4, a);
+    assert(is_ok(ht) == 1, "Ok(the map)");
+    if (is_ok(ht) == 1) {
+        assert_eq(load64(h + 16), 4, "size 4");
+        assert_eq(ge_cube_misses(h, SR_FACE_F16, 4, &faces, a), 0, "6 faces × 3 levels, every byte");
+        SrEnvironmentMap_drop(ctx, h);
+    }
+    assert(ge_clean() == 1, "no error");
+
+    test_group("cyrius: solid_color is a 1 × 1 sRGB cube of the colour on every face");
+    var col: u8[4];
+    store32(&col, 0xFF1E140A);                    # (10, 20, 30, 255)
+    var ct, c = SrEnvironmentMap_solid_color(ctx, &col);
+    assert(is_ok(ct) == 1, "Ok(the map)");
+    if (is_ok(ct) == 1) {
+        assert_eq(load64(c + 16), 1, "size 1");
+        var one: u8[96];
+        var f = 0;
+        while (f < 6) {
+            store64(&one + f * 16, &col);
+            store64(&one + f * 16 + 8, 4);
+            f = f + 1;
+        }
+        assert_eq(ge_cube_misses(c, SR_FACE_SRGB8, 1, &one, a), 0, "6 faces, one level");
+        SrEnvironmentMap_drop(ctx, c);
+    }
+    assert(ge_clean() == 1, "no error");
+
+    test_group("cyrius: from_faces refuses before any GPU call: size 0, 8193, a face of another length");
+    ge_faces(SR_FACE_SRGB8, 4, &buf, &faces);
+    var z0, z1 = SrEnvironmentMap_from_faces(ctx, &faces, 0, a);
+    assert(is_ok(z0) == 0 && z1 == SR_ERR_TEXTURE, "size 0: Err(Texture)");
+    var b0, b1 = SrEnvironmentMap_from_faces(ctx, &faces, 8193, a);
+    assert(is_ok(b0) == 0 && b1 == SR_ERR_TEXTURE, "size 8193: Err(Texture)");
+    store64(&faces + 2 * 16 + 8, 63);
+    var s0, s1 = SrEnvironmentMap_from_faces(ctx, &faces, 4, a);
+    assert(is_ok(s0) == 0 && s1 == SR_ERR_TEXTURE, "face 2 one byte short: Err(Texture)");
+    store64(&faces + 2 * 16 + 8, 64);
+    store64(&faces + 5 * 16 + 8, 68);
+    var l0, l1 = SrEnvironmentMap_from_faces(ctx, &faces, 4, a);
+    assert(is_ok(l0) == 0 && l1 == SR_ERR_TEXTURE, "face 5 a texel long: Err(Texture)");
+    var r0, r1 = SrEnvironmentMap_from_faces_hdr(ctx, &faces, 4, a);
+    assert(is_ok(r0) == 0 && r1 == SR_ERR_TEXTURE, "sRGB-sized faces given to from_faces_hdr: Err(Texture)");
+    assert_eq(gpu_last_error(), GPU_ERR_NONE, "mabda saw no call");
+    return 0;
+}
+
+# Sampled, solid_color's map (from_faces's format) reads as sRGB: face 0 of a map of (128, 128, 128, 255), viewed as
+# 2D and drawn through the sprite pipeline onto a linear RGBA8 target, gives each colour channel near 55, the byte of
+# IEC 61966-2-1's decode of 128 (0.2159 · 255 = 55.04), where linear data would give 128. Vulkan leaves the precision
+# of sRGB decoding to the implementation, so the window is wide (±10): this checks the format, not the precision.
+fn ge_sampled() {
+    var ctx = _ge_ctx;
+    test_group("cyrius: sampled, from_faces's map reads as sRGB");
+    var col: u8[4];
+    store32(&col, 0xFF808080);
+    var ct, c = SrEnvironmentMap_solid_color(ctx, &col);
+    assert(is_ok(ct) == 1, "Ok(the map)");
+    if (is_ok(ct) != 1) { return 0; }
+    var view = gpu_texture_view_create(ctx, load64(c), GPU_VIEW_2D, 0, 1, 0, 1);
+    var tex: u8[32];
+    store64(&tex, view);
+    store64(&tex + 8, load64(c + 8));
+    store64(&tex + 16, 1);
+    store64(&tex + 24, 1);
+    var target = gpu_render_target_create(ctx, 8, 8, MABDA_TEXFMT_RGBA8, 1);
+    var pt, p = SrSpritePipeline_new(ctx, MABDA_TEXFMT_RGBA8);
+    var lt, layout = SrSpritePipeline_texture_bind_group_layout(p);
+    var bg = SrTexture_bind_group(&tex, ctx, layout);
+    assert(view != 0 && target != 0 && is_ok(pt) == 1 && bg != 0, "face 0 as a 2D view, a sprite pipeline, its group");
+    SrSpritePipeline_update_projection(p, ctx, 0x41000000, 0x41000000);
+    var batch = SrSpriteBatch_new();
+    var sp: u8[72];
+    SrSprite_new(0, 0, 0x41000000, 0x41000000, &sp);
+    SrSpriteBatch_push(batch, &sp);
+    var clear: u8[16];
+    memset(&clear, 0, 16);
+    var st: u8[16];
+    assert_eq(SrSpritePipeline_draw(p, ctx, target, batch, bg, &clear, &st), 0, "draw the face over the target");
+    var drawn: u8[256];
+    assert_eq(gpu_render_target_read(ctx, target, &drawn, 256), 0, "read back");
+    var far = 0;
+    var i = 0;
+    while (i < 64) {
+        var ch = 0;
+        while (ch < 3) {
+            var d = load8(&drawn + i * 4 + ch) - 55;
+            if (d < 0 - 10 || d > 10) { far = far + 1; }
+            ch = ch + 1;
+        }
+        if (load8(&drawn + i * 4 + 3) != 255) { far = far + 1; }
+        i = i + 1;
+    }
+    assert_eq(far, 0, "every colour channel within 10 of 55 (not 128), alpha 255");
+    assert(ge_clean() == 1, "no error");
+    SrSpriteBatch_drop(batch);
+    gpu_bind_group_release(ctx, bg);
+    SrSpritePipeline_drop(ctx, p);
+    gpu_render_target_release(ctx, target);
+    gpu_texture_view_release(ctx, view);
+    SrEnvironmentMap_drop(ctx, c);
+    return 0;
+}
+
+# IblBindGroup::new in the mesh pipeline's layout and in IblBindGroup::layout's, each drawn with.
+fn ge_bind_groups() {
+    var ctx = _ge_ctx;
+    var a = arena_allocator_growable(1 << 16);
+    test_group("cyrius: IblBindGroup::new and ::layout; a mesh draws with the group (class G, black IBL)");
+    var pt, p = SrMeshPipeline_new(ctx, MABDA_TEXFMT_RGBA8);
+    assert(is_ok(pt) == 1, "a mesh pipeline");
+    if (is_ok(pt) != 1) { return 0; }
+    var zeros: u8[512];
+    memset(&zeros, 0, 512);
+    var faces: u8[96];
+    var f = 0;
+    while (f < 6) {
+        store64(&faces + f * 16, &zeros);
+        store64(&faces + f * 16 + 8, 32);
+        f = f + 1;
+    }
+    var it, irr = SrEnvironmentMap_from_faces_hdr(ctx, &faces, 2, a);
+    var ft, pre = SrEnvironmentMap_from_faces_hdr(ctx, &faces, 2, a);
+    var lt, lut = SrTexture_from_rgba_linear(ctx, &zeros, 64, 4, 4, sr_create_default_sampler(ctx));
+    assert(is_ok(it) == 1 && is_ok(ft) == 1 && is_ok(lt) == 1, "two black HDR maps and a black LUT");
+    var il_t, il = SrMeshPipeline_ibl_bind_group_layout(p);
+    var g1 = SrIblBindGroup_new(ctx, il, irr, pre, lut);
+    assert(g1 != 0, "a group in the pipeline's layout");
+    var own = SrIblBindGroup_layout(ctx);
+    assert(own != 0, "IblBindGroup::layout");
+    var g2 = SrIblBindGroup_new(ctx, own, irr, pre, lut);
+    assert(g2 != 0, "a group in IblBindGroup::layout's layout");
+    assert(ge_clean() == 1, "no error");
+
+    var m = SrShadowMap_new(ctx, 4);
+    var bt, sbg = SrMeshPipeline_create_shadow_bind_group(p, ctx, m);
+    var mt, ml = SrMeshPipeline_material_bind_group_layout(p);
+    var wpx: u8[4];
+    store32(&wpx, 0xFFFFFFFF);
+    var wt, white = SrTexture_from_rgba_linear(ctx, &wpx, 4, 1, 1, sr_create_default_sampler(ctx));
+    var mat = SrTexture_bind_group(white, ctx, ml);
+    var rt = gpu_render_target_create(ctx, 16, 16, MABDA_TEXFMT_RGBA8, 1);
+    var depth = SrDepthBuffer_new(ctx, 16, 16);
+    var v: u8[192];
+    var ix: u8[24];
+    memset(&v, 0, 192);
+    var k = 0;
+    while (k < 4) {                               # NDC [−½, ½]², counter-clockwise: texels [4, 12)²
+        var q = &v + k * 48;
+        var x = 0x3F000000;
+        if (k == 0 || k == 3) { x = 0xBF000000; }
+        var y = 0x3F000000;
+        if (k < 2) { y = 0xBF000000; }
+        store32(q, x);
+        store32(q + 4, y);
+        store32(q + 8, 0x3F000000);
+        store32(q + 20, 0x3F800000);
+        store32(q + 32, 0x3F800000);
+        store32(q + 36, 0x3F800000);
+        store32(q + 40, 0x3F800000);
+        store32(q + 44, 0x3F800000);
+        k = k + 1;
+    }
+    store32(&ix, 0);
+    store32(&ix + 4, 1);
+    store32(&ix + 8, 2);
+    store32(&ix + 12, 0);
+    store32(&ix + 16, 2);
+    store32(&ix + 20, 3);
+    var mesh = SrMesh_new(ctx, &v, 4, &ix, 6);
+    var clear: u8[16];
+    store32(&clear, 0x3F800000);
+    store32(&clear + 4, 0x3F800000);
+    store32(&clear + 8, 0x3F800000);
+    store32(&clear + 12, 0x3F800000);
+    var g = 0;
+    while (g < 2) {
+        var ibl = g1;
+        if (g == 1) { ibl = g2; }
+        var params: u8[56];
+        store64(&params, rt);
+        store64(&params + 8, depth);
+        store64(&params + 16, mesh);
+        store64(&params + 24, mat);
+        store64(&params + 32, sbg);
+        store64(&params + 40, load64(ibl));
+        store64(&params + 48, &clear);
+        assert_eq(SrMeshPipeline_draw(p, ctx, &params), 0, "draw");
+        var got: u8[1024];
+        memset(&got, 0x55, 1024);
+        assert_eq(gpu_render_target_read(ctx, rt, &got, 1024), 0, "read back");
+        var bad = 0;
+        var i = 0;
+        while (i < 256) {
+            var x = i % 16;
+            var y = i / 16;
+            var want = 0xFFFFFFFF;
+            if (x >= 4 && x < 12 && y >= 4 && y < 12) { want = 0xFF000000; }
+            if (load32(&got + i * 4) != want) { bad = bad + 1; }
+            i = i + 1;
+        }
+        assert_eq(bad, 0, "opaque black where the quad covers, the white clear elsewhere");
+        assert(ge_clean() == 1, "no error");
+        g = g + 1;
+    }
+    SrIblBindGroup_drop(ctx, g1);
+    SrIblBindGroup_drop(ctx, g2);
+    gpu_bind_group_layout_release(ctx, own);
+    SrEnvironmentMap_drop(ctx, irr);
+    SrEnvironmentMap_drop(ctx, pre);
+    SrMesh_drop(ctx, mesh);
+    SrShadowMap_drop(ctx, m);
+    SrMeshPipeline_drop(ctx, p);
+    return 0;
+}
+
+# The launcher's entry. Exit code: failed assertions, or 77 without an adapter.
+fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
+    wgpu_ffi_init_table(fn_table_ptr);
+    if (preinit_ptr == 0) {
+        println("gpu_environment: no adapter");
+        return 77;
+    }
+    var rt0, ctx = gpu_context_from_preinit(preinit_ptr);
+    if (ctx == 0) {
+        println("gpu_environment: no context");
+        return 77;
+    }
+    _ge_ctx = ctx;
+    gpu_error_clear();
+    ge_uploads();
+    ge_sampled();
+    ge_bind_groups();
+    gpu_context_release(ctx);
+    return assert_summary();
+}

@@ -6,7 +6,7 @@
 > milestone (plan §3.1; done = ✅ in the plan's §14). The golden corpus checks every ported function on its
 > grid besides; this ledger is about the oracle's own assertions.
 
-**502 Rust tests** (460 unit, 12 integration, 9 GPU smoke, 18 oracle-hook, 2 shader-validation, 1 doc): 376 ported, 32 not applicable, 40 deferred, 54 pending, 0 unaccounted. Milestones done: M0, M1, M2, M3, M4, M5, M6.
+**502 Rust tests** (460 unit, 12 integration, 9 GPU smoke, 18 oracle-hook, 2 shader-validation, 1 doc): 378 ported, 32 not applicable, 40 deferred, 52 pending, 0 unaccounted. Milestones done: M0, M1, M2, M3, M4, M5, M6.
 
 | Rust file | Kind | Milestone | Cyrius tests | Rust tests | Ported | N/A | Deferred | Pending |
 |---|---|---|---|---:|---:|---:|---:|---:|
@@ -28,7 +28,7 @@
 | `src/animation.rs` | unit | M3 | `tests/animation.tcyr` | 21 | 21 | 0 | 0 | 0 |
 | `src/gltf_loader.rs` | unit | M3 | `tests/gltf.tcyr` | 5 | 5 | 0 | 0 | 0 |
 | `src/shadow.rs` | unit | M4 | `tests/shadow_math.tcyr`<br>`tests/shadow.tcyr` | 23 | 23 | 0 | 0 | 0 |
-| `src/environment.rs` | unit | M1+M4+M7 | `tests/tables.tcyr`<br>`tests/env_cpu.tcyr`<br>`tests/environment.tcyr` | 8 | 6 | 0 | 0 | 2 |
+| `src/environment.rs` | unit | M1+M4+M7 | `tests/tables.tcyr`<br>`tests/env_cpu.tcyr`<br>`tests/environment.tcyr` | 8 | 8 | 0 | 0 | 0 |
 | `src/pbr_material.rs` | unit | M4 | `tests/pbr_material.tcyr` | 8 | 8 | 0 | 0 | 0 |
 | `src/render_graph.rs` | unit | M4 | `tests/render_graph.tcyr` | 10 | 10 | 0 | 0 | 0 |
 | `src/profiler.rs` | unit | M6 | `tests/profiler.tcyr` | 8 | 8 | 0 | 0 | 0 |
@@ -55,11 +55,11 @@
 | `tests/gpu_smoke.rs` | gpu smoke | M6+M7+M8 | `tests/gpu_sprite.cyr` | 9 | 3 | 0 | 0 | 6 |
 | `tests/oracle.rs` | oracle hooks | — | — | 18 | 0 | 18 | 0 | 0 |
 | `tests/shaders.rs` | shader validation | — | — | 2 | 0 | 2 | 0 | 0 |
-| **Total** | | | | **502** | **376** | **32** | **40** | **54** |
+| **Total** | | | | **502** | **378** | **32** | **40** | **52** |
 
 ## Pending by milestone
 
-M7: 4, M8: 35, M9: 15
+M7: 2, M8: 35, M9: 15
 
 ## Rust's ignored tests
 

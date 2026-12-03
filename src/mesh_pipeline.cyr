@@ -190,6 +190,22 @@ fn SrMeshPipeline_drop(ctx, p) {
     return _sr_mp_free(ctx, p);
 }
 
+# Fills the mabda bind group layout descriptor l with the image-based lighting group's entries, the fragment stage's:
+# the irradiance cube, the prefiltered cube and the 2D BRDF LUT at bindings 0, 2 and 4 (filterable float), each with a
+# filtering sampler after it. The mesh pipeline's group 3 and src/environment.cyr's SrIblBindGroup_layout share it, as
+# Rust's `IblBindGroup::layout` matches pbr.wgsl's group 3.
+fn _sr_ibl_layout_fill(l) {
+    var b = 0;
+    while (b < 6) {
+        var view = GPU_VIEW_CUBE;
+        if (b == 4) { view = GPU_VIEW_2D; }
+        gpu_bgl_texture(l, b, GPU_STAGE_FRAGMENT, GPU_SAMPLE_FLOAT, view, 0);
+        gpu_bgl_sampler(l, b + 1, GPU_STAGE_FRAGMENT, GPU_SAMPLER_FILTERING);
+        b = b + 2;
+    }
+    return l;
+}
+
 # Creates p's four bind group layouts (Rust's groups 0–3): 1, or 0 when mabda refuses one.
 fn _sr_mp_layouts(ctx, p): i64 {
     var vf = GPU_STAGE_VERTEX | GPU_STAGE_FRAGMENT;
@@ -206,14 +222,7 @@ fn _sr_mp_layouts(ctx, p): i64 {
     gpu_bgl_sampler(l1, 1, GPU_STAGE_FRAGMENT, GPU_SAMPLER_FILTERING);
     gpu_bgl_texture(l2, 0, GPU_STAGE_FRAGMENT, GPU_SAMPLE_DEPTH, GPU_VIEW_2D, 0);
     gpu_bgl_sampler(l2, 1, GPU_STAGE_FRAGMENT, GPU_SAMPLER_COMPARISON);
-    var b = 0;
-    while (b < 6) {                                                     # irradiance, prefiltered, BRDF LUT
-        var view = GPU_VIEW_CUBE;
-        if (b == 4) { view = GPU_VIEW_2D; }
-        gpu_bgl_texture(l3, b, GPU_STAGE_FRAGMENT, GPU_SAMPLE_FLOAT, view, 0);
-        gpu_bgl_sampler(l3, b + 1, GPU_STAGE_FRAGMENT, GPU_SAMPLER_FILTERING);
-        b = b + 2;
-    }
+    _sr_ibl_layout_fill(l3);
     store64(p + _SR_MP_ULAYOUT, gpu_bind_group_layout_create(ctx, l0));
     store64(p + _SR_MP_MLAYOUT, gpu_bind_group_layout_create(ctx, l1));
     store64(p + _SR_MP_SLAYOUT, gpu_bind_group_layout_create(ctx, l2));

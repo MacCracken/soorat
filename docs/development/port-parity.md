@@ -3498,3 +3498,49 @@ clearing, a 64-byte uniform write, drawing only the first mesh, three cascades, 
 swapped bindings, a wrong split count and an off-by-one matrix index. Dropping the constant bias survives: 2^-23 at
 depth ½ is a quarter of the 2^-20 interpolation allowance, and both scale with the depth, so no scene under the stated
 assumption separates them.
+
+### 8.2 Part b: environment's GPU half (2026-12-03)
+
+**The port** (`src/environment.cyr`, in all four GPU profiles; ADR 0002 #77):
+- **EnvironmentMap** is a mabda cube texture with the full mip chain. `from_faces` (RGBA8 sRGB) and `from_faces_hdr`
+  (RGBA16 float) run Rust's checks in Rust's order before any GPU call: a zero size, the device's 8192, and each face's
+  exact length. Each face's level 0 is its bytes, and each later level is M4's `sr_face_mip_chain` of that face, its
+  buffers from the caller's allocator (as the LUT's, #74). `solid_color` is a 1 × 1 cube of one colour. The sampler
+  is linear for magnification, minification and mips, clamped to the edge.
+- **IblBindGroup** binds the irradiance and prefiltered maps and the BRDF LUT, each with its own sampler.
+  `IblBindGroup::layout` and the mesh pipeline's group 3 now come from one helper, `_sr_ibl_layout_fill`, so they can't
+  drift apart.
+
+**The checks** (tests/gpu_environment.cyr, 38 assertions on the Radeon):
+- **The uploads, exactly:** every face at every level is read back through a one-level, one-layer view and compared
+  with the faces (level 0) and `sr_face_mip_chain` (the levels after, class A). The maps are 8 × 8 sRGB (4 levels),
+  4 × 4 f16 (3 levels) and `solid_color`, each face different, so a face in the wrong layer shows.
+- **The refusals:** size 0, 8193, a face a byte short, a face a texel long, and sRGB-sized faces given to
+  `from_faces_hdr` are each Err(Texture), with mabda seeing no call.
+- **The format, by sampling:** a readback can't tell sRGB from unorm, so face 0 of a `solid_color` map of 128, viewed
+  as 2D and drawn through the sprite pipeline, must read near 55, the byte of IEC 61966-2-1's decode of 128, not 128.
+  The window is ±10, because Vulkan leaves the precision of sRGB decoding to the implementation: this checks the
+  format, not the precision.
+- **The bind group, drawn with (class G, analytic):** HDR maps of zeros and a zero LUT make every image-based term an
+  exact 0, so with no lights a covered pixel is opaque black exactly. The check is run with a group in the mesh
+  pipeline's layout and with one in `IblBindGroup::layout`'s, which shows the two layouts are equivalent.
+
+**No device:** tests/environment.tcyr (13 assertions) holds environment.rs's two type tests (`size_of` of the records,
+ported as their sizes) and the checks that need no device.
+
+**Mutation.** 10 of 11 mutants fail it:
+- the faces in reverse order;
+- no mip chain, or a chain of one level;
+- sRGB uploaded as unorm;
+- another face's chain;
+- no length check;
+- `solid_color` with two colours;
+- swapped IBL bindings;
+- the LUT's binding declared as a cube;
+- the mips stored as the size.
+
+Removing the 8192 check is an equivalent mutant: mabda refuses the same cube, with the same Err(Texture) and no GPU
+object.
+
+**M7's surface is ported:** 39 of 39 items, with `EnvironmentMap::view` and the two `depth_view`s n/a. Two Rust tests
+remain, both gpu_smoke's, for part c.

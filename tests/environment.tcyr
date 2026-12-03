@@ -1,0 +1,79 @@
+# environment.tcyr — the two tests of Rust 1.2.0's src/environment.rs that M7 owns (`ibl_bind_group_layout_types`,
+# `environment_map_types`: the types exist), and soorat's own checks of its GPU half that need no device. Its CPU half's
+# tests are tests/tables.tcyr's (M1) and tests/env_cpu.tcyr's (M4); tests/gpu_environment.cyr runs this half on a device
+# (scripts/gpu_test.sh environment).
+#
+# Rust's tests take `size_of` of the two structs to show they compile; here the records' sizes are their fields':
+# SrIblBindGroup one word (the bind group), SrEnvironmentMap three (texture, sampler, size; mabda's texture record
+# carries the view, ADR 0002 #77).
+
+include "tests/lib.cyr"
+include "src/compute.cyr"
+include "src/texture.cyr"
+include "src/sprite_pipeline.cyr"
+include "src/mesh_pipeline.cyr"
+include "src/shadow.cyr"
+include "src/environment.cyr"
+include "tests/support.cyr"
+
+# Six (bytes, length) pairs at faces, each the len bytes at p.
+fn en_faces(faces, p, len) {
+    var f = 0;
+    while (f < 6) {
+        store64(faces + f * 16, p);
+        store64(faces + f * 16 + 8, len);
+        f = f + 1;
+    }
+    return faces;
+}
+
+# Runs the ported tests and soorat's own.
+fn main() {
+    alloc_init();
+
+    test_group("ibl_bind_group_layout_types");
+    assert_eq(sizeof(SrIblBindGroup), 8, "SrIblBindGroup: the bind group");
+
+    test_group("environment_map_types");
+    assert_eq(sizeof(SrEnvironmentMap), 24, "SrEnvironmentMap: texture, sampler, size");
+
+    test_group("cyrius: from_faces checks before any GPU call, in Rust's order");
+    var a = arena_allocator_growable(1 << 12);
+    var px: u8[64];
+    memset(&px, 7, 64);
+    var faces: u8[96];
+    en_faces(&faces, &px, 16);
+    var t0, v0 = SrEnvironmentMap_from_faces(0, &faces, 0, a);
+    assert(is_ok(t0) == 0 && v0 == SR_ERR_TEXTURE, "size 0: Err(Texture)");
+    var t1, v1 = SrEnvironmentMap_from_faces(0, &faces, 8193, a);
+    assert(is_ok(t1) == 0 && v1 == SR_ERR_TEXTURE, "size 8193, past the device's 8192: Err(Texture)");
+    var t2, v2 = SrEnvironmentMap_from_faces(0, &faces, 0x100000002, a);
+    assert(is_ok(t2) == 0 && v2 == SR_ERR_TEXTURE, "a size read as a u32 (2 here): faces of 16 bytes, so no GPU, Err");
+    store64(&faces + 3 * 16 + 8, 15);
+    var t3, v3 = SrEnvironmentMap_from_faces(0, &faces, 2, a);
+    assert(is_ok(t3) == 0 && v3 == SR_ERR_TEXTURE, "face 3 one byte short: Err(Texture)");
+    en_faces(&faces, &px, 32);
+    var t4, v4 = SrEnvironmentMap_from_faces(0, &faces, 2, a);
+    assert(is_ok(t4) == 0 && v4 == SR_ERR_TEXTURE, "f16-sized faces to from_faces: Err(Texture)");
+    var t5, v5 = SrEnvironmentMap_from_faces_hdr(0, &faces, 2, a);
+    assert(is_ok(t5) == 0 && v5 == SR_ERR_TEXTURE, "valid faces without a context: the cube refused, Err(Texture)");
+    var col: u8[4];
+    store32(&col, 0xFF000000);
+    var t6, v6 = SrEnvironmentMap_solid_color(0, &col);
+    assert(is_ok(t6) == 0 && v6 == SR_ERR_TEXTURE, "solid_color without a context: Err(Texture)");
+    gpu_error_clear();
+
+    test_group("cyrius: IblBindGroup without a context");
+    assert_eq(SrIblBindGroup_layout(0), 0, "IblBindGroup::layout refused");
+    var rec: u8[32];
+    memset(&rec, 0, 32);
+    assert_eq(SrIblBindGroup_new(0, 0, &rec, &rec, &rec), 0, "IblBindGroup::new refused");
+    assert_eq(SrIblBindGroup_drop(0, 0), 0, "dropping 0 is a no-op");
+    assert_eq(SrEnvironmentMap_drop(0, 0), 0, "dropping 0 is a no-op");
+    gpu_error_clear();
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);
