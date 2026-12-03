@@ -485,6 +485,85 @@ def mesh_morph_skin():
     return b.finish()
 
 
+FLAT_NEAR_TIES = [
+    # integer positions (exact in f32) whose normal's y component lies so close to an f32 midpoint that an f64
+    # estimate (the cross product to 2^-40, its norm and the quotient in f64) rounds it the wrong way: up, up, down,
+    # down (found by a search over u × v = n with n chosen beside a midpoint)
+    ([2820, 720, -1033], [2820, 1196391, -3113651], [2821, 5237309, 1080104]),
+    ([942, -51, 2169], [942, -3921429, -2243248], [943, 7269372, -321518]),
+    ([206, -1625, 305], [206, 2031116, -3571164], [207, -5361157, 762437]),
+    ([2995, 677, -2908], [2995, -3840824, -3945243], [2996, 4399017, -68626]),
+]
+
+
+def mesh_flat_exact():
+    """Implicit flat normals at their exact values: the near ties above; a small triangle far from the origin (its
+    products cancel); exponents 2^100 to 2^-120 in one triangle; a component of -2^-160, which rounds to -0, and one of
+    -1.3 · 2^-150, which rounds to the f32 subnormal -2^-149; a component of exactly 0 whose f64 products are each -0
+    (from -0 coordinates), +0."""
+    b = Builder()
+    tris = [[[float(c) for c in p] for p in t] for t in FLAT_NEAR_TIES]
+    o = [f32(1000.5), f32(2000.25), f32(-3000.125)]
+    tris.append([o, [f32(1000.501), o[1], f32(-3000.123)], [o[0], f32(2000.253), f32(-3000.126)]])
+    tris.append([[0.0, 0.0, 0.0], [2.0 ** 100, 0.0, 0.0], [0.0, 2.0 ** -100, 2.0 ** -120]])
+    tris.append([[0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [2.0 ** 60, 0.0, -2.0 ** -100]])
+    tris.append([[0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [2.0 ** 60, 0.0, -f32(1.3) * 2.0 ** -90]])
+    tris.append([[0.0, 0.0, 0.0], [1.0, 1.0, -0.0], [0.0, -1.0, -0.0]])
+    pos = [p for t in tris for p in t]
+    b.add("meshes", {"primitives": [{"attributes": {"POSITION": b.data(5126, "VEC3", pos, target=34962,
+                                                                         bounds=True)}}]})
+    return b.finish()
+
+
+def mesh_colors():
+    """COLOR_0 as float VEC4, unorm8 VEC3 (alpha 1, each element padded to 4 bytes) and unorm16 VEC3 (padded to 8),
+    beside a COLOR_1 the loader doesn't read. The unorm8 primitive has no NORMAL: its flat-shaded corners keep their
+    colours and UVs."""
+    b = Builder()
+    pos = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 1.0, 0.5]]
+    n = len(pos)
+    nrm = b.data(5126, "VEC3", [[0.0, 0.0, 1.0]] * n, target=34962)
+    uv = b.data(5126, "VEC2", [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [f32(0.3), f32(0.7)]], target=34962)
+    c4 = b.data(5126, "VEC4", [[0.0, 0.25, 1.0, 0.5], [f32(0.1), f32(0.2), f32(0.3), 1.0], [1.0, 1.0, 1.0, 0.0],
+                               [0.5, 0.5, 0.5, f32(0.7)]], target=34962)
+    c1 = b.data(5126, "VEC3", [[1.0, 0.0, 0.0]] * n, target=34962)
+    c8 = b.data(5121, "VEC3", [[3, 6, 7], [12, 13, 14], [255, 0, 128], [24, 25, 26]], target=34962, norm=True,
+                stride=4)
+    c16 = b.data(5123, "VEC3", [[257, 261, 265], [65535, 0, 32768], [1, 2, 3], [269, 273, 277]], target=34962,
+                 norm=True, stride=8)
+    prims = []
+    for at in ({"NORMAL": nrm, "COLOR_0": c4, "COLOR_1": c1}, {"TEXCOORD_0": uv, "COLOR_0": c8},
+               {"NORMAL": nrm, "COLOR_1": c1, "COLOR_0": c16}):
+        at["POSITION"] = b.data(5126, "VEC3", pos, target=34962, bounds=True)
+        prims.append({"attributes": at, "indices": b.data(5121, "SCALAR", [[0], [1], [2], [2], [1], [3]],
+                                                          target=34963)})
+    b.add("meshes", {"primitives": prims})
+    return b.finish()
+
+
+def anim_weights():
+    """mesh_morph_skin with a clip: a weights channel (not read, but its last key, 3, is the clip's duration,
+    §3.11.3), a joint's translation, and a rotation of a node that is not a joint. The joint's translation is integers
+    past 2^53, each read as its binary64 (JSON rule 7) and narrowed once: 2^60 + 2^36 + 1 is 2^60 + 2^36 as a
+    binary64, an f32 midpoint, so 2^60 (ties to even), where rounding the integer straight to f32 gives 2^60 + 2^37."""
+    d, bn = mesh_morph_skin()
+    b = Builder()
+    b.doc, b.bin = copy.deepcopy(d), bytearray(bn)
+    b.doc["nodes"][3]["translation"] = [2 ** 60 + 2 ** 36 + 1, 2 ** 24 + 1, -(2 ** 53 + 1)]
+
+    def times(ts):
+        return b.data(5126, "SCALAR", [[t] for t in ts], bounds=True)
+    samplers = [{"input": times([0.0, 3.0]), "output": b.data(5126, "SCALAR", [[0.0], [1.0]])},
+                {"input": times([0.0, 1.0]), "output": b.data(5126, "VEC3", [[0.0, 0.0, 0.0], [0.0, 2.0, 0.0]])},
+                {"input": times([0.0, 2.0]), "output": b.data(5126, "VEC4", [[0.0, 0.0, 0.0, 1.0],
+                                                                             [0.0, 0.0, f32(0.6), f32(0.8)]])}]
+    b.add("animations", {"name": "morph", "samplers": samplers, "channels": [
+        {"sampler": 0, "target": {"node": 0, "path": "weights"}},
+        {"sampler": 1, "target": {"node": 3, "path": "translation"}},
+        {"sampler": 2, "target": {"node": 1, "path": "rotation"}}]})
+    return b.finish()
+
+
 MESH_INVALID = {
     # (base, edits): a mesh MUST broken
     "index_past_vertices": (mesh_flat, lambda d, bn: _patch_index(d, bn, 0, 7)),
@@ -760,9 +839,20 @@ def containers(doc, binary):
     g2["buffers"][0]["uri"] = "data:application/gltf-buffer;base64," + base64.b64encode(binary).decode()
     g2["images"] = [{"uri": "data:image/png;base64," + base64.b64encode(PNG_BYTES).decode()}]
     out.append(("text_data_uri_image.gltf", pretty(g2).encode()))
+    # an image's data URL (RFC 2397): percent-encoded bytes, a non-ASCII character standing for its UTF-8 bytes
+    # (escaped in the JSON, and raw); a malformed escape or a "base64" without its ";" (so not base64) per the RFC
+    for name, uri in (("pct", "data:image/png,%89PNG%0d%0A%1A%0Aé%41"),
+                      ("pct_raw_utf8", Raw('"data:,é€%F0%9F%98%80"')), ("pct_truncated", "data:image/png,%4"),
+                      ("pct_bad_hex", "data:,%+f"), ("no_semicolon", "data:base64,QQ=="),
+                      ("upper", "DATA:IMAGE/PNG;BASE64,QUJD"), ("empty_media", "data:;base64,QUJD")):
+        g = copy.deepcopy(g2)
+        g["images"] = [{"uri": uri}]
+        out.append((f"text_data_uri_image_{name}.gltf", pretty(g).encode()))
     g3 = copy.deepcopy(tdoc)
     g3["buffers"][0]["uri"] = "data:text/plain;base64," + base64.b64encode(binary).decode()
     out.append(("text_data_uri_media.gltf", pretty(g3).encode()))
+    g3["buffers"][0]["uri"] = "data: application/octet-stream;base64," + base64.b64encode(binary).decode()
+    out.append(("text_data_uri_media_space.gltf", pretty(g3).encode()))
     g4 = copy.deepcopy(tdoc)
     g4["buffers"][0]["uri"] = "data:application/octet-stream;base64," + base64.b64encode(binary[:-8]).decode()
     out.append(("text_data_uri_short.gltf", pretty(g4).encode()))
@@ -1088,7 +1178,8 @@ def fixtures():
         out.append((f"spec_{name}", data))
     for fn, name in ((mesh_flat, "mesh_flat"), (mesh_unorm, "mesh_unorm"), (mesh_layout, "mesh_layout"),
                      (mesh_morph_skin, "mesh_morph_skin"), (anim, "anim"), (matrix_joints, "matrix_joints"),
-                     (float_stress, "float_stress"), (joint_intermediate, "joint_intermediate")):
+                     (float_stress, "float_stress"), (joint_intermediate, "joint_intermediate"),
+                     (mesh_flat_exact, "mesh_flat_exact"), (mesh_colors, "mesh_colors"), (anim_weights, "anim_weights")):
         d, bn = fn()
         out.append((f"spec_{name}.glb", glb(d, bn)))
     for k, (base, edit) in MESH_INVALID.items():

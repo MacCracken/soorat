@@ -212,19 +212,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     prose's MUSTs). By the user's decision every invalid asset is refused, as far as a MUST is decidable exactly from
     the JSON and binary data; a valid one reads per the specification (implicit flat normals, COLOR_0, data URLs,
     normalized integers c/k rounded once, a matrix decomposed with every step exact). `scripts/oracle/gen_gltf.py`
-    writes 285 fixtures (47 valid, 238 invalid, each breaking one MUST) beside the 146 recorded, of which 9 are valid:
-    862 rows. Rust 1.2.0 was right on 163 of its 292 rows (105 invalid documents loaded, 13 panics, 6 valid ones
+    writes 296 fixtures (57 valid, 239 invalid, each breaking one MUST) beside the 146 recorded, of which 9 are valid:
+    884 rows. Rust 1.2.0 was right on 163 of its 292 rows (105 invalid documents loaded, 13 panics, 6 valid ones
     refused, 5 read otherwise). `gltf.cr.tsv` is retired.
   - **The port's glTF verdicts are the specification's** (Part 0e; ADR 0002 #62; `src/gltf_check.cyr`, new in the
     `gltf` profile): the JSON text, the schema with every index in range, and the prose's checks over the document and
     its data, JSON numbers exact on their decimal text; the GLB container per §4.4; `data:` URL buffers decoded; data
     a loader needs from an external file, and a joint below a non-joint below a joint, refused. **Changed:** the loaders
-    refuse the invalid documents Rust loaded (and panicked on), and load the valid ones it refused. The port passes 839
-    of 862 rows; the 11 pending in `tests/gltf_pending.txt` are the readers' outputs, still Rust's, and 12 wait on
-    bayan. tests/gltf.tcyr checks the specification's verdicts. The `gltf/load_rich` and `gltf/load_float_stress`
+    refuse the invalid documents Rust loaded (and panicked on), and load the valid ones it refused. tests/gltf.tcyr
+    checks the specification's verdicts. The `gltf/load_rich` and `gltf/load_float_stress`
     benches measured fixtures that are now invalid: they are `gltf/load_spec_ok` and `gltf/load_spec_float_stress`.
     Against HEAD's port on the same documents: `gltf/load_spec_ok` 200 → 252 µs, `gltf/load_spec_float_stress` 11.2 →
     12.4 ms (the checks' cost).
+  - **The port's glTF reading is the specification's** (Part 0e; ADR 0002 #62; `src/gltf.cyr`), each value its exact
+    value rounded once:
+    - implicit flat normals, through crsum's exact sign at a near-tie;
+    - COLOR_0;
+    - normalized integers as c/k;
+    - a JSON number, an integer too, as its binary64, then f32;
+    - a clip's duration over every channel with a node;
+    - an image's `data:` URL, decoded.
+
+    **Changed:**
+    - a primitive without NORMAL gets flat normals and three vertices per triangle (Rust gave (0, 1, 0));
+    - COLOR_0 gives the vertex colour (Rust: white);
+    - a normalized integer is c/k rounded once (Rust: c · f32(1/k), off on 126 of the 256 bytes);
+    - a `data:` URL image is its bytes (Rust: empty);
+    - a clip on a skipped channel lasts to its last key.
+
+    `validate.py`'s `data:` URL parsing follows RFC 2397 and RFC 3986/3987 strictly (`;base64` needs its `;`, the
+    media type isn't trimmed, `%` takes exactly two hex digits, and a non-ASCII character stands for its UTF-8 bytes),
+    with a fixture for each fix. The port passes 871 of 884 rows. One is pending in `tests/gltf_pending.txt`, a matrix
+    joint's exact decomposition (the next bite), and 12 wait on bayan. Against HEAD, interleaved under load average 17:
+    `gltf/load_spec_ok` 570 → 569 µs. New: `gltf/flat_normal_1000` 773 µs and `gltf/flat_normal_near_tie` 19.5 µs
+    (the exact path's first cut took 475 µs).
   - **`json` re-derived from RFC 8259 and serde's derive** (Part 0e): `validate.py`'s `json_reference`, each number
     through bayan's typed result (an integer exactly, a float the binary64 nearest it) then `as f32`. Rust 1.2.0 was
     right on all 297 recorded rows; 2 emitted rows pin the number reading; no port change.

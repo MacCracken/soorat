@@ -2627,3 +2627,83 @@ rounds): `spec_ok.glb` 200 → 252 µs (+26 %), `spec_float_stress.glb` 11.2 →
 cost about 50 µs on a 2.2 KB document. The exact decimals cost nothing on their own: a binary64 decides every
 comparison but a tie with the bound, and the tokens are paired only then (the first cut paired every document, 293 µs
 and 19.4 ms); an index array's uniqueness is a bitmap, not every pair (400 joints).
+
+### 6.24 Part 0e: the port's glTF readers against the specification (2026-12-02)
+
+**What changed.** `src/gltf.cyr` now reads as the specification says, each value its exact value rounded once:
+- **Implicit flat normals** (§3.7.2.1) for a primitive without NORMAL. Each triangle gets its own three vertices
+  (the indices then count up), with normal n / |n|, n = (p1 − p0) × (p2 − p0).
+  - A component of n is a sum of six products of positions, each exact in f64 (the j0·k0 terms cancel).
+  - **Fast path:** the six are distilled to within 2^-40 (crsum's VecSum), then |n| and the quotient are taken in
+    f64. The result is within 2^-38.8 of the exact value, so when the interval ±2^-36 around it rounds to one f32,
+    that f32 is the answer.
+  - **Exact path:** otherwise `_sr_step32` settles each midpoint m by the exact sign of c² − m²·|n|², in crsum's
+    accumulator. Each c is the exact sum of its distilled slots (usually one or two are nonzero), and m² is exact in
+    f64 (25 significant bits at most), so a comparison takes a few products of two and three factors.
+  - An exact zero is +0, even when its f64 products are each −0 (from −0 coordinates). A zero-area triangle is
+    (0, 0, 0).
+  - **No component ever lies exactly on an f32 midpoint.** Scaled to integers, (n, |n|) would be a Pythagorean
+    quadruple, and a primitive one has an odd hypotenuse. So c/|n| is dyadic only at 0 or ±1, and the exact path
+    decides near-ties only.
+- **COLOR_0** is the vertex colour (a VEC3's alpha is 1), from floats or normalized integers.
+- **A normalized integer** (§3.6.2.2) is max(c, −k)/k rounded once. The f64 quotient narrowed is exactly that, for
+  every 8- and 16-bit c (checked over all of them). Rust's c · f32(1/k) misses it on 126 of the 256 bytes.
+- **A JSON number, an integer too,** is its binary64 (rule 7), narrowed once. 2^60 + 2^36 + 1 is 2^60 + 2^36 as a
+  binary64, an f32 midpoint, so it reads as 2^60; Rust's `as f32` gives 2^60 + 2^37.
+- **A clip's duration** runs over every channel with a node (§3.11.3), kept or skipped (a non-joint node, a `weights`
+  channel).
+- **An image given as a `data:` URL** is decoded, base64 or percent-encoded. When the URL doesn't parse, the image is
+  empty.
+
+**The model's `data:` URLs.** The image reader exposed three places where `validate.py`'s `_parse_data_url` read RFC
+2397 loosely. Each now follows the RFC and has a fixture:
+- **`base64` without its `;`** was taken as base64. `data:base64,QQ==` is the four bytes `QQ==`.
+- **A media type with spaces around it** was stripped. `data: application/octet-stream` is not that type, so the
+  buffer is refused.
+- **Percent-decoding** was loose:
+  - `%4` at the end and `%+f` decoded as numbers;
+  - a non-ASCII character became its code point, where RFC 3987 maps it to its UTF-8 bytes.
+
+The port had refused a non-ASCII byte in a percent-encoded URL; it now keeps it. No existing row changed.
+
+**Fixtures.** `gen_gltf.py` gains 11:
+- `spec_mesh_flat_exact`:
+  - four near-ties, two each way, where an f64 estimate rounds the wrong way: found by a search that simulates the
+    port's f64 path over u × v = n, with n chosen beside a midpoint and integer coordinates by extended Euclid;
+  - a small triangle far from the origin, whose products cancel;
+  - exponents from 2^100 to 2^-120;
+  - components rounding to −0, and to the f32 subnormal −2^-149;
+  - an exact 0 from −0 products.
+- `spec_mesh_colors`: float VEC4, unorm8 and unorm16 VEC3 colours beside a COLOR_1, and flat-shaded corners that keep
+  their colours.
+- `spec_anim_weights`: a `weights` channel that sets the duration, and integers past 2^53 in a joint's translation.
+- Seven `data:` URL images, and the buffer whose media type has a space.
+
+That makes 884 rows on 442 fixtures, 124 loading.
+
+**Coverage.** A mutation sweep of the readers: each mutant is a change some fixture should catch, killed when the gltf
+replay or tests/gltf.tcyr fails. On the final code: 46 mutants, 42 killed. The 4 survivors change no output:
+- the comparator's answer for a negative midpoint: one arises only below a candidate of +0, where a tie at the even
+  +0 doesn't move either;
+- its skipping of zero slots, which add nothing;
+- the packed size of a normalized UV, which only bounds the copy;
+- the `%` escape's end guard: the byte past the string is no hex digit either.
+
+The first sweep also showed that the flat normal's exact-zero guard changed no output (a −0 sum takes the exact path,
+which gives +0), so it was removed. The zero-area branch, which it had masked, is now what prevents 0/0.
+
+**The result.** The port passes 871 of the 884 rows. The one pending row (`tests/gltf_pending.txt`) is
+`spec_matrix_joints.glb`: its matrices are still decomposed in Rust's f32 chain, where the model decomposes them
+exactly. 12 rows wait on bayan. tests/gltf.tcyr checks the readers directly (105 assertions).
+
+**Speed.** Other sessions held the load average near 17, so absolute times are about 2.3× the quiet machine's.
+Interleaved against HEAD (the verdicts bite, `38ee906`) on core 4, 3 rounds:
+- `gltf/load_spec_ok`: 570 → 569 µs;
+- `gltf/load_spec_float_stress`: within its noise (27–31 ms for both).
+
+So the readers cost nothing on documents with normals. The two new benches:
+- `gltf/flat_normal_1000`: 773 µs for 1,000 random triangles (0.77 µs each, near-ties included);
+- `gltf/flat_normal_near_tie`: 19.5 µs. The first cut of the exact path compared the 144 products of position pairs
+  (475 µs a near tie); comparing the distilled slots is 24× faster.
+
+A full bench run for `bench-history.csv` waits for a quiet machine.

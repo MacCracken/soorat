@@ -1,9 +1,10 @@
 # gltf.tcyr — the ported tests of Rust 1.2.0's src/gltf_loader.rs (M3 part c), all 5, then the Cyrius-only tests of
 # src/gltf.cyr and src/gltf_check.cyr: the glTF 2.0 specification's verdicts (Part 0e, ADR 0002 #62: an invalid asset
 # is refused, a valid one loads), exact JSON numbers, the JSON text check, what the loaders can't read, bayan's three
-# limits (L23), the CUBICSPLINE tangents the loader keeps (#13), images, materials and memory. The fixtures are the
-# golden corpus's (tests/golden/gltf/: the recorded ones and scripts/oracle/gen_gltf.py's spec_*); tests/parity.tcyr
-# replays their rows.
+# limits (L23), the CUBICSPLINE tangents the loader keeps (#13), images, materials, the readers (exact flat normals,
+# normalized integers, COLOR_0, data URL images, a clip's duration, an integer read as its binary64) and memory. The
+# fixtures are the golden corpus's (tests/golden/gltf/: the recorded ones and scripts/oracle/gen_gltf.py's spec_*);
+# tests/parity.tcyr replays their rows.
 
 include "tests/lib.cyr"
 include "src/gltf.cyr"
@@ -42,6 +43,22 @@ fn anims(name, out): i64 {
 fn refused(name, out): i64 {
     if (meshes(name, out) != SR_ERR_MODEL) { return 0; }
     if (anims(name, out) != SR_ERR_MODEL) { return 0; }
+    return 1;
+}
+
+# Stores the f32 bits x, y and z at p.
+fn set3(p, x, y, z) {
+    store32(p, x);
+    store32(p + 4, y);
+    store32(p + 8, z);
+    return p;
+}
+
+# 1 when the three f32 at p are the bits x, y and z.
+fn is3(p, x, y, z): i64 {
+    if ((load32(p) & 0xFFFFFFFF) != x) { return 0; }
+    if ((load32(p + 4) & 0xFFFFFFFF) != y) { return 0; }
+    if ((load32(p + 8) & 0xFFFFFFFF) != z) { return 0; }
     return 1;
 }
 
@@ -212,6 +229,82 @@ fn main() {
     var j5 = load64(load64(out)) + 5 * 112;
     var sc = j5 + 100;
     assert(load32(sc) == 0x40000000 && load32(sc + 4) == 0x40000000 && load32(sc + 8) == 0xC0000000, "scale 2, 2, -2");
+
+    # Expected bits from scripts/oracle/validate.py's model (flat_normal, the exact c/k), each exact value rounded once.
+    test_group("specification_readers");
+    var tp = alloc(36);
+    var fnv = alloc(12);
+    set3(tp, 0, 0, 0);
+    set3(tp + 12, one, 0, 0);
+    set3(tp + 24, 0, one, 0);
+    _sr_gl_flat_normal(tp, tp + 12, tp + 24, fnv);
+    assert(is3(fnv, 0, 0, one) == 1, "flat normal of the unit right triangle: (0, 0, 1)");
+    set3(tp + 12, one, one, one);
+    set3(tp + 24, 0x40000000, 0x40000000, 0x40000000);
+    _sr_gl_flat_normal(tp, tp + 12, tp + 24, fnv);
+    assert(is3(fnv, 0, 0, 0) == 1, "a zero-area triangle: (0, 0, 0)");
+    set3(tp, 0x45304000, 0x44340000, 0xC4812000);
+    set3(tp + 12, 0x45304000, 0x49920B38, 0xCA3E0ACC);
+    set3(tp + 24, 0x45305000, 0x4A9FD47A, 0x4983D940);
+    _sr_gl_flat_normal(tp, tp + 12, tp + 24, fnv);
+    assert(is3(fnv, one, 0xB43DFAA9, 0xB391F4B8) == 1, "a near tie rounding up (its f64 estimate rounds down)");
+    set3(tp, 0x434E0000, 0xC4CB2000, 0x43988000);
+    set3(tp + 12, 0x434E0000, 0x49F7F060, 0xCA59F770);
+    set3(tp + 24, 0x434F0000, 0xCAA39C0A, 0x493A2450);
+    _sr_gl_flat_normal(tp, tp + 12, tp + 24, fnv);
+    assert(is3(fnv, 0xBF800000, 0xB459FC34, 0xB3F82329) == 1, "a near tie rounding down (its estimate rounds up)");
+    set3(tp, 0, 0, 0);
+    set3(tp + 12, 0, one, 0);
+    set3(tp + 24, 0x5D800000, 0, 0x8D800000);
+    _sr_gl_flat_normal(tp, tp + 12, tp + 24, fnv);
+    assert(is3(fnv, 0x80000000, 0, 0xBF800000) == 1, "-2^-160 rounds to -0; an exact 0 is +0");
+    set3(tp + 24, 0x5D800000, 0, 0x92A66666);
+    _sr_gl_flat_normal(tp, tp + 12, tp + 24, fnv);
+    assert(is3(fnv, 0x80000001, 0, 0xBF800000) == 1, "-1.3 · 2^-150 rounds to the subnormal -2^-149");
+    set3(tp + 12, one, one, 0x80000000);
+    set3(tp + 24, 0, 0xBF800000, 0x80000000);
+    _sr_gl_flat_normal(tp, tp + 12, tp + 24, fnv);
+    assert(is3(fnv, 0, 0, 0xBF800000) == 1, "an exact 0 whose f64 products are each -0: +0");
+    var nb = alloc(16);
+    store8(nb, 3);
+    store8(nb + 1, 254);
+    store8(nb + 2, 0x80);
+    store8(nb + 3, 9);
+    store16(nb + 4, 0x8000);
+    store16(nb + 6, 261);
+    store16(nb + 8, 1);
+    assert_eq(_sr_gl_norm(5121, nb, 0), 0x3C40C0C1, "unorm8 3: 3/255 rounded once");
+    assert_eq(_sr_gl_norm(5121, nb, 1), 0x3F7EFEFF, "unorm8 254");
+    assert_eq(_sr_gl_norm(5120, nb, 2), 0xBF800000, "snorm8 -128: max(-128, -127)/127 = -1");
+    assert_eq(_sr_gl_norm(5120, nb, 3), 0x3D912245, "snorm8 9");
+    assert_eq(_sr_gl_norm(5122, nb + 4, 0), 0xBF800000, "snorm16 -32768: -1");
+    assert_eq(_sr_gl_norm(5123, nb + 6, 0), 0x3B828083, "unorm16 261");
+    assert_eq(_sr_gl_norm(5123, nb + 6, 1), 0x37800080, "unorm16 1");
+    assert_eq(meshes("spec_mesh_colors.glb", out), 0, "spec_mesh_colors.glb loads");
+    var cm = load64(out);
+    var cv = load64(cm) + 32;
+    assert(load32(cv) == 0 && load32(cv + 4) == 0x3E800000 && load32(cv + 12) == 0x3F000000,
+      "COLOR_0 RGBA (0, .25, 1, .5)");
+    var fm = cm + 40;
+    assert(load64(fm + 8) == 6 && load32(load64(fm + 16) + 20) == 5, "no NORMAL: six flat-shaded corners, indices 0-5");
+    var fv = load64(fm);
+    assert(load32(fv + 32) == 0x3C40C0C1 && load32(fv + 44) == one, "unorm8 RGB 3/255 rounded once, alpha 1");
+    assert_eq(load32(fv + 20), one, "the first triangle's flat normal (0, 0, 1)");
+    var hv = load64(cm + 80) + 48;
+    assert(load32(hv + 32) == one && load32(hv + 36) == 0 && load32(hv + 44) == one,
+      "unorm16 RGB (65535, 0, …), alpha 1");
+    assert_eq(meshes("spec_text_data_uri_image_pct.gltf", out), 0, "a percent-encoded data URL image");
+    var pi = load64(out + 16);
+    var pb = load64(pi);
+    assert(load64(pi + 8) == 11 && load8(pb) == 0x89 && load8(pb + 8) == 0xC3 && load8(pb + 10) == 0x41,
+      "its 11 bytes: %89PNG…, é as C3 A9, %41");
+    assert_eq(meshes("spec_text_data_uri_image_pct_truncated.gltf", out), 0, "a data URL ending in %4");
+    assert_eq(load64(load64(out + 16) + 8), 0, "doesn't decode: an empty image");
+    assert_eq(anims("spec_anim_weights.glb", out), 0, "spec_anim_weights.glb loads");
+    var wc = load64(out + 16);
+    assert(load64(wc + 16) == 0x40400000 && load64(wc + 32) == 1, "duration 3 from the unread weights channel");
+    var wt = load64(load64(out)) + 112 + 72;
+    assert(is3(wt, 0x5D800000, 0x4B800000, 0xDA000000) == 1, "2^60 + 2^36 + 1 read as its binary64, then f32: 2^60");
 
     test_group("decode_arena_does_not_grow");
     var rn = fixture("spec_ok.glb");

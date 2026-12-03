@@ -110,6 +110,10 @@ EXTRA = {
                          "included (Part 0e); no Rust bench",
     "gltf/load_spec_float_stress": "M3: both glTF loaders on spec_float_stress.glb (151 KB of JSON, 400 joints), "
                                    "spec checks included (Part 0e); no Rust bench",
+    "gltf/flat_normal_1000": "M3: the implicit flat normals of 1,000 random triangles, each component its exact value "
+                             "rounded once (Part 0e); no Rust bench (Rust wrote (0, 1, 0))",
+    "gltf/flat_normal_near_tie": "M3: one flat normal whose component lies beside an f32 midpoint, so it takes the "
+                                 "exact path (crsum's exact sign); no Rust bench",
     "noop": "the scaffold's harness check: an empty call, i.e. loop and call overhead (tests/soorat.bcyr)",
     # Text layout (M2 part b) has no Rust bench; a UI lays out its labels each frame (tests/text.bcyr).
     "text/draw_text_40": "M2: a 40-character line as glyph sprites, each position and size correctly rounded (Part 0c); no Rust bench",

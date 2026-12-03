@@ -1291,7 +1291,9 @@ fn _sr_gc_b64(c): i64 {
 
 # The bytes of a `data:` URL's payload [p, p + n), base64 (b64 = 1) or percent-encoded, into a new buffer on the decode
 # arena: its pointer with the length in _sr_gc_iv, or 0 when it doesn't decode (base64: the standard alphabet, its
-# length a multiple of 4 with at most two `=` at the end).
+# length a multiple of 4 with at most two `=` at the end; percent-encoded: each `%` followed by two hex digits, RFC
+# 3986 §2.1). Every other byte stands for itself: a non-ASCII character's UTF-8 bytes are what RFC 3987 §3.1 maps an
+# IRI's character to.
 fn _sr_gc_decode(p, n, b64): i64 {
     var out = alloc_via(_sr_gl_arena, n + 8);
     if (out == 0) { return 0; }
@@ -1308,7 +1310,6 @@ fn _sr_gc_decode(p, n, b64): i64 {
                 store8(out + k, hi * 16 + lo);
                 i = i + 3;
             } else {
-                if (c >= 128) { return 0; }
                 store8(out + k, c);
                 i = i + 1;
             }

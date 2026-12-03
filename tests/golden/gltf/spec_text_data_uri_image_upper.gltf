@@ -1,0 +1,17 @@
+{
+  "asset": {"version": "2.0", "generator": "soorat scripts/oracle/gen_gltf.py"},
+  "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 48, "target": 34962}, {"buffer": 0, "byteOffset": 48, "byteLength": 48, "target": 34962}, {"buffer": 0, "byteOffset": 96, "byteLength": 32, "target": 34962}, {"buffer": 0, "byteOffset": 128, "byteLength": 12, "target": 34963}, {"buffer": 0, "byteOffset": 140, "byteLength": 40}],
+  "accessors": [{"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3", "min": [0, 0, 0], "max": [1, 0.25, 1]}, {"bufferView": 1, "componentType": 5126, "count": 4, "type": "VEC3"}, {"bufferView": 2, "componentType": 5126, "count": 4, "type": "VEC2"}, {"bufferView": 3, "componentType": 5123, "count": 6, "type": "SCALAR"}],
+  "meshes": [{"name": "quad", "primitives": [{"attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2}, "indices": 3, "material": 0, "mode": 4}]}],
+  "materials": [{"name": "m", "pbrMetallicRoughness": {"baseColorFactor": [1, 0.5, 0.25, 1], "baseColorTexture": {"index": 0, "texCoord": 0}, "metallicFactor": 0, "roughnessFactor": 0.5, "metallicRoughnessTexture": {"index": 0}}, "normalTexture": {"index": 0, "scale": 1.5}, "occlusionTexture": {"index": 0, "strength": 0.5}, "emissiveTexture": {"index": 0}, "emissiveFactor": [0, 0.1, 0.2], "alphaMode": "MASK", "alphaCutoff": 0.5, "doubleSided": true, "extensions": {"EXT_soorat_probe": {"note": "ignored"}}}],
+  "textures": [{"sampler": 0, "source": 0}],
+  "samplers": [{"magFilter": 9729, "minFilter": 9987, "wrapS": 33071, "wrapT": 33648}],
+  "images": [{"uri": "DATA:IMAGE/PNG;BASE64,QUJD"}],
+  "cameras": [{"type": "perspective", "perspective": {"yfov": 0.8, "znear": 0.01, "zfar": 100, "aspectRatio": 1.5}}, {"type": "orthographic", "orthographic": {"xmag": 1, "ymag": 1, "zfar": 100, "znear": 0}}],
+  "nodes": [{"name": "mesh", "mesh": 0, "translation": [1, 2, 3], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1]}, {"camera": 0, "children": [2]}, {"camera": 1, "matrix": [0, 1, 0, 0, -1, 0, 0, 0, 0, 0, 1, 0, 4, 5, 6, 1]}],
+  "scenes": [{"name": "s", "nodes": [0, 1]}],
+  "scene": 0,
+  "extensionsUsed": ["EXT_soorat_probe"],
+  "extras": {"author": "soorat"},
+  "buffers": [{"byteLength": 180, "uri": "data:application/gltf-buffer;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAAAAAAIA/AACAPwAAgD4AAIA/AAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAAAAAAAAAAAAAIA/AAAAAAAAAAAAAIA/AAAAPwAAQD8AAAIAAQABAAIAAwCJUE5HDQoaCnNvb3JhdCBpbWFnZSBieXRlcyAobm90IGRlY29kZWQp"}]
+}

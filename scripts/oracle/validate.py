@@ -4540,28 +4540,40 @@ def _i(v, dflt=None):
 
 
 def _parse_data_url(uri):
-    """(media type, bytes) of a data: URL (RFC 2397), or None for another IRI or a data: URL that doesn't parse or
-    decode: like an external file, a resource this loader can't resolve (§3.8.3: an image's content is then
-    implementation-dependent; a buffer's data is unavailable)."""
+    """(media type, bytes) of a data: URL (RFC 2397: "data:" [mediatype] [";base64"] "," data), or None for another
+    IRI or a data: URL that doesn't parse or decode: like an external file, a resource this loader can't resolve
+    (§3.8.3: an image's content is then implementation-dependent; a buffer's data is unavailable). The media type is
+    the text before the first ";" as written (RFC 2045: compared ignoring case). Percent-encoded data is the IRI's
+    bytes, each "%" HEXDIG HEXDIG one byte (RFC 3986 §2.1) and each non-ASCII character its UTF-8 bytes (RFC 3987
+    §3.1's mapping of an IRI to a URI)."""
     if not uri.lower().startswith("data:"):
         return None
     head, sep, body = uri[5:].partition(",")
     if not sep:
         return None
     parts = head.split(";")
-    b64 = parts[-1].lower() == "base64"
+    b64 = len(parts) > 1 and parts[-1].lower() == "base64"
     if b64:
         parts = parts[:-1]
-    media = parts[0].strip().lower() if parts and parts[0] else "text/plain"
+    media = parts[0].lower() if parts[0] else "text/plain"
     try:
         if b64:
-            data = base64.b64decode(body, validate=True)
-        else:
-            data = bytes(int(body[i + 1:i + 3], 16) if c == "%" else ord(c)
-                         for i, c in enumerate(body) if not (i > 0 and "%" in body[max(0, i - 2):i]))
+            return media, base64.b64decode(body, validate=True)
+        raw = body.encode("utf-8")
     except ValueError:
         return None
-    return media, data
+    data, i = bytearray(), 0
+    while i < len(raw):
+        if raw[i] == 0x25:
+            h = raw[i + 1:i + 3]
+            if len(h) != 2 or any(c not in b"0123456789ABCDEFabcdef" for c in h):
+                return None
+            data.append(int(h, 16))
+            i += 3
+        else:
+            data.append(raw[i])
+            i += 1
+    return media, bytes(data)
 
 
 # ── the model ─────────────────────────────────────────────────────────────────────────────

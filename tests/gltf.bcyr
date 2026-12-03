@@ -2,7 +2,8 @@
 # no glTF bench, so these are extras: both loaders on spec_ok.glb (a 2.2 KB JSON chunk using every object type) and on
 # spec_float_stress.glb (151 KB: 400 joints, 4,000 decimals), each into a frame arena reset per iteration. Both
 # are valid; Rust's rich.glb and float_stress.glb, which the gltf/load_rich and gltf/load_float_stress records
-# measured, are not.
+# measured, are not. Then the implicit flat normals (Part 0e's readers): 1,000 random triangles a batch (the fast
+# path), and one near tie (spec_mesh_flat_exact.glb's first triangle, which takes the exact path).
 
 include "tests/lib.cyr"
 include "src/gltf.cyr"
@@ -37,6 +38,24 @@ fn bench_load(b, buf, len, a, out, n): i64 {
     return 0;
 }
 
+# Times n flat normals of the m triangles at tri (nine f32 each), round robin, as the bench b.
+fn bench_flat(b, tri, m, n): i64 {
+    var nv[16];
+    bench_batch_start(b);
+    var i = 0;
+    var t = 0;
+    while (i < n) {
+        _sr_gl_flat_normal(tri + t * 36, tri + t * 36 + 12, tri + t * 36 + 24, &nv);
+        _sink = _sink + load32(&nv);
+        t = t + 1;
+        if (t == m) { t = 0; }
+        i = i + 1;
+    }
+    bench_batch_stop(b, n / m);
+    bench_report(b);
+    return 0;
+}
+
 # Runs the glTF benches.
 fn main(): i64 {
     alloc_init();
@@ -47,6 +66,30 @@ fn main(): i64 {
     bench_load(bench_new("gltf/load_spec_ok"), buf, n, a, out, 2000);
     n = fixture("spec_float_stress.glb", buf, 262144);
     bench_load(bench_new("gltf/load_spec_float_stress"), buf, n, a, out, 50);
+    # 1,000 triangles, coordinates k/1024 for k in [-2^20, 2^20) from an LCG: exact in f32.
+    var tri = alloc(1000 * 36);
+    var seed = 20261202;
+    var q = 0;
+    var scale: f64 = 0.0009765625;
+    while (q < 9000) {
+        seed = (seed * 6364136223846793005 + 1442695040888963407) & 0x7FFFFFFFFFFFFFFF;
+        var k: f64 = f64_from(((seed >> 20) & 0x1FFFFF) - 1048576);
+        var c: f64 = k * scale;
+        store32(tri + q * 4, f32_from(c));
+        q = q + 1;
+    }
+    bench_flat(bench_new("gltf/flat_normal_1000"), tri, 1000, 100000);
+    var tie = alloc(36);
+    store32(tie, 0x45304000);
+    store32(tie + 4, 0x44340000);
+    store32(tie + 8, 0xC4812000);
+    store32(tie + 12, 0x45304000);
+    store32(tie + 16, 0x49920B38);
+    store32(tie + 20, 0xCA3E0ACC);
+    store32(tie + 24, 0x45305000);
+    store32(tie + 28, 0x4A9FD47A);
+    store32(tie + 32, 0x4983D940);
+    bench_flat(bench_new("gltf/flat_normal_near_tie"), tie, 1, 2000);
     return 0;
 }
 

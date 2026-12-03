@@ -11,10 +11,12 @@
 # superseded). The loaders also refuse what they can't read: data in an external file, and a joint below a non-joint
 # node below a joint (SrSkeleton has no place for the middle node's transform).
 #
-# **The reading** is still Rust 1.2.0's, until the readers' bite (handoff.md): missing normals are (0, 1, 0) where the
-# specification has implicit flat normals, every colour is white where COLOR_0 gives it, a normalized integer is
-# `c · f32(1/255)` where it is c/255 rounded once, a node's matrix is decomposed in f32 as `Transform::decomposed`
-# does, and an image given as a `data:` URL is empty. tests/gltf_pending.txt lists the rows that differ.
+# **The reading** is the specification's, each value exact and rounded once: implicit flat normals where a primitive
+# has no NORMAL (§3.7.2.1), COLOR_0, a normalized integer as c/k (§3.6.2.2), a JSON number as its binary64 narrowed
+# (JSON Encoding rule 7), a clip's duration over every channel with a node (§3.11.3), and an image's `data:` URL
+# decoded. Rust 1.2.0 read (0, 1, 0), white, c · f32(1/k), an integer rounded straight to f32, the kept channels and an
+# empty image. One step is still Rust's, until its bite (handoff.md): a node's matrix is decomposed in f32 as
+# `Transform::decomposed` does (tests/gltf_pending.txt).
 #
 # **bayan's limits** (L23): it refuses three valid documents, with a duplicate key (the later value wins, JSON Encoding
 # rule 4), an integer above i64::MAX, or nesting deeper than 128 (the `_bayan_` rows, pending).
@@ -275,16 +277,6 @@ fn _sr_gl_ctype(ai): i64 {
     return bayan_json_v_int(_sr_jg(_sr_gl_item(SR_GL_C_ACCESSORS, ai), "componentType")) & 0xFFFFFFFF;
 }
 
-# The f32 reciprocals gltf normalizes by (`255.0_f32.recip()` and so on), and −1.
-var _sr_gl_r255 = 0;
-var _sr_gl_r65535 = 0;
-var _sr_gl_r127 = 0;
-var _sr_gl_r32767 = 0;
-
-# The f32 of the small integer k.
-#must_use
-fn _sr_gl_i2f(k): i64 { return f32_from(f64_from(k)); }
-
 # Rust's f32::max(a, b): a NaN operand gives the other.
 #must_use
 fn _sr_gl_max32(a, b): i64 {
@@ -294,29 +286,33 @@ fn _sr_gl_max32(a, b): i64 {
     return a;
 }
 
-# Component c of an item at p of componentType ct as f32 bits, normalized as gltf's `into_f32` does: f32 as is,
-# u8 · (1/255), u16 · (1/65535), i8 · (1/127) and i16 · (1/32767) each at least −1.
+# Component c of an item at p of componentType ct as f32 bits: a float as it is; a normalized integer's value
+# (§3.6.2.2) max(c, −k) / k for k = 255, 65535, 127 or 32767, rounded once. The f64 quotient narrowed is that rounding:
+# for each 8- and 16-bit c it is never within f64's error of an f32 midpoint (checked over every c).
 #must_use
 fn _sr_gl_norm(ct, p, c): i64 {
-    if (_sr_gl_r255 == 0) {
-        var one = 0x3F800000;
-        _sr_gl_r255 = _sr_f32_div(one, _sr_gl_i2f(255));
-        _sr_gl_r65535 = _sr_f32_div(one, _sr_gl_i2f(65535));
-        _sr_gl_r127 = _sr_f32_div(one, _sr_gl_i2f(127));
-        _sr_gl_r32767 = _sr_f32_div(one, _sr_gl_i2f(32767));
-    }
-    var m1 = 0xBF800000;
     if (ct == 5126) { return load32(p + c * 4) & 0xFFFFFFFF; }
-    if (ct == 5121) { return _sr_f32_mul(_sr_gl_i2f(load8(p + c)), _sr_gl_r255); }
-    if (ct == 5123) { return _sr_f32_mul(_sr_gl_i2f(load16(p + c * 2)), _sr_gl_r65535); }
-    if (ct == 5120) {
-        var b = load8(p + c);
-        if (b >= 128) { b = b - 256; }
-        return _sr_gl_max32(_sr_f32_mul(_sr_gl_i2f(b), _sr_gl_r127), m1);
+    var v = 0;
+    var k = 255;
+    if (ct == 5121) {
+        v = load8(p + c);
+    } elif (ct == 5123) {
+        v = load16(p + c * 2);
+        k = 65535;
+    } elif (ct == 5120) {
+        v = load8(p + c);
+        if (v >= 128) { v = v - 256; }
+        k = 127;
+    } else {
+        v = load16(p + c * 2);
+        if (v >= 32768) { v = v - 65536; }
+        k = 32767;
     }
-    var h = load16(p + c * 2);
-    if (h >= 32768) { h = h - 65536; }
-    return _sr_gl_max32(_sr_f32_mul(_sr_gl_i2f(h), _sr_gl_r32767), m1);
+    if (v < 0 - k) { v = 0 - k; }
+    var x: f64 = f64_from(v);
+    var d: f64 = f64_from(k);
+    var q: f64 = x / d;
+    return f32_from(q);
 }
 
 # The accessor of the primitive attribute whose semantic is (kind, set), the last such key winning (gltf keeps the
@@ -333,14 +329,174 @@ fn _sr_gl_attr(at, kind, set): i64 {
     return found;
 }
 
+# ── implicit flat normals (§3.7.2.1) ────────────────────────────────────────────────
+
+var _SR_GL_EPS36: f64 = f32_to(0x2D800000);       # 2^-36: the fast path's slack, 8 times its error bound
+
+# The six products of positions whose sum is component i of (p1 − p0) × (p2 − p0), into t (six f64, each exact: a
+# product of two f32): with (j, k) the axes after i, c = j1·k2 − j1·k0 − j0·k2 − k1·j2 + k1·j0 + k0·j2 (the j0·k0
+# terms cancel).
+fn _sr_gl_fn_terms(p0, p1, p2, i, t) {
+    var j = ((i + 1) % 3) * 4;
+    var k = ((i + 2) % 3) * 4;
+    var j0: f64 = f32_to(load32(p0 + j));
+    var k0: f64 = f32_to(load32(p0 + k));
+    var j1: f64 = f32_to(load32(p1 + j));
+    var k1: f64 = f32_to(load32(p1 + k));
+    var j2: f64 = f32_to(load32(p2 + j));
+    var k2: f64 = f32_to(load32(p2 + k));
+    var zero: f64 = 0.0;
+    var nj1: f64 = zero - j1;
+    var nj0: f64 = zero - j0;
+    var nk1: f64 = zero - k1;
+    var t0: f64 = j1 * k2;
+    var t1: f64 = nj1 * k0;
+    var t2: f64 = nj0 * k2;
+    var t3: f64 = nk1 * j2;
+    var t4: f64 = k1 * j0;
+    var t5: f64 = k0 * j2;
+    store64(t, t0);
+    store64(t + 8, t1);
+    store64(t + 16, t2);
+    store64(t + 24, t3);
+    store64(t + 32, t4);
+    store64(t + 40, t5);
+    return t;
+}
+
+# _sr_step32's comparator for a flat normal's component i (at ctx + 8): the sign of |c_i| / |n| − m for the midpoint m
+# at ctx, as the exact sign of c_i² − m²·(c_0² + c_1² + c_2²) in src/crsum.cyr's accumulator. Each c_j is the exact
+# sum of its six distilled slots (at the address in ctx + 16, six f64 a component; a zero slot adds nothing), and m²
+# is exact (m has at most 25 significant bits). A negative m lies below every |c_i| / |n|.
+#must_use
+fn _sr_gl_fn_cmp(ctx): i64 {
+    var m: f64 = load64(ctx);
+    var zero: f64 = 0.0;
+    if (m < zero) { return 1; }
+    var acc[1072];
+    _sr_xs_clear(&acc);
+    var cs = load64(ctx + 16);
+    var ci = cs + load64(ctx + 8) * 48;
+    var fac: f64[3];
+    fac[0] = m * m;
+    var q = 0;
+    while (q < 6) {
+        var a: f64 = load64(ci + q * 8);
+        var r = 0;
+        while (a != zero && r < 6) {
+            var b: f64 = load64(ci + r * 8);
+            _sr_xs_prod(&acc, a, b, 0);
+            r = r + 1;
+        }
+        q = q + 1;
+    }
+    q = 0;
+    while (q < 18) {
+        fac[1] = load64(cs + q * 8);
+        var r0 = (q / 6) * 6;
+        var r2 = r0;
+        while (fac[1] != zero && r2 < r0 + 6) {
+            fac[2] = load64(cs + r2 * 8);
+            _sr_xs_prodn(&acc, &fac, 3, 1);
+            r2 = r2 + 1;
+        }
+        q = q + 1;
+    }
+    return _sr_xs_sign(&acc);
+}
+
+# The implicit flat normal of the triangle (p0, p1, p2) (each three f32) into out (three f32): each component of
+# n = (p1 − p0) × (p2 − p0), the counter-clockwise front's, over |n|, rounded once; (0, 0, 0) for a triangle of zero
+# area, which renders no fragment. A component of exactly 0 is +0: the fast path's for a +0 sum, the exact path's for
+# a sum of −0 products (−0 coordinates); one that rounds to zero keeps its sign.
+# - Fast path: each component of n distilled from its six exact products to within 2^-40 (src/crsum.cyr; the slots
+#   keep the exact sum), then |n| and the quotient in f64: within 2^-38.8 of the exact value, so when the interval
+#   ±2^-36 around it rounds to one f32, that is the answer.
+# - Exact path: _sr_step32 from that f32, each midpoint settled by _sr_gl_fn_cmp's exact sign over the slots.
+fn _sr_gl_flat_normal(p0, p1, p2, out) {
+    var cs: f64[18];
+    var zero: f64 = 0.0;
+    var i = 0;
+    while (i < 3) {
+        _sr_gl_fn_terms(p0, p1, p2, i, &cs + i * 48);
+        _sr_distill_tight(&cs + i * 48, 6);
+        i = i + 1;
+    }
+    var c0: f64 = cs[5];
+    var c1: f64 = cs[11];
+    var c2: f64 = cs[17];
+    var s: f64 = ((c0 * c0) + (c1 * c1)) + (c2 * c2);
+    if (s == zero) {
+        store32(out, 0);
+        store32(out + 4, 0);
+        store32(out + 8, 0);
+        return out;
+    }
+    var r: f64 = f64_sqrt(s);
+    var ctx[24];
+    store64(&ctx + 16, &cs);
+    i = 0;
+    while (i < 3) {
+        var ci: f64 = load64(&cs + i * 48 + 40);
+        var y: f64 = ci / r;
+        var ay: f64 = _sr_abs64(y);
+        var e: f64 = ay * _SR_GL_EPS36;
+        var res = f32_from(y - e);
+        if (res != f32_from(y + e)) {
+            store64(&ctx + 8, i);
+            res = _sr_step32(f32_from(ay), &_sr_gl_fn_cmp, &ctx);
+            if (y < zero) { res = res | 0x80000000; }
+        }
+        store32(out + i * 4, res);
+        i = i + 1;
+    }
+    return out;
+}
+
 # ── load_gltf_meshes ─────────────────────────────────────────────────────────────────
+
+# One primitive's attribute data for _sr_gl_vertex: positions (12 bytes each), TEXCOORD_0 and COLOR_0 (0 when
+# absent) with their componentTypes and element sizes, and COLOR_0's component count.
+var _sr_gl_vpos = 0;
+var _sr_gl_vuv = 0;
+var _sr_gl_vuct = 0;
+var _sr_gl_vusz = 0;
+var _sr_gl_vcol = 0;
+var _sr_gl_vcct = 0;
+var _sr_gl_vcsz = 0;
+var _sr_gl_vcn = 0;
+
+# The vertex v (an SrVertex3D, 48 bytes) from item j of the attributes, with the normal at nrm (three f32): UV (0, 0)
+# and colour (1, 1, 1, 1) when absent, a three-component colour's alpha 1.
+fn _sr_gl_vertex(v, j, nrm) {
+    store64(v, load64(_sr_gl_vpos + j * 12));
+    store32(v + 8, load32(_sr_gl_vpos + j * 12 + 8));
+    store64(v + 12, load64(nrm));
+    store32(v + 20, load32(nrm + 8));
+    if (_sr_gl_vuv != 0) {
+        store32(v + 24, _sr_gl_norm(_sr_gl_vuct, _sr_gl_vuv + j * _sr_gl_vusz, 0));
+        store32(v + 28, _sr_gl_norm(_sr_gl_vuct, _sr_gl_vuv + j * _sr_gl_vusz, 1));
+    } else {
+        store64(v + 24, 0);
+    }
+    store64(v + 32, 0x3F8000003F800000);
+    store64(v + 40, 0x3F8000003F800000);
+    var k = 0;
+    while (_sr_gl_vcol != 0 && k < _sr_gl_vcn) {
+        store32(v + 32 + k * 4, _sr_gl_norm(_sr_gl_vcct, _sr_gl_vcol + j * _sr_gl_vcsz, k));
+        k = k + 1;
+    }
+    return v;
+}
 
 # The meshes and embedded images of the glTF in [bytes, bytes + len), into out (an SrGltfMeshes) from the allocator a:
 # 0, or SR_ERR_MODEL (sr_gltf_last_error() says why: an invalid document, or data it needs in an external file). A
 # primitive that is not a triangle list is skipped with a WARN event; one with no positions is skipped (§3.7.2.1).
-# Missing normals are (0, 1, 0), missing UVs (0, 0), every colour white, and a mesh's material_index its primitive's
-# material or SR_MATERIAL_NONE. An image is the bytes of its view (copied), or empty for a URI. Mirrors
-# `load_gltf_meshes`.
+# A vertex is POSITION, NORMAL, TEXCOORD_0 (or (0, 0)) and COLOR_0 (or white; alpha 1 for RGB), normalized integers
+# read as c/k rounded once. Without NORMAL the normals are the implicit flat ones: each triangle gets its own three
+# vertices, the indices then 0, 1, 2, …. A mesh's material_index is its primitive's material or SR_MATERIAL_NONE. An
+# image is the bytes of its view, or of its `data:` URL (copied); empty when they are unavailable (an external file,
+# a `data:` URL that doesn't parse). Mirrors `load_gltf_meshes`.
 fn sr_load_gltf_meshes(bytes, len, a, out): i64 {
     store64(out, 0);
     store64(out + 8, 0);
@@ -358,19 +514,28 @@ fn sr_load_gltf_meshes(bytes, len, a, out): i64 {
         var iv = _sr_jidx(im, "bufferView");
         store64(imgs + k * 16, 0);
         store64(imgs + k * 16 + 8, 0);
+        store64(&sl, 0);
+        store64(&sl + 8, 0);
         if (iv >= 0) {
-            if (_sr_gl_view_slice(iv, &sl) == 1 && load64(&sl + 8) > 0) {
-                var n = load64(&sl + 8);
-                var cp = alloc_via(a, n);
-                if (cp == 0) { _sr_gl_fail("out of memory"); return SR_ERR_MODEL; }
-                var q = 0;
-                while (q < n) {
-                    store8(cp + q, load8(load64(&sl) + q));
-                    q = q + 1;
-                }
-                store64(imgs + k * 16, cp);
-                store64(imgs + k * 16 + 8, n);
+            _sr_gl_view_slice(iv, &sl);
+        } else {
+            var du = _sr_gc_data_url(_sr_jg(im, "uri"));
+            if (du != 0) {
+                store64(&sl, du);
+                store64(&sl + 8, _sr_gc_iv);
             }
+        }
+        var n = load64(&sl + 8);
+        if (n > 0) {
+            var cp = alloc_via(a, n);
+            if (cp == 0) { _sr_gl_fail("out of memory"); return SR_ERR_MODEL; }
+            var q = 0;
+            while (q < n) {
+                store8(cp + q, load8(load64(&sl) + q));
+                q = q + 1;
+            }
+            store64(imgs + k * 16, cp);
+            store64(imgs + k * 16 + 8, n);
         }
         k = k + 1;
     }
@@ -450,7 +615,6 @@ fn _sr_gl_primitive(p, a, m): i64 {
             g = g + 1;
         }
     }
-    var nn = 0;
     var nrm = 0;
     var na = _sr_gl_attr(at, 2, 0);
     if (na >= 0) {
@@ -458,57 +622,65 @@ fn _sr_gl_primitive(p, a, m): i64 {
             _sr_gl_fail("NORMAL's data is in an external resource, which this loader doesn't read");
             return 0 - 1;
         }
-        nn = _sr_gl_rn;
         nrm = _sr_gl_rd;
     }
-    var nu = 0;
-    var uv = 0;
-    var uct = 0;
+    _sr_gl_vpos = pos;
+    _sr_gl_vuv = 0;
     var ua = _sr_gl_attr(at, 5, 0);
     if (ua >= 0) {
-        uct = _sr_gl_ctype(ua);
-        var usz = 8;
-        if (uct == 5121) { usz = 2; }
-        if (uct == 5123) { usz = 4; }
-        if (_sr_gl_read(ua, usz) == 0) {
+        _sr_gl_vuct = _sr_gl_ctype(ua);
+        _sr_gl_vusz = 2 * _sr_gc_csize(_sr_gl_vuct);
+        if (_sr_gl_read(ua, _sr_gl_vusz) == 0) {
             _sr_gl_fail("TEXCOORD_0's data is in an external resource, which this loader doesn't read");
             return 0 - 1;
         }
-        nu = _sr_gl_rn;
-        uv = _sr_gl_rd;
+        _sr_gl_vuv = _sr_gl_rd;
     }
-    var vb = alloc_via(a, n * 48 + 8);
+    _sr_gl_vcol = 0;
+    var ca = _sr_gl_attr(at, 4, 0);
+    if (ca >= 0) {
+        _sr_gl_vcct = _sr_gl_ctype(ca);
+        _sr_gl_vcn = load64(_sr_gc_at + ca * 8);
+        _sr_gl_vcsz = _sr_gl_vcn * _sr_gc_csize(_sr_gl_vcct);
+        if (_sr_gl_read(ca, _sr_gl_vcsz) == 0) {
+            _sr_gl_fail("COLOR_0's data is in an external resource, which this loader doesn't read");
+            return 0 - 1;
+        }
+        _sr_gl_vcol = _sr_gl_rd;
+    }
+    var nv = n;
+    if (nrm == 0) { nv = ni; }
+    var vb = alloc_via(a, nv * 48 + 8);
     if (vb == 0) { _sr_gl_fail("out of memory"); return 0 - 1; }
-    var usz2 = 8;
-    if (uct == 5121) { usz2 = 2; }
-    if (uct == 5123) { usz2 = 4; }
-    var j = 0;
-    while (j < n) {
-        var v = vb + j * 48;
-        store64(v, load64(pos + j * 12));
-        store32(v + 8, load32(pos + j * 12 + 8));
-        if (j < nn) {
-            store64(v + 12, load64(nrm + j * 12));
-            store32(v + 20, load32(nrm + j * 12 + 8));
-        } else {
-            store32(v + 12, 0);
-            store32(v + 16, 0x3F800000);
-            store32(v + 20, 0);
+    if (nrm != 0) {
+        var j = 0;
+        while (j < n) {
+            _sr_gl_vertex(vb + j * 48, j, nrm + j * 12);
+            j = j + 1;
         }
-        if (j < nu) {
-            store32(v + 24, _sr_gl_norm(uct, uv + j * usz2, 0));
-            store32(v + 28, _sr_gl_norm(uct, uv + j * usz2, 1));
-        } else {
-            store64(v + 24, 0);
+    } else {
+        # Implicit flat normals: triangle t's corners become vertices t, t + 1, t + 2 (a valid list holds whole
+        # triangles), and the indices count up.
+        var fnrm[16];
+        var t = 0;
+        while (t < ni) {
+            var c0 = load32(ix + t * 4) & 0xFFFFFFFF;
+            var c1 = load32(ix + t * 4 + 4) & 0xFFFFFFFF;
+            var c2 = load32(ix + t * 4 + 8) & 0xFFFFFFFF;
+            _sr_gl_flat_normal(pos + c0 * 12, pos + c1 * 12, pos + c2 * 12, &fnrm);
+            _sr_gl_vertex(vb + t * 48, c0, &fnrm);
+            _sr_gl_vertex(vb + t * 48 + 48, c1, &fnrm);
+            _sr_gl_vertex(vb + t * 48 + 96, c2, &fnrm);
+            store32(ix + t * 4, t);
+            store32(ix + t * 4 + 4, t + 1);
+            store32(ix + t * 4 + 8, t + 2);
+            t = t + 3;
         }
-        store64(v + 32, 0x3F8000003F800000);
-        store64(v + 40, 0x3F8000003F800000);
-        j = j + 1;
     }
     var mat = _sr_jidx(p, "material");
     if (mat < 0) { mat = SR_MATERIAL_NONE; }
     store64(m, vb);
-    store64(m + 8, n);
+    store64(m + 8, nv);
     store64(m + 16, ix);
     store64(m + 24, ni);
     store64(m + 32, mat);
@@ -517,11 +689,17 @@ fn _sr_gl_primitive(p, a, m): i64 {
 
 # ── load_gltf_animations ─────────────────────────────────────────────────────────────
 
-# The f32 bits of a JSON number serde reads into an f32: an integer `as f32` (one rounding), a float's f64 narrowed.
+# The f32 bits of a JSON number: its binary64 (JSON Encoding rule 7; an integer's is the f64 nearest it) narrowed
+# once. Past 2^53 an integer rounded straight to f32 can differ: 2^60 + 2^36 + 1 is 2^60 + 2^36 as a binary64, an f32
+# midpoint, so 2^60.
 #must_use
 fn _sr_gl_f32(v): i64 {
-    if (_sr_jtag(v) == JTAG_INT) { return _sr_i64_to_f32(bayan_json_v_int(v)); }
-    var x: f64 = bayan_json_v_float(v);
+    var x: f64 = 0.0;
+    if (_sr_jtag(v) == JTAG_INT) {
+        x = f64_from(bayan_json_v_int(v));
+    } else {
+        x = bayan_json_v_float(v);
+    }
     return f32_from(x);
 }
 
@@ -674,8 +852,8 @@ fn _sr_gl_joint(nd, ib, j) {
 #   one). More than SR_MAX_JOINTS joints are all loaded, with a WARN event.
 # - Each animation is a clip (named "unnamed" when it has no name) over the first skin's joints: a channel without a
 #   node is ignored, and one whose node is not such a joint is skipped (DEBUG), as is a `weights` channel. Its
-#   keyframes are sr_build_keyframes' pairing, CUBICSPLINE tangents kept (ADR 0002 #13); its duration the largest
-#   last input time of the channels it keeps.
+#   keyframes are sr_build_keyframes' pairing, CUBICSPLINE tangents kept (ADR 0002 #13); its duration the latest
+#   input time of every channel with a node, kept or skipped (§3.11.3).
 # Mirrors `load_gltf_animations`.
 fn sr_load_gltf_animations(bytes, len, a, out): i64 {
     store64(out, 0);
@@ -807,6 +985,9 @@ fn _sr_gl_clip(an, jon, nn, a, cl): i64 {
         }
         var nt = _sr_gl_rn;
         var times = _sr_gl_rd;
+        # Every channel with a node counts towards the duration (§3.11.3), kept or not; its times are finite, at
+        # least 0 and increasing (checked), so the last is its latest.
+        dur = _sr_gl_max32(dur, load32(times + (nt - 1) * 4) & 0xFFFFFFFF);
         var ji = 0 - 1;
         if (jon != 0) { ji = load64(jon + node * 8); }
         if (ji < 0) {
@@ -850,10 +1031,6 @@ fn _sr_gl_clip(an, jon, nn, a, cl): i64 {
         while (e < nt) {
             store32(tcopy + e * 4, load32(times + e * 4));
             e = e + 1;
-        }
-        if (nt > 0) {
-            var last = load32(tcopy + (nt - 1) * 4) & 0xFFFFFFFF;
-            if ((last & 0x7F800000) != 0x7F800000) { dur = _sr_gl_max32(dur, last); }
         }
         var mode = SR_INTERPOLATION_LINEAR;
         var ip = _sr_jopt(sm, "interpolation");

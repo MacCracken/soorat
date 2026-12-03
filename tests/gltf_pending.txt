@@ -1,19 +1,10 @@
 # tests/gltf_pending.txt — gltf rows the port doesn't pass yet (tests/parity.tcyr counts them pending).
 #
-# tests/golden/gltf.tsv holds the glTF 2.0 specification's verdicts and outputs since Part 0e (ADR 0003); the port
-# still checks what gltf-json checked and reads as Rust 1.2.0 read. Each line is a row (function, fixture) it fails:
-# an invalid document it loads, or a valid one it refuses or reads otherwise. Listed rows are not replayed: after a
-# port change, replay the gltf module with every row (this list emptied) and keep only the rows that still fail.
-# The port's spec-loader bites empty it; delete the file then.
+# tests/golden/gltf.tsv holds the glTF 2.0 specification's verdicts and outputs since Part 0e (ADR 0003). The port
+# makes the specification's checks and reads per the specification, but for one step: a node's matrix is still
+# decomposed in f32 as `Transform::decomposed` does, where the model decomposes it exactly (each output its exact
+# value rounded once). Each line is a row (function, fixture) it fails. Listed rows are not replayed: after a port
+# change, replay the gltf module with every row (this list emptied) and keep only the rows that still fail. The exact
+# decomposition's bite empties it; delete the file then.
 #
-load_gltf_meshes count_float.glb
-load_gltf_meshes nesting_100.glb
-load_gltf_meshes extras_array.glb
-load_gltf_animations spec_anim.glb
 load_gltf_animations spec_matrix_joints.glb
-load_gltf_meshes spec_mesh_flat.glb
-load_gltf_meshes spec_mesh_layout.glb
-load_gltf_meshes spec_mesh_morph_skin.glb
-load_gltf_meshes spec_mesh_unorm.glb
-load_gltf_meshes spec_ok_skin_float.glb
-load_gltf_meshes spec_text_data_uri_image.gltf

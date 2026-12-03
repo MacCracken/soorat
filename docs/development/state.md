@@ -91,9 +91,9 @@ field by field. 292 golden rows over 146 fixtures:
 - 25 named under ADR #14: 11 inputs that panic Rust, and bayan's 6 differences from serde_json, filed as L23.
 
 Since Part 0e (ADR 0002 #62) the rows are the glTF 2.0 specification's, every invalid asset refused (the user's
-decision): 862 rows over 431 fixtures (146 recorded, 285 from `scripts/oracle/gen_gltf.py`). The port's verdicts are
-the specification's (`src/gltf_check.cyr`): it passes 839 rows, and the 11 in `tests/gltf_pending.txt` are its readers'
-outputs, still Rust's; 12 wait on bayan.
+decision): 884 rows over 442 fixtures (146 recorded, 296 from `scripts/oracle/gen_gltf.py`). The port's verdicts and
+reading are the specification's (`src/gltf_check.cyr`, `src/gltf.cyr`): it passes 871 rows. The one in
+`tests/gltf_pending.txt` is a matrix joint's decomposition, still Rust's f32 chain; 12 wait on bayan.
 
 `validate.py` re-derives every accepted document. All 63 M3 Rust tests and 81 items are ported. Loading `rich.glb` takes
 389 µs for both loaders, and the profile adds ~479 KB to a binary. Measurements: `port-parity.md` §4.8.
@@ -194,7 +194,7 @@ so the cross-target builds use `--locked`.
   `src/crmath_ext.cyr` are vendored (`scripts/vendor_crmath.py`). `src/main.cyr` is still the scaffold's smoke program.
 - **Port machinery (M0):**
   - `scripts/oracle/`: `validate.py` (the correctness reference, ADR 0003), `gen_layout.py` and `gen_tables.py`. The
-    Rust generator that recorded the corpus is deleted. `tests/golden/` holds 29 modules and 28,223 rows, no side table
+    Rust generator that recorded the corpus is deleted. `tests/golden/` holds 29 modules and 28,245 rows, no side table
     (no class C, E or R is left), and the glTF fixtures in `tests/golden/gltf/`.
     Re-derived from correctness: `math` (1,436 rows), `color` (3,439, 42 of them emitted), `lights` (1,077, 11 emitted),
     `tables` (5,259, 44 emitted), `color_optics` (1,762, 58 emitted), `sprite` (653, 15 emitted), `text` (492, 13
@@ -203,7 +203,7 @@ so the cross-target builds use `--locked`.
     (7,027, 55 emitted), `acoustic` (82, 1 emitted), `thermo` (24, 12 emitted), `fluid` (22, 14 emitted), `fluid_render`
     (169, 26 emitted), `thermo_render` (309, 73 emitted), `acoustic_render` (875, 123 emitted), `pbr_optics` (132, 18
     emitted) `layout` (19, from WGSL's layout rules), `render_graph` (435, from its contract), `lod` (776, 6 emitted),
-    `json` (299, 2 emitted) and `gltf` (862 from the glTF 2.0 specification, 570 emitted). The rest (`constants`, 18
+    `json` (299, 2 emitted) and `gltf` (884 from the glTF 2.0 specification, 592 emitted). The rest (`constants`, 18
     rows) still expect the Rust-recorded outputs (Part 0f, handoff.md);
   - `tests/parity.tcyr` with `parity_core.cyr`, `ulp.cyr` and the generated `layout_probe.cyr`: the replay;
   - `scripts/render_ref/`: the class-G scene definitions. The Rust renderer is deleted, and its renders in
