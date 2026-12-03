@@ -14,7 +14,7 @@ fn refused(f): i64 {
     store64(&err, 0);
     var b = pixel_buffer_zeroed(2, 2, f, &err);
     if (b == 0) { return 0; }
-    var t, v = SrTexture_from_pixel_buffer(0, 0, b, "refused");
+    var t, v = SrTexture_from_pixel_buffer(0, b);
     pixel_buffer_free(b);
     if (is_err_result(t) == 1 && v == SR_ERR_TEXTURE) { return 1; }
     return 0;

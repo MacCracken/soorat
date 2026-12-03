@@ -3008,3 +3008,38 @@ material's 1 × 1 texture and Color::WHITE factor, a material from a red texture
 bit, both under a validation error scope with no error (10 assertions). Rust tests 330 → 331; surface 530 → 537 (with
 lib.rs's re-export). **M6's first line of the plan (texture, render targets, compute, material) is done.**
 
+### 7.5 Part a reworked onto mabda's @public API (2026-12-03)
+
+**Why.** Part a's first cut called mabda's `@internal` wgpu FFI layer (`wgpu_device_create_texture`,
+`wgpu_queue_write_buffer`, `wgpu_device_create_bind_group`, …) with a device and a queue, as Rust's API reads. Surveying
+part b showed mabda's render tier is `@public` and context-based only, and mabda's README says the `@public` API
+(`gpu_buffer_*`, `gpu_texture_*`, `gpu_render_*`, …) is identical on wgpu, native AMD and native NVIDIA, while the wgpu
+path retires per chipset (AMD-on-wgpu deprecated in mabda 4.0.1; the dev box is AMD) and mabda's v5.1 gate waits on
+soorat running native. The maintainer chose to rework part a before part b.
+
+**What changed.** Every GPU function takes mabda's GpuContext (ADR 0002 #2, #3, #64–#67), and nothing in `src/` calls
+the wgpu layer:
+- storage buffers: `gpu_buffer_create` and `gpu_buffer_write` (no queue parameter now, and no label);
+- textures: `gpu_texture_create_2d_sampleable` with MABDA_TEXFMT_RGBA8_SRGB or _RGBA8, `gpu_texture_write`, a
+  `gpu_sampler_object_create` sampler; the view is in mabda's texture record, so SrTexture has no `view` field;
+- bind groups: `gpu_bind_group_new`, `gpu_bg_texture`, `gpu_bg_sampler`, `gpu_bind_group_create`;
+- `copy_texture_to_texture` is now mabda's own `gpu_texture_copy_rect` (soorat's `sr_copy_texture_to_texture` is gone);
+- releases take the ctx: `SrTexture_drop`, `SrTextureCache_drop`, `SrMaterial_drop`.
+
+**Tests.** The GPU programs use public calls too, so they run on any backend: mabda's error channel
+(`gpu_last_error`) replaces the wgpu validation scopes, and since public textures carry COPY_SRC, every upload now reads
+back byte for byte (`gpu_texture_read`): the 2 × 2 RGBA bytes, cornflower blue's and white's `to_rgba8` bytes, the
+PNG's decoded texels, the ranga buffer's 24 bytes, the default material's white texel. tests/gpu_texture.cyr 37,
+tests/gpu_ranga.cyr 8 and tests/gpu_material.cyr 12 assertions on the Radeon. Three mutations each fail
+tests/gpu_texture.cyr: an unpadded storage buffer (3 failures), the texture and sampler bindings swapped (9) and an upload
+one row short (1). The texture's format (sRGB or linear) isn't visible to a readback; sampling shows it, with the sprite
+pipeline's class G scenes. While rewriting, a hand-split PNG fixture lost a byte (36 + 35 for 37 + 34); the decode check
+caught it.
+
+**Ledgers.** Surface 537 → 534 ported, 95 → 98 n/a: `Texture::view` (in mabda's record), `copy_texture_to_texture`
+(mabda's) and lib.rs's re-export of the latter.
+
+**Superseded in §7.1–§7.4:** the storage buffer's queue parameter and labels, the validation-error-scope wording, the
+copy check and `sr_copy_texture_to_texture`, and the texture's TEXTURE_BINDING | COPY_DST usage (now mabda's public
+superset).
+

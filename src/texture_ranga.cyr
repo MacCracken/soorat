@@ -13,9 +13,10 @@ include "lib/ranga.cyr"
 
 # A texture from the RGBA8 PixelBuffer buffer (SrTexture_from_rgba, sRGB-encoded colour, the default sampler): Ok(an
 # SrTexture to free with SrTexture_drop) or Err(SR_ERR_TEXTURE) for another pixel format or a refused upload. Mirrors
-# `Texture::from_pixel_buffer`.
-fn SrTexture_from_pixel_buffer(device, queue, buffer, label): Result {
+# `Texture::from_pixel_buffer`; mabda's GpuContext stands for Rust's device and queue, and the label isn't carried
+# (src/texture.cyr).
+fn SrTexture_from_pixel_buffer(ctx, buffer): Result {
     if (pixel_buffer_format(buffer) != PF_RGBA8) { return Err(SR_ERR_TEXTURE); }
-    return SrTexture_from_rgba(device, queue, pixel_buffer_data(buffer), pixel_buffer_len(buffer),
-      pixel_buffer_width(buffer), pixel_buffer_height(buffer), label);
+    return SrTexture_from_rgba(ctx, pixel_buffer_data(buffer), pixel_buffer_len(buffer), pixel_buffer_width(buffer),
+      pixel_buffer_height(buffer));
 }

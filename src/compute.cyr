@@ -12,10 +12,11 @@
 # max_compute_workgroups_per_dimension instead of its Limits (tests/compute.tcyr pins both).
 #
 # **The helpers.** Rust's wrap mabda 1.0's `create_storage_buffer(_empty)`: usage STORAGE | COPY_DST, plus COPY_SRC
-# unless the buffer is read-only. The filled one is wgpu's `create_buffer_init`, which maps the buffer at creation and
-# pads its size to a multiple of 4 (at least 4), the padding zero. mabda 4.5.0's wgpu route exposes only the read-only
-# mapped range, so here the buffer is created at the padded size and filled through the queue, which is the extra
-# parameter (ADR 0002 #64); mabda's own helpers add COPY_SRC to every buffer, so soorat keeps Rust's rule itself.
+# unless the buffer is read-only. The filled one is wgpu's `create_buffer_init`, which pads its size to a multiple of 4
+# (at least 4), the padding zero. Here they are on mabda's @public API, which takes the GpuContext and is the same on
+# every backend (ADR 0002 #2, #3, #64): `gpu_buffer_create` at the padded size, filled by `gpu_buffer_write`. mabda's
+# public buffers have no label, so Rust's isn't carried; mabda's own helpers add COPY_SRC to every buffer, so soorat
+# keeps Rust's rule itself. A buffer is released with `gpu_buffer_release(ctx, buf)`.
 
 include "lib/mmap.cyr"
 include "lib/dynlib.cyr"
@@ -25,8 +26,8 @@ include "lib/mabda.cyr"
 # A storage buffer's usage: STORAGE | COPY_DST, and COPY_SRC (so it can be read back) unless read_only is 1.
 #must_use
 fn _sr_storage_usage(read_only): i64 {
-    var u = WGPU_BUFFER_USAGE_STORAGE | WGPU_BUFFER_USAGE_COPY_DST;
-    if (read_only != 1) { u = u | WGPU_BUFFER_USAGE_COPY_SRC; }
+    var u = GPU_BUFFER_USAGE_STORAGE | GPU_BUFFER_USAGE_COPY_DST;
+    if (read_only != 1) { u = u | GPU_BUFFER_USAGE_COPY_SRC; }
     return u;
 }
 
@@ -39,35 +40,35 @@ fn _sr_storage_init_size(len): i64 {
     return n;
 }
 
-# A storage buffer holding the len bytes at data, labelled label (a C string): its size padded as
-# _sr_storage_init_size says, the padding zero, filled through queue. Returns the buffer, or 0 when wgpu refuses it or
-# the padded copy can't be allocated (the buffer is then released). Mirrors `create_storage_buffer`.
-fn sr_create_storage_buffer(device, queue, data, len, label, read_only): i64 {
+# A storage buffer holding the len bytes at data: its size padded as _sr_storage_init_size says, the padding zero.
+# Returns mabda's buffer handle, or 0 when the buffer is refused or the padded copy can't be allocated (the buffer is
+# then released). Mirrors `create_storage_buffer`.
+fn sr_create_storage_buffer(ctx, data, len, read_only): i64 {
     _sr_debug("soorat::compute: creating storage buffer");
     var size = _sr_storage_init_size(len);
-    var buf = wgpu_device_create_buffer(device, wgpu_buffer_descriptor(label, _sr_storage_usage(read_only), size, 0));
+    var buf = gpu_buffer_create(ctx, size, _sr_storage_usage(read_only));
     if (buf == 0) { return 0; }
     if (len == 0) { return buf; }
     if (len == size) {
-        wgpu_queue_write_buffer(queue, buf, 0, data, len);
+        gpu_buffer_write(ctx, buf, 0, data, len);
         return buf;
     }
     # A write is a multiple of 4 bytes: copy the contents into a zeroed buffer of the padded size.
     var tmp = fl_alloc(size);
     if (tmp == 0) {
-        wgpu_buffer_release(buf);
+        gpu_buffer_release(ctx, buf);
         return 0;
     }
     memset(tmp, 0, size);
     memcpy(tmp, data, len);
-    wgpu_queue_write_buffer(queue, buf, 0, tmp, size);
+    gpu_buffer_write(ctx, buf, 0, tmp, size);
     fl_free(tmp);
     return buf;
 }
 
-# An empty storage buffer of size bytes, labelled label. Returns the buffer, or 0 when wgpu refuses it. Mirrors
+# An empty storage buffer of size bytes: mabda's buffer handle, or 0 when it is refused. Mirrors
 # `create_storage_buffer_empty`.
-fn sr_create_storage_buffer_empty(device, size, label, read_only): i64 {
+fn sr_create_storage_buffer_empty(ctx, size, read_only): i64 {
     _sr_debug("soorat::compute: creating empty storage buffer");
-    return wgpu_device_create_buffer(device, wgpu_buffer_descriptor(label, _sr_storage_usage(read_only), size, 0));
+    return gpu_buffer_create(ctx, size, _sr_storage_usage(read_only));
 }

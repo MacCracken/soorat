@@ -14,7 +14,7 @@ fn main(): i64 {
     var c = SrTextureCache_new();
     var k = 0;
     while (k < 256) {
-        _sr_tc_put(c, k * 0x9E37 + 3, 0, k + 1);         # spread ids, as an atlas's texture ids might be
+        _sr_tc_put(c, 0, k * 0x9E37 + 3, 0, k + 1);         # spread ids, as an atlas's texture ids might be
         k = k + 1;
     }
     var b = bench_new("texture/cache_lookup_1000");

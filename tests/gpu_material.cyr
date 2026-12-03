@@ -1,19 +1,18 @@
-# gpu_material.cyr — Material on a real device (scripts/gpu_test.sh material; M6 part a): the default material and one
-# from a coloured texture, each inside a validation error scope that must report wgpu's NoError; their fields are the
-# texture, the factor's exact bits and the bind group.
+# gpu_material.cyr — Material on a real device (scripts/gpu_test.sh material; M6 part a), on mabda's @public API: the
+# default material and one from a coloured texture, with mabda's error channel clear; their fields are the texture, the
+# factor's exact bits and the bind group, and the default's texture reads back white.
 
 include "tests/lib.cyr"
 include "src/compute.cyr"
 include "src/texture.cyr"
 include "src/material.cyr"
 
-# The mesh pipeline's material group: a float 2D texture at binding 0, a filtering sampler at 1.
-fn gm_layout(device): i64 {
-    var b = bglb_new();
-    bglb_texture_2d(b, WGPU_SHADER_STAGE_FRAGMENT);
-    bglb_sampler(b, WGPU_SHADER_STAGE_FRAGMENT);
-    return wgpu_device_create_bind_group_layout(device,
-      wgpu_bind_group_layout_descriptor("gm_material_layout", bglb_build_entries(b), 2));
+# The mesh pipeline's material group: a filterable float 2D texture at binding 0, a filtering sampler at 1.
+fn gm_layout(ctx): i64 {
+    var l = gpu_bind_group_layout_new();
+    gpu_bgl_texture(l, 0, GPU_STAGE_FRAGMENT, GPU_SAMPLE_FLOAT, GPU_VIEW_2D, 0);
+    gpu_bgl_sampler(l, 1, GPU_STAGE_FRAGMENT, GPU_SAMPLER_FILTERING);
+    return gpu_bind_group_layout_create(ctx, l);
 }
 
 # 1 when the 16 bytes at m + 8 are the colour c's.
@@ -34,36 +33,33 @@ fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
         println("gpu_material: no context");
         return 77;
     }
-    var device = gpu_ctx_device(ctx);
-    var queue = gpu_ctx_queue(ctx);
-    var msg: u8[512];
 
     test_group("gpu: default_material is a white texture with a white factor");
-    wgpu_device_push_error_scope(device, WGPU_ERROR_FILTER_VALIDATION);
-    var layout = gm_layout(device);
-    var t1, m1 = SrMaterial_default_material(device, queue, layout);
+    gpu_error_clear();
+    var layout = gm_layout(ctx);
+    var t1, m1 = SrMaterial_default_material(ctx, layout);
     assert(is_ok(t1) == 1, "Ok");
     var w, h = SrTexture_size(load64(m1));
     assert(w == 1 && h == 1, "a 1 x 1 texture");
+    var px: u8[8];
+    assert_eq(gpu_texture_read(ctx, load64(load64(m1)), &px, 4), 0, "its texel read back");
+    assert_eq(load32(&px), 0xFFFFFFFF, "white");
     assert_eq(gm_factor_is(m1, SR_COLOR_WHITE), 1, "the factor is Color::WHITE");
     assert(load64(m1 + 24) != 0, "a bind group");
-    memset(&msg, 0, 512);
-    assert_eq(wgpu_device_pop_error_scope(device, &msg, 512), WGPU_ERROR_TYPE_NO_ERROR, "no validation error");
+    assert_eq(gpu_last_error(), GPU_ERR_NONE, "no error");
 
     test_group("gpu: new takes the texture and copies the factor");
-    wgpu_device_push_error_scope(device, WGPU_ERROR_FILTER_VALIDATION);
-    var tt, tex = SrTexture_from_color(device, queue, SR_COLOR_RED);
+    var tt, tex = SrTexture_from_color(ctx, SR_COLOR_RED);
     assert(is_ok(tt) == 1, "a red texture");
-    var m2 = SrMaterial_new(device, layout, tex, SR_COLOR_CORNFLOWER_BLUE);
+    var m2 = SrMaterial_new(ctx, layout, tex, SR_COLOR_CORNFLOWER_BLUE);
     assert(m2 != 0 && load64(m2) == tex, "the texture is the material's");
     assert_eq(gm_factor_is(m2, SR_COLOR_CORNFLOWER_BLUE), 1, "the factor is cornflower blue's bits");
     assert(load64(m2 + 24) != 0, "a bind group");
-    SrMaterial_drop(m2);
-    SrMaterial_drop(m1);
-    memset(&msg, 0, 512);
-    assert_eq(wgpu_device_pop_error_scope(device, &msg, 512), WGPU_ERROR_TYPE_NO_ERROR, "no validation error");
+    SrMaterial_drop(ctx, m2);
+    SrMaterial_drop(ctx, m1);
+    assert_eq(gpu_last_error(), GPU_ERR_NONE, "no error");
 
-    wgpu_bind_group_layout_release(layout);
+    gpu_bind_group_layout_release(ctx, layout);
     gpu_context_release(ctx);
     return assert_summary();
 }

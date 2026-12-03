@@ -61,9 +61,9 @@ fn main() {
     assert(wg2(32, 32, 16, 0, 0, 0) == 1, "2D, y size 0");
 
     test_group("cyrius: storage buffer usage");
-    var rw = WGPU_BUFFER_USAGE_STORAGE | WGPU_BUFFER_USAGE_COPY_DST | WGPU_BUFFER_USAGE_COPY_SRC;
+    var rw = GPU_BUFFER_USAGE_STORAGE | GPU_BUFFER_USAGE_COPY_DST | GPU_BUFFER_USAGE_COPY_SRC;
     assert_eq(_sr_storage_usage(0), rw, "read-write: STORAGE | COPY_DST | COPY_SRC");
-    assert_eq(_sr_storage_usage(1), WGPU_BUFFER_USAGE_STORAGE | WGPU_BUFFER_USAGE_COPY_DST, "read-only: no COPY_SRC");
+    assert_eq(_sr_storage_usage(1), GPU_BUFFER_USAGE_STORAGE | GPU_BUFFER_USAGE_COPY_DST, "read-only: no COPY_SRC");
     assert_eq(rw, 0x8C, "WebGPU's bits: STORAGE 0x80, COPY_DST 0x8, COPY_SRC 0x4");
 
     test_group("cyrius: create_buffer_init's padded size");

@@ -1,16 +1,19 @@
-# texture.cyr — Rust 1.2.0's src/texture.rs (M6 part a): Texture, an RGBA8 GPU texture with its view and sampler;
-# TextureCache, textures and their bind groups by id; and the two mabda 1.0 helpers Rust re-exports that mabda 4.5.0
-# doesn't have, create_default_sampler and copy_texture_to_texture.
+# texture.cyr — Rust 1.2.0's src/texture.rs (M6 part a): Texture, an RGBA8 GPU texture with its sampler; TextureCache,
+# textures and their bind groups by id; and create_default_sampler, which Rust re-exports from mabda 1.0 and mabda 4.5.0
+# has no function of that name for.
 #
 # **OPTIONAL**: the `[lib.gpu]` profile (ADR 0002 #63). It includes mabda after mmap, dynlib and sakshi (mabda's README
 # order; src/compute.cyr includes the same four, which compile once), then the sankoch zlib bundle and chitra 1.4.1 for
 # from_bytes (probe P31; the maintainer put chitra in the profile).
 #
-# **Texture** (SrTexture) owns its three wgpu handles; SrTexture_drop releases them. from_rgba and
-# from_rgba_with_sampler hold sRGB-encoded colour (Rgba8UnormSrgb), from_rgba_linear linear data (Rgba8Unorm), each with
-# usage TEXTURE_BINDING | COPY_DST, one mip and one sample, as Rust's. mabda 4.5.0's texture_from_rgba makes linear
-# RGBA8 only, so soorat builds them from mabda's descriptors. A constructor given a sampler owns it, as Rust's moves it
-# in: on an error the sampler is released.
+# **mabda's @public API only** (ADR 0002 #2, #3, #65): a function takes mabda's GpuContext where Rust took a device
+# and a queue, and every GPU object is a mabda handle, so the same code runs on wgpu, native AMD and native NVIDIA. A
+# Texture is a sampleable mabda texture (`gpu_texture_create_2d_sampleable`, whose record carries its view) and a
+# sampler (`gpu_sampler_object_create`); SrTexture_drop releases both. from_rgba and from_rgba_with_sampler hold
+# sRGB-encoded colour (MABDA_TEXFMT_RGBA8_SRGB), from_rgba_linear linear data (MABDA_TEXFMT_RGBA8), one mip each, as
+# Rust's. mabda's public textures have no label, so Rust's isn't carried, and their usage adds COPY_SRC and
+# RENDER_ATTACHMENT to Rust's TEXTURE_BINDING | COPY_DST, so a texture's bytes can be read back (`gpu_texture_read`).
+# A constructor given a sampler owns it, as Rust's moves it in: on an error the sampler is released.
 #
 # The checks are Rust's, in its order: a zero size, the device's max_texture_dimension_2d, then the byte count w·h·4.
 # mabda's launcher creates the device with WebGPU's default limits, so that limit is 8192, MABDA_MAX_TEXTURE_DIM_2D;
@@ -20,6 +23,9 @@
 # from_bytes decodes PNG, JPEG, BMP or GIF with chitra into RGBA8 (Rust: the image crate's to_rgba8; probe P10, ADR
 # 0002 #15), budgeted at the largest texture the device accepts (8192·8192·4 bytes): a decompression bomb is refused
 # before it allocates, and any image past the budget would fail the dimension check anyway.
+#
+# Rust's copy_texture_to_texture is mabda's own `gpu_texture_copy_rect(ctx, src, 0, 0, dst, 0, 0, w, h)` (one
+# namespace), as CubemapTexture is mabda's cube texture.
 #
 # **TextureCache** maps a u64 id to a texture and its bind group: open addressing over a power-of-two table, since the
 # stdlib's u64 map can't hold key 0, the sprites' default texture id. Inserting an id already there replaces its entry,
@@ -33,103 +39,85 @@ include "lib/mabda.cyr"
 include "lib/sankoch-zlib.cyr"
 include "lib/chitra.cyr"
 
-# A texture, its default view and its sampler (wgpu handles), and its size in texels. Mirrors `Texture`.
-struct SrTexture { texture; view; sampler; width; height; }
+# A texture (a mabda texture record, its view in it), its sampler (a mabda sampler), and its size in texels. Mirrors
+# `Texture`.
+struct SrTexture { texture; sampler; width; height; }
 
 # Textures by id: `cap` slots of 32 bytes (id, 1 when used, the texture, its bind group), `count` used. Mirrors
 # `TextureCache`.
 struct SrTextureCache { slots; cap; count; }
 
-# ── the mabda 1.0 helpers ───────────────────────────────────────────────────────────
-
-# A sampler that clamps to the edge on every axis and filters nearest at every level (mabda 4.5.0's SAMPLER_NEAREST
-# preset, the same descriptor as Rust mabda 1.0's; its label is mabda's), or 0 when wgpu refuses it. Mirrors
-# `create_default_sampler`.
-fn sr_create_default_sampler(device): i64 {
-    return wgpu_device_create_sampler(device, sampler_descriptor(SAMPLER_NEAREST));
-}
-
-# Records into encoder a copy of mip 0 of source into mip 0 of dest, origin 0, width × height × 1. Mirrors
-# `copy_texture_to_texture`.
-fn sr_copy_texture_to_texture(encoder, source, dest, width, height) {
-    _sr_debug("soorat::texture: texture-to-texture copy");
-    wgpu_command_encoder_copy_texture_to_texture(encoder, wgpu_texel_copy_texture_info(source, 0),
-      wgpu_texel_copy_texture_info(dest, 0), wgpu_extent_3d(width, height, 1));
-    return 0;
+# A sampler that clamps to the edge on every axis and filters nearest for magnification, minification and mips, Rust
+# mabda 1.0's descriptor: a mabda sampler, or 0 when it is refused. Mirrors `create_default_sampler`.
+fn sr_create_default_sampler(ctx): i64 {
+    return gpu_sampler_object_create(ctx, GPU_FILTER_NEAREST, GPU_ADDRESS_CLAMP, GPU_COMPARE_NONE);
 }
 
 # ── Texture ─────────────────────────────────────────────────────────────────────────
 
-# The shared RGBA8 upload (Rust's from_rgba8_format): Ok(an SrTexture of format holding the len bytes at rgba as
+# The shared RGBA8 upload (Rust's from_rgba8_format): Ok(an SrTexture of format fmt holding the len bytes at rgba as
 # width × height texels, with sampler) or Err(SR_ERR_TEXTURE) for a zero or negative size, a dimension past the device's
 # limit, a byte count other than width·height·4, or a refusal; on an Err the sampler is released.
-fn _sr_tex_rgba8(device, queue, rgba, len, width, height, label, sampler, format): Result {
+fn _sr_tex_rgba8(ctx, rgba, len, width, height, sampler, fmt): Result {
     if (width <= 0 || height <= 0 || validate_dimensions(width, height, MABDA_MAX_TEXTURE_DIM_2D) != 0
       || len != width * height * 4) {
-        if (sampler != 0) { wgpu_sampler_release(sampler); }
+        if (sampler != 0) { gpu_sampler_object_release(ctx, sampler); }
         return Err(SR_ERR_TEXTURE);
     }
     _sr_debug("soorat::texture: uploading rgba8 texture");
-    var usage = WGPU_TEXTURE_USAGE_TEXTURE_BINDING | WGPU_TEXTURE_USAGE_COPY_DST;
-    var tex = wgpu_device_create_texture(device,
-      wgpu_texture_descriptor(label, usage, WGPU_TEXTURE_DIMENSION_2D, width, height, format));
+    var tex = gpu_texture_create_2d_sampleable(ctx, width, height, fmt);
     var t = fl_alloc(sizeof(SrTexture));
-    if (tex == 0 || t == 0) {
-        if (tex != 0) { wgpu_texture_release(tex); }
+    if (tex == 0 || t == 0 || gpu_texture_write(ctx, tex, rgba, len) != 0) {
+        if (tex != 0) { gpu_texture_release(ctx, tex); }
         if (t != 0) { fl_free(t); }
-        if (sampler != 0) { wgpu_sampler_release(sampler); }
+        if (sampler != 0) { gpu_sampler_object_release(ctx, sampler); }
         return Err(SR_ERR_TEXTURE);
     }
-    wgpu_queue_write_texture(queue, wgpu_texel_copy_texture_info(tex, 0), rgba, len,
-      wgpu_texel_copy_buffer_layout(0, 4 * width, height), wgpu_extent_3d(width, height, 1));
     store64(t, tex);
-    store64(t + 8, wgpu_texture_create_view(tex, wgpu_texture_view_descriptor(label, format,
-          WGPU_TEXTURE_VIEW_DIMENSION_2D)));
-    store64(t + 16, sampler);
-    store64(t + 24, width);
-    store64(t + 32, height);
+    store64(t + 8, sampler);
+    store64(t + 16, width);
+    store64(t + 24, height);
     return Ok(t);
 }
 
-# A texture of sRGB-encoded colour (Rgba8UnormSrgb) from the len RGBA8 bytes at rgba, width × height texels, with
-# sampler (owned): Ok(an SrTexture to free with SrTexture_drop) or Err(SR_ERR_TEXTURE). Mirrors
+# A texture of sRGB-encoded colour (MABDA_TEXFMT_RGBA8_SRGB) from the len RGBA8 bytes at rgba, width × height texels,
+# with sampler (owned): Ok(an SrTexture to free with SrTexture_drop) or Err(SR_ERR_TEXTURE). Mirrors
 # `Texture::from_rgba_with_sampler`.
-fn SrTexture_from_rgba_with_sampler(device, queue, rgba, len, width, height, label, sampler): Result {
-    return _sr_tex_rgba8(device, queue, rgba, len, width, height, label, sampler,
-      WGPU_TEXTURE_FORMAT_RGBA8_UNORM_SRGB);
+fn SrTexture_from_rgba_with_sampler(ctx, rgba, len, width, height, sampler): Result {
+    return _sr_tex_rgba8(ctx, rgba, len, width, height, sampler, MABDA_TEXFMT_RGBA8_SRGB);
 }
 
-# A texture of linear data (Rgba8Unorm: no sRGB decode on sampling; BRDF LUTs, normal and roughness maps), otherwise as
-# SrTexture_from_rgba_with_sampler. Mirrors `Texture::from_rgba_linear`.
-fn SrTexture_from_rgba_linear(device, queue, rgba, len, width, height, label, sampler): Result {
-    return _sr_tex_rgba8(device, queue, rgba, len, width, height, label, sampler, WGPU_TEXTURE_FORMAT_RGBA8_UNORM);
+# A texture of linear data (MABDA_TEXFMT_RGBA8: no sRGB decode on sampling; BRDF LUTs, normal and roughness maps),
+# otherwise as SrTexture_from_rgba_with_sampler. Mirrors `Texture::from_rgba_linear`.
+fn SrTexture_from_rgba_linear(ctx, rgba, len, width, height, sampler): Result {
+    return _sr_tex_rgba8(ctx, rgba, len, width, height, sampler, MABDA_TEXFMT_RGBA8);
 }
 
 # SrTexture_from_rgba_with_sampler with a new default sampler (sr_create_default_sampler). Mirrors
 # `Texture::from_rgba`.
-fn SrTexture_from_rgba(device, queue, rgba, len, width, height, label): Result {
-    var s = sr_create_default_sampler(device);
+fn SrTexture_from_rgba(ctx, rgba, len, width, height): Result {
+    var s = sr_create_default_sampler(ctx);
     if (s == 0) { return Err(SR_ERR_TEXTURE); }
-    return SrTexture_from_rgba_with_sampler(device, queue, rgba, len, width, height, label, s);
+    return SrTexture_from_rgba_with_sampler(ctx, rgba, len, width, height, s);
 }
 
 # A 1×1 texture of colour c: its bytes c's to_rgba8 (clamped, rounded half away from zero), stored as sRGB-encoded.
 # Mirrors `Texture::from_color`.
-fn SrTexture_from_color(device, queue, c): Result {
+fn SrTexture_from_color(ctx, c): Result {
     var b[8];
     SrColor_to_rgba8(c, &b);
-    return SrTexture_from_rgba(device, queue, &b, 4, 1, 1, "solid_color");
+    return SrTexture_from_rgba(ctx, &b, 4, 1, 1);
 }
 
 # A 1×1 white texture, the default for untextured sprites. Mirrors `Texture::white_pixel`.
-fn SrTexture_white_pixel(device, queue): Result {
-    return SrTexture_from_color(device, queue, SR_COLOR_WHITE);
+fn SrTexture_white_pixel(ctx): Result {
+    return SrTexture_from_color(ctx, SR_COLOR_WHITE);
 }
 
 # A texture from the len encoded bytes at bytes (PNG, JPEG, BMP or GIF), decoded to RGBA8 by chitra within the largest
 # texture's budget, then SrTexture_from_rgba: Ok(an SrTexture) or Err(SR_ERR_TEXTURE), a refused decode included.
 # Mirrors `Texture::from_bytes`.
-fn SrTexture_from_bytes(device, queue, bytes, len, label): Result {
+fn SrTexture_from_bytes(ctx, bytes, len): Result {
     _sr_debug("soorat::texture: loading texture from bytes");
     var err[8];
     store64(&err, 0);
@@ -138,31 +126,33 @@ fn SrTexture_from_bytes(device, queue, bytes, len, label): Result {
     if (img == 0) { return Err(SR_ERR_TEXTURE); }
     var w = chitra_image_width(img);
     var h = chitra_image_height(img);
-    var t, v = SrTexture_from_rgba(device, queue, chitra_image_pixels(img), w * h * 4, w, h, label);
+    var t, v = SrTexture_from_rgba(ctx, chitra_image_pixels(img), w * h * 4, w, h);
     chitra_image_free(img);
     if (is_err_result(t) == 1) { return Err(v); }
     return Ok(v);
 }
 
-# A bind group for t in layout: its view at binding 0 and its sampler at binding 1, the layout SpritePipeline's texture
-# group; the handle, or 0 when wgpu refuses it. Mirrors `Texture::bind_group`.
-fn SrTexture_bind_group(t, device, layout): i64 {
-    return wgpu_device_create_bind_group(device, wgpu_texture_bind_group_descriptor(layout, load64(t + 8),
-        load64(t + 16)));
+# A bind group for t in layout (a mabda bind group layout): its texture at binding 0 and its sampler at binding 1, the
+# layout of SpritePipeline's texture group; mabda's handle, or 0 when it is refused. Mirrors `Texture::bind_group`.
+fn SrTexture_bind_group(t, ctx, layout): i64 {
+    var g = gpu_bind_group_new(layout);
+    if (g == 0) { return 0; }
+    gpu_bg_texture(g, 0, load64(t));
+    gpu_bg_sampler(g, 1, load64(t + 8));
+    return gpu_bind_group_create(ctx, g);
 }
 
 # t's size in texels, (width, height). Mirrors `Texture::size`.
 #must_use
 fn SrTexture_size(t): (i64, i64) {
-    return (load64(t + 24), load64(t + 32));
+    return (load64(t + 16), load64(t + 24));
 }
 
-# Releases t's view, texture and sampler, and frees it (0 is ignored).
-fn SrTexture_drop(t) {
+# Releases t's texture and sampler, and frees it (0 is ignored).
+fn SrTexture_drop(ctx, t) {
     if (t == 0) { return 0; }
-    if (load64(t + 8) != 0) { wgpu_texture_view_release(load64(t + 8)); }
-    if (load64(t) != 0) { wgpu_texture_release(load64(t)); }
-    if (load64(t + 16) != 0) { wgpu_sampler_release(load64(t + 16)); }
+    if (load64(t) != 0) { gpu_texture_release(ctx, load64(t)); }
+    if (load64(t + 8) != 0) { gpu_sampler_object_release(ctx, load64(t + 8)); }
     fl_free(t);
     return 0;
 }
@@ -227,23 +217,23 @@ fn _sr_tc_grow(c): i64 {
 
 # Puts texture and its bind group bg (both owned) under id, releasing an entry already there. 0, or SR_ERR_TEXTURE when
 # bg is 0 or memory runs out (texture and bg are then released).
-fn _sr_tc_put(c, id, texture, bg): i64 {
+fn _sr_tc_put(c, ctx, id, texture, bg): i64 {
     if (bg == 0) {
-        SrTexture_drop(texture);
+        SrTexture_drop(ctx, texture);
         return SR_ERR_TEXTURE;
     }
     var p = _sr_tc_find(c, id);
     if (load64(p + 8) == 1) {
-        wgpu_bind_group_release(load64(p + 24));
-        SrTexture_drop(load64(p + 16));
+        gpu_bind_group_release(ctx, load64(p + 24));
+        SrTexture_drop(ctx, load64(p + 16));
         store64(p + 16, texture);
         store64(p + 24, bg);
         return 0;
     }
     if ((load64(c + 16) + 1) * 10 > load64(c + 8) * 7) {
         if (_sr_tc_grow(c) == 0) {
-            wgpu_bind_group_release(bg);
-            SrTexture_drop(texture);
+            gpu_bind_group_release(ctx, bg);
+            SrTexture_drop(ctx, texture);
             return SR_ERR_TEXTURE;
         }
         p = _sr_tc_find(c, id);
@@ -279,24 +269,24 @@ fn SrTextureCache_default(): i64 {
 # Inserts texture (owned) under id, with a bind group made for layout; an entry already under id is replaced and
 # released. 0, or SR_ERR_TEXTURE when the bind group is refused or memory runs out (texture released). Mirrors
 # `TextureCache::insert`.
-fn SrTextureCache_insert(c, id, texture, device, layout): i64 {
+fn SrTextureCache_insert(c, ctx, id, texture, layout): i64 {
     _sr_debug("soorat::texture: texture cache insert");
-    return _sr_tc_put(c, id, texture, SrTexture_bind_group(texture, device, layout));
+    return _sr_tc_put(c, ctx, id, texture, SrTexture_bind_group(texture, ctx, layout));
 }
 
 # Ok(the bind group of id), loading the texture from the len encoded bytes at bytes (SrTexture_from_bytes) and caching
 # it with a bind group for layout when id isn't cached; Err(SR_ERR_TEXTURE) when that load fails. Mirrors
 # `TextureCache::get_or_load`.
-fn SrTextureCache_get_or_load(c, id, device, queue, layout, bytes, len, label): Result {
+fn SrTextureCache_get_or_load(c, ctx, id, layout, bytes, len): Result {
     var p = _sr_tc_find(c, id);
     if (load64(p + 8) == 1) {
         _sr_debug("soorat::texture: texture cache hit");
         return Ok(load64(p + 24));
     }
-    var t, v = SrTexture_from_bytes(device, queue, bytes, len, label);
+    var t, v = SrTexture_from_bytes(ctx, bytes, len);
     if (is_err_result(t) == 1) { return Err(v); }
-    var bg = SrTexture_bind_group(v, device, layout);
-    if (_sr_tc_put(c, id, v, bg) != 0) { return Err(SR_ERR_TEXTURE); }
+    var bg = SrTexture_bind_group(v, ctx, layout);
+    if (_sr_tc_put(c, ctx, id, v, bg) != 0) { return Err(SR_ERR_TEXTURE); }
     return Ok(bg);
 }
 
@@ -336,7 +326,7 @@ fn SrTextureCache_is_empty(c): i64 {
 }
 
 # Releases every cached texture and bind group, and frees c (0 is ignored).
-fn SrTextureCache_drop(c) {
+fn SrTextureCache_drop(c, ctx) {
     if (c == 0) { return 0; }
     var slots = load64(c);
     var cap = load64(c + 8);
@@ -344,8 +334,8 @@ fn SrTextureCache_drop(c) {
     while (i < cap) {
         var p = slots + i * 32;
         if (load64(p + 8) == 1) {
-            wgpu_bind_group_release(load64(p + 24));
-            SrTexture_drop(load64(p + 16));
+            gpu_bind_group_release(ctx, load64(p + 24));
+            SrTexture_drop(ctx, load64(p + 16));
         }
         i = i + 1;
     }

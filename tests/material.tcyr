@@ -18,7 +18,7 @@ fn main() {
     m.bind_group = 0x2222;
     assert_eq(load64(&m), 0x1111, "the texture at 0");
     assert_eq(load64(&m + 24), 0x2222, "the bind group at 24, after the 16-byte factor at 8");
-    assert_eq(SrMaterial_drop(0), 0, "dropping none");
+    assert_eq(SrMaterial_drop(0, 0), 0, "dropping none");
 
     return assert_summary();
 }

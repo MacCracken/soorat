@@ -1,33 +1,24 @@
 # gpu_texture.cyr — the M6 part a GPU checks (scripts/gpu_test.sh texture): src/texture.cyr and src/compute.cyr on a
-# real device, through mabda's launcher. Each check that creates GPU objects runs inside a validation error scope and
-# requires wgpu's NoError, so a descriptor wgpu refuses fails here even when a handle comes back.
+# real device, through mabda's launcher and mabda's @public API only, so it runs on every backend. Each check clears
+# mabda's error channel first and requires it clear after (`gpu_last_error`): mabda creates each object inside a
+# validation scope and records a refusal there.
 #
-# What is exact here: the sizes, the buffers' padded size and contents read back, and the bytes a texture-to-texture
-# copy moves (read back from mabda's own texture records, which carry COPY_SRC; soorat's Texture, like Rust's, has
-# TEXTURE_BINDING | COPY_DST only, so its texels aren't read back). Sampling and drawing are the pipelines' (class G,
-# ADR 0003 #7), with the parts that follow.
+# What is exact here: the sizes; a texture's bytes, read back as uploaded (mabda's public textures carry COPY_SRC);
+# and a storage buffer's padded size and contents. Sampling and drawing are the pipelines' (class G, ADR 0003 #7).
 
 include "tests/lib.cyr"
 include "src/compute.cyr"
 include "src/texture.cyr"
 
-var _gt_device = 0;
-var _gt_queue = 0;
+var _gt_ctx = 0;
 
-# Opens a validation error scope on the device.
-fn gt_scope() {
-    wgpu_device_push_error_scope(_gt_device, WGPU_ERROR_FILTER_VALIDATION);
-    return 0;
-}
-
-# Closes the scope: 1 when wgpu reported no validation error in it, else 0 (its message printed).
+# 1 when mabda's error channel is clear, else 0 (its message printed); then clears it.
 fn gt_clean(): i64 {
-    var msg: u8[512];
-    memset(&msg, 0, 512);
-    var r = wgpu_device_pop_error_scope(_gt_device, &msg, 512);
-    if (r == WGPU_ERROR_TYPE_NO_ERROR) { return 1; }
-    print("    wgpu: ", 10);
-    println(&msg);
+    var e = gpu_last_error();
+    if (e == GPU_ERR_NONE) { return 1; }
+    print("    mabda: ", 11);
+    println(gpu_last_error_message());
+    gpu_error_clear();
     return 0;
 }
 
@@ -51,153 +42,150 @@ var _GT_PNG: u8[71];
 
 # A 2 × 1 RGBA8 PNG: opaque red, then blue at alpha 128 (zlib-compressed IDAT, CRCs included).
 fn gt_png(): i64 {
-    gt_unhex(&_GT_PNG, "89504e470d0a1a0a0000000d4948445200000002000000010806000000f4227f8a000000", 36);
-    gt_unhex(&_GT_PNG + 36, "0e49444154789c63f8cfc000420d000f7a037e77e97f970000000049454e44ae426082", 35);
+    gt_unhex(&_GT_PNG, "89504e470d0a1a0a0000000d4948445200000002000000010806000000f4227f8a0000000e", 37);
+    gt_unhex(&_GT_PNG + 37, "49444154789c63f8cfc000420d000f7a037e77e97f970000000049454e44ae426082", 34);
     return &_GT_PNG;
 }
 
-# A bind group layout for SpritePipeline's texture group: a float 2D texture at binding 0, a filtering sampler at 1.
+# SpritePipeline's texture group layout: a filterable float 2D texture at binding 0, a filtering sampler at 1.
 fn gt_texture_layout(): i64 {
-    var b = bglb_new();
-    bglb_texture_2d(b, WGPU_SHADER_STAGE_FRAGMENT);
-    bglb_sampler(b, WGPU_SHADER_STAGE_FRAGMENT);
-    var desc = wgpu_bind_group_layout_descriptor("gt_texture_layout", bglb_build_entries(b), 2);
-    return wgpu_device_create_bind_group_layout(_gt_device, desc);
+    var l = gpu_bind_group_layout_new();
+    gpu_bgl_texture(l, 0, GPU_STAGE_FRAGMENT, GPU_SAMPLE_FLOAT, GPU_VIEW_2D, 0);
+    gpu_bgl_sampler(l, 1, GPU_STAGE_FRAGMENT, GPU_SAMPLER_FILTERING);
+    return gpu_bind_group_layout_create(_gt_ctx, l);
+}
+
+# 1 when the n bytes of t's texture read back equal the n at want.
+fn gt_reads_back(t, want, n): i64 {
+    var got: u8[64];
+    memset(&got, 0, 64);
+    if (gpu_texture_read(_gt_ctx, load64(t), &got, n) != 0) { return 0; }
+    return memeq(&got, want, n);
 }
 
 # The texture checks.
 fn gt_textures() {
+    var ctx = _gt_ctx;
     var px: u8[16];
     var i = 0;
     while (i < 16) {
-        store8(&px + i, i * 16);
+        store8(&px + i, i * 16 + 1);
         i = i + 1;
     }
 
-    test_group("gpu: from_rgba makes a 2 x 2 sRGB texture");
-    gt_scope();
-    var t1, v1 = SrTexture_from_rgba(_gt_device, _gt_queue, &px, 16, 2, 2, "gt_srgb");
+    test_group("gpu: from_rgba makes a 2 x 2 sRGB texture holding its bytes");
+    gpu_error_clear();
+    var t1, v1 = SrTexture_from_rgba(ctx, &px, 16, 2, 2);
     assert(is_ok(t1) == 1, "Ok");
+    if (is_ok(t1) != 1) { return 0; }
     var w1, h1 = SrTexture_size(v1);
     assert(w1 == 2 && h1 == 2, "size (2, 2)");
-    assert(load64(v1) != 0 && load64(v1 + 8) != 0 && load64(v1 + 16) != 0, "texture, view and sampler");
-    assert(gt_clean() == 1, "no validation error");
+    assert(load64(v1) != 0 && load64(v1 + 8) != 0, "texture and sampler");
+    assert_eq(gt_reads_back(v1, &px, 16), 1, "the 16 bytes read back as uploaded");
+    assert(gt_clean() == 1, "no error");
 
     test_group("gpu: from_rgba_linear with a given sampler");
-    gt_scope();
-    var t2, v2 = SrTexture_from_rgba_linear(_gt_device, _gt_queue, &px, 16, 2, 2, "gt_linear",
-      sr_create_default_sampler(_gt_device));
+    var t2, v2 = SrTexture_from_rgba_linear(ctx, &px, 16, 2, 2, sr_create_default_sampler(ctx));
     assert(is_ok(t2) == 1, "Ok");
-    assert(gt_clean() == 1, "no validation error");
+    if (is_ok(t2) != 1) { return 0; }
+    assert_eq(gt_reads_back(v2, &px, 16), 1, "its bytes");
+    assert(gt_clean() == 1, "no error");
 
-    test_group("gpu: from_color and white_pixel are 1 x 1");
-    gt_scope();
-    var t3, v3 = SrTexture_from_color(_gt_device, _gt_queue, SR_COLOR_CORNFLOWER_BLUE);
-    var t4, v4 = SrTexture_white_pixel(_gt_device, _gt_queue);
+    test_group("gpu: from_color and white_pixel are 1 x 1 of to_rgba8's bytes");
+    var t3, v3 = SrTexture_from_color(ctx, SR_COLOR_CORNFLOWER_BLUE);
+    var t4, v4 = SrTexture_white_pixel(ctx);
     assert(is_ok(t3) == 1 && is_ok(t4) == 1, "Ok");
+    if (is_ok(t3) != 1 || is_ok(t4) != 1) { return 0; }
     var w3, h3 = SrTexture_size(v3);
-    var w4, h4 = SrTexture_size(v4);
-    assert(w3 == 1 && h3 == 1 && w4 == 1 && h4 == 1, "1 x 1");
-    assert(gt_clean() == 1, "no validation error");
+    assert(w3 == 1 && h3 == 1, "1 x 1");
+    var cb: u8[8];
+    SrColor_to_rgba8(SR_COLOR_CORNFLOWER_BLUE, &cb);
+    assert_eq(gt_reads_back(v3, &cb, 4), 1, "cornflower blue's to_rgba8 bytes");
+    var wb: u8[8];
+    store32(&wb, 0xFFFFFFFF);
+    assert_eq(gt_reads_back(v4, &wb, 4), 1, "white: 255 255 255 255");
+    assert(gt_clean() == 1, "no error");
 
     test_group("gpu: from_bytes decodes a PNG; not an image is Err(Texture)");
-    gt_scope();
-    var t5, v5 = SrTexture_from_bytes(_gt_device, _gt_queue, gt_png(), 71, "gt_png");
+    var t5, v5 = SrTexture_from_bytes(ctx, gt_png(), 71);
     assert(is_ok(t5) == 1, "the PNG loads");
+    if (is_ok(t5) != 1) { return 0; }
     var w5, h5 = SrTexture_size(v5);
     assert(w5 == 2 && h5 == 1, "size (2, 1)");
-    var t6, v6 = SrTexture_from_bytes(_gt_device, _gt_queue, &px, 16, "gt_garbage");
+    var pngpx: u8[8];
+    store32(&pngpx, 0xFF0000FF);                  # red, opaque
+    store32(&pngpx + 4, 0x80FF0000);              # blue, alpha 128
+    assert_eq(gt_reads_back(v5, &pngpx, 8), 1, "the decoded texels");
+    var t6, v6 = SrTexture_from_bytes(ctx, &px, 16);
     assert(is_err_result(t6) == 1 && v6 == SR_ERR_TEXTURE, "16 bytes of no format");
-    var t7, v7 = SrTexture_from_bytes(_gt_device, _gt_queue, gt_png(), 40, "gt_truncated");
+    var t7, v7 = SrTexture_from_bytes(ctx, gt_png(), 40);
     assert(is_err_result(t7) == 1 && v7 == SR_ERR_TEXTURE, "a truncated PNG");
-    assert(gt_clean() == 1, "no validation error");
+    gpu_error_clear();
 
     test_group("gpu: bind_group in the sprite texture layout");
-    gt_scope();
     var layout = gt_texture_layout();
-    var bg = SrTexture_bind_group(v1, _gt_device, layout);
+    var bg = SrTexture_bind_group(v1, ctx, layout);
     assert(layout != 0 && bg != 0, "layout and bind group");
-    assert(gt_clean() == 1, "no validation error");
-    wgpu_bind_group_release(bg);
+    assert(gt_clean() == 1, "no error");
+    gpu_bind_group_release(ctx, bg);
 
     test_group("gpu: TextureCache inserts, loads once, replaces and drops");
-    gt_scope();
     var c = SrTextureCache_new();
-    assert_eq(SrTextureCache_insert(c, 0, v2, _gt_device, layout), 0, "insert id 0");
-    var g1, b1 = SrTextureCache_get_or_load(c, 9, _gt_device, _gt_queue, layout, gt_png(), 71, "gt_cached");
+    assert_eq(SrTextureCache_insert(c, ctx, 0, v2, layout), 0, "insert id 0");
+    var g1, b1 = SrTextureCache_get_or_load(c, ctx, 9, layout, gt_png(), 71);
     assert(is_ok(g1) == 1 && b1 != 0, "id 9 loads");
-    var g2, b2 = SrTextureCache_get_or_load(c, 9, _gt_device, _gt_queue, layout, &px, 16, "gt_not_loaded");
+    var g2, b2 = SrTextureCache_get_or_load(c, ctx, 9, layout, &px, 16);
     assert(is_ok(g2) == 1 && b2 == b1, "a hit returns the cached bind group, the bytes unread");
-    var g3, b3 = SrTextureCache_get_or_load(c, 5, _gt_device, _gt_queue, layout, &px, 16, "gt_garbage");
+    var g3, b3 = SrTextureCache_get_or_load(c, ctx, 5, layout, &px, 16);
     assert(is_err_result(g3) == 1 && b3 == SR_ERR_TEXTURE, "a miss that can't load is Err(Texture)");
     assert(SrTextureCache_len(c) == 2 && SrTextureCache_contains(c, 0) == 1 && SrTextureCache_contains(c, 5) == 0,
       "two cached, the failed load not among them");
     assert(SrTextureCache_get(c, 0) == v2 && SrTextureCache_get_bind_group(c, 9) == b1, "get and get_bind_group");
-    assert_eq(SrTextureCache_insert(c, 0, v3, _gt_device, layout), 0, "insert over id 0");
+    assert_eq(SrTextureCache_insert(c, ctx, 0, v3, layout), 0, "insert over id 0");
     assert(SrTextureCache_len(c) == 2 && SrTextureCache_get(c, 0) == v3, "replaced, still two");
-    SrTextureCache_drop(c);
-    assert(gt_clean() == 1, "no validation error");
+    SrTextureCache_drop(c, ctx);
+    gpu_error_clear();
 
-    SrTexture_drop(v1);
-    SrTexture_drop(v4);
-    SrTexture_drop(v5);
-    wgpu_bind_group_layout_release(layout);
+    SrTexture_drop(ctx, v1);
+    SrTexture_drop(ctx, v4);
+    SrTexture_drop(ctx, v5);
+    gpu_bind_group_layout_release(ctx, layout);
     return 0;
 }
 
-# The storage buffer and copy checks, through mabda's context for the readbacks.
-fn gt_buffers_and_copy(ctx) {
+# The storage buffer checks.
+fn gt_buffers() {
+    var ctx = _gt_ctx;
     test_group("gpu: create_storage_buffer pads to 4 and reads back its contents");
-    gt_scope();
+    gpu_error_clear();
     var five: u8[8];
     var i = 0;
     while (i < 5) {
         store8(&five + i, 0xA0 + i);
         i = i + 1;
     }
-    var sb = sr_create_storage_buffer(_gt_device, _gt_queue, &five, 5, "gt_storage", 0);
+    var sb = sr_create_storage_buffer(ctx, &five, 5, 0);
     assert(sb != 0, "a buffer");
-    assert_eq(wgpu_buffer_get_size(sb), 8, "5 bytes padded to 8");
-    var back: u8[8];
-    memset(&back, 0x55, 8);
-    assert_eq(gpu_buffer_read(ctx, sb, 0, &back, 8), 0, "read back");
+    var back: u8[16];
+    memset(&back, 0x55, 16);
+    assert_eq(gpu_buffer_read(ctx, sb, 0, &back, 8), 0, "8 bytes read back");
     assert(load8(&back) == 0xA0 && load8(&back + 4) == 0xA4, "the contents");
     assert(load8(&back + 5) == 0 && load8(&back + 7) == 0, "zero padding");
-    var ro = sr_create_storage_buffer(_gt_device, _gt_queue, &five, 4, "gt_readonly", 1);
-    assert(ro != 0 && wgpu_buffer_get_size(ro) == 4, "a read-only buffer of 4");
-    var eb = sr_create_storage_buffer_empty(_gt_device, 64, "gt_empty", 0);
-    assert(eb != 0 && wgpu_buffer_get_size(eb) == 64, "an empty buffer of 64");
-    assert(gt_clean() == 1, "no validation error");
-    wgpu_buffer_release(sb);
-    wgpu_buffer_release(ro);
-    wgpu_buffer_release(eb);
-
-    test_group("gpu: copy_texture_to_texture moves every texel");
-    gt_scope();
-    var data: u8[64];
-    i = 0;
-    while (i < 64) {
-        store8(&data + i, (i * 37 + 11) & 0xFF);
-        i = i + 1;
-    }
-    var src = gpu_texture_create_2d_rgba8(ctx, 4, 4);
-    var dst = gpu_texture_create_2d_rgba8(ctx, 4, 4);
-    assert(src != 0 && dst != 0, "two 4 x 4 textures");
-    assert_eq(gpu_texture_write(ctx, src, &data, 64), 0, "source written");
-    var enc = wgpu_device_create_command_encoder(_gt_device, 0);
-    sr_copy_texture_to_texture(enc, load64(src), load64(dst), 4, 4);
-    wgpu_queue_submit_one(_gt_queue, wgpu_command_encoder_finish(enc, 0));
-    var got: u8[64];
-    memset(&got, 0, 64);
-    assert_eq(gpu_texture_read(ctx, dst, &got, 64), 0, "destination read back");
-    assert_eq(memeq(&got, &data, 64), 1, "64 bytes equal");
-    assert(gt_clean() == 1, "no validation error");
-    gpu_texture_release(ctx, src);
-    gpu_texture_release(ctx, dst);
+    assert(gpu_buffer_read(ctx, sb, 0, &back, 12) != 0, "a 12-byte read is refused: the buffer is 8");
+    gpu_error_clear();
+    var ro = sr_create_storage_buffer(ctx, &five, 4, 1);
+    assert(ro != 0, "a read-only buffer");
+    var eb = sr_create_storage_buffer_empty(ctx, 64, 0);
+    assert(eb != 0, "an empty buffer of 64");
+    assert_eq(gpu_buffer_read(ctx, eb, 0, &back, 16), 0, "readable: COPY_SRC");
+    assert(gt_clean() == 1, "no error");
+    gpu_buffer_release(ctx, sb);
+    gpu_buffer_release(ctx, ro);
+    gpu_buffer_release(ctx, eb);
     return 0;
 }
 
-# The launcher's entry: the device from its pre-init, then every check. Exit code: failed assertions, or 77 without
+# The launcher's entry: the context from its pre-init, then every check. Exit code: failed assertions, or 77 without
 # an adapter.
 fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
     wgpu_ffi_init_table(fn_table_ptr);
@@ -210,10 +198,9 @@ fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
         println("gpu_texture: no context");
         return 77;
     }
-    _gt_device = gpu_ctx_device(ctx);
-    _gt_queue = gpu_ctx_queue(ctx);
+    _gt_ctx = ctx;
     gt_textures();
-    gt_buffers_and_copy(ctx);
+    gt_buffers();
     gpu_context_release(ctx);
     return assert_summary();
 }

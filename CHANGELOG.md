@@ -687,6 +687,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **M6: `Material`** (port-parity §7.4; ADR 0002 #67): `src/material.cyr` in `[lib.gpu]` and `[lib.ranga]`, a mesh's
     base-colour texture, colour factor and bind group, owned; `new` and `default_material`. tests/material.tcyr (Rust's
     one test, as the struct's layout) and tests/gpu_material.cyr on the device (10 assertions).
+  - **M6 part a reworked onto mabda's @public API** (port-parity §7.5; ADR 0002 #64–#67; the maintainer's call). Every
+    GPU function takes mabda's GpuContext and nothing in `src/` calls mabda's `@internal` wgpu layer, so the GPU half runs
+    on wgpu, native AMD and native NVIDIA alike. Textures are sampleable mabda textures with a mabda sampler (no `view`
+    field: mabda's record holds it); `copy_texture_to_texture` is mabda's `gpu_texture_copy_rect`; the storage buffers
+    lose their queue parameter and labels. The GPU tests use public calls too and now read every upload back byte for
+    byte (37 + 8 + 12 assertions on the Radeon).
 
 ### Fixed (M5)
 - The water's normals (`sr_shallow_water_to_mesh`, through `src/viz.cyr`'s height-field builder) took pravash's f64

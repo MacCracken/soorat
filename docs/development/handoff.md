@@ -25,7 +25,7 @@ We are porting **away from Rust to Cyrius**.
 - **Rust 1.2.0** (tag `1.2.0`) is frozen in `rust-old/` as the functionality reference.
 - **The Cyrius port (2.0.0) has M0–M5 ported, the whole CPU track, and Part 0 is complete** (2026-12-03). The
   maintainer's last commit is `2778864` ("m6 pta", part a's first bite); part a's second and third bites (texture,
-  the GPU harness, the ranga profile) and `material` are uncommitted in this tree.
+  the GPU harness, the ranga profile), `material` and part a's rework onto mabda's public API are uncommitted.
   - **Every golden row expects the correct value** (ADR 0003): 28,249 rows in 29 modules, all class A, compared bit
     for bit. 26,975 sit on the inputs the deleted Rust generator chose, and 1,274 were emitted for edges and
     near-ties. Each header names its reference: `validate.py`, or `gen_layout.py` for `layout`. No side table is left.
@@ -535,6 +535,11 @@ This is large, so take small bites (CLAUDE.md, *Task Sizing*), each gated.
      - **Still to do from part a:** record `texture/cache_lookup_1000` in a quiet full bench run.
      - **`material.rs`: done 2026-12-03** (port-parity §7.4, ADR 0002 #67): `src/material.cyr` in `[lib.gpu]` and
        `[lib.ranga]`, tests/material.tcyr and tests/gpu_material.cyr.
+     - **Part a reworked onto mabda's @public API: done 2026-12-03** (port-parity §7.5, the maintainer's call): every
+       GPU function takes the GpuContext; nothing in `src/` calls mabda's `@internal` wgpu layer. **Keep it that way**:
+       the render tier part b needs (`gpu_shader_module_create`, `gpu_pipeline_desc_*`, `gpu_render_pipeline_create_desc`,
+       `gpu_render_pass_*`, `gpu_render_target_*`) is public, and scripts/probes/gpu/src/p6_mb1.cyr shows each of
+       soorat's pipelines built through it, with a sprite drawn and read back.
      - **Next: part b**, `pipeline.rs` (sprites), `debug_draw.rs` (lines) and `mesh_pipeline.rs`: the first
        pixels, so class G's analytic scenes (ADR 0003 #7) arrive with them.
    - `pipeline.rs` (sprites), `debug_draw.rs` (lines) and `mesh_pipeline.rs`;

@@ -58,7 +58,8 @@ layout rules) through an independent model.
 - **Class-E transcendentals are correctly rounded:** f64 `sin`/`cos`/`acos` from `src/crmath.cyr`, and `exp`/`log10`
   from `src/crmath_ext.cyr` in the `acoustics` profile (kimiya's, vendored by `scripts/vendor_crmath.py`; never edit
   them). ganita's are up to 2 ulp off, which shows wherever a formula cancels.
-- **GPU access goes through mabda only.** No wgpu-native FFI in soorat.
+- **GPU access goes through mabda only.** No wgpu-native FFI in soorat, and only mabda's `@public` API (`gpu_*`, taking
+  the GpuContext), never its `@internal` wgpu layer (`wgpu_*`), so the GPU half runs on every mabda backend (M6).
 - **Optional dependencies are profiles** (M1): the code is a file outside `[lib]`, bundled by `[lib.<feature>]`
   (`optics`: prakash; `serde` and `gltf`: bayan, whose tables cost every including binary ~372 KB; `physics-debug`:
   impetus; `acoustics`: goonj and hisab, ~329 KB; `thermo`: ushma, hisab and the bayan ushma reads JSON with, ~712 KB;

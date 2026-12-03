@@ -150,6 +150,10 @@ EXCEPTIONS = {
     "render_target::RenderTarget": "mabda's RenderTarget: `render_target_*`; one namespace (ADR 0002 #3)",
     "render_target::RenderTargetBuilder": "mabda's RenderTargetBuilder: `rtb_*`; one namespace (ADR 0002 #3)",
     "texture::validate_dimensions": "mabda's `validate_dimensions(w, h, max_dim)`; one namespace (ADR 0002 #3)",
+    "texture::copy_texture_to_texture": "mabda's `gpu_texture_copy_rect(ctx, src, 0, 0, dst, 0, 0, w, h)` on its @public "
+                                        "API; one namespace (ADR 0002 #3, #65)",
+    "texture::Texture::view": "mabda's texture record carries its view, which `gpu_bg_texture` binds: SrTexture holds the "
+                              "record and the sampler (ADR 0002 #65)",
     "texture::CubemapTexture": "mabda's cube texture: `gpu_texture_create_cube(ctx, size, fmt, mip_count)` (6 layers, a "
                                "cube view) and `gpu_texture_write_layer_level` per face (each face's exact size "
                                "checked), with `sr_create_default_sampler` for 1.0's sampler; one namespace (ADR 0002 #3)",
