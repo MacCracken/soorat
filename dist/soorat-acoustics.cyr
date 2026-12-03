@@ -15294,13 +15294,15 @@ fn SrCameraUniforms_set_model(cam, model) {
 
 # --- post_uniforms.cyr ---
 
-# post_uniforms.cyr — the CPU half of Rust 1.2.0's src/hdr.rs and src/postprocess.rs (M8 part a): BloomUniforms'
-# constructor and Default, ToneMapMode, and PostProcessUniforms' constructors. The layouts are src/layout.cyr's (M1);
-# the GPU objects (HdrFramebuffer, BloomPipeline, PostProcessPipeline) are src/hdr.cyr's and src/postprocess.cyr's.
+# post_uniforms.cyr — the CPU half of Rust 1.2.0's src/hdr.rs, src/postprocess.rs and src/ssao.rs (M8 parts a and b):
+# BloomUniforms' constructor and Default, ToneMapMode, PostProcessUniforms' constructors, and SsaoUniforms'. The layouts
+# are src/layout.cyr's (M1); the GPU objects (HdrFramebuffer, BloomPipeline, PostProcessPipeline, SsaoPipeline) are
+# src/hdr.cyr's, src/postprocess.cyr's and src/ssao.cyr's.
 #
 # **Precision** (ADR 0003): every output is its exact value rounded once. BloomUniforms' texel size is 1/width and
 # 1/height, the u32 sides exact, through src/animation.cyr's `_sr_rq32` (one correct rounding: Rust's `1.0 / width as
-# f32` rounds twice past 2^24); a mode's `as u32 as f32` is exact for the two modes.
+# f32` rounds twice past 2^24); a mode's `as u32 as f32` is exact for the two modes; SSAO's sample count `as f32` is
+# the u32 rounded once.
 
 # The tone-mapping operator a PostProcessPipeline applies. Mirrors `ToneMapMode`.
 enum SrToneMapMode {
@@ -15371,6 +15373,24 @@ fn SrPostProcessUniforms_with_bloom_intensity(u, intensity) {
     if ((b & 0x7F800000) != 0x7F800000 && (b & 0x80000000) == 0) { v = b; }
     store32(u + 8, v);
     return u;
+}
+
+# SSAO uniforms into out (an SrSsaoUniforms, 144 bytes): params (0.5, 0.025, 1, 16) (radius, bias, intensity, sample
+# count), both matrices the identity. Mirrors `impl Default for SsaoUniforms`.
+fn SrSsaoUniforms_default(out) {
+    return SrSsaoUniforms_new(0x3F000000, 0x3CCCCCCD, 0x3F800000, 16, out);
+}
+
+# SSAO uniforms with the given radius, bias and intensity (f32 bits) and sample_count (a u32, rounded once to f32) into
+# out, both matrices the identity. Mirrors `SsaoUniforms::new`.
+fn SrSsaoUniforms_new(radius, bias, intensity, sample_count, out) {
+    store32(out, radius);
+    store32(out + 4, bias);
+    store32(out + 8, intensity);
+    store32(out + 12, f32_from(f64_from(sample_count & 0xFFFFFFFF)));
+    _sr_mat4_set_identity(out + 16);
+    _sr_mat4_set_identity(out + 80);
+    return out;
 }
 
 # --- render_graph.cyr ---

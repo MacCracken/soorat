@@ -1,0 +1,112 @@
+# ssao.cyr — Rust 1.2.0's src/ssao.rs, its GPU half (M8 part b): SsaoPipeline. The CPU half (SsaoUniforms' constructor
+# and Default) is src/post_uniforms.cyr's (core); the layout is src/layout.cyr's.
+#
+# **OPTIONAL**: the `[lib.gpu]` profile (ADR 0002 #63), after src/hdr.cyr (its full-screen pass and pipeline helpers),
+# on mabda's @public API (#65, #69; ADR 0002 #80). The pipeline is Rust's: Rust's ssao.wgsl verbatim (shaders/ssao.wgsl,
+# embedded as SR_WGSL_SSAO); group 0 the depth texture (depth samples) and its sampler, the normal texture (filterable
+# float) and its sampler, and the SSAO uniforms, all for the fragment stage; three vertices with no vertex buffer, into
+# the output it clears to white first, no blending.
+#
+# **The output format.** Rust's documentation names R8Unorm or R16Float, and its smoke test uses R8Unorm. mabda has no
+# single-channel format, so a caller renders the occlusion into Rgba8 or Rgba16Float (every channel the same value).
+# UPSTREAM(L30): mabda:docs/development/issues/2026-12-03-single-channel-render-target-formats.md
+#
+# Rust's tracing events are sakshi events (src/log.cyr), without their fields (ADR 0002 #17).
+
+# The SSAO pipeline: the render pipeline, its bind group layout, the uniforms' buffer and the pass descriptor `render`
+# fills (`gpu_pass_desc_new`'s, from the stdlib's alloc, which never frees). Mirrors `SsaoPipeline`.
+struct SrSsaoPipeline { pipeline; layout; uniform_buffer; pass_desc; }
+
+# Releases what p holds that is not 0, then p itself.
+fn _sr_ssao_free(ctx, p) {
+    if (load64(p + 16) != 0) { gpu_buffer_release(ctx, load64(p + 16)); }
+    if (load64(p) != 0) { gpu_render_pipeline_release(ctx, load64(p)); }
+    if (load64(p + 8) != 0) { gpu_bind_group_layout_release(ctx, load64(p + 8)); }
+    fl_free(p);
+    return 0;
+}
+
+# Releases the pipeline p and everything it owns (p may be 0). Rust's Drop.
+fn SrSsaoPipeline_drop(ctx, p) {
+    if (p == 0) { return 0; }
+    return _sr_ssao_free(ctx, p);
+}
+
+# SSAO's bind group layout (Rust's group 0): the depth texture at binding 0 and a filtering sampler at 1, the normal
+# texture at 2 and a filtering sampler at 3, the uniforms at 4, all for the fragment stage. The layout, or 0.
+fn _sr_ssao_layout(ctx): i64 {
+    var l = gpu_bind_group_layout_new();
+    if (l == 0) { return 0; }
+    gpu_bgl_texture(l, 0, GPU_STAGE_FRAGMENT, GPU_SAMPLE_DEPTH, GPU_VIEW_2D, 0);
+    gpu_bgl_sampler(l, 1, GPU_STAGE_FRAGMENT, GPU_SAMPLER_FILTERING);
+    gpu_bgl_texture(l, 2, GPU_STAGE_FRAGMENT, GPU_SAMPLE_FLOAT, GPU_VIEW_2D, 0);
+    gpu_bgl_sampler(l, 3, GPU_STAGE_FRAGMENT, GPU_SAMPLER_FILTERING);
+    gpu_bgl_uniform(l, 4, GPU_STAGE_FRAGMENT, 0, 0);
+    return gpu_bind_group_layout_create(ctx, l);
+}
+
+# The SSAO pipeline rendering into output_format (MABDA_TEXFMT_*: Rgba8 or Rgba16Float, see the header): Ok(an
+# SrSsaoPipeline, freed with SrSsaoPipeline_drop, its uniform buffer holding SsaoUniforms' Default), Err(SR_ERR_SHADER)
+# when the shader module is refused, or Err(SR_ERR_PIPELINE) when the layout, the pipeline or the buffer is refused, or
+# memory runs out. Mirrors `SsaoPipeline::new`.
+fn SrSsaoPipeline_new(ctx, output_format): Result {
+    _sr_debug("soorat::ssao: creating ssao pipeline");
+    var p = fl_alloc(sizeof(SrSsaoPipeline));
+    if (p == 0) { return Err(SR_ERR_PIPELINE); }
+    memset(p, 0, sizeof(SrSsaoPipeline));
+    var m = gpu_shader_module_create(ctx, SR_WGSL_SSAO(), SR_WGSL_SSAO_len());
+    if (m == 0) {
+        _sr_ssao_free(ctx, p);
+        return Err(SR_ERR_SHADER);
+    }
+    store64(p + 8, _sr_ssao_layout(ctx));
+    if (load64(p + 8) != 0) {
+        store64(p, _sr_fullscreen_pipeline(ctx, m, "fs_main", output_format, load64(p + 8), 0));
+    }
+    gpu_shader_module_release(ctx, m);
+    var u: u8[144];
+    if (load64(p) != 0) {
+        store64(p + 16, _sr_uniform_buffer(ctx, SrSsaoUniforms_default(&u), 144));
+        store64(p + 24, gpu_pass_desc_new());
+    }
+    if (load64(p + 16) == 0 || load64(p + 24) == 0) {
+        _sr_ssao_free(ctx, p);
+        return Err(SR_ERR_PIPELINE);
+    }
+    return Ok(p);
+}
+
+# Writes the SSAO uniforms (an SrSsaoUniforms, 144 bytes: radius, bias, intensity, sample count, projection and its
+# inverse): 0, or SR_ERR_OTHER when the write is refused. Mirrors `SsaoPipeline::update_uniforms`.
+fn SrSsaoPipeline_update_uniforms(p, ctx, uniforms): i64 {
+    if (gpu_buffer_write(ctx, load64(p + 16), 0, uniforms, 144) != 0) { return SR_ERR_OTHER; }
+    return 0;
+}
+
+# SSAO's inputs as a bind group: the depth texture depth_view (a Depth32Float target, an SrDepthBuffer's) and its
+# sampler, the normal texture normal_view and its sampler, with the pipeline's uniforms. Ok(the group),
+# Err(SR_ERR_PIPELINE) when p has no layout (Rust's `?`), or Err(SR_ERR_OTHER) when mabda refuses the group (Rust's
+# can't fail: wgpu panics). Mirrors `SsaoPipeline::create_bind_group`.
+fn SrSsaoPipeline_create_bind_group(p, ctx, depth_view, depth_sampler, normal_view, normal_sampler): Result {
+    if (load64(p + 8) == 0) { return Err(SR_ERR_PIPELINE); }
+    var g = gpu_bind_group_new(load64(p + 8));
+    if (g == 0) { return Err(SR_ERR_OTHER); }
+    gpu_bg_texture(g, 0, depth_view);
+    gpu_bg_sampler(g, 1, depth_sampler);
+    gpu_bg_texture(g, 2, normal_view);
+    gpu_bg_sampler(g, 3, normal_sampler);
+    gpu_bg_buffer(g, 4, load64(p + 16), 0, 0);
+    var bg = gpu_bind_group_create(ctx, g);
+    if (bg == 0) { return Err(SR_ERR_OTHER); }
+    return Ok(bg);
+}
+
+# Renders the occlusion into output_view (cleared to white first) from the inputs in bind_group (create_bind_group's).
+# 0, or SR_ERR_OTHER when mabda refuses a step. Mirrors `SsaoPipeline::render`.
+fn SrSsaoPipeline_render(p, ctx, output_view, bind_group): i64 {
+    _sr_debug("soorat::ssao: rendering ssao pass");
+    if (_sr_fullscreen_pass(load64(p + 24), ctx, output_view, 2, load64(p), bind_group, 0) != 0) {
+        return SR_ERR_OTHER;
+    }
+    return 0;
+}

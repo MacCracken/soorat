@@ -9,6 +9,10 @@
 #   scripts/oracle/gen_post.py derives (tests/post_cases.cyr, generated). The checked columns and rows are where every
 #   sample and its filter neighbour lie on decided texels of one region (gen_post.py's docstring).
 # - HdrFramebuffer's clamp and resize, and the bloom pipeline's and post pipeline's objects.
+# - **SSAO** (M8 part b): class G's flat plane (ADR 0003 #7's M8 decision): a depth of ½ and the normal (0, 0, 1) give
+#   an occlusion of exactly 0 whatever the sample hash returns (gen_post.py's docstring), so every pixel holds 1 within
+#   an f16 step. And Rust's `post_processing_and_debug_pipelines_build_and_run`, its R8Unorm SSAO target Rgba8 here:
+#   mabda has no single-channel format (L30).
 
 include "tests/lib.cyr"
 include "src/compute.cyr"
@@ -19,6 +23,8 @@ include "src/shadow.cyr"
 include "src/environment.cyr"
 include "src/hdr.cyr"
 include "src/postprocess.cyr"
+include "src/line_pipeline.cyr"
+include "src/ssao.cyr"
 include "tests/post_cases.cyr"
 
 var _gpp_ctx = 0;
@@ -272,6 +278,165 @@ fn gpp_framebuffer() {
     return 0;
 }
 
+# A 16 × 16 depth buffer cleared to depth d (an f64) by a depth-only pass; 0 if refused.
+fn gpp_depth(d: f64): i64 {
+    var db = SrDepthBuffer_new(_gpp_ctx, 16, 16);
+    if (db == 0) { return 0; }
+    var pd = gpu_pass_desc_new();
+    if (gpu_pass_desc_depth(pd, load64(db), GPU_LOAD_CLEAR, d) != 0) { return 0; }
+    var pass = gpu_render_pass_begin_desc(_gpp_ctx, pd);
+    if (pass == 0) { return 0; }
+    if (gpu_render_pass_end(_gpp_ctx, pass) != 0) { return 0; }
+    return db;
+}
+
+# A 16 × 16 HDR framebuffer of the one texel at h (4 f16 bits, words); 0 if refused.
+fn gpp_uniform16(h): i64 {
+    var fb = SrHdrFramebuffer_new(_gpp_ctx, 16, 16);
+    if (fb == 0) { return 0; }
+    var px: u8[2048];
+    var i = 0;
+    while (i < 256) {
+        var ch = 0;
+        while (ch < 4) {
+            store16(&px + i * 8 + ch * 2, load64(h + ch * 8));
+            ch = ch + 1;
+        }
+        i = i + 1;
+    }
+    if (gpu_texture_write(_gpp_ctx, load64(fb), &px, 2048) != 0) { return 0; }
+    return fb;
+}
+
+# Class G: SSAO's flat plane (the header).
+fn gpp_ssao_scene() {
+    var ctx = _gpp_ctx;
+    test_group("cyrius: class G, SSAO's flat unoccluded plane: every pixel 1 within an f16 step");
+    var half: f64 = 0.5;
+    var depth = gpp_depth(half);
+    var nh: u8[32];
+    store64(&nh, 0x3800);                         # the normal (0, 0, 1) encoded: (½, ½, 1)
+    store64(&nh + 8, 0x3800);
+    store64(&nh + 16, 0x3C00);
+    store64(&nh + 24, 0x3C00);
+    var normals = gpp_uniform16(&nh);
+    var out = SrHdrFramebuffer_new(ctx, 16, 16);
+    var st, sp = SrSsaoPipeline_new(ctx, SR_HDR_FRAMEBUFFER_FORMAT);
+    var ds = sr_create_default_sampler(ctx);
+    var ns = sr_create_default_sampler(ctx);
+    assert(depth != 0 && normals != 0 && out != 0 && is_ok(st) == 1 && ds != 0 && ns != 0, "inputs, output, pipeline");
+    if (is_ok(st) != 1) { return 0; }
+    var u: u8[144];
+    SrSsaoUniforms_new(0x3F000000, 0x3CCCCCCD, 0x3F800000, 16, &u);
+    assert_eq(SrSsaoPipeline_update_uniforms(sp, ctx, &u), 0, "radius ½, bias 0.025, intensity 1, 16 samples");
+    var bt, bg = SrSsaoPipeline_create_bind_group(sp, ctx, load64(depth), ds, load64(normals), ns);
+    assert(is_ok(bt) == 1, "the bind group");
+    assert_eq(SrSsaoPipeline_render(sp, ctx, load64(out), bg), 0, "render");
+    var got: u8[2048];
+    memset(&got, 0x55, 2048);
+    assert_eq(gpu_render_target_read(ctx, load64(out), &got, 2048), 0, "read back");
+    var r: u8[64];
+    gpo_range(6, 1, &r);
+    var bad = 0;
+    var i = 0;
+    while (i < 1024) {
+        var k = gpp_key(load16(&got + i * 2));
+        var ch = i % 4;
+        if (k < gpp_key(load64(&r + ch * 16)) || k > gpp_key(load64(&r + ch * 16 + 8))) { bad = bad + 1; }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "all 256 pixels, all four channels");
+    assert(gpp_clean() == 1, "no error");
+    gpu_bind_group_release(ctx, bg);
+    SrSsaoPipeline_drop(ctx, sp);
+    SrDepthBuffer_drop(ctx, depth);
+    SrHdrFramebuffer_drop(ctx, normals);
+    SrHdrFramebuffer_drop(ctx, out);
+    return 0;
+}
+
+# Rust's `post_processing_and_debug_pipelines_build_and_run` (the header: its R8Unorm target Rgba8 here, L30).
+fn gpp_rust_pipelines() {
+    var ctx = _gpp_ctx;
+    test_group("post_processing_and_debug_pipelines_build_and_run");
+    var fmt = MABDA_TEXFMT_RGBA8_SRGB;
+    var hdr0 = SrHdrFramebuffer_new(ctx, 0, 0);
+    assert(hdr0 != 0 && load64(hdr0 + 16) == 1 && load64(hdr0 + 24) == 1, "clamped to 1 × 1");
+    var hdr = SrHdrFramebuffer_new(ctx, 16, 16);
+    var output = gpu_render_target_create(ctx, 16, 16, fmt, 1);
+    var pt, post = SrPostProcessPipeline_new(ctx, fmt);
+    assert(hdr != 0 && output != 0 && is_ok(pt) == 1, "the HDR frame, the output, the post pipeline");
+    if (is_ok(pt) != 1) { return 0; }
+    assert_eq(SrPostProcessPipeline_set_input(post, ctx, load64(hdr), load64(hdr + 8)), 0, "set_input");
+    var pu: u8[16];
+    assert_eq(SrPostProcessPipeline_update_uniforms(post, ctx, SrPostProcessUniforms_default(&pu)), 0, "uniforms");
+    assert_eq(SrPostProcessPipeline_render(post, ctx, output), 0, "render");
+
+    var bloom = SrBloomPipeline_new(ctx, SR_HDR_FRAMEBUFFER_FORMAT);
+    var bright = SrHdrFramebuffer_new(ctx, 16, 16);
+    var temp = SrHdrFramebuffer_new(ctx, 16, 16);
+    var out = SrHdrFramebuffer_new(ctx, 16, 16);
+    assert(bloom != 0 && bright != 0 && temp != 0 && out != 0, "bloom pipeline");
+    if (bloom == 0) { return 0; }
+    var a0, hdr_bg = SrBloomPipeline_create_bind_group(bloom, ctx, load64(hdr), load64(hdr + 8));
+    var a1, bright_bg = SrBloomPipeline_create_bind_group(bloom, ctx, load64(bright), load64(bright + 8));
+    var a2, temp_bg = SrBloomPipeline_create_bind_group(bloom, ctx, load64(temp), load64(temp + 8));
+    assert(is_ok(a0) == 1 && is_ok(a1) == 1 && is_ok(a2) == 1, "three bind groups");
+    var bu: u8[32];
+    SrBloomUniforms_new(0x3F800000, 0x3F000000, 0x3E99999A, 16, 16, &bu);
+    assert_eq(SrBloomPipeline_update_uniforms(bloom, ctx, &bu), 0, "bloom uniforms");
+    var tg: u8[48];
+    store64(&tg, hdr_bg);
+    store64(&tg + 8, load64(bright));
+    store64(&tg + 16, load64(temp));
+    store64(&tg + 24, load64(out));
+    store64(&tg + 32, bright_bg);
+    store64(&tg + 40, temp_bg);
+    assert_eq(SrBloomPipeline_render(bloom, ctx, &tg), 0, "bloom render");
+
+    # SSAO reads a (now sampleable) depth buffer.
+    var st, ssao = SrSsaoPipeline_new(ctx, MABDA_TEXFMT_RGBA8);
+    var depth = SrDepthBuffer_new(ctx, 16, 16);
+    var normals = SrHdrFramebuffer_new(ctx, 16, 16);
+    var sampler = sr_create_default_sampler(ctx);
+    assert(is_ok(st) == 1 && depth != 0 && normals != 0 && sampler != 0, "the SSAO pipeline and inputs");
+    if (is_ok(st) != 1) { return 0; }
+    var gt, ssao_bg = SrSsaoPipeline_create_bind_group(ssao, ctx, load64(depth), sampler, load64(normals),
+      load64(normals + 8));
+    assert(is_ok(gt) == 1, "the SSAO bind group");
+    var ao = gpu_render_target_create(ctx, 16, 16, MABDA_TEXFMT_RGBA8, 1);
+    var su: u8[144];
+    assert_eq(SrSsaoPipeline_update_uniforms(ssao, ctx, SrSsaoUniforms_default(&su)), 0, "SSAO uniforms");
+    assert_eq(SrSsaoPipeline_render(ssao, ctx, ao, ssao_bg), 0, "SSAO render");
+
+    var lt, lines = SrLinePipeline_new(ctx, fmt);
+    assert(is_ok(lt) == 1, "the line pipeline");
+    if (is_ok(lt) != 1) { return 0; }
+    var batch = SrLineBatch_new();
+    var mn: u8[12];
+    var mx: u8[12];
+    memset(&mn, 0, 12);
+    store32(&mx, 0x3F800000);
+    store32(&mx + 4, 0x3F800000);
+    store32(&mx + 8, 0x3F800000);
+    SrLineBatch_wire_box(batch, &mn, &mx, SR_COLOR_GREEN);
+    var vp: u8[64];
+    memset(&vp, 0, 64);
+    store32(&vp, 0x3E4CCCCD);                     # 0.2, 0.2, 0.1 on the diagonal; translation z 0.5, w 1
+    store32(&vp + 20, 0x3E4CCCCD);
+    store32(&vp + 40, 0x3DCCCCCD);
+    store32(&vp + 56, 0x3F000000);
+    store32(&vp + 60, 0x3F800000);
+    assert_eq(SrLinePipeline_update_view_proj(lines, ctx, &vp), 0, "update_view_proj");
+    var line_depth = SrDepthBuffer_new(ctx, 16, 16);
+    assert_eq(SrLinePipeline_draw(lines, ctx, output, line_depth, batch), 0, "lines draw");
+    var px: u8[1024];
+    assert_eq(gpu_render_target_read(ctx, output, &px, 1024), 0, "read_pixels");
+    assert(gpp_clean() == 1, "no error");
+    SrLineBatch_drop(batch);
+    return 0;
+}
+
 # The launcher's entry. Exit code: failed assertions, or 77 without an adapter.
 fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
     wgpu_ffi_init_table(fn_table_ptr);
@@ -290,6 +455,8 @@ fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
     gpp_tone_scenes();
     gpp_bloom_scene();
     gpp_framebuffer();
+    gpp_ssao_scene();
+    gpp_rust_pipelines();
     gpu_context_release(ctx);
     return assert_summary();
 }

@@ -1414,6 +1414,14 @@ fn _par_post(fp, fl): i64 {
         _par_got_g32s(SrPostProcessUniforms_with_bloom_intensity(u, _par_in(0)), 4);
         return 1;
     }
+    if (_par_eq(fp, fl, "SsaoUniforms::new") == 1) {
+        _par_got_g32s(SrSsaoUniforms_new(_par_in(0), _par_in(1), _par_in(2), _par_in(3), u), 36);
+        return 1;
+    }
+    if (_par_eq(fp, fl, "SsaoUniforms::default") == 1) {
+        _par_got_g32s(SrSsaoUniforms_default(u), 36);
+        return 1;
+    }
     return 0;
 }
 

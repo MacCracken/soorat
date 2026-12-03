@@ -26,8 +26,8 @@ fn gpo_inputs(out) {
     return out;
 }
 
-# Scene s (0 reinhard, 1 aces, 2 composite, 3 bloom's bright target, 4 its blur temp, 5 its output) in region r
-# (1 or 2) into out, 8 words: the f16 range (lo, hi) of r, g, b, a.
+# Scene s (0 reinhard, 1 aces, 2 composite, 3 bloom's bright target, 4 its blur temp, 5 its output, 6 SSAO's flat
+# plane, the same in both regions) in region r (1 or 2) into out, 8 words: the f16 range (lo, hi) of r, g, b, a.
 fn gpo_range(s, r, out) {
     if (s == 0 && r == 1) {
         # reinhard, region 1: exact 0.75, 0.4285714, 0.2727273
@@ -169,6 +169,30 @@ fn gpo_range(s, r, out) {
         store64(out + 24, 0x4203);
         store64(out + 32, 0x3DFD);
         store64(out + 40, 0x3E03);
+        store64(out + 48, 0x3C00);
+        store64(out + 56, 0x3C00);
+        return out;
+    }
+    if (s == 6 && r == 1) {
+        # ssao, region 1: exact 1, 1, 1
+        store64(out + 0, 0x3BFF);
+        store64(out + 8, 0x3C01);
+        store64(out + 16, 0x3BFF);
+        store64(out + 24, 0x3C01);
+        store64(out + 32, 0x3BFF);
+        store64(out + 40, 0x3C01);
+        store64(out + 48, 0x3C00);
+        store64(out + 56, 0x3C00);
+        return out;
+    }
+    if (s == 6 && r == 2) {
+        # ssao, region 2: exact 1, 1, 1
+        store64(out + 0, 0x3BFF);
+        store64(out + 8, 0x3C01);
+        store64(out + 16, 0x3BFF);
+        store64(out + 24, 0x3C01);
+        store64(out + 32, 0x3BFF);
+        store64(out + 40, 0x3C01);
         store64(out + 48, 0x3C00);
         store64(out + 56, 0x3C00);
         return out;

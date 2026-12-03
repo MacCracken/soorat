@@ -819,6 +819,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     - **`scripts/oracle/gen_post.py`** (new; CI checks it) derives the post chain's ranges; tests/gpu_post.cyr checks
       them on the Radeon (46 assertions) with Rust's composite test; 11 of 12 mutations fail it. tests/hdr.tcyr and
       tests/postprocess.tcyr hold Rust's 12 unit tests.
+  - **M8 part b: ssao** (port-parity §9.2; ADR 0002 #80). **`src/ssao.cyr`** (new, every GPU profile): SsaoPipeline
+    over `shaders/ssao.wgsl` verbatim; SsaoUniforms' constructors in `src/post_uniforms.cyr`, with golden rows. mabda
+    has no single-channel format, so the occlusion renders into Rgba8 or Rgba16Float (L30, filed in mabda).
+    tests/gpu_post.cyr adds class G's flat unoccluded plane (every pixel 1 within an f16 step) and Rust's
+    `post_processing_and_debug_pipelines_build_and_run` (71 assertions in all); tests/ssao.tcyr holds Rust's 4 tests.
 
 ### Fixed (M6)
 - **`face_mip_chain`'s NaN sign depended on the CPU** (ADR 0002 #48). An f16 level whose taps include a NaN, or both

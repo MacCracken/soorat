@@ -82,20 +82,23 @@ fn SrHdrFramebuffer_drop(ctx, fb) {
 
 # ── full-screen passes ───────────────────────────────────────────────────────────────
 
-# One full-screen pass from the reusable descriptor pd: view cleared to opaque black (clear 1) or kept (clear 0), the
-# pipeline pipe with group 0 (and group 1 unless 0), three vertices drawn. 0, or 1 when mabda refuses a step.
+# One full-screen pass from the reusable descriptor pd: view kept (clear 0) or cleared to opaque black (1) or opaque
+# white (2), the pipeline pipe with group 0 (and group 1 unless 0), three vertices drawn. 0, or 1 when mabda refuses a
+# step.
 fn _sr_fullscreen_pass(pd, ctx, view, clear, pipe, g0, g1): i64 {
     gpu_pass_desc_reset(pd);
-    var black: u8[32];
+    var c: u8[32];
     var z: f64 = 0.0;
     var o: f64 = 1.0;
-    store64(&black, z);
-    store64(&black + 8, z);
-    store64(&black + 16, z);
-    store64(&black + 24, o);
+    var v: f64 = 0.0;
+    if (clear == 2) { v = o; }
+    store64(&c, v);
+    store64(&c + 8, v);
+    store64(&c + 16, v);
+    store64(&c + 24, o);
     var rc = 0;
-    if (clear == 1) {
-        rc = gpu_pass_desc_color(pd, view, GPU_LOAD_CLEAR, &black);
+    if (clear != 0) {
+        rc = gpu_pass_desc_color(pd, view, GPU_LOAD_CLEAR, &c);
     } else {
         rc = gpu_pass_desc_color(pd, view, GPU_LOAD_LOAD, 0);
     }

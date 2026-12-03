@@ -6,7 +6,7 @@
 > milestone (plan §3.1; done = ✅ in the plan's §14). The golden corpus checks every ported function on its
 > grid besides; this ledger is about the oracle's own assertions.
 
-**502 Rust tests** (460 unit, 12 integration, 9 GPU smoke, 18 oracle-hook, 2 shader-validation, 1 doc): 392 ported, 32 not applicable, 40 deferred, 38 pending, 0 unaccounted. Milestones done: M0, M1, M2, M3, M4, M5, M6, M7.
+**502 Rust tests** (460 unit, 12 integration, 9 GPU smoke, 18 oracle-hook, 2 shader-validation, 1 doc): 396 ported, 32 not applicable, 40 deferred, 34 pending, 0 unaccounted. Milestones done: M0, M1, M2, M3, M4, M5, M6, M7.
 
 | Rust file | Kind | Milestone | Cyrius tests | Rust tests | Ported | N/A | Deferred | Pending |
 |---|---|---|---|---:|---:|---:|---:|---:|
@@ -45,7 +45,7 @@
 | `src/gpu.rs` | unit | M6 | — | 1 | 0 | 1 | 0 | 0 |
 | `src/hdr.rs` | unit | M8 | `tests/hdr.tcyr` | 6 | 6 | 0 | 0 | 0 |
 | `src/postprocess.rs` | unit | M8 | `tests/postprocess.tcyr` | 6 | 6 | 0 | 0 | 0 |
-| `src/ssao.rs` | unit | M8 | `tests/ssao.tcyr` | 4 | 0 | 0 | 0 | 4 |
+| `src/ssao.rs` | unit | M8 | `tests/ssao.tcyr` | 4 | 4 | 0 | 0 | 0 |
 | `src/gpu_particles.rs` | unit | M8 | `tests/gpu_particles.tcyr` | 5 | 0 | 0 | 0 | 5 |
 | `src/screenshot.rs` | unit | M8 | `tests/screenshot.tcyr` | 10 | 0 | 0 | 0 | 10 |
 | `src/window.rs` | unit | M9 | `tests/surface.tcyr` | 8 | 0 | 0 | 0 | 8 |
@@ -55,11 +55,11 @@
 | `tests/gpu_smoke.rs` | gpu smoke | M6+M7+M8 | `tests/gpu_sprite.cyr`<br>`tests/gpu_pbr.cyr` | 9 | 5 | 0 | 0 | 4 |
 | `tests/oracle.rs` | oracle hooks | — | — | 18 | 0 | 18 | 0 | 0 |
 | `tests/shaders.rs` | shader validation | — | — | 2 | 0 | 2 | 0 | 0 |
-| **Total** | | | | **502** | **392** | **32** | **40** | **38** |
+| **Total** | | | | **502** | **396** | **32** | **40** | **34** |
 
 ## Pending by milestone
 
-M8: 23, M9: 15
+M8: 19, M9: 15
 
 ## Rust's ignored tests
 

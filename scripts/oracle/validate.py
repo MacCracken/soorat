@@ -1217,6 +1217,12 @@ def post_reference(fn, ins, outs):
     elif fn == "PostProcessUniforms::with_bloom_intensity":
         x = rd.g()
         vals = [1.0, 1.0, x if (math.isfinite(x) and x > 0) else 0.0, 0.0]
+    elif fn in ("SsaoUniforms::new", "SsaoUniforms::default"):
+        if fn == "SsaoUniforms::new":
+            r, b, it, n = rd.g(), rd.g(), rd.g(), rd.i() & 0xFFFFFFFF
+        else:
+            r, b, it, n = 0.5, r32(0.025), 1.0, 16
+        vals = [r, b, it, _rn32_q(_Q(n))] + _MESH_ID + _MESH_ID
     else:
         raise ValueError(f"post: {fn}: no reference")
     return f"v:{len(vals)} " + " ".join(_gt(v) for v in vals)
@@ -1226,7 +1232,7 @@ def post_extra():
     """The `post` rows (all emitted, ADR 0003: the module is new at M8): the defaults; BloomUniforms over zero sides, small
     and screen sizes, sides past 2^24 (Rust's `1.0 / width as f32` rounds the width first: 16,777,217 gives 2^-24, the
     correct quotient one ulp below), u32::MAX and a seeded spread; non-finite parameters copied; PostProcessUniforms'
-    modes; with_bloom_intensity on its sanitized values."""
+    modes; with_bloom_intensity on its sanitized values; SsaoUniforms' sample counts past 2^24 (the u32 rounded once)."""
     third = r32(0.3)
     rows = [("BloomUniforms::default", "-", "v:8", f"{EMITTED}the default bloom (1920 × 1080)"),
             ("PostProcessUniforms::default", "-", "v:4", f"{EMITTED}the default post-process (Reinhard)")]
@@ -1250,6 +1256,13 @@ def post_extra():
     for e, m, what in ((2.0, 1, "Rust's postprocess_uniforms_aces"), (1.0, 0, "Reinhard"), (0.5, 1, "ACES, half exposure"),
                        (math.inf, 0, "an infinite exposure copied")):
         rows.append(("PostProcessUniforms::new", f"{_gt(e)} i:{m}", "v:4", f"{EMITTED}{what}"))
+    rows.append(("SsaoUniforms::default", "-", "v:36", f"{EMITTED}the default SSAO (radius ½, 16 samples)"))
+    for r, b, it, n, what in ((1.0, r32(0.01), 2.0, 32, "Rust's ssao_uniforms_new"), (0.5, r32(0.025), 1.0, 0, "no samples"),
+                              (2.0, 0.0, 0.5, 16777217, "2^24 + 1 samples: rounds to 2^24"),
+                              (1.0, 0.0, 1.0, 16777219, "2^24 + 3: rounds to 2^24 + 4"),
+                              (1.0, 0.0, 1.0, 4294967295, "u32::MAX: 2^32"),
+                              (math.nan, -0.0, math.inf, 7, "non-finite and −0 parameters copied")):
+        rows.append(("SsaoUniforms::new", f"{_gt(r)} {_gt(b)} {_gt(it)} i:{n}", "v:36", f"{EMITTED}{what}"))
     for x, what in ((0.75, "Rust's 0.75"), (-1.0, "negative: 0"), (math.nan, "NaN: 0"), (math.inf, "+∞: 0"),
                     (-math.inf, "−∞: 0"), (-0.0, "−0: +0"), (0.0, "+0"), (from_bits(1), "the least subnormal"),
                     (from_bits(0x7F7FFFFF), "f32::MAX"), (1.0, "1")):
@@ -1261,8 +1274,9 @@ def check_post():
     """Re-derives every `post` row (rederive_module) from post_reference; returns the failure count."""
     if not os.path.exists(os.path.join(GOLDEN, "post.tsv")):
         return 0
-    return rederive_module("post", "BloomUniforms' texel size the exact 1/width and 1/height rounded once, every other "
-                           "field a copy, a literal or IEEE 754's maximum: scripts/oracle/validate.py's post_reference",
+    return rederive_module("post", "BloomUniforms' texel size the exact 1/width and 1/height rounded once, SsaoUniforms' "
+                           "sample count the u32 rounded once, every other field a copy, a literal or IEEE 754's "
+                           "maximum: scripts/oracle/validate.py's post_reference",
                            post_reference, post_extra())
 
 

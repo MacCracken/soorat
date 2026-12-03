@@ -26,9 +26,9 @@ We are porting **away from Rust to Cyrius**.
 - **The Cyrius port (2.0.0) has M0–M7 ported: the CPU track, the GPU core, and shadows with image-based lighting. Part
   0 is complete** (2026-12-03). The maintainer's last commit is `a37a1f0` ("b3c", class G's lit scenes). M6's rest and
   close (port-parity §7.11–§7.12) and all of M7 (§8) are uncommitted.
-  - **Every golden row expects the correct value** (ADR 0003): 28,462 rows in 31 modules (`mesh` joined at M6, `post` at M8), all class A, compared bit
-    for bit. 26,975 sit on the inputs the deleted Rust generator chose, and 1,487 were emitted for edges and
-    near-ties (1,274 at Part 0's close, `mesh`'s 142 and four NaN-sign rows at M6, `post`'s 67 at M8). Each header names its reference: `validate.py`, or `gen_layout.py` for `layout`. No side table is left.
+  - **Every golden row expects the correct value** (ADR 0003): 28,469 rows in 31 modules (`mesh` joined at M6, `post` at M8), all class A, compared bit
+    for bit. 26,975 sit on the inputs the deleted Rust generator chose, and 1,494 were emitted for edges and
+    near-ties (1,274 at Part 0's close, `mesh`'s 142 and four NaN-sign rows at M6, `post`'s 74 at M8). Each header names its reference: `validate.py`, or `gen_layout.py` for `layout`. No side table is left.
   - **The port passes every row but 24 pending:** 16 `_bayan_` rows (`json` 4, ADR 0002 #19; `gltf` 12, L23) and 7
     `_prakash` rows (L26, L27) wait on their dependencies under their own names, and `MAX_PARTICLES` waits for
     `gpu_particles` (M8).
@@ -648,11 +648,14 @@ d, the screenshot core; e, the `screenshot` profile.
   `src/postprocess.cyr`, the golden module `post`, `gen_post.py` (its decided-pixel rule: each later pass's samples and
   their filter neighbours land on texels the previous pass decided), tests/hdr.tcyr, tests/postprocess.tcyr,
   tests/gpu_post.cyr. **Check a new helper's name is unique** across `src/` (Cyrius keeps the last definition).
-- **Next: part b, ssao.** `SsaoUniforms` (core: `_default`, `_new`), `SsaoPipeline` (`new`, `update_uniforms`,
-  `create_bind_group`, `render`) over `ssao.wgsl`; Rust's 4 tests and gpu_smoke's
-  `post_processing_and_debug_pipelines_build_and_run` (it needs SSAO). mabda has no R8Unorm or R16Float target, which
-  Rust's docs name for SSAO's output: file that upstream (a mabda issue, a plan §10 row, an `UPSTREAM` marker) and
-  render into Rgba8 or Rgba16Float meanwhile.
+- **Part b: done 2026-12-03** (port-parity §9.2, ADR 0002 #80): `src/ssao.cyr`, SsaoUniforms in
+  `src/post_uniforms.cyr`, tests/ssao.tcyr, the flat-plane scene and Rust's second post smoke test in
+  tests/gpu_post.cyr; L30 (single-channel formats) filed in mabda, the occlusion in Rgba8/Rgba16Float meanwhile.
+- **Next: part c, gpu_particles.** `SrGpuParticle_default`, `SrSimParams_default`, `SR_MAX_PARTICLES` (the pending
+  `constants` golden row), `SrGpuParticleSystem` (`new`, `upload`, `simulate`, `simulate_with_params`, `live_count`,
+  `capacity`, `to_instance_data`) over `gpu_particles.wgsl` (a compute pipeline: src/compute.cyr's patterns), Rust's 5
+  unit tests and gpu_smoke's two particle tests; class G derives each step's result under WGSL's rules (`pow` through
+  `exp2(y·log2(x))`, gen_lit's kit) and checks the read-back particles.
 
 ## The maintainer's standing rules
 

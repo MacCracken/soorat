@@ -1,0 +1,61 @@
+# ssao.tcyr — Rust 1.2.0's four src/ssao.rs tests (M8 part b), and soorat's own checks of its GPU half that need no
+# device. tests/gpu_post.cyr runs that half on a device (scripts/gpu_test.sh post), with class G's flat-plane scene.
+#
+# SsaoUniforms' sample count is the u32 rounded once to f32 (the `post` corpus holds counts past 2^24).
+
+include "tests/lib.cyr"
+include "src/compute.cyr"
+include "src/texture.cyr"
+include "src/sprite_pipeline.cyr"
+include "src/mesh_pipeline.cyr"
+include "src/shadow.cyr"
+include "src/environment.cyr"
+include "src/hdr.cyr"
+include "src/postprocess.cyr"
+include "src/ssao.cyr"
+include "tests/support.cyr"
+
+# Runs the ported tests and soorat's own.
+fn main() {
+    alloc_init();
+    var u: u8[144];
+
+    test_group("ssao_uniforms_size");
+    assert_eq(sizeof(SrSsaoUniforms), 144, "vec4 + 2 · mat4 = 144 bytes");
+
+    test_group("ssao_uniforms_default");
+    SrSsaoUniforms_default(&u);
+    assert_eq(load32(&u), 0x3F000000, "radius 0.5");
+    assert_eq(load32(&u + 12), 0x41800000, "sample_count 16.0");
+
+    test_group("ssao_uniforms_new");
+    SrSsaoUniforms_new(0x3F800000, 0x3C23D70A, 0x40000000, 32, &u);
+    assert_eq(load32(&u), 0x3F800000, "radius 1.0");
+    assert_eq(load32(&u + 12), 0x42000000, "sample_count 32.0");
+
+    test_group("ssao_uniforms_bytemuck");
+    assert_eq(sizeof(SrSsaoUniforms), 144, "its bytes are the 144 the shader reads");
+
+    test_group("cyrius: the matrices are the identity; the embedded shader is shaders/ssao.wgsl");
+    var id: u8[64];
+    _sr_mat4_set_identity(&id);
+    assert(memeq(&u + 16, &id, 64) == 1 && memeq(&u + 80, &id, 64) == 1, "projection and inv_projection");
+    assert_eq(SR_WGSL_SSAO_len(), 3422, "3422 bytes");
+    assert_eq(memeq(SR_WGSL_SSAO(), "// Screen-Space Ambient Occlusion (SSAO).", 41), 1, "its first line");
+
+    test_group("cyrius: the record; without a context or a layout, nothing reaches the GPU");
+    assert_eq(sizeof(SrSsaoPipeline), 32, "SrSsaoPipeline: four words");
+    var t, v = SrSsaoPipeline_new(0, MABDA_TEXFMT_RGBA8);
+    assert(is_ok(t) == 0 && v == SR_ERR_SHADER, "new without a context: Err(Shader)");
+    var none: u8[32];
+    memset(&none, 0, 32);
+    var bt, bv = SrSsaoPipeline_create_bind_group(&none, 0, 0, 0, 0, 0);
+    assert(is_ok(bt) == 0 && bv == SR_ERR_PIPELINE, "create_bind_group without a layout: Err(Pipeline)");
+    assert_eq(SrSsaoPipeline_drop(0, 0), 0, "dropping 0 is a no-op");
+    gpu_error_clear();
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

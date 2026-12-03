@@ -26,6 +26,15 @@ directions show: a vertical first blur would cross row 16 where the horizontal o
   are seen only through it (the decision). Each target is Rgba16Float, so each pass's output is stored to either
   neighbouring f16 before the next pass samples it.
 
+**SSAO's flat plane** (`ssao.wgsl`; ADR 0003 #7's M8 decision: the one decidable scene). A 16 × 16 depth buffer
+cleared to ½ and a normal texture of (½, ½, 1, 1), both sampled nearest (exact: depth ½, normal (0, 0, 1)), projection
+and inverse projection the identity. A pixel's position is (x, y, ½) to a few ulps (`view.xyz / view.w`, w exactly 1).
+Each sample's offset is (cos a·r, sin a·r, h·radius) with h = fract(…) ≥ 0, oriented by sign(dot(offset, normal)) =
+sign(h·radius): the sample lies at or in front of the plane, and its depth, read from the uniform buffer, is ½ to a few
+ulps; so `sample_z >= sample_pos.z + bias` fails by the bias (0.025) at least, whatever `hash` returns (its `sin` past
+±π is unbounded by WGSL; a NaN or ∞ makes every comparison false too). The occlusion stays exactly 0, and the output is
+1.0 − (0 / count) · intensity: WGSL's 0 / count may be a signed subnormal, so the stored f16 is 1 or a neighbour.
+
 **The rules** are gen_lit.py's (its docstring): WGSL's accuracy table (correctly rounded ops to either neighbouring f32,
 `/` 2.5 ULP, literals either neighbour, reassociation bounded), the stores to either neighbouring f16, no blending (the
 pipelines write their colour). Each scene also carries its exact value (real arithmetic, the literals exact), which its
@@ -50,6 +59,7 @@ EXPOSURE = Q(3, 2)                    # the Reinhard and composite scenes
 ACES_EXPOSURE = Q(1)
 INTENSITY = Q(1, 4)                   # the composite's bloom intensity
 THRESHOLD, SOFT = Q(1), Q(1, 2)
+SSAO_COUNT, SSAO_INTENSITY = 16, Q(1)          # SSAO's flat plane: the default sample count, intensity 1
 WEIGHTS = ["0.227027", "0.1945946", "0.1216216", "0.054054", "0.016216"]
 
 
@@ -154,10 +164,15 @@ def scenes():
         put("bright", region, b_st, eb)
         put("temp", region, t_st, et)
         put("output", region, o_st, eo)
+    # SSAO's flat plane: occlusion an exact 0, then 1 − (0 / count) · intensity.
+    occ = rnd(_mul(div(I(0), I(SSAO_COUNT)), I(SSAO_INTENSITY)))
+    v = stored(sub(I(1), occ))
+    put("ssao", 1, [v, v, v], [Q(1), Q(1), Q(1)])
+    put("ssao", 2, [v, v, v], [Q(1), Q(1), Q(1)])
     return out, problems
 
 
-NAMES = ["reinhard", "aces", "composite", "bright", "temp", "output"]
+NAMES = ["reinhard", "aces", "composite", "bright", "temp", "output", "ssao"]
 
 
 def render(out):
@@ -178,8 +193,8 @@ def render(out):
     for i, q in enumerate((EXPOSURE, ACES_EXPOSURE, INTENSITY, THRESHOLD, SOFT)):
         lines.append(f"    store64(out + {(12 + i) * 8}, 0x{f32b(q):08X});")
     lines += ["    return out;", "}", "",
-              "# Scene s (0 reinhard, 1 aces, 2 composite, 3 bloom's bright target, 4 its blur temp, 5 its output) in region r",
-              "# (1 or 2) into out, 8 words: the f16 range (lo, hi) of r, g, b, a.",
+              "# Scene s (0 reinhard, 1 aces, 2 composite, 3 bloom's bright target, 4 its blur temp, 5 its output, 6 SSAO's flat",
+              "# plane, the same in both regions) in region r (1 or 2) into out, 8 words: the f16 range (lo, hi) of r, g, b, a.",
               "fn gpo_range(s, r, out) {"]
     for si, name in enumerate(NAMES):
         for region in (1, 2):

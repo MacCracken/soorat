@@ -3695,3 +3695,35 @@ stay in their region.
 
 **Found on the way:** `hdr.cyr`'s first `_sr_bp_free` silently replaced `animation.cyr`'s function of the same name.
 Cyrius keeps the last definition, and the gate counts the warning. It is renamed `_sr_blp_free`.
+
+### 9.2 Part b: ssao (2026-12-03)
+
+**The port** (ADR 0002 #80):
+- **`src/ssao.cyr`** (new, in every GPU profile) holds SsaoPipeline, over Rust's `ssao.wgsl` verbatim, with Rust's
+  layout: the depth texture with a filtering sampler, the normal texture with a filtering sampler, and the uniforms.
+- **The CPU half** is SsaoUniforms' `_default` and `_new`, in the core's `src/post_uniforms.cyr`.
+- **The shared full-screen pass helper** gains a white clear, which Rust's SSAO pass uses.
+- **The `post` golden module** gains SsaoUniforms' rows, with sample counts past 2^24 (74 rows).
+
+**mabda has no single-channel format** (filed as L30: `mabda/docs/development/issues/2026-12-03-single-channel-render-
+target-formats.md`). Rust's SSAO renders into R8Unorm or R16Float, so the port's occlusion goes to Rgba8 or Rgba16Float
+until mabda adds them (`UPSTREAM(L30)` in `src/ssao.cyr`).
+
+**Class G, the flat plane** (tests/gpu_post.cyr; the derivation in `gen_post.py`'s docstring). The inputs:
+- a 16 × 16 depth buffer cleared to ½ and a normal texture of (½, ½, 1), both sampled nearest;
+- identity projection matrices;
+- radius ½, bias 0.025, intensity 1, 16 samples.
+
+Every sample's comparison fails by at least the bias, whatever the `sin` hash returns, so the occlusion is exactly 0.
+Each of the 256 pixels is 1 within an f16 step, because WGSL's `0 / count` may be a signed subnormal. wgpu accepts a
+filtering sampler on the depth texture, as Rust's pipeline needs.
+
+**Rust's tests:** `post_processing_and_debug_pipelines_build_and_run` builds and runs the post, bloom, SSAO (into Rgba8)
+and line pipelines; ssao.rs's 4 unit tests are in tests/ssao.tcyr. tests/gpu_post.cyr now holds 71 assertions.
+
+**Mutation.** Every port mutant fails a test:
+- the device test catches swapped depth and normal bindings, the depth bound as float, the uniforms unbound, and a
+  skipped pass;
+- the golden rows catch a wrong sample count, since the flat plane's output doesn't depend on the uniforms.
+
+A reference claiming half occlusion, applied to both the derivation and the exact value, fails on the device.
