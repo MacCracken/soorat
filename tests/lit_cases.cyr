@@ -157,3 +157,94 @@ fn gli_case(k, out) {
     }
     return 0;
 }
+
+# The shadowed receiver (CASES[0]'s scene with a real shadow map) into out, 16 words: the f16 range (lo, hi) of r,
+# g, b, a where the pixel is lit, then where it is shadowed. A range's bits are signed f16: compare them as values
+# (a shadowed channel's range straddles 0).
+fn gls_ranges(out) {
+    store64(out + 0, 0x3791);
+    store64(out + 8, 0x3794);
+    store64(out + 16, 0x35B5);
+    store64(out + 24, 0x35B8);
+    store64(out + 32, 0x33B5);
+    store64(out + 40, 0x33B8);
+    store64(out + 48, 0x3BFF);
+    store64(out + 56, 0x3C01);
+    store64(out + 64, 0x8002);
+    store64(out + 72, 0x0002);
+    store64(out + 80, 0x8002);
+    store64(out + 88, 0x0002);
+    store64(out + 96, 0x8002);
+    store64(out + 104, 0x0002);
+    store64(out + 112, 0x3BFF);
+    store64(out + 120, 0x3C01);
+    return out;
+}
+
+# The number of IBL sphere cases.
+fn gib_count(): i64 {
+    return 2;
+}
+
+# IBL sphere case k into out, 16 words of inputs then 8 of f16 ranges: the material factor (4, f32 bits), the
+# prefiltered map's texel (4, f16 bits), the LUT's bytes (brdf.x, brdf.y), the ambient intensity and metallic
+# (f32 bits), the irradiance map's texel (4, f16 bits); then the f16 range (lo, hi) of r, g, b, a.
+fn gib_case(k, out) {
+    if (k == 0) {
+        # exact colour (r, g, b, a): 0.6, 0.1875, 0.25, 1
+        store64(out + 0, 0x3F4CCCCD);
+        store64(out + 8, 0x3F000000);
+        store64(out + 16, 0x3E800000);
+        store64(out + 24, 0x3F800000);
+        store64(out + 32, 0x3E00);
+        store64(out + 40, 0x3A00);
+        store64(out + 48, 0x4000);
+        store64(out + 56, 0x3C00);
+        store64(out + 64, 255);
+        store64(out + 72, 0);
+        store64(out + 80, 0x3F000000);
+        store64(out + 88, 0x3F800000);
+        store64(out + 96, 0x3800);
+        store64(out + 104, 0x3800);
+        store64(out + 112, 0x3800);
+        store64(out + 120, 0x3C00);
+        store64(out + 128, 0x38CB);
+        store64(out + 136, 0x38CE);
+        store64(out + 144, 0x31FE);
+        store64(out + 152, 0x3202);
+        store64(out + 160, 0x33FD);
+        store64(out + 168, 0x3402);
+        store64(out + 176, 0x3BFF);
+        store64(out + 184, 0x3C01);
+        return out;
+    }
+    if (k == 1) {
+        # exact colour (r, g, b, a): 0.898, 0.88, 0.35, 1
+        store64(out + 0, 0x3F4CCCCD);
+        store64(out + 8, 0x3F000000);
+        store64(out + 16, 0x3E800000);
+        store64(out + 24, 0x3F800000);
+        store64(out + 32, 0x3400);
+        store64(out + 40, 0x3C00);
+        store64(out + 48, 0x3800);
+        store64(out + 56, 0x3C00);
+        store64(out + 64, 255);
+        store64(out + 72, 255);
+        store64(out + 80, 0x3F000000);
+        store64(out + 88, 0x00000000);
+        store64(out + 96, 0x4000);
+        store64(out + 104, 0x3E00);
+        store64(out + 112, 0x3A00);
+        store64(out + 120, 0x3C00);
+        store64(out + 128, 0x3B2E);
+        store64(out + 136, 0x3B31);
+        store64(out + 144, 0x3B09);
+        store64(out + 152, 0x3B0C);
+        store64(out + 160, 0x3598);
+        store64(out + 168, 0x359B);
+        store64(out + 176, 0x3BFF);
+        store64(out + 184, 0x3C01);
+        return out;
+    }
+    return 0;
+}

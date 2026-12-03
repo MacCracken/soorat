@@ -1,0 +1,204 @@
+# gpu_pbr.cyr — Rust 1.2.0's two M7 GPU smoke tests (tests/gpu_smoke.rs) on a real device (scripts/gpu_test.sh pbr), on
+# mabda's @public API, with mabda's error channel clear after each:
+# - `pbr_mesh_with_shadow_and_ibl_renders`: a sphere through the shadow pass and the PBR pipeline with image-based
+#   lighting from two environment maps (4 × 4 faces, so the CPU mip chain's three levels upload), drawn into a 64 × 64
+#   Rgba8UnormSrgb target. Rust's checks: the centre pixel isn't the clear, and a corner is the black clear.
+# - `skinned_pbr_shader_compiles_for_backend`: no Rust pipeline builds pbr_skinned.wgsl (ADR 0003 #7's M7 decision), so
+#   the test compiles it into a pipeline with a derived layout (no group layouts given, wgpu derives them) over mabda's
+#   skinned vertex layout (SkinnedVertex3D, 96 bytes), a Depth32Float Less depth test. Rust's test passes when wgpu
+#   doesn't panic; here the pipeline exists and mabda's error channel is clear.
+#
+# Each input is Rust's test's: the light (0.3, −1, 0.2) at the origin, extent 2, depth −5 … 5; a 256 shadow map; faces
+# of byte 180; a BRDF LUT of byte 128; the camera's view_proj and position; the model a rotation of 0.7 about +Y (its
+# cosine and sine rounded to f32 here, Rust's `sin_cos` in f32: an input, so any nearby f32 serves); the default lights.
+
+include "tests/lib.cyr"
+include "src/compute.cyr"
+include "src/texture.cyr"
+include "src/sprite_pipeline.cyr"
+include "src/mesh_pipeline.cyr"
+include "src/shadow.cyr"
+include "src/environment.cyr"
+
+var _gp_ctx = 0;
+
+# 1 when mabda's error channel is clear, else 0 (its message printed); then clears it.
+fn gp_clean(): i64 {
+    if (gpu_last_error() == GPU_ERR_NONE) { return 1; }
+    print("    mabda: ", 11);
+    println(gpu_last_error_message());
+    gpu_error_clear();
+    return 0;
+}
+
+# Six (bytes, length) pairs at faces, each the len bytes at p.
+fn gp_faces(faces, p, len) {
+    var f = 0;
+    while (f < 6) {
+        store64(faces + f * 16, p);
+        store64(faces + f * 16 + 8, len);
+        f = f + 1;
+    }
+    return faces;
+}
+
+# Rust's `pbr_mesh_with_shadow_and_ibl_renders`.
+fn gp_shadow_and_ibl() {
+    var ctx = _gp_ctx;
+    var a = arena_allocator_growable(1 << 16);
+    test_group("pbr_mesh_with_shadow_and_ibl_renders");
+    var target = gpu_render_target_create(ctx, 64, 64, MABDA_TEXFMT_RGBA8_SRGB, 1);
+    var depth = SrDepthBuffer_new(ctx, 64, 64);
+    var pt, p = SrMeshPipeline_new(ctx, MABDA_TEXFMT_RGBA8_SRGB);
+    assert(target != 0 && depth != 0 && is_ok(pt) == 1, "a target, a depth buffer, the pipeline");
+    if (is_ok(pt) != 1) { return 0; }
+
+    # Geometry: a sphere at the origin.
+    var geo: u8[40];                              # an SrMeshData
+    sr_sphere(16, 8, a, &geo);
+    var mesh = SrMesh_new(ctx, load64(&geo), load64(&geo + 8), load64(&geo + 16), load64(&geo + 24));
+
+    # Shadow pass from a light centred on the scene.
+    var dir: u8[12];
+    store32(&dir, 0x3E99999A);
+    store32(&dir + 4, 0xBF800000);
+    store32(&dir + 8, 0x3E4CCCCD);
+    var centre: u8[12];
+    memset(&centre, 0, 12);
+    var light: u8[64];
+    sr_directional_light_matrix_at(&dir, &centre, 0x40000000, 0xC0A00000, 0x40A00000, &light);
+    var shadow_map = SrShadowMap_new(ctx, 256);
+    var st, sp = SrShadowPipeline_new(ctx);
+    assert(shadow_map != 0 && is_ok(st) == 1, "a shadow map and pipeline");
+    var su: u8[128];
+    SrShadowUniforms_default(&su);
+    memcpy(&su, &light, 64);
+    assert_eq(SrShadowPipeline_update_uniforms(sp, ctx, &su), 0, "update_uniforms");
+    var ms: u8[8];
+    store64(&ms, mesh);
+    assert_eq(SrShadowPipeline_render(sp, ctx, shadow_map, &ms, 1), 0, "render the shadow pass");
+    var spu: u8[80];
+    memset(&spu, 0, 80);
+    memcpy(&spu, &light, 64);
+    store32(&spu + 64, 0x43800000);              # shadow_map_size (256, 0, 0, 0)
+    assert_eq(SrMeshPipeline_update_shadow_pass(p, ctx, &spu), 0, "update_shadow_pass");
+
+    # IBL: 4×4 cubemaps exercise the CPU mip-chain upload (3 levels).
+    var face: u8[64];
+    memset(&face, 180, 64);
+    var faces: u8[96];
+    gp_faces(&faces, &face, 64);
+    var it, irr = SrEnvironmentMap_from_faces(ctx, &faces, 4, a);
+    var ft, pre = SrEnvironmentMap_from_faces(ctx, &faces, 4, a);
+    var lb: u8[64];
+    memset(&lb, 128, 64);
+    var bt, brdf = SrTexture_from_rgba_linear(ctx, &lb, 64, 4, 4, sr_create_default_sampler(ctx));
+    assert(is_ok(it) == 1 && is_ok(ft) == 1 && is_ok(bt) == 1, "two environment maps and the BRDF LUT");
+    var ilt, il = SrMeshPipeline_ibl_bind_group_layout(p);
+    var ibl = SrIblBindGroup_new(ctx, il, irr, pre, brdf);
+
+    var wt, white = SrTexture_white_pixel(ctx);
+    var mlt, ml = SrMeshPipeline_material_bind_group_layout(p);
+    var material = SrTexture_bind_group(white, ctx, ml);
+    var sbt, shadow_bg = SrMeshPipeline_create_shadow_bind_group(p, ctx, shadow_map);
+    assert(ibl != 0 && is_ok(wt) == 1 && material != 0 && is_ok(sbt) == 1, "the IBL, material and shadow groups");
+
+    # Camera looking at the origin; model rotated so the normal matrix matters.
+    var cam: u8[192];
+    SrCameraUniforms_default(&cam);
+    memset(&cam, 0, 64);
+    store32(&cam, 0x3F000000);                    # view_proj (column-major): 0.5, 0.5, −0.1 on the diagonal,
+    store32(&cam + 20, 0x3F000000);               # translation z 0.5, w 1
+    store32(&cam + 40, 0xBDCCCCCD);
+    store32(&cam + 56, 0x3F000000);
+    store32(&cam + 60, 0x3F800000);
+    store32(&cam + 128, 0);                       # camera_pos (0, 0, 5, 0)
+    store32(&cam + 132, 0);
+    store32(&cam + 136, 0x40A00000);
+    store32(&cam + 140, 0);
+    var model: u8[64];
+    _sr_mat4_set_identity(&model);
+    store32(&model, 0x3F43CCB3);                  # cos 0.7
+    store32(&model + 8, 0xBF24EB73);              # −sin 0.7
+    store32(&model + 32, 0x3F24EB73);             # sin 0.7
+    store32(&model + 40, 0x3F43CCB3);
+    SrCameraUniforms_set_model(&cam, &model);
+    assert_eq(SrMeshPipeline_update_camera(p, ctx, &cam), 0, "update_camera");
+    var lights: u8[544];
+    SrLightArrayUniforms_default(&lights);
+    assert_eq(SrMeshPipeline_update_lights(p, ctx, &lights), 0, "update_lights");
+
+    var black: u8[16];
+    memset(&black, 0, 12);
+    store32(&black + 12, 0x3F800000);
+    var params: u8[56];
+    store64(&params, target);
+    store64(&params + 8, depth);
+    store64(&params + 16, mesh);
+    store64(&params + 24, material);
+    store64(&params + 32, shadow_bg);
+    store64(&params + 40, load64(ibl));
+    store64(&params + 48, &black);
+    assert_eq(SrMeshPipeline_draw(p, ctx, &params), 0, "draw");
+
+    var px: u8[16384];
+    assert_eq(gpu_render_target_read(ctx, target, &px, 16384), 0, "read_pixels");
+    var centre_px = load32(&px + (32 * 64 + 32) * 4);
+    assert(centre_px != 0xFF000000, "sphere should cover the center pixel");
+    assert_eq(load32(&px + (1 * 64 + 1) * 4), 0xFF000000, "background stays clear");
+    assert(gp_clean() == 1, "no error");
+
+    SrIblBindGroup_drop(ctx, ibl);
+    SrEnvironmentMap_drop(ctx, irr);
+    SrEnvironmentMap_drop(ctx, pre);
+    SrMesh_drop(ctx, mesh);
+    SrShadowPipeline_drop(ctx, sp);
+    SrShadowMap_drop(ctx, shadow_map);
+    SrMeshPipeline_drop(ctx, p);
+    return 0;
+}
+
+# Rust's `skinned_pbr_shader_compiles_for_backend`.
+fn gp_skinned() {
+    var ctx = _gp_ctx;
+    test_group("skinned_pbr_shader_compiles_for_backend");
+    var m = gpu_shader_module_create(ctx, SR_WGSL_PBR_SKINNED(), SR_WGSL_PBR_SKINNED_len());
+    assert(m != 0, "the module compiles");
+    if (m == 0) {
+        println(gpu_last_error_message());
+        return 0;
+    }
+    var d = gpu_pipeline_desc_new(m, "vs_main");
+    var rc = gpu_pipeline_desc_fragment(d, m, "fs_main");
+    if (rc == 0) { rc = gpu_pipeline_desc_vertex_preset(d, GPU_VERTEX_LAYOUT_SKINNED_3D); }
+    if (rc == 0) { rc = gpu_pipeline_desc_primitive(d, GPU_TOPOLOGY_TRIANGLE_LIST, GPU_CULL_NONE, GPU_FRONT_CCW); }
+    if (rc == 0) { rc = gpu_pipeline_desc_target(d, MABDA_TEXFMT_RGBA8_SRGB, GPU_BLEND_NONE, GPU_WRITE_ALL); }
+    if (rc == 0) { rc = gpu_pipeline_desc_depth(d, SR_DEPTH_BUFFER_FORMAT, 1, GPU_COMPARE_LESS); }
+    assert_eq(rc, 0, "the descriptor: SkinnedVertex3D's layout, one sRGB target, Depth32Float Less");
+    var pipe = gpu_render_pipeline_create_desc(ctx, d);
+    assert(pipe != 0, "the pipeline, its layout derived from the shader");
+    assert(gp_clean() == 1, "no error");
+    if (pipe != 0) { gpu_render_pipeline_release(ctx, pipe); }
+    gpu_shader_module_release(ctx, m);
+    return 0;
+}
+
+# The launcher's entry. Exit code: failed assertions, or 77 without an adapter.
+fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
+    wgpu_ffi_init_table(fn_table_ptr);
+    if (preinit_ptr == 0) {
+        println("gpu_pbr: no adapter");
+        return 77;
+    }
+    var rt0, ctx = gpu_context_from_preinit(preinit_ptr);
+    if (ctx == 0) {
+        println("gpu_pbr: no context");
+        return 77;
+    }
+    _gp_ctx = ctx;
+    gpu_error_clear();
+    gp_shadow_and_ibl();
+    gp_skinned();
+    gpu_context_release(ctx);
+    return assert_summary();
+}

@@ -94,6 +94,11 @@ may contain Rust. `rust-old/` stays until the port is finished.
        - **IBL scenes:** uniform HDR cubes and LUT, metallic 1 and roughness 1, so the colour can't depend on a varying
          normal; every interior pixel lies in one derived range.
        - Not chosen: uploads and inequalities only, and a free sphere under a wider bound.
+       - **Applied** (M7 part c, 2026-12-03): texture filtering is read as interpolation under the same assumption, a
+         filtered sample of equal texels lying within 2^-20 of their value. The shadow lookups' PCF filters comparison
+         results, and the IBL cubes filter texels; a filtered sum of exact zeros stays an exact 0 (x·0 = 0, x + 0 = x).
+         The IBL sphere has a second case with metallic 0: with roughness 1 the colour is still independent of the
+         normal (k_s = f0 exactly), and the irradiance map, whose term metallic 1 zeroes, then shows.
      - **Skinning** (the maintainer, 2026-12-03): Rust 1.2.0 has no skinned pipeline, only `pbr_skinned.wgsl` and a test
        that compiles it. The port carries the shader and the compile test; the plan's skinned scene has no
        functionality behind it and is dropped. Not chosen: a new skinned pipeline.

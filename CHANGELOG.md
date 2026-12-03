@@ -794,6 +794,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     - **Tests:** tests/environment.tcyr (environment.rs's two type tests; 13 assertions) and tests/gpu_environment.cyr
       on the Radeon (38): every face and level read back exactly, the refusals, the sRGB format shown by sampling, and
       both layouts' groups drawn with. 10 of 11 mutations fail it; the 11th is equivalent.
+  - **M7 part c: class G's shadowed and IBL scenes, Rust's smoke tests, the skinned shader** (port-parity §8.3; ADR 0002
+    #78, ADR 0003 #7).
+    - **`scripts/oracle/gen_lit.py`** derives two more scenes: the shadowed receiver (`gls_ranges`: lit pixels in case
+      0's range, shadowed ones within ±2^-23 of 0, as signed f16) and the IBL sphere (`gib_case`: metallic 1 and 0,
+      roughness 1, uniform maps, one colour per case).
+    - **tests/gpu_lit.cyr** checks both on the Radeon (58 assertions); 8 of 8 mutations, 4 in the port and 4 in the
+      reference, fail it.
+    - **tests/gpu_pbr.cyr** (new) ports Rust's `pbr_mesh_with_shadow_and_ibl_renders` and
+      `skinned_pbr_shader_compiles_for_backend` (18 assertions); `shaders/pbr_skinned.wgsl` is embedded for the test
+      only.
+  - **M7's close** (port-parity §8.4): the gate; all twelve GPU programs on the Radeon (404 assertions); M7's CPU test
+    files identical on x86_64 ELF, aarch64 and x86_64 PE. **M7 is complete**: 39 of 39 surface items and all 4 Rust
+    tests.
 
 ### Fixed (M6)
 - **`face_mip_chain`'s NaN sign depended on the CPU** (ADR 0002 #48). An f16 level whose taps include a NaN, or both

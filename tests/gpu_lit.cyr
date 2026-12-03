@@ -9,12 +9,26 @@
 # (the black IBL contributes an exact 0); the shadow pass's light_view_proj all zero, so `sample_shadow` returns 1; the
 # target cleared to (0, 0, 0, 0). Its one assumption, stated in ADR 0003 #7: an interpolated vertex output lies within
 # 2^-20 of the exact one.
+#
+# **M7's two scenes** (ADR 0003 #7's M7 extension: the assumption also covers shadow lookups, depth and texture
+# filtering; gen_lit.py's docstring has each derivation):
+# - **The shadowed receiver**: case 0's quad with a real 64 × 64 shadow map holding only an occluder over x < 0 (z ¼;
+#   the light's projection the identity), so pixel columns 0–7 are shadowed and 8–15 lit, each at least 2 shadow texels
+#   from the shadow's edge. Lit pixels lie in case 0's range (times sample_shadow's 9/9), shadowed ones within ±2^-23
+#   of 0 (signed f16: WGSL's 0/9 may be a signed subnormal).
+# - **The IBL sphere**: Rust's 16 × 8 UV sphere (radius ½) on a 32 × 32 target, roughness 1, no lights, uniform HDR
+#   cubes and a uniform 1 × 1 LUT, metallic 1 and then 0 (the irradiance map shows): every pixel well inside its
+#   silhouette (a regular 16-gon of radius 8 pixels, inscribed radius 8·cos(π/16) = 7.85; checked to 7.3, so subpixel
+#   snapping can't uncover one) holds one derived colour, and every pixel well outside it (8.5 or more) the clear. The
+#   camera position sits at (0, 0, −2^40) so that n·v stays near 0 at every drawn pixel.
 
 include "tests/lib.cyr"
 include "src/compute.cyr"
 include "src/texture.cyr"
 include "src/sprite_pipeline.cyr"
 include "src/mesh_pipeline.cyr"
+include "src/shadow.cyr"
+include "src/environment.cyr"
 include "tests/lit_cases.cyr"
 
 var _gli_ctx = 0;
@@ -158,6 +172,253 @@ fn gli_misses(rt, c): i64 {
     return bad;
 }
 
+# A key that orders the f16 bits h by value (−0 and +0 both 0; a NaN lies past every finite value).
+fn gli_key(h): i64 {
+    if (h >= 0x8000) { return 0 - (h & 0x7FFF); }
+    return h;
+}
+
+# 1 when the f16 bits h lie in the signed range [lo, hi] (bits of f16 values), else 0.
+fn gli_in(h, lo, hi): i64 {
+    var k = gli_key(h);
+    if (k < gli_key(lo) || k > gli_key(hi)) { return 0; }
+    return 1;
+}
+
+# A one-quad SrMesh over NDC [x0, x1] × [−1, 1] at depth z (f32 bits each), counter-clockwise, normal +Z, white.
+fn gli_band(x0, x1, z): i64 {
+    var v: u8[192];
+    var ix: u8[24];
+    memset(&v, 0, 192);
+    var k = 0;
+    while (k < 4) {
+        var q = &v + k * 48;
+        var x = x1;
+        if (k == 0 || k == 3) { x = x0; }
+        var y = 0x3F800000;
+        if (k < 2) { y = 0xBF800000; }
+        store32(q, x);
+        store32(q + 4, y);
+        store32(q + 8, z);
+        store32(q + 20, 0x3F800000);
+        store32(q + 32, 0x3F800000);
+        store32(q + 36, 0x3F800000);
+        store32(q + 40, 0x3F800000);
+        store32(q + 44, 0x3F800000);
+        k = k + 1;
+    }
+    store32(&ix, 0);
+    store32(&ix + 4, 1);
+    store32(&ix + 8, 2);
+    store32(&ix + 12, 0);
+    store32(&ix + 16, 2);
+    store32(&ix + 20, 3);
+    return SrMesh_new(_gli_ctx, &v, 4, &ix, 6);
+}
+
+# The shadowed receiver (the header) with the 16 × 16 rgba16float pipeline p, target rt and depth buffer depth, and
+# the material and IBL groups.
+fn gli_shadow_scene(p, rt, depth, mat_bg, ibl_bg) {
+    var ctx = _gli_ctx;
+    test_group("cyrius: class G, the shadowed receiver: lit and shadowed pixels in their derived f16 ranges");
+    var c: u8[192];
+    gli_case(0, &c);
+    gli_uniforms(p, &c);
+    var m = SrShadowMap_new(ctx, 64);
+    var st, sp = SrShadowPipeline_new(ctx);
+    var occ = gli_band(0xBF800000, 0, 0x3E800000);
+    assert(m != 0 && is_ok(st) == 1 && occ != 0, "a 64 × 64 shadow map, the shadow pipeline, the occluder");
+    if (is_ok(st) != 1) { return 0; }
+    var ms: u8[8];
+    store64(&ms, occ);
+    assert_eq(SrShadowPipeline_render(sp, ctx, m, &ms, 1), 0, "the occluder alone into the shadow map");
+    var spu: u8[80];
+    SrShadowPassUniforms_default(&spu);
+    _sr_mat4_set_identity(&spu);
+    store32(&spu + 64, 0x42800000);              # shadow_map_size (64, 0, 0, 0)
+    store32(&spu + 68, 0);
+    store32(&spu + 72, 0);
+    store32(&spu + 76, 0);
+    assert_eq(SrMeshPipeline_update_shadow_pass(p, ctx, &spu), 0, "the light's projection the identity");
+    var bt, sbg = SrMeshPipeline_create_shadow_bind_group(p, ctx, m);
+    assert(is_ok(bt) == 1, "the shadow group");
+    var mesh = gli_quad(&c + 48);
+    var clear: u8[16];
+    memset(&clear, 0, 16);
+    var params: u8[56];
+    store64(&params, rt);
+    store64(&params + 8, depth);
+    store64(&params + 16, mesh);
+    store64(&params + 24, mat_bg);
+    store64(&params + 32, sbg);
+    store64(&params + 40, ibl_bg);
+    store64(&params + 48, &clear);
+    assert_eq(SrMeshPipeline_draw(p, ctx, &params), 0, "draw the receiver");
+    var r: u8[128];
+    gls_ranges(&r);
+    var got: u8[2048];
+    memset(&got, 0x55, 2048);
+    assert_eq(gpu_render_target_read(ctx, rt, &got, 2048), 0, "read back");
+    var bad = 0;
+    var i = 0;
+    while (i < 256) {
+        var base = &r;
+        if (i % 16 <= 7) { base = &r + 64; }       # columns 0–7 shadowed
+        var ch = 0;
+        while (ch < 4) {
+            var h = load16(&got + i * 8 + ch * 2);
+            if (gli_in(h, load64(base + ch * 16), load64(base + ch * 16 + 8)) == 0) {
+                if (bad < 4) {
+                    print("    pixel ", 10);
+                    print_num(i);
+                    print(" channel ", 9);
+                    print_num(ch);
+                    print(": f16 ", 6);
+                    fmt_hex(h);
+                    println("");
+                }
+                bad = bad + 1;
+            }
+            ch = ch + 1;
+        }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "128 shadowed and 128 lit pixels, every channel in range");
+    assert(gli_clean() == 1, "no error");
+    gpu_bind_group_release(ctx, sbg);
+    SrMesh_drop(ctx, mesh);
+    SrMesh_drop(ctx, occ);
+    SrShadowPipeline_drop(ctx, sp);
+    SrShadowMap_drop(ctx, m);
+    return 0;
+}
+
+# Six (bytes, length) pairs at faces, each the len bytes at p.
+fn gli_faces(faces, p, len) {
+    var f = 0;
+    while (f < 6) {
+        store64(faces + f * 16, p);
+        store64(faces + f * 16 + 8, len);
+        f = f + 1;
+    }
+    return faces;
+}
+
+# A 2 × 2 HDR environment map whose every texel is the four f16 bits at h (4 words).
+fn gli_uniform_map(h, a): i64 {
+    var face: u8[32];
+    var k = 0;
+    while (k < 4) {
+        var ch = 0;
+        while (ch < 4) {
+            store16(&face + k * 8 + ch * 2, load64(h + ch * 8));
+            ch = ch + 1;
+        }
+        k = k + 1;
+    }
+    var faces: u8[96];
+    gli_faces(&faces, &face, 32);
+    var t, e = SrEnvironmentMap_from_faces_hdr(_gli_ctx, &faces, 2, a);
+    if (is_ok(t) != 1) { return 0; }
+    return e;
+}
+
+# IBL sphere case k (the header) with the rgba16float pipeline p, the material and shadow groups.
+fn gli_ibl_scene(k, p, mat_bg, shadow_bg) {
+    var ctx = _gli_ctx;
+    var a = arena_allocator_growable(1 << 16);
+    test_group("cyrius: class G, the IBL sphere: every interior pixel in one derived f16 range, the outside clear");
+    var c: u8[192];
+    gib_case(k, &c);
+    var rt = gpu_render_target_create(ctx, 32, 32, MABDA_TEXFMT_RGBA16F, 1);
+    var depth = SrDepthBuffer_new(ctx, 32, 32);
+    var geo: u8[40];                              # an SrMeshData
+    sr_sphere(16, 8, a, &geo);
+    var mesh = SrMesh_new(ctx, load64(&geo), load64(&geo + 8), load64(&geo + 16), load64(&geo + 24));
+    var irr = gli_uniform_map(&c + 96, a);
+    var pre = gli_uniform_map(&c + 32, a);
+    var lb: u8[4];
+    store8(&lb, load64(&c + 64));
+    store8(&lb + 1, load64(&c + 72));
+    store8(&lb + 2, 0);
+    store8(&lb + 3, 255);
+    var lt, lut = SrTexture_from_rgba_linear(ctx, &lb, 4, 1, 1, sr_create_default_sampler(ctx));
+    var it, il = SrMeshPipeline_ibl_bind_group_layout(p);
+    var ibl = 0;
+    if (irr != 0 && pre != 0 && is_ok(lt) == 1) { ibl = SrIblBindGroup_new(ctx, il, irr, pre, lut); }
+    assert(rt != 0 && depth != 0 && mesh != 0 && ibl != 0, "a target, the sphere, the uniform maps and their group");
+    if (ibl == 0) { return 0; }
+    var mat: u8[32];
+    memset(&mat, 0, 32);
+    var j = 0;
+    while (j < 4) {
+        store32(&mat + j * 4, load64(&c + j * 8));
+        j = j + 1;
+    }
+    store32(&mat + 16, load64(&c + 88));          # metallic
+    store32(&mat + 20, 0x3F800000);               # roughness 1
+    assert_eq(SrMeshPipeline_update_material(p, ctx, &mat), 0, "update_material");
+    var la: u8[544];
+    memset(&la, 0, 544);
+    store32(&la, 0x3F800000);                     # ambient (1, 1, 1, intensity), no lights
+    store32(&la + 4, 0x3F800000);
+    store32(&la + 8, 0x3F800000);
+    store32(&la + 12, load64(&c + 80));
+    assert_eq(SrMeshPipeline_update_lights(p, ctx, &la), 0, "update_lights");
+    var cam: u8[192];
+    SrCameraUniforms_default(&cam);
+    store32(&cam + 40, 0xBF000000);               # view_proj: z_ndc = ½ − z/2
+    store32(&cam + 56, 0x3F000000);
+    store32(&cam + 136, 0xD3800000);              # camera_pos.z = −2^40
+    assert_eq(SrMeshPipeline_update_camera(p, ctx, &cam), 0, "update_camera");
+    var clear: u8[16];
+    memset(&clear, 0, 16);
+    var params: u8[56];
+    store64(&params, rt);
+    store64(&params + 8, depth);
+    store64(&params + 16, mesh);
+    store64(&params + 24, mat_bg);
+    store64(&params + 32, shadow_bg);
+    store64(&params + 40, load64(ibl));
+    store64(&params + 48, &clear);
+    assert_eq(SrMeshPipeline_draw(p, ctx, &params), 0, "draw the sphere");
+    var got: u8[8192];
+    memset(&got, 0x55, 8192);
+    assert_eq(gpu_render_target_read(ctx, rt, &got, 8192), 0, "read back");
+    var bad = 0;
+    var inside = 0;
+    var outside = 0;
+    var i = 0;
+    while (i < 1024) {
+        var dx = 2 * (i % 32) + 1 - 32;
+        var dy = 2 * (i / 32) + 1 - 32;
+        var e = dx * dx + dy * dy;                # (2·distance)²
+        var ch = 0;
+        while (ch < 4) {
+            var h = load16(&got + i * 8 + ch * 2);
+            if (e <= 213) {                       # distance ≤ 7.3
+                if (gli_in(h, load64(&c + (16 + 2 * ch) * 8), load64(&c + (17 + 2 * ch) * 8)) == 0) { bad = bad + 1; }
+            } elif (e >= 289) {                   # distance ≥ 8.5
+                if (h != 0) { bad = bad + 1; }
+            }
+            ch = ch + 1;
+        }
+        if (e <= 213) { inside = inside + 1; }
+        if (e >= 289) { outside = outside + 1; }
+        i = i + 1;
+    }
+    assert(inside > 150 && outside > 700, "pixels on both sides checked");
+    assert_eq(bad, 0, "every interior pixel's channels in range, every outside pixel the clear");
+    assert(gli_clean() == 1, "no error");
+    SrIblBindGroup_drop(ctx, ibl);
+    SrEnvironmentMap_drop(ctx, irr);
+    SrEnvironmentMap_drop(ctx, pre);
+    SrMesh_drop(ctx, mesh);
+    SrDepthBuffer_drop(ctx, depth);
+    gpu_render_target_release(ctx, rt);
+    return 0;
+}
+
 # The launcher's entry. Exit code: failed assertions, or 77 without an adapter.
 fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
     wgpu_ffi_init_table(fn_table_ptr);
@@ -223,6 +484,12 @@ fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
         k = k + 1;
     }
 
+    gli_shadow_scene(p, rt, depth, mat_bg, ibl_bg);
+    var g = 0;
+    while (g < gib_count()) {
+        gli_ibl_scene(g, p, mat_bg, shadow_bg);
+        g = g + 1;
+    }
     SrMeshPipeline_drop(ctx, p);
     gpu_context_release(ctx);
     return assert_summary();

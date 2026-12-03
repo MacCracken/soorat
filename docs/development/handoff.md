@@ -23,9 +23,9 @@ We are porting **away from Rust to Cyrius**.
 ## Where things stand
 
 - **Rust 1.2.0** (tag `1.2.0`) is frozen in `rust-old/` as the functionality reference.
-- **The Cyrius port (2.0.0) has M0–M6 ported: the whole CPU track and the GPU core. Part 0 is complete**
-  (2026-12-03). The maintainer's last commit is `a37a1f0` ("b3c", class G's lit scenes). M6's rest and its close
-  (port-parity §7.11–§7.12) are uncommitted.
+- **The Cyrius port (2.0.0) has M0–M7 ported: the CPU track, the GPU core, and shadows with image-based lighting. Part
+  0 is complete** (2026-12-03). The maintainer's last commit is `a37a1f0` ("b3c", class G's lit scenes). M6's rest and
+  close (port-parity §7.11–§7.12) and all of M7 (§8) are uncommitted.
   - **Every golden row expects the correct value** (ADR 0003): 28,395 rows in 30 modules (`mesh` joined at M6), all class A, compared bit
     for bit. 26,975 sit on the inputs the deleted Rust generator chose, and 1,420 were emitted for edges and
     near-ties (1,274 at Part 0's close, `mesh`'s 142 and four NaN-sign rows at M6). Each header names its reference: `validate.py`, or `gen_layout.py` for `layout`. No side table is left.
@@ -34,9 +34,9 @@ We are porting **away from Rust to Cyrius**.
     `gpu_particles` (M8).
   - Rust 1.2.0's defects are ADR 0002 #32–#62; port-parity §6.10–§6.26 give each module's numbers. Probe P2 found
     Rust's f32 matrix math correctly rounded on only 37–78 % of its outputs.
-  - The Rust-test ledger counts 502 tests: 376 ported, 32 n/a, 40 deferred and 54 pending (M7 4, M8 35, M9 15).
-    This is functionality, and it stays.
-  - Surface: 611 of 912 public items ported (every M1–M6 item). Benches: 34 of 35 Rust benches twinned, plus 36 extras. The Rust
+  - The Rust-test ledger counts 502 tests: 380 ported, 32 n/a, 40 deferred and 50 pending (M8 35, M9 15). This is
+    functionality, and it stays.
+  - Surface: 656 of 912 public items ported (every M1–M7 item). Benches: 34 of 35 Rust benches twinned, plus 36 extras. The Rust
     column is recorded data; no Rust runs.
 - **`em_render` follows in 2.1.0 (D7).** Its tests and items are `deferred` in both ledgers.
 - **mabda: 4.4.0 and 4.5.0 have shipped** (tag 4.5.0 is `506c2cf`; mabda's main is at `d90d61b` "handoff
@@ -50,8 +50,11 @@ We are porting **away from Rust to Cyrius**.
   pixels are checked on the Radeon (class G: nine GPU programs, 265 assertions). The three-target check passed after
   a NaN's sign was fixed in `face_mip_chain` (ADR 0002 #48, port-parity §7.12). See "M6, the GPU core (done)" and
   "Then M7" below.
-- **Each bite is committed by the maintainer** (`git log`; the CHANGELOG and port-parity §6–§7 say what each changed).
-  **Uncommitted in this tree: M6's rest and its close.**
+- **M7 is complete (2026-12-03):** shadows (`src/shadow.cyr`) and image-based lighting (`src/environment.cyr`), with
+  class G's shadowed and IBL scenes derived by `gen_lit.py`, Rust's two smoke tests, and the skinned shader compiled;
+  twelve GPU programs, 404 assertions; closed on three targets (port-parity §8.4). See "Then M8" below.
+- **Each bite is committed by the maintainer** (`git log`; the CHANGELOG and port-parity §6–§8 say what each changed).
+  **Uncommitted in this tree: M6's rest and close, and all of M7.**
 
 ## Part 0: correctness becomes the oracle (complete 2026-12-03)
 
@@ -586,7 +589,7 @@ This is large, so take small bites (CLAUDE.md, *Task Sizing*), each gated.
 5. **Close each part** with the gate, then the docs (state, plan §14, port-parity, CHANGELOG, ADR rows). Close M6
    with the three-target check. Done.
 
-## Then M7: shadows, image-based lighting, the PBR and skinned paths
+## M7: shadows, image-based lighting, the PBR and skinned paths (done 2026-12-03)
 
 Plan §3.1 and §7: `shadow.rs`'s GPU half (passes, maps, atlas textures), `environment.rs`'s GPU half (cube maps with the
 CPU mip chain, mabda MB3), the PBR and skinned paths. Four Rust tests are pending at M7, and 42 surface items. Start
@@ -606,7 +609,7 @@ skinned pipeline, and the plan's skinned scene is dropped. Anything else with fr
   tests/environment.tcyr (environment.rs's two type tests) and tests/gpu_environment.cyr. A cube's face and level read
   back through `gpu_texture_view_create(ctx, tex, GPU_VIEW_2D, level, 1, face, 1)` and `gpu_texture_read`. M7's
   surface is all ported.
-- **Next: part c**, class G's scenes and the last two Rust tests (gpu_smoke's):
+- **Part c: done 2026-12-03** (port-parity §8.3, ADR 0002 #78), as planned here:
   - the shadowed scene: an occluder over a receiver through `SrShadowPipeline` and the mesh pipeline, one directional
     light; checked pixels at least 2 shadow texels from every shadow edge; shadowed pixels exactly 0 under a black IBL,
     lit ones in ranges from `scripts/oracle/gen_lit.py` (extend it: the shadow factor 9/9 through WGSL's `/`);
@@ -617,6 +620,24 @@ skinned pipeline, and the plan's skinned scene is dropped. Anything else with fr
   - `skinned_pbr_shader_compiles_for_backend`: `shaders/pbr_skinned.wgsl` verbatim and embedded, an auto-layout
     pipeline (no group layouts) over `GPU_VERTEX_LAYOUT_SKINNED_3D`.
 
+
+- **M7's close: done 2026-12-03** (port-parity §8.4). Lessons:
+  - **A test scene must decide every pixel it checks.** A receiver drawn into its own shadow map compares its depth
+    with itself plus 2^-23 of bias, inside the 2^-20 allowance: undecidable. Draw only occluders into the map.
+  - **Keep n·v away from 1:** `pow(0, 5)` is outside WGSL's finite range. The camera position only feeds v, so it can
+    sit behind the scene while the projection looks at the front.
+  - **A design that zeroes a term blinds the test to its binding.** Add a case where the term shows (the metallic-0
+    sphere).
+  - **Size out-records by their struct:** `SrMeshData` is 40 bytes, not 32.
+
+## Then M8: post-processing, particles, screenshots
+
+Plan §3.1 and §7: `hdr.rs`, `postprocess.rs` and `ssao.rs` (mabda MB3), `gpu_particles.rs` (MB4) and `screenshot.rs`
+(MB3, selah: D8). 35 Rust tests and 69 surface items are pending at M8, among them gpu_smoke's four
+(`post_processing_composites_bloom_when_bound`, `post_processing_and_debug_pipelines_build_and_run`,
+`particle_system_simulates_and_reads_back`, `particle_damping_is_frame_rate_independent`). Each shader is carried
+verbatim (`bloom.wgsl`, `postprocess.wgsl`, `ssao.wgsl`, `gpu_particles.wgsl`). **Ask before designing M8's class G
+scenes**: tone mapping, bloom's blur and SSAO's random kernel each need a reference the M6/M7 decisions don't cover yet.
 
 ## The maintainer's standing rules
 

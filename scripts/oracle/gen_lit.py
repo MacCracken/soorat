@@ -35,7 +35,27 @@ coordinate's w is 0 and `sample_shadow` returns 1 at once; the target cleared to
 The derivation is an interval evaluation of pbr.wgsl's path through `fs_main` for these inputs, each operation widened
 by its rule: the accepted f16 values per channel are every f16 a device obeying those rules may store. Each case also
 carries the formula's exact value at the quad's centre (inputs exact, PI and the literals exact, real arithmetic), which
-the accepted range must hold. Stdlib only.
+the accepted range must hold.
+
+**M7's two scenes** (ADR 0003 #7's M7 extension: the one assumption also covers shadow lookups, depth and texture
+filtering, a filtered value of texels being an interpolation of them):
+- **The shadowed receiver** (`gls_ranges`): CASES[0]'s quad, lit by its light, with a real shadow map. Only an occluder
+  is drawn into the map, so a lit pixel compares its depth (½) with the cleared 1.0 and a shadowed one with the
+  occluder's (¼ plus the bias): decided by a margin far beyond the allowance. `sample_shadow` sums nine
+  `textureSampleCompareLevel` taps and divides by 9: each tap filters four comparison results, each exactly 1.0 or 0.0
+  (Vulkan), so a lit tap is 1 within 2^-20 and a shadowed one exactly 0 (a filtered sum of zeros: x·0 = 0, x + 0 = x).
+  The quotient is 2.5 ULP, so a shadowed 0/9 may be a signed value a few subnormals from 0, and a shadowed channel's
+  f16 may be ±0 or a signed subnormal or two: its range is written as signed f16 bits.
+- **The IBL sphere** (`gib_case`): no lights, roughness 1, uniform HDR cubes and a uniform 1 × 1 LUT (bytes 255 and
+  0: exactly 1 and 0, sampled nearest). With roughness 1, fresnel_schlick_roughness's
+  `max(vec3(1.0 - roughness), f0) - f0` is max(0, f0) − f0 = f0 − f0 = 0 exactly (f0 ≥ 0; x − x = 0), so k_s = f0 + 0·pw
+  = f0 while pw is finite. The colour is then ((1 − f0)(1 − metallic)·albedo·irradiance + prefiltered·(f0·brdf.x +
+  brdf.y)) · ambient.a, the same at every pixel: no term depends on the varying normal but through a uniform cube. Two
+  cases: metallic 1 (the decided design: k_d = (1 − k_s)·0, the diffuse term an exact 0) and metallic 0 (the same
+  argument, f0 = 0.04, so the irradiance map's binding shows too). The camera position (used only for v) sits at (0, 0, −2^40) while the projection looks at
+  the sphere's front, so every drawn normal (z ≥ 0 at every vertex of a front face) gives n·v at most 2^-18 and
+  `n_dot_v` 0.001 or a little more: pw = pow(1 − n_dot_v, 5) stays inside WGSL's finite range at every pixel.
+Stdlib only.
 """
 import math
 import os
@@ -327,8 +347,16 @@ def interpolated(vals):
     return [widen(v, DELTA * v.mag()) for v in vals]
 
 
-def fs_lit(case):
-    """The fragment shader's output (r, g, b, a) intervals for one case (see the module docstring)."""
+def shadow_factor(lit_):
+    """sample_shadow's value for a pixel whose nine taps are all lit (lit_ true) or all shadowed: each tap within 2^-20
+    of 1.0, or exactly 0; `shadow += tap` from 0.0, a sum of nine; then `/ 9.0`, 2.5 ULP."""
+    tap = widen(I(1), DELTA) if lit_ else I(0)
+    return div(add_all([tap] * 9), I(9))
+
+
+def fs_lit(case, shadow=None):
+    """The fragment shader's output (r, g, b, a) intervals for one case (see the module docstring); shadow, when given,
+    is sample_shadow's interval, which multiplies the light's contribution (else it is exactly 1)."""
     m, r = I(case["metallic"]), I(case["roughness"])
     factor = [I(x) for x in case["factor"]]
     light_dir = [I(x) for x in case["light_dir"]]
@@ -379,14 +407,27 @@ def fs_lit(case):
     k_d = [chain([sub(I(1), f[k]), sub(I(1), m)]) for k in range(3)]
     diffuse = [chain([k_d[k], albedo[k]], [lit_pi()]) for k in range(3)]
     radiance = [chain([light_ci[k], light_ci[3], I(1)]) for k in range(3)]
-    out = [chain([add_all([diffuse[k], specular[k]]), radiance[k], n_dot_l]) for k in range(3)]
-    # × sample_shadow (1.0 exactly), + vec3(0) and + ambient_ibl (0): exact.
+    if shadow is None:
+        out = [chain([add_all([diffuse[k], specular[k]]), radiance[k], n_dot_l]) for k in range(3)]
+    elif shadow.mag() < Q(1, 2 ** 100):
+        # A shadowed tap sum: |factor| a few subnormals, so any order of the products is within twice the product of
+        # the magnitudes (then flushed, or rounded to the subnormal grid).
+        contrib = [chain([add_all([diffuse[k], specular[k]]), radiance[k], n_dot_l]) for k in range(3)]
+        out = [rnd(I(-2 * c.mag() * shadow.mag(), 2 * c.mag() * shadow.mag())) for c in contrib]
+    else:
+        out = [chain([add_all([diffuse[k], specular[k]]), radiance[k], n_dot_l, shadow]) for k in range(3)]
+    # × sample_shadow (1.0 exactly, unless given), + vec3(0) and + ambient_ibl (0): exact.
     return out + [base[3]]
 
 
-def accepted(case):
+def accepted(case, shadow=None):
     """The f16 values each channel may hold after blending over (0, 0, 0, 0) and the store: (lo, hi) per channel."""
-    o = fs_lit(case)
+    return stored(fs_lit(case, shadow))
+
+
+def stored(o):
+    """The f16 values each channel of the fragment output o may hold after ALPHA_BLENDING over (0, 0, 0, 0) and the
+    store: (lo, hi) per channel."""
     a = o[3]
     res = []
     for c in o[:3]:
@@ -521,6 +562,60 @@ CASES = [
 ]
 
 
+# The IBL sphere's cases (tests/gpu_lit.cyr's scene): the material factor and metallic, the prefiltered and irradiance
+# maps' uniform texels (f16-exact), the LUT's two bytes (brdf.x, brdf.y: 255 or 0) and the ambient intensity.
+IBL_CASES = [
+    dict(factor=[f32(0.8), f32(0.5), f32(0.25), 1.0], metallic=1.0, prefiltered=[1.5, 0.75, 2.0, 1.0],
+         irradiance=[0.5, 0.5, 0.5, 1.0], lut=[255, 0], ambient=0.5),
+    dict(factor=[f32(0.8), f32(0.5), f32(0.25), 1.0], metallic=0.0, prefiltered=[0.25, 1.0, 0.5, 1.0],
+         irradiance=[2.0, 1.5, 0.75, 1.0], lut=[255, 255], ambient=0.5),
+]
+
+
+def fs_ibl(c):
+    """pbr.wgsl's fs_main for the IBL sphere (the module docstring): (r, g, b, a) intervals."""
+    factor = [I(x) for x in c["factor"]]
+    colour = interpolated([I(1), I(1), I(1), I(1)])
+    base = [chain([I(1), colour[k], factor[k]]) for k in range(4)]     # tex_color 1.0: one white texel, nearest
+    albedo = base[:3]
+    m = I(c["metallic"])
+    assert c["metallic"] in (0.0, 1.0)
+    rough = vmax(I(1), lit(Q("0.04")))
+    f0 = [mix(lit(Q("0.04")), albedo[k], m) for k in range(3)]
+    # n·v ≤ 2^-18 at every drawn pixel (the docstring), so n_dot_v is 0.001 or a little more.
+    n_dot_v = vmax(I(-1, Q(1, 2 ** 18)), lit(Q("0.001")))
+    pw = pow_(sub(I(1), clamp(n_dot_v, 0, 1)), I(5))
+    assert 0 < pw.lo and pw.hi < 1, pw                                  # finite: k_s = f0 + 0·pw = f0
+    assert rough.lo == rough.hi == 1
+    k_s = f0
+    lx, ly = (I(Q(b, 255)) for b in c["lut"])
+    assert all(b in (0, 255) for b in c["lut"])                        # exactly 0 or 1 (Vulkan's unorm rule)
+    pre = [widen(I(Q(x)), DELTA * abs(Q(x))) for x in c["prefiltered"][:3]]   # a filtered uniform texel
+    amb = I(Q(c["ambient"]))
+    irr = [widen(I(Q(x)), DELTA * abs(Q(x))) for x in c["irradiance"][:3]]   # a filtered uniform texel
+    inner = [add_all([rnd(_mul(k_s[k], lx)), ly]) for k in range(3)]
+    spec = [chain([pre[k], inner[k]]) for k in range(3)]
+    # k_d = (1 − k_s)·(1 − metallic): an exact 0 for metallic 1 (x·0 = 0), so diffuse_ibl is too.
+    k_d = [chain([sub(I(1), k_s[k]), sub(I(1), m)]) for k in range(3)]
+    diffuse = [chain([k_d[k], albedo[k], irr[k]]) for k in range(3)]
+    # (diffuse_ibl + specular_ibl) * ambient.a; + direct (no lights: vec3(0)).
+    out = [chain([add_all([diffuse[k], spec[k]]), amb]) for k in range(3)]
+    return out + [base[3]]
+
+
+def ibl_exact(c):
+    """The IBL sphere's colour in exact arithmetic: ((1 − f0)(1 − m)·factor·irradiance + prefiltered·(f0·brdf.x +
+    brdf.y))·ambient with f0 = 0.04(1 − m) + factor·m, alpha factor.a."""
+    lx, ly = (Q(b, 255) for b in c["lut"])
+    m = Q(c["metallic"])
+    out = []
+    for k in range(3):
+        f0 = Q("0.04") * (1 - m) + Q(c["factor"][k]) * m
+        d = (1 - f0) * (1 - m) * Q(c["factor"][k]) * Q(c["irradiance"][k])
+        out.append((d + Q(c["prefiltered"][k]) * (f0 * lx + ly)) * Q(c["ambient"]))
+    return out + [Q(c["factor"][3])]
+
+
 def derive():
     """Each case's accepted f16 ranges and exact centre value; problems if a range misses its exact value or is too
     wide to test anything (more than 6 f16 values)."""
@@ -542,10 +637,43 @@ def derive():
                     problems.append(f"case {k} channel {ch}: a plain f32 run at {p} gives {x}, outside "
                                     f"[{float(lo)}, {float(hi)}]")
         rows.append((case, acc, ex))
-    return rows, problems
+    # The shadowed receiver: CASES[0], lit and shadowed.
+    lit_acc = accepted(CASES[0], shadow_factor(True))
+    shd_acc = accepted(CASES[0], shadow_factor(False))
+    ex0 = exact_centre(CASES[0])
+    for ch in range(4):
+        lo, hi = lit_acc[ch]
+        if not lo <= Q(ex0[ch]) <= hi:
+            problems.append(f"shadow scene, lit, channel {ch}: exact {float(ex0[ch])} outside the range")
+        if (hi - lo) / ulp16(hi) > 6:
+            problems.append(f"shadow scene, lit, channel {ch}: too wide")
+        for p in ((0.5, -1.0, 0.5), (1.0, 1.0, 0.5)):
+            run = f32_run(CASES[0], p)                              # sample_shadow 9/9 = 1 in plain f32
+            if ch < len(run) and not lo <= Q(run[ch]) <= hi:
+                problems.append(f"shadow scene, lit, channel {ch}: a plain f32 run at {p} gives {run[ch]}, outside")
+    for ch in range(3):
+        lo, hi = shd_acc[ch]
+        if not (lo <= 0 <= hi and max(-lo, hi) <= Q(2) ** -23):
+            problems.append(f"shadow scene, shadowed, channel {ch}: [{float(lo)}, {float(hi)}] is not within ±2^-23 of 0")
+    if shd_acc[3] != lit_acc[3]:
+        problems.append("shadow scene: the shadow changed alpha")
+    # The IBL sphere's cases.
+    ibl = []
+    for i, c in enumerate(IBL_CASES):
+        acc = stored(fs_ibl(c))
+        ex = ibl_exact(c)
+        for ch in range(4):
+            lo, hi = acc[ch]
+            if not lo <= ex[ch] <= hi:
+                problems.append(f"IBL sphere {i}, channel {ch}: exact {float(ex[ch])} outside [{float(lo)}, {float(hi)}]")
+            if (hi - lo) / ulp16(hi) > 6:
+                problems.append(f"IBL sphere {i}, channel {ch}: too wide")
+        ibl.append((c, acc, ex))
+    extra = (lit_acc, shd_acc, ibl)
+    return rows, problems, extra
 
 
-def render(rows):
+def render(rows, extra):
     out = ["# lit_cases.cyr — generated by scripts/oracle/gen_lit.py; do not edit (regenerate: python3 -I -B",
            "# scripts/oracle/gen_lit.py .). Each lit case of tests/gpu_lit.cyr: its inputs as f32 bits and the f16 values",
            "# (bits, inclusive) each channel may hold, derived from WGSL's and Vulkan's rules (see the script's docstring).",
@@ -572,12 +700,44 @@ def render(rows):
         out.append("        return out;")
         out.append("    }")
     out += ["    return 0;", "}", ""]
+    lit_acc, shd_acc, ibl = extra
+    out += ["# The shadowed receiver (CASES[0]'s scene with a real shadow map) into out, 16 words: the f16 range (lo, hi) of r,",
+            "# g, b, a where the pixel is lit, then where it is shadowed. A range's bits are signed f16: compare them as values",
+            "# (a shadowed channel's range straddles 0).",
+            "fn gls_ranges(out) {"]
+    for i, (lo, hi) in enumerate(lit_acc + shd_acc):
+        out.append(f"    store64(out + {i * 16}, 0x{f16_bits(lo):04X});")
+        out.append(f"    store64(out + {i * 16 + 8}, 0x{f16_bits(hi):04X});")
+    out += ["    return out;", "}", "",
+            "# The number of IBL sphere cases.",
+            "fn gib_count(): i64 {",
+            f"    return {len(ibl)};",
+            "}",
+            "",
+            "# IBL sphere case k into out, 16 words of inputs then 8 of f16 ranges: the material factor (4, f32 bits), the",
+            "# prefiltered map's texel (4, f16 bits), the LUT's bytes (brdf.x, brdf.y), the ambient intensity and metallic",
+            "# (f32 bits), the irradiance map's texel (4, f16 bits); then the f16 range (lo, hi) of r, g, b, a.",
+            "fn gib_case(k, out) {"]
+    for k, (c, acc, ex) in enumerate(ibl):
+        out.append(f"    if (k == {k}) {{")
+        out.append("        # exact colour (r, g, b, a): " + ", ".join(f"{float(e):.7g}" for e in ex))
+        vals = ([f"0x{bits32(x):08X}" for x in c["factor"]] + [f"0x{f16_bits(Q(x)):04X}" for x in c["prefiltered"]]
+                + [str(b) for b in c["lut"]] + [f"0x{bits32(c['ambient']):08X}", f"0x{bits32(c['metallic']):08X}"]
+                + [f"0x{f16_bits(Q(x)):04X}" for x in c["irradiance"]])
+        for i, v in enumerate(vals):
+            out.append(f"        store64(out + {i * 8}, {v});")
+        for ch, (lo, hi) in enumerate(acc):
+            out.append(f"        store64(out + {(16 + 2 * ch) * 8}, 0x{f16_bits(lo):04X});")
+            out.append(f"        store64(out + {(17 + 2 * ch) * 8}, 0x{f16_bits(hi):04X});")
+        out.append("        return out;")
+        out.append("    }")
+    out += ["    return 0;", "}", ""]
     return "\n".join(out)
 
 
 def main():
-    rows, problems = derive()
-    text = render(rows)
+    rows, problems, extra = derive()
+    text = render(rows, extra)
     for p in problems:
         print("gen_lit:", p)
     if problems:
@@ -587,7 +747,7 @@ def main():
             if f.read() != text:
                 print(f"gen_lit: {os.path.relpath(OUT, ROOT)} is stale (run without --check)")
                 return 1
-        print(f"gen_lit: ok ({len(rows)} cases, every exact value inside its accepted range)")
+        print(f"gen_lit: ok ({len(rows)} cases and M7's two scenes, every exact value inside its accepted range)")
         return 0
     with open(OUT, "w", encoding="utf-8") as f:
         f.write(text)
@@ -595,6 +755,12 @@ def main():
     for case, acc, ex in rows:
         print(f"  {case['name']}:", "  ".join(f"[{float(lo):.6g}, {float(hi):.6g}]∋{float(e):.6g}"
                                                for (lo, hi), e in zip(acc, ex)))
+    lit_acc, shd_acc, ibl = extra
+    print("  shadow, lit:", "  ".join(f"[{float(lo):.6g}, {float(hi):.6g}]" for lo, hi in lit_acc))
+    print("  shadow, shadowed:", "  ".join(f"[{float(lo):.3g}, {float(hi):.3g}]" for lo, hi in shd_acc))
+    for c, acc, ex in ibl:
+        print(f"  IBL sphere, metallic {c['metallic']:g}:", "  ".join(f"[{float(lo):.6g}, {float(hi):.6g}]∋{float(e):.6g}"
+                                                                     for (lo, hi), e in zip(acc, ex)))
     return 0
 
 

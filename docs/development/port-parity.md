@@ -3444,7 +3444,7 @@ x86. The corpus is now 28,395 rows.
 benches `texture/cache_lookup_1000` and `mesh/set_model_1000` wait for a quiet bench run. Next is M7: shadows, image-based
 lighting, and the PBR and skinned paths.
 
-## 8. M7: shadows, image-based lighting, the PBR and skinned paths (in progress)
+## 8. M7: shadows, image-based lighting, the PBR and skinned paths (parts a–c, 2026-12-03; M7 complete)
 
 M7 began on 2026-12-03. Its surface is 42 items: shadow.rs's GPU half (29), environment.rs's GPU half (12) and
 `MeshPipeline::create_shadow_bind_group`. Four Rust tests are pending at M7: environment.rs's two `size_of` checks and
@@ -3544,3 +3544,93 @@ object.
 
 **M7's surface is ported:** 39 of 39 items, with `EnvironmentMap::view` and the two `depth_view`s n/a. Two Rust tests
 remain, both gpu_smoke's, for part c.
+
+### 8.3 Part c: class G's shadowed and IBL scenes, Rust's smoke tests, the skinned shader (2026-12-03)
+
+**Rust's two M7 smoke tests** (tests/gpu_pbr.cyr, 18 assertions on the Radeon):
+- **`pbr_mesh_with_shadow_and_ibl_renders`:** Rust's scene on the port. A sphere goes through the shadow pass and the PBR
+  pipeline, lit by two `from_faces` maps (4 × 4 faces of byte 180, so the CPU chain's three levels upload) and a BRDF LUT
+  of byte 128, into a 64 × 64 sRGB target. Rust's checks: the centre isn't the clear, and a corner is the black clear.
+- **`skinned_pbr_shader_compiles_for_backend`:** `shaders/pbr_skinned.wgsl` (ADR 0002 #78) builds a pipeline with a
+  derived layout over mabda's skinned vertex layout.
+
+M7's Rust tests are all ported: 380 of 502 overall.
+
+**The shadowed receiver** (tests/gpu_lit.cyr; ranges from `scripts/oracle/gen_lit.py`'s `gls_ranges`). Lit case 0's
+quad, with a real 64 × 64 shadow map holding only an occluder over x < 0 at depth ¼, under an identity light projection:
+- **Decided, by design.** A lit pixel compares its depth, ½, with the cleared 1.0, and a shadowed one compares it with
+  the occluder's ¼. Drawing the receiver into the map too would compare it with its own depth plus a bias of 2^-23,
+  less than the 2^-20 allowance: the classic acne case, which no derivation can decide.
+- **Every pixel is checked.** On the 16 × 16 target, columns 0–7 are shadowed and 8–15 lit, each at least 2 shadow
+  texels from the edge, beyond the PCF footprint (taps ±1/512 plus the bilinear texel).
+- **The ranges.** `sample_shadow` sums nine filtered comparisons and divides by 9 (2.5 ULP), so a lit pixel is case 0's
+  range times 9/9. WGSL's `0 / 9` may be a signed value a few subnormals from 0, so a shadowed channel lies within ±2^-23
+  of 0, with signed f16 compared by value.
+
+**The IBL sphere** (`gib_case`, two cases). Rust's 16 × 8 sphere on a 32 × 32 target, with roughness 1, no lights,
+uniform HDR cubes and a 1 × 1 LUT:
+- **The colour can't depend on the normal.** With roughness 1, `max(vec3(1 − roughness), f0) − f0` is f0 − f0 = 0
+  exactly, so k_s = f0. Each pixel's colour is then ((1 − f0)(1 − m)·albedo·irradiance + prefiltered·(f0·brdf.x +
+  brdf.y))·ambient.
+- **The two cases.** Metallic 1 (the decided design, the diffuse term an exact 0) gives (0.6, 0.1875, 0.25). Metallic 0
+  gives (0.898, 0.88, 0.35); that case was added because with metallic 1 the irradiance map's binding couldn't show
+  (ADR 0003 #7).
+- **Fresnel stays defined.** The camera position, which only feeds v, sits at (0, 0, −2^40) while the projection looks
+  at the sphere's front. So every drawn normal gives n·v ≤ 2^-18, and `pow(1 − n·v, 5)` stays in WGSL's finite range;
+  a camera in front would put n·v at 1 near the centre, where `pow(0, 5)` is outside it.
+- **The pixels checked.** The silhouette is the regular 16-gon of the meridians θ = 0 and π (radius 8 px, inscribed
+  radius 7.85 px). Pixels to 7.3 px from the centre must lie in the range, and pixels from 8.5 px out must be the clear,
+  exactly. The margins cover subpixel snapping.
+- **What's assumed.** Texture filtering is read as interpolation under the stated 2^-20 assumption (ADR 0003 #7).
+
+**Results:** tests/gpu_lit.cyr now holds 58 assertions; all pass.
+
+**Mutation.** All 8 mutants fail it:
+- in the port: a shadow pass that draws nothing, irradiance or prefiltered bound from the other map, and no mip chain;
+- in the reference, each applied to both the interval evaluator and the exact formula so the generator accepts it: no
+  ambient factor, brdf.x and .y swapped, no diffuse term, and a lit shadow factor of ½.
+
+`gen_lit.py`'s own exact-value check refuses each of those reference mutants when only the evaluator is changed.
+
+**A test bug found on the way.** `sr_sphere` writes an `SrMeshData`, 40 bytes, and a 32-byte buffer let its last word
+(`material_index`, −1) overwrite the next local, which crashed the IBL scene. tests/gpu_pbr.cyr had the same buffer
+and passed only by stack layout. Both are fixed.
+
+### 8.4 M7's close (2026-12-03)
+
+**The gate** is clean: 47 test files with zero warnings, every parity row, fmt and lint 0, audit 0, 12 bundles, and every
+script.
+
+**The device:** `sh scripts/gpu_test.sh` passes all twelve GPU programs on the Radeon, 404 assertions:
+
+| Program | Assertions |
+|---|---|
+| sprite | 76 |
+| lit | 58 |
+| shadow | 55 |
+| mesh | 42 |
+| environment | 38 |
+| texture | 37 |
+| line | 28 |
+| model | 20 |
+| pbr | 18 |
+| material | 12 |
+| optics | 12 |
+| ranga | 8 |
+
+**Three targets.** The CPU core hasn't changed since M6's three-target close (§7.12), so the files M7 added or touched
+were run on x86_64 ELF, aarch64 (qemu) and x86_64 PE (wine): tests/shadow.tcyr, environment.tcyr, mesh_pipeline.tcyr,
+line_pipeline.tcyr, sprite_pipeline.tcyr, texture.tcyr and mesh_uniforms.tcyr. Every line is identical on the three.
+
+**M7 is complete:**
+- **Surface:** 39 of 39 items ported, three n/a (the `view` and `depth_view` fields mabda's records carry).
+- **Rust tests:** all 4 ported.
+- **Overall:** 656 surface items and 380 Rust tests.
+
+**Also recorded:**
+- The repository's own compiles carry every `[embed]` in cycc's string pool, so they grew by `pbr_skinned.wgsl`'s 11 KB.
+  No bundle carries it.
+- Still waiting from earlier milestones: Rust's `sprite_grid` scene waits for a bound on sRGB conversion, and the extra
+  benches `texture/cache_lookup_1000` and `mesh/set_model_1000` wait for a quiet bench run.
+
+Next is M8: post-processing, particles and screenshots.
