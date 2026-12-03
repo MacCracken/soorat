@@ -26,7 +26,7 @@ We are porting **away from Rust to Cyrius**.
 - **The Cyrius port (2.0.0) has M0–M5 ported, the whole CPU track, and Part 0 is complete** (2026-12-03). The
   maintainer's last commit is `2778864` ("m6 pta", part a's first bite); part a's second and third bites (texture,
   the GPU harness, the ranga profile), `material` and part a's rework onto mabda's public API are uncommitted.
-  - **Every golden row expects the correct value** (ADR 0003): 28,249 rows in 29 modules, all class A, compared bit
+  - **Every golden row expects the correct value** (ADR 0003): 28,391 rows in 30 modules (`mesh` joined at M6), all class A, compared bit
     for bit. 26,975 sit on the inputs the deleted Rust generator chose, and 1,274 were emitted for edges and
     near-ties. Each header names its reference: `validate.py`, or `gen_layout.py` for `layout`. No side table is left.
   - **The port passes every row but 24 pending:** 16 `_bayan_` rows (`json` 4, ADR 0002 #19; `gltf` 12, L23) and 7
@@ -550,12 +550,19 @@ This is large, so take small bites (CLAUDE.md, *Task Sizing*), each gated.
        #70): `src/line_pipeline.cyr` and `src/mesh_pipeline.cyr` (so far `SrDepthBuffer` only), `shaders/line.wgsl`
        (`SR_WGSL_LINE`). tests/gpu_line.cyr's `gl_model`: axis-aligned lines through pixel centres, ends past the edges,
        depths at least ⅛ from the cleared ½.
-     - **Next: part b's mesh pipeline** (the rest of `mesh_pipeline.rs`: `Mesh`, `MeshPipeline`, the uniforms'
-       `Default`s and `set_model`, `MeshDrawParams`) into `src/mesh_pipeline.cyr`, with `pbr.wgsl` (and whatever else it
-       binds) verbatim in `shaders/` and its `[embed]` entry and the profiles' `embed` lists. Its lit scenes are class
-       G's sampled half: derive the tolerance from WGSL's accuracy rules first (ADR 0003 #7). It is the third pipeline:
-       the sprite and line pipelines' shared steps (`_sr_spp_*`, `_sr_lp_*`: the identity uniform and its bind group,
-       the free-what-is-set drop) are worth extracting then, not before.
+     - **Part b, third bite (a): the mesh pipeline's CPU half, done 2026-12-03** (port-parity §7.8, ADR 0002 #71):
+       `src/mesh_uniforms.cyr` (core) with set_model's normal matrix exact; golden module `mesh` (142 rows).
+     - **Next: b3b, `Mesh` and `MeshPipeline` on the device** into `src/mesh_pipeline.cyr`, with `pbr.wgsl` verbatim
+       in `shaders/` and its `[embed]` entry and the profiles' `embed` lists. pbr.wgsl binds four groups: group 2 the
+       shadow map (a depth texture and a comparison sampler), group 3 the IBL cubes and the BRDF LUT. Build those by
+       hand with mabda in the tests; `create_shadow_bind_group` takes M7's `ShadowMap`, so move it to M7
+       (`surface_parity.py`'s SPLITS). Analytic scenes: with `light_count` 0 and the ambient intensity 0 the colour is an
+       exact 0 and the alpha `base_color.a`, so depth (Less, written), back-face culling and alpha-0 blending are exact.
+       It is the third pipeline: extract the sprite and line pipelines' shared steps (`_sr_spp_*`, `_sr_lp_*`: the
+       identity uniform and its bind group, the free-what-is-set drop) then, not before.
+     - **Then b3c:** the lit scenes, class G's sampled half (ADR 0003 #7). Derive the tolerance from WGSL's accuracy
+       rules for pbr.wgsl's operations, including how far the interpolated varyings may stray (WebGPU leaves
+       interpolation precision to the implementation, so find the governing bound first), and record it with the test.
      - **Waiting on the sampled half:** Rust's `sprite_grid` scene (scenes.json) isn't analytic (an sRGB atlas,
        translucent tints, a rotated sprite); it needs the tolerance derived from the sRGB conversion and blending
        rules, which the lit scenes derive anyway.

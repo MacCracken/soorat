@@ -3157,3 +3157,64 @@ side clamp (9). tests/gpu_line.cyr has 28 assertions on the Radeon. **15 mutatio
 **Ledgers.** Rust tests 336 → 338 (`line_vertex_layout`, `depth_buffer_format`). Surface 559 → 572 ported and 98 → 99
 n/a, the new n/a being `DepthBuffer::view`, which mabda's record holds (`surface_parity.py`'s EXCEPTIONS). No bench: a
 line draw's CPU work is the batch's shapes, benched since M2.
+
+### 7.8 Part b, third bite (a): the mesh pipeline's CPU half (2026-12-03)
+
+**The split.** `mesh_pipeline.rs` is three bites:
+- **b3a**, this one: `CameraUniforms::set_model`, the three uniforms' `Default`s, and Rust's 13 CPU tests;
+- **b3b**: `Mesh` and `MeshPipeline` on the device. With no lights and an ambient intensity of 0, pbr.wgsl's colour is
+  an exact 0, so its depth, culling and blending give analytic scenes. `create_shadow_bind_group` takes M7's
+  `ShadowMap`, so it waits for it;
+- **b3c**: the lit scenes, class G's sampled half, once the tolerance is derived from WGSL's accuracy rules, including
+  the interpolation of varyings.
+
+**What.** `src/mesh_uniforms.cyr` in the core library and every profile (the uniforms are CPU types, as `env_cpu.cyr`
+and `shadow_math.cyr` are): `SrCameraUniforms_default`, `SrLightUniforms_default`, `SrShadowPassUniforms_default` and
+`SrCameraUniforms_set_model` (ADR 0002 #71).
+
+**The correct normal matrix.** Each entry is the exact cofactor over the exact det rounded once, or, when |det| ≤
+1e-10f32 (compared exactly), the cofactor rounded once. An exact zero takes IEEE 754's sign on the terms; a non-finite
+input takes IEEE 754's f64 evaluation, exact there. The port:
+- computes the nine cofactors in f64 (exact products, one rounding each) and det with a bound of 2^-50 of its terms'
+  sum;
+- decides the threshold in f64 unless |det| lies within twice that bound of 1e-10f32, and then by the exact signs of
+  det ∓ 1e-10f32 on crsum's accumulator;
+- brackets each quotient's f32 inline, and bisects exactly (viz's `_sr_xq_round`) when the bracket spans two f32, or
+  from the quotient's sign alone when det cancels inside 4E;
+- rounds a singular row's cofactors through `_sr_cr_sum_f32`.
+
+There is no gap.
+
+**The corpus.** A new golden module, `mesh` (`tests/golden/mesh.tsv`, 142 rows, all emitted), comes from
+`validate.py`'s `mesh_reference` (Fractions) and is replayed by tests/parity.tcyr. It holds:
+- Rust's test matrices, 48 seeded compose_trs models, 48 general matrices (entries up to 2^±40) and 8 near-singular
+  integer ones;
+- the threshold exactly (diagonal and as (1 + T) − 1, which f64 lands above), an ulp past it, ±2^-136 past it where
+  f64's det rounds onto it, and 2^-57 past it as (2^22 + x) − 2^22, which f64 makes 0;
+- a quotient on an f32 midpoint, and 2^-70 either side of one where f64's quotient is the midpoint;
+- singular cofactors on a midpoint and 2^-48 or 2^-60 past one;
+- f32 det overflow (2^300: Rust's whole normal matrix is 0) and cofactors that underflow;
+- a det that cancels to 1/402 of f64's value, inside 4E, and one whose f64 error exceeds the slack;
+- signed zeros (a −0 cofactor), reflections, a +∞ det, NaN dets and a non-finite translation.
+
+Rust 1.2.0's f32 sequence is wrong on 115 of the 139 set_model rows, 618 of 1,251 entries, 110 of them by more than 16
+ulp. Building f32 matrices whose det cancels below 2^-50 of its terms needed structure, not search: (K² + x) − K² with
+K² + x past f64's 53 bits.
+
+**Tests.** tests/mesh_uniforms.tcyr: Rust's 13 CPU tests, kept with their tolerances (the corpus checks exactness),
+and 600 seeded matrices (general, compose_trs, small integers) plus the threshold's edges, each with `_sr_mesh_slack`
+at 2^40, so every fast path is off; the entries must match the default slack's. 25 assertions.
+
+**Mutation.** 20 mutants all fail the replay or the tests: the threshold's exact comparison and both f64 margins, det's
+sign (fast and exact), the inline and slow brackets and their relative bound, the zero signs, the singular cofactor's
+zero, the non-finite branch and its rounding, the finiteness check, the cofactor table, det's exact terms, the
+quotient's sign flip, the fast-path guard, the model copy and the w lanes. The first sweep (16 mutants) left 5
+survivors, each a missing row (above), now emitted.
+
+**Speed.** `mesh/set_model_1000` (new, `tests/mesh.bcyr`; Rust has no bench for it): about 330 ns a matrix, beside
+`math/compose_trs` at 175 ns. The first cut ran 573 ns: about 40 function calls and 54 integer divisions a matrix. The
+fast path is now inline, with a factor-offset table built at load.
+
+**Ledgers.** Rust tests 338 → 352 (mesh_pipeline.rs's other 14: `rust_test_ledger.py` maps it to
+tests/mesh_pipeline.tcyr and tests/mesh_uniforms.tcyr). Surface 572 → 576 ported. The corpus is 28,391 rows in 30
+modules.

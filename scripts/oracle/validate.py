@@ -984,6 +984,217 @@ def check_lod():
                            lod_reference, lod_extra())
 
 
+
+# ── mesh: CameraUniforms::set_model and the uniforms' defaults (src/mesh_uniforms.cyr, M6) ───────────────────────
+# set_model's normal matrix is the inverse-transpose of the model's upper-left 3×3, as rows (pbr.wgsl takes
+# dot(row_i, n)): for the columns a, b, c, row i = (bc_i, ca_i, ab_i) / det, with bc = b × c, ca = c × a, ab = a × b
+# and det = a · bc. When |det| ≤ 1e-10f32 (the code's threshold, as declared) the row is the cofactors themselves
+# (det · M⁻ᵀ, which still maps a normal to its direction), as Rust's comment says. Each entry is its exact value rounded
+# once; an exact zero takes IEEE 754's sign on the exact terms (the cofactor's, times det's). A non-finite input makes
+# det ±∞ or NaN, and IEEE 754's f64 evaluation of the same terms is exact there; a finite cofactor is still rounded
+# once (its four factors are finite). The model is copied bit for bit and each row's w is +0. The defaults are Rust's
+# literals, FRAC_1_SQRT_2 being 1/√2 rounded once.
+
+_MESH_PAIRS = ((1, 2), (2, 0), (0, 1))            # component i of u × v is u[j]·v[k] − u[k]·v[j], (j, k) = PAIRS[i]
+
+
+def _mesh_cof(u, v, i):
+    """Component i of u × v for f32 u and v, exactly, as a z-value (IEEE 754's sign on an exact zero)."""
+    j, k = _MESH_PAIRS[i]
+    return _zsub(_zmul(_z(u[j]), _z(v[k])), _zmul(_z(u[k]), _z(v[j])))
+
+
+def mesh_normal_matrix(m):
+    """set_model's three rows (each 4 f32, w = +0) for the 16 f32 of the model m."""
+    a, b, c = m[0:3], m[4:7], m[8:11]
+    pairs = ((b, c), (c, a), (a, b))              # the rows' entries: bc_i, ca_i, ab_i
+    if all(math.isfinite(v) for v in a + b + c):
+        det = _zadd(_zadd(_zmul(_z(a[0]), _mesh_cof(b, c, 0)), _zmul(_z(a[1]), _mesh_cof(b, c, 1))),
+                    _zmul(_z(a[2]), _mesh_cof(b, c, 2)))
+        nonsingular = abs(det[0]) > _Q_1E_10
+        return [[_out(_zdiv(_mesh_cof(u, v, i), det)) if nonsingular else _out(_mesh_cof(u, v, i)) for u, v in pairs]
+                + [0.0] for i in range(3)]
+
+    def fcof(u, v, i):
+        j, k = _MESH_PAIRS[i]
+        return u[j] * v[k] - u[k] * v[j]
+
+    det = a[0] * fcof(b, c, 0) + a[1] * fcof(b, c, 1) + a[2] * fcof(b, c, 2)
+    if math.isfinite(det):
+        raise ValueError("mesh: a non-finite input with a finite det")
+    nonsingular = abs(det) > F32_1E_10            # NaN: no
+    rows = []
+    for i in range(3):
+        row = []
+        for u, v in pairs:
+            f = fcof(u, v, i)
+            if not math.isfinite(f):
+                row.append(r32(f / det) if nonsingular else r32(f))
+            elif nonsingular:                     # finite / ±∞: a zero with the quotient's sign
+                z = _mesh_cof(u, v, i)
+                row.append(-0.0 if z[1] ^ (1 if det < 0 else 0) else 0.0)
+            else:
+                row.append(_out(_mesh_cof(u, v, i)))
+        rows.append(row + [0.0])
+    return rows
+
+
+_MESH_ID = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+
+
+def mesh_reference(fn, ins, outs):
+    """The correct outputs of one `mesh` row."""
+    if fn == "CameraUniforms::set_model":
+        toks = seqs(ins)[0]
+        rows = mesh_normal_matrix([tok_f32(t) for t in toks])
+        return "v:16 " + " ".join(toks) + " v:12 " + " ".join(_gt(v) for r in rows for v in r)
+    if fn == "CameraUniforms::default":
+        vals = _MESH_ID + _MESH_ID + [0.0, 0.0, 5.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    elif fn == "LightUniforms::default":
+        h = _out((_Q(1), 0), _Q(2))               # FRAC_1_SQRT_2: 1/√2 rounded once
+        vals = [1.0, 1.0, 1.0, r32(0.1), 0.0, -h, -h, 0.0, 1.0, 1.0, 1.0, 1.0] + _MESH_ID
+    elif fn == "ShadowPassUniforms::default":
+        vals = _MESH_ID + [2048.0, 0.0, 0.0, 0.0]
+    else:
+        raise ValueError(f"mesh: {fn}: no reference")
+    return f"v:{len(vals)} " + " ".join(_gt(v) for v in vals)
+
+
+def _mesh_row(m, what):
+    return ("CameraUniforms::set_model", "v:16 " + " ".join(_gt(v) for v in m), "v:16 v:12", f"{EMITTED}{what}")
+
+
+def _mesh_cols(a, b, c, t=(0.0, 0.0, 0.0)):
+    """The model whose upper-left 3×3 has the columns a, b, c (each exactly an f32) and translation t."""
+    for v in a + b + c + tuple(t):
+        if not math.isnan(v) and r32(v) != v:
+            raise ValueError(f"mesh: {v!r} is not an f32")
+    return list(a) + [0.0] + list(b) + [0.0] + list(c) + [0.0] + list(t) + [1.0]
+
+
+def _mesh_trs(t, r, s):
+    m = math_reference("compose_trs", [float(v) for v in list(t) + list(r) + list(s)])
+    return m
+
+
+def mesh_extra():
+    """The `mesh` rows (all emitted, ADR 0003: set_model is new at M6): the defaults; Rust's test matrices; seeded
+    compose_trs and general matrices; the 1e-10f32 threshold exactly and just past it where f64's det lands on the
+    other side; a quotient on an f32 midpoint and one 2^-70 past it that f64's quotient puts on the midpoint; cofactors on
+    and beside a midpoint; magnitudes whose f32 det overflows or whose cofactors underflow; near-singular integer
+    matrices; signed zeros, reflections and non-finite inputs. tests/mesh_uniforms.tcyr widens the port's slack so every
+    row also takes its exact path."""
+    T = F32_1E_10
+    h = _out((_Q(1), 0), _Q(2))
+    rows = [("CameraUniforms::default", "v:0", "v:48", f"{EMITTED}the default camera"),
+            ("LightUniforms::default", "v:0", "v:28", f"{EMITTED}the default light (FRAC_1_SQRT_2 is 1/√2 rounded once)"),
+            ("ShadowPassUniforms::default", "v:0", "v:20", f"{EMITTED}the default shadow pass"),
+            _mesh_row(_MESH_ID, "identity"),
+            _mesh_row(_mesh_trs((3.0, -2.0, 1.0), (0.0, 0.0, h, h), (1.0, 1.0, 1.0)),
+                      "Rust's normal_matrix_follows_rotation: 90° about +Z"),
+            _mesh_row(_mesh_trs((0.0, 0.0, 0.0), (0.0, h, 0.0, h), (4.0, 1.0, 0.5)),
+                      "Rust's normal_matrix_rotation_with_non_uniform_scale"),
+            _mesh_row(_mesh_cols((2.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 0.5)),
+                      "Rust's camera_set_model_non_uniform_scale"),
+            _mesh_row([0.0] * 16, "Rust's zero matrix: det 0, the cofactors (all zero)"),
+            _mesh_row(_mesh_cols((1.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 0.0, 1.0)),
+                      "Rust's repeated column: det 0, the cofactors"),
+            _mesh_row(_mesh_cols((-1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)), "a reflection: det −1"),
+            _mesh_row(_mesh_cols((-0.0, 1.0, 0.0), (1.0, -0.0, 0.0), (0.0, 0.0, -1.0)),
+                      "signed zeros: an exact zero cofactor's sign by IEEE 754 on the terms"),
+            _mesh_row(_mesh_cols((T, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)),
+                      "det exactly 1e-10f32: not past the threshold, the cofactors"),
+            _mesh_row(_mesh_cols((_next32(T), 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)),
+                      "det an ulp past 1e-10f32: the inverse-transpose"),
+            _mesh_row(_mesh_cols((T, -2.0 ** -100, 0.0), (2.0 ** -36, 1.0, 0.0), (0.0, 0.0, 1.0)),
+                      "det = 1e-10f32 + 2^-136, which f64 rounds to the threshold: the inverse-transpose"),
+            _mesh_row(_mesh_cols((-T, 2.0 ** -100, 0.0), (2.0 ** -36, 1.0, 0.0), (0.0, 0.0, 1.0)),
+                      "det = −1e-10f32 − 2^-136 (f64: −1e-10f32): the inverse-transpose"),
+            _mesh_row(_mesh_cols((T, 2.0 ** -100, 0.0), (2.0 ** -36, 1.0, 0.0), (0.0, 0.0, 1.0)),
+                      "det = 1e-10f32 − 2^-136: the cofactors"),
+            _mesh_row(_mesh_cols((1.0, 1.0, 0.0), (1.0, 1.0, T), (0.0, -1.0, 1.0)),
+                      "det (1 + 1e-10f32) − 1, exactly the threshold, where f64's (1 + T) − 1 lands above it: the "
+                      "cofactors"),
+            _mesh_row(_mesh_cols((1.0, 1.0, 0.0), (2048.0, 2048.0, _next32(T)), (0.0, -1.0, 2048.0)),
+                      "det (2^22 + x) − 2^22 with x an ulp past 1e-10f32, which f64 makes 0: the inverse-transpose"),
+            _mesh_row(_mesh_cols((1.0, 1.0, 0.0), (65536.0, 65536.0, float.fromhex("0x1.ffdae6p-22")),
+                                 (float.fromhex("-0x1.014628p+0"), -1.0, 65536.0)),
+                      "det −2.37e-9 beside terms near 2^33: f64's det is 402 times it, inside 4·E, so every entry "
+                      "bisects from its sign"),
+            _mesh_row(_mesh_cols((1.0, 1.0, 0.0), (489093.15625, 489093.15625, float.fromhex("0x1.56e36ap-7")),
+                                 (float.fromhex("-0x1.c7fde8p+0"), -1.0, 489093.15625)),
+                      "det well past 4·E but f64's off by more than the slack: a quotient's bracket must widen by "
+                      "E/|det|"),
+            _mesh_row(_mesh_cols((1.0, 0.0, 0.0), (2.0 ** -24, 2.0, 1.0), (1.0 + 2.0 ** -23, 1.0, 1.0)),
+                      "det 1, an entry exactly 1 + 2^-24 (an f32 midpoint): to even, 1"),
+            _mesh_row(_mesh_cols((3.0, 0.0, 0.0), (-(2.0 ** -70), 1.0, 74787 * 2.0 ** -12), (673 * 2.0 ** -12, 0.0, 1.0)),
+                      "det 3, an entry (3 + 3·2^-24 + 2^-70)/3, just past the midpoint 1 + 2^-24, where f64's "
+                      "quotient is the midpoint: up"),
+            _mesh_row(_mesh_cols((3.0, 0.0, 0.0), (2.0 ** -70, 1.0, 74787 * 2.0 ** -12), (673 * 2.0 ** -12, 0.0, 1.0)),
+                      "the same 2^-70 below the midpoint: down"),
+            _mesh_row(_mesh_cols((0.0, 0.0, 0.0), (0.0, 1.0 + 2.0 ** -23, 2.0 ** -24), (0.0, 1.0, 1.0)),
+                      "det 0, a cofactor exactly 1 + 2^-24: to even"),
+            _mesh_row(_mesh_cols((0.0, 0.0, 0.0), (0.0, 1.0 + 2.0 ** -23, (2.0 ** 24 - 1) * 2.0 ** -48), (0.0, 1.0, 1.0)),
+                      "det 0, a cofactor 2^-48 past the midpoint: up"),
+            _mesh_row(_mesh_cols((2.0 ** 100, 0.0, 0.0), (0.0, 2.0 ** 100, 0.0), (0.0, 0.0, 2.0 ** 100)),
+                      "det 2^300, past f32 (Rust's f32 det overflows and its normal matrix is 0): entries 2^-100"),
+            _mesh_row(_mesh_cols((2.0 ** -70, 0.0, 0.0), (0.0, 2.0 ** -70, 0.0), (0.0, 0.0, 2.0 ** -70)),
+                      "det 2^-210: the cofactors, 2^-140, subnormal"),
+            _mesh_row(_mesh_cols((2.0 ** -80, 0.0, 0.0), (0.0, -(2.0 ** -80), 0.0), (0.0, 0.0, 2.0 ** -80)),
+                      "det −2^-240: cofactors ±2^-160 round to signed zeros"),
+            _mesh_row(_mesh_cols((2.0 ** -50, 0.0, 0.0), (0.0, 2.0 ** -50, 0.0), (0.0, 0.0, 2.0 ** 100)),
+                      "det 1 from entries 2^-50 and 2^100"),
+            _mesh_row(_mesh_cols((math.nan, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)), "a NaN entry"),
+            _mesh_row(_mesh_cols((1.0, 0.0, 0.0), (0.0, math.inf, 0.0), (0.0, 0.0, 1.0)),
+                      "an infinite entry beside zeros: 0 · ∞ in det's terms makes it NaN, the cofactors"),
+            _mesh_row(_mesh_cols((1.0, 0.0, 1.0), (1.0, math.inf, 1.0), (-1.0, 1.0, 1.0)),
+                      "det +∞ (no 0 · ∞): a finite cofactor over it is a zero of the quotient's sign, ∞/∞ NaN"),
+            _mesh_row(_mesh_cols((math.nan, 0.0, 0.0), (0.0, 1.0 + 2.0 ** -23, 2.0 ** -24 * (1.0 - 2.0 ** -18)),
+                                 (0.0, 1.0 + 2.0 ** -18, 1.0)),
+                      "det NaN: a finite cofactor 1 + 2^-24 + 2^-60, which f64 rounds onto the midpoint, rounded once: "
+                      "up"),
+            _mesh_row(_mesh_cols((0.0, 0.0, 0.0), (0.0, 1.0 + 2.0 ** -23, 2.0 ** -24 * (1.0 - 2.0 ** -18)),
+                                 (0.0, 1.0 + 2.0 ** -18, 1.0)),
+                      "det 0: the same cofactor, rounded once: up"),
+            _mesh_row(_mesh_cols((0.0, 0.0, 0.0), (0.0, -0.0, 0.0), (0.0, 1.0, 1.0)),
+                      "det 0: a cofactor (−0)·1 − 0·1, exactly −0 by IEEE 754 on its terms"),
+            _mesh_row(_mesh_cols((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.5, 0.0, -math.inf)), "−∞: 0 · ∞ terms give NaN"),
+            _mesh_row(_mesh_cols((1.0, 0.0, 0.0), (0.0, 2.0, 0.0), (0.0, 0.0, 4.0), (math.inf, math.nan, 1.0)),
+                      "a non-finite translation: the normal matrix doesn't see it"),
+            _mesh_row(_MESH_ID[:15] + [math.nan], "a NaN w: copied"),
+        ]
+    rng = random.Random(0x6D657368)
+    for k in range(48):                           # compose_trs: rotations, scales of both signs, translations
+        q = [r32(rng.uniform(-1.0, 1.0)) for _ in range(4)]
+        s = [r32(rng.choice((-1.0, 1.0)) * 2.0 ** rng.uniform(-6.0, 6.0)) for _ in range(3)]
+        t = [r32(rng.uniform(-100.0, 100.0)) for _ in range(3)]
+        rows.append(_mesh_row(_mesh_trs(t, q, s), f"compose_trs case {k}"))
+    for k in range(48):                           # general matrices, magnitudes up to 2^±40
+        spread = 0.0 if k < 24 else 40.0
+        m = [r32(rng.uniform(-8.0, 8.0) * 2.0 ** rng.uniform(-spread, spread)) for _ in range(16)]
+        rows.append(_mesh_row(m, f"general case {k}"))
+    for k in range(8):                            # det(a, a + e, 2a + e + d) = det(a, e, d) = a2·(e × d)_z: small
+        a = [float(2 * rng.randrange(2 ** 19, 2 ** 20)), float(2 * rng.randrange(2 ** 19, 2 ** 20)), 2.0]
+        e = [float(2 * rng.randrange(-3, 4)), float(2 * rng.randrange(-3, 4)), 0.0]
+        d = [float(2 * rng.randrange(-3, 4)), float(2 * rng.randrange(-3, 4)), 0.0]
+        if e[0] * d[1] == e[1] * d[0]:
+            d[0] += 2.0                           # keep det(a, e, d) nonzero
+        b = [x + y for x, y in zip(a, e)]
+        c = [x + y + z for x, y, z in zip(a, b, d)]
+        rows.append(_mesh_row(_mesh_cols(tuple(a), tuple(b), tuple(c)),
+                              f"near-singular case {k}: entries near 2^22, det a small integer (about 2^-21 of "
+                              "its terms' sum), entries large"))
+    return rows
+
+
+def check_mesh():
+    """Re-derives every `mesh` row (rederive_module) from mesh_reference; returns the failure count."""
+    if not os.path.exists(os.path.join(GOLDEN, "mesh.tsv")):
+        return 0
+    return rederive_module("mesh", "set_model's normal matrix entries at their exact values rounded once (the cofactor "
+                           "over det, or the cofactor when |det| ≤ 1e-10f32), the defaults Rust's literals: "
+                           "scripts/oracle/validate.py's mesh_reference", mesh_reference, mesh_extra())
+
 # ── tables: f16 (Python's IEEE half) and sRGB (powf correctly rounded, ADR 0002 #16) ──
 
 def f16_to_f32_ref(h):
@@ -9303,6 +9514,7 @@ def main():
     failures += check_math()
     failures += check_color()
     failures += check_lod()
+    failures += check_mesh()
     failures += check_color_optics()
     failures += check_json()
     failures += check_text()

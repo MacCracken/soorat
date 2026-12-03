@@ -19,6 +19,7 @@ gltf
 shadow
 env
 pbr_material
+mesh
 pbr_optics
 render_graph
 acoustic

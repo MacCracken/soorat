@@ -724,6 +724,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     - **Tests:** tests/line_pipeline.tcyr (Rust's `line_vertex_layout`, read back from mabda's pipeline descriptor; 16
       assertions), tests/mesh_pipeline.tcyr (Rust's `depth_buffer_format`; 9), tests/gpu_line.cyr on the Radeon (28).
       15 mutations each fail it.
+  - **M6 part b, third bite (a): the mesh pipeline's CPU half** (port-parity §7.8; ADR 0002 #71). `src/mesh_uniforms.cyr`
+    in the core library: `SrCameraUniforms_set_model` and the `Default`s of CameraUniforms, LightUniforms and
+    ShadowPassUniforms.
+    - **A Rust defect:** set_model's normal matrix was an f32 sequence (cross products, det, 1/det, products) with an
+      f32 det against the 1e-10 threshold. It was wrong on 115 of 139 rows, and an f32 det overflow zeroed the whole
+      matrix. Each entry is now the exact cofactor over the exact det rounded once, or the cofactor when |det| ≤
+      1e-10f32, compared exactly: f64 with a proven bound, else exact signs and bisection.
+    - **A new golden module, `mesh`:** 142 rows from `validate.py`'s `mesh_reference`, replayed by tests/parity.tcyr
+      (the corpus is 28,391 rows in 30 modules).
+    - **Tests:** tests/mesh_uniforms.tcyr (Rust's 13 CPU tests; 600 matrices with every fast path off; 25 assertions).
+      20 mutations each fail the replay or the tests.
+    - **Speed:** `mesh/set_model_1000` (new) about 330 ns a matrix (first cut 573 ns; the fast path is now inline).
 
 ### Fixed (M5)
 - The water's normals (`sr_shallow_water_to_mesh`, through `src/viz.cyr`'s height-field builder) took pravash's f64

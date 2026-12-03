@@ -6,7 +6,7 @@
 > milestone (plan §3.1; done = ✅ in the plan's §14). The golden corpus checks every ported function on its
 > grid besides; this ledger is about the oracle's own assertions.
 
-**502 Rust tests** (460 unit, 12 integration, 9 GPU smoke, 18 oracle-hook, 2 shader-validation, 1 doc): 338 ported, 32 not applicable, 40 deferred, 92 pending, 0 unaccounted. Milestones done: M0, M1, M2, M3, M4, M5.
+**502 Rust tests** (460 unit, 12 integration, 9 GPU smoke, 18 oracle-hook, 2 shader-validation, 1 doc): 352 ported, 32 not applicable, 40 deferred, 78 pending, 0 unaccounted. Milestones done: M0, M1, M2, M3, M4, M5.
 
 | Rust file | Kind | Milestone | Cyrius tests | Rust tests | Ported | N/A | Deferred | Pending |
 |---|---|---|---|---:|---:|---:|---:|---:|
@@ -41,7 +41,7 @@
 | `src/render_target.rs` | unit | M6 | `tests/render_target.tcyr` | 2 | 0 | 2 | 0 | 0 |
 | `src/compute.rs` | unit | M6 | `tests/compute.tcyr` | 11 | 9 | 2 | 0 | 0 |
 | `src/pipeline.rs` | unit | M2+M6 | `tests/batch.tcyr`<br>`tests/sprite_pipeline.tcyr` | 18 | 18 | 0 | 0 | 0 |
-| `src/mesh_pipeline.rs` | unit | M6 | `tests/mesh_pipeline.tcyr` | 15 | 1 | 0 | 0 | 14 |
+| `src/mesh_pipeline.rs` | unit | M6 | `tests/mesh_pipeline.tcyr`<br>`tests/mesh_uniforms.tcyr` | 15 | 15 | 0 | 0 | 0 |
 | `src/gpu.rs` | unit | M6 | — | 1 | 0 | 1 | 0 | 0 |
 | `src/hdr.rs` | unit | M8 | `tests/hdr.tcyr` | 6 | 0 | 0 | 0 | 6 |
 | `src/postprocess.rs` | unit | M8 | `tests/postprocess.tcyr` | 6 | 0 | 0 | 0 | 6 |
@@ -55,11 +55,11 @@
 | `tests/gpu_smoke.rs` | gpu smoke | M6+M7+M8 | `tests/gpu_sprite.cyr` | 9 | 3 | 0 | 0 | 6 |
 | `tests/oracle.rs` | oracle hooks | — | — | 18 | 0 | 18 | 0 | 0 |
 | `tests/shaders.rs` | shader validation | — | — | 2 | 0 | 2 | 0 | 0 |
-| **Total** | | | | **502** | **338** | **32** | **40** | **92** |
+| **Total** | | | | **502** | **352** | **32** | **40** | **78** |
 
 ## Pending by milestone
 
-M6: 38, M7: 4, M8: 35, M9: 15
+M6: 24, M7: 4, M8: 35, M9: 15
 
 ## Rust's ignored tests
 

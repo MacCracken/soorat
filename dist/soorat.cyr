@@ -14898,6 +14898,405 @@ fn SrMaterialUniforms_metal(base_color, roughness, out) {
     return _sr_material(base_color, 0x3F800000, roughness, out);
 }
 
+# --- mesh_uniforms.cyr ---
+
+# mesh_uniforms.cyr — the CPU half of Rust 1.2.0's src/mesh_pipeline.rs (M6 part b): CameraUniforms::set_model and the
+# Default impls of CameraUniforms, LightUniforms and ShadowPassUniforms. The structs are src/layout.cyr's (M1); the GPU
+# half (DepthBuffer, and the mesh pipeline to come) is src/mesh_pipeline.cyr's, in the `gpu` profile.
+#
+# **set_model's normal matrix (ADR 0002 #71).** The inverse-transpose of the model's upper-left 3×3, as rows (pbr.wgsl
+# takes dot(row_i, n)): for the columns a, b, c, row i = (bc_i, ca_i, ab_i)/det, with bc = b × c, ca = c × a, ab = a × b
+# and det = a · bc; when |det| ≤ 1e-10f32 (the code's threshold, as declared) the cofactors themselves. Each entry is
+# its exact value rounded once to f32 (tests/golden/mesh.tsv, scripts/oracle/validate.py's mesh_reference); an exact
+# zero takes IEEE 754's sign on the exact terms. Rust 1.2.0 computes the cross products, det, 1/det and each product in
+# f32 and compares its f32 det with the threshold.
+# - **Cofactors** u_j·v_k − u_k·v_j: each product of two f32 is exact in f64, so the f64 difference has the exact sign
+#   and is zero exactly when the cofactor is.
+# - **det** in f64 is within E = slack·Σ|a_i·bc_i| of the exact value (the slack 2^-50 covers 4·2^-53: a cofactor's
+#   rounding, a product's, two sums'; every product of f32 values and cofactors lies within 2^-447 and 2^384, so f64
+#   neither underflows nor overflows). That decides the threshold unless |det| is within 2E of 1e-10f32; then the
+#   exact signs of det ∓ 1e-10f32 decide, on src/crsum.cyr's accumulator (six products of three f32).
+# - **A quotient** cofactor/det: the f64 quotient, within (slack + 4E/|det|) of it relatively when |det| > 4E, rounds to
+#   one f32 or, where that interval spans two, src/viz.cyr's exact bisection decides (`_sr_xq_round`: the sign of
+#   N − m·D, N the cofactor's two products, D det's six, signs flipped so D > 0); with |det| ≤ 4E (det cancels) every
+#   entry bisects from its exact sign.
+# - **A singular row** rounds each cofactor once (`_sr_cr_sum_f32`, the exact sum of its two products).
+# - **A non-finite input** makes det ±∞ or NaN: IEEE 754's f64 evaluation of the same terms is exact there (a finite
+#   cofactor over ±∞ is a zero of the quotient's sign), and a finite cofactor of a singular row is still rounded once.
+
+# The fast paths' relative bound (2^-50); tests/mesh_uniforms.tcyr widens it so every entry takes its exact path.
+var _sr_mesh_slack: f64 = 0x3CD0000000000000;
+
+# f32 bits of 5, 0.1, −FRAC_1_SQRT_2 (−1/√2 rounded once) and 2048: the defaults' literals.
+var _SR_MESH_F5 = 0x40A00000;
+var _SR_MESH_F01 = 0x3DCCCCCD;
+var _SR_MESH_MH = 0xBF3504F3;
+var _SR_MESH_F2048 = 0x45000000;
+
+# The default camera into out (192 bytes): view_proj and model the identity, camera_pos (0, 0, 5, 0), the normal matrix
+# the identity's rows. Mirrors `impl Default for CameraUniforms`.
+fn SrCameraUniforms_default(out) {
+    memset(out, 0, 192);
+    _sr_copy_words(out, SR_IDENTITY_MAT4, 64);
+    _sr_copy_words(out + 64, SR_IDENTITY_MAT4, 64);
+    store32(out + 136, _SR_MESH_F5);
+    store32(out + 144, _SR_F1);
+    store32(out + 164, _SR_F1);
+    store32(out + 184, _SR_F1);
+    return out;
+}
+
+# The default light into out (112 bytes): ambient (1, 1, 1, 0.1), direction (0, −1/√2, −1/√2, 0), colour (1, 1, 1, 1),
+# light_view_proj the identity. Mirrors `impl Default for LightUniforms`.
+fn SrLightUniforms_default(out) {
+    memset(out, 0, 112);
+    store32(out, _SR_F1);
+    store32(out + 4, _SR_F1);
+    store32(out + 8, _SR_F1);
+    store32(out + 12, _SR_MESH_F01);
+    store32(out + 20, _SR_MESH_MH);
+    store32(out + 24, _SR_MESH_MH);
+    store32(out + 32, _SR_F1);
+    store32(out + 36, _SR_F1);
+    store32(out + 40, _SR_F1);
+    store32(out + 44, _SR_F1);
+    _sr_copy_words(out + 48, SR_IDENTITY_MAT4, 64);
+    return out;
+}
+
+# The default shadow pass into out (80 bytes): light_view_proj the identity, shadow_map_size (2048, 0, 0, 0). Mirrors
+# `impl Default for ShadowPassUniforms`.
+fn SrShadowPassUniforms_default(out) {
+    memset(out, 0, 80);
+    _sr_copy_words(out, SR_IDENTITY_MAT4, 64);
+    store32(out + 64, _SR_MESH_F2048);
+    return out;
+}
+
+# 1 when the f64 x is finite.
+#must_use
+fn _sr_mesh_finite(x: f64): i64 {
+    var d: f64 = x - x;
+    if (d == d) { return 1; }
+    return 0;
+}
+
+# 1 when the f64 x has its sign bit set (−0 included).
+#must_use
+fn _sr_mesh_signbit(x: f64): i64 {
+    var b = 0;
+    store64(&b, x);
+    if (b < 0) { return 1; }
+    return 0;
+}
+
+# Fills cofactor (i, j)'s products at pq — column j of the normal matrix's row i, component i of col[u] × col[v] with
+# u = (j + 1) mod 3 and v = (j + 2) mod 3: p = col[u][i1]·col[v][i2] and q = col[u][i2]·col[v][i1], (i1, i2) =
+# ((i + 1) mod 3, (i + 2) mod 3) — then the four factors (pq + 16: p's two, then q's). col holds the 9 entries (f64),
+# column by column.
+fn _sr_mesh_pq(col, i, j, pq) {
+    var u = (j + 1) % 3;
+    var v = (j + 2) % 3;
+    var i1 = (i + 1) % 3;
+    var i2 = (i + 2) % 3;
+    var x1: f64 = load64(col + (u * 3 + i1) * 8);
+    var y2: f64 = load64(col + (v * 3 + i2) * 8);
+    var x2: f64 = load64(col + (u * 3 + i2) * 8);
+    var y1: f64 = load64(col + (v * 3 + i1) * 8);
+    var p: f64 = x1 * y2;
+    var q: f64 = x2 * y1;
+    store64(pq, p);
+    store64(pq + 8, q);
+    store64(pq + 16, x1);
+    store64(pq + 24, y2);
+    store64(pq + 32, x2);
+    store64(pq + 40, y1);
+    return pq;
+}
+
+# Adds det's six terms a_i·(p_i − q_i), each a product of three f32, to the quotient context ctx (src/viz.cyr): to its
+# denominator when den is 1, else its numerator; negated when neg is 1. col holds the 9 entries.
+fn _sr_mesh_det_terms(ctx, col, den, neg) {
+    var pq[48];
+    var i = 0;
+    while (i < 3) {
+        _sr_mesh_pq(col, i, 0, &pq);
+        var ai: f64 = load64(col + i * 8);
+        _sr_xq_term(ctx, den, neg, 3, ai, load64(&pq + 16), load64(&pq + 24));
+        _sr_xq_term(ctx, den, 1 - neg, 3, ai, load64(&pq + 32), load64(&pq + 40));
+        i = i + 1;
+    }
+    return ctx;
+}
+
+# The exact sign (−1, 0 or 1) of det − m, for an f64 m.
+#must_use
+fn _sr_mesh_det_cmp(col, m: f64): i64 {
+    var ctx[512];
+    var acc[1072];
+    _sr_xq_init(&ctx, &acc);
+    _sr_mesh_det_terms(&ctx, col, 0, 0);
+    var one: f64 = 1.0;
+    _sr_xq_term(&ctx, 1, 0, 1, one, one, one);    # D = 1: the sign of det − m·1
+    return _sr_xq_sign(&ctx, m);
+}
+
+# Cofactor (i, j) over det rounded once (a nonsingular row), from its products at pq. dsign is det's exact sign (±1);
+# fast is 1 when |detf| > 4e (detf and e det's f64 value and bound), so the f64 quotient's interval holds the value.
+#must_use
+fn _sr_mesh_quot(col, pq, dsign, fast, detf: f64, e: f64): i64 {
+    var p: f64 = load64(pq);
+    var q: f64 = load64(pq + 8);
+    var c: f64 = p - q;
+    var zero: f64 = 0.0;
+    var neg = _sr_mesh_signbit(c);
+    if (dsign < 0) { neg = neg ^ 1; }
+    if (c == zero) { return neg * 0x80000000; }   # IEEE 754's sign of p − q, times det's
+    var br[16];
+    if (fast == 1) {
+        var x: f64 = c / detf;
+        var ad: f64 = _sr_abs64(detf);
+        var ax: f64 = _sr_abs64(x);
+        var four: f64 = 4.0;
+        var two: f64 = 2.0;
+        var rel: f64 = _sr_mesh_slack + four * e / ad;
+        var w: f64 = two * ax * rel;
+        _sr_xq_bracket(x, w, &br);
+        if (load64(&br) == load64(&br + 8)) { return load64(&br); }
+    } elif (neg == 0) {
+        store64(&br, 0);                          # only the sign is known: [+0, +∞]
+        store64(&br + 8, 0x7F800000);
+    } else {
+        store64(&br, 0xFF800000);                 # [−∞, −0]
+        store64(&br + 8, 0x80000000);
+    }
+    var ctx[512];
+    var acc[1072];
+    _sr_xq_init(&ctx, &acc);
+    var flip = 0;
+    if (dsign < 0) { flip = 1; }                  # N and D both negated: D > 0, N/D unchanged
+    _sr_xq_term(&ctx, 0, flip, 2, load64(pq + 16), load64(pq + 24), zero);
+    _sr_xq_term(&ctx, 0, 1 - flip, 2, load64(pq + 32), load64(pq + 40), zero);
+    _sr_mesh_det_terms(&ctx, col, 1, flip);
+    return _sr_xq_round(&ctx, load64(&br), load64(&br + 8), neg * 0x80000000);
+}
+
+# Cofactor p − q rounded once (a singular row), from its products at pq; an exact zero keeps IEEE 754's sign of p − q.
+#must_use
+fn _sr_mesh_cof32(pq): i64 {
+    var t[16];
+    var p: f64 = load64(pq);
+    var q: f64 = load64(pq + 8);
+    var zero: f64 = 0.0;
+    var nq: f64 = zero - q;
+    store64(&t, p);
+    store64(&t + 8, nq);
+    var c: f64 = p - q;
+    var one: f64 = 1.0;
+    return _sr_cr_sum_f32(&t, 2, one, _sr_mesh_signbit(c) * 0x80000000);
+}
+
+# The normal matrix of a model with a non-finite upper-left entry, by IEEE 754's f64 evaluation, exact there (det is
+# ±∞ or NaN): row i at out + 16·i (4 f32, w +0).
+fn _sr_mesh_nonfinite(col, out) {
+    var pq[48];
+    var detf: f64 = 0.0;
+    var i = 0;
+    while (i < 3) {
+        _sr_mesh_pq(col, i, 0, &pq);
+        var pp: f64 = load64(&pq);
+        var qq: f64 = load64(&pq + 8);
+        var ai: f64 = load64(col + i * 8);
+        var cc: f64 = pp - qq;
+        var term: f64 = ai * cc;
+        detf = detf + term;
+        i = i + 1;
+    }
+    var ad: f64 = _sr_abs64(detf);
+    var t: f64 = f32_to(0x2EDBE6FF);              # 1e-10f32
+    var nonsingular = 0;
+    if (ad > t) { nonsingular = 1; }              # NaN: no
+    var r = 0;
+    while (r < 3) {
+        var j = 0;
+        while (j < 3) {
+            _sr_mesh_pq(col, r, j, &pq);
+            var p: f64 = load64(&pq);
+            var q: f64 = load64(&pq + 8);
+            var c: f64 = p - q;
+            var v = 0;
+            if (nonsingular == 1) {
+                var x: f64 = c / detf;            # a finite c gives a zero of the quotient's sign
+                v = f32_from(x);
+            } elif (_sr_mesh_finite(c) == 1) {
+                v = _sr_mesh_cof32(&pq);
+            } else {
+                v = f32_from(c);
+            }
+            store32(out + r * 16 + j * 4, v);
+            j = j + 1;
+        }
+        store32(out + r * 16 + 12, 0);
+        r = r + 1;
+    }
+    return out;
+}
+
+# The factors of each cofactor k = 3i + j, as indices into the 9 entries (column by column): x1, y2, x2, y1 at
+# _sr_mesh_off + 4k, with p = x1·y2 and q = x2·y1 (see _sr_mesh_pq); filled once at load.
+var _sr_mesh_off: u8[36];
+
+# Fills _sr_mesh_off; returns 1.
+fn _sr_mesh_off_init(): i64 {
+    var k = 0;
+    while (k < 9) {
+        var i = k / 3;
+        var j = k % 3;
+        var u = ((j + 1) % 3) * 3;
+        var w = ((j + 2) % 3) * 3;
+        var i1 = (i + 1) % 3;
+        var i2 = (i + 2) % 3;
+        store8(&_sr_mesh_off + k * 4, u + i1);
+        store8(&_sr_mesh_off + k * 4 + 1, w + i2);
+        store8(&_sr_mesh_off + k * 4 + 2, u + i2);
+        store8(&_sr_mesh_off + k * 4 + 3, w + i1);
+        k = k + 1;
+    }
+    return 1;
+}
+
+var _sr_mesh_off_ready = _sr_mesh_off_init();
+
+# set_model's normal matrix of the 16 f32 at m (column-major): its three rows at out (12 f32, each row's w +0). See the
+# header. The fast path runs inline (Cyrius calls are dear): the nine cofactors in one loop, det from them, and each
+# quotient's bracket; only an exact path, a zero and a singular row call out.
+fn _sr_normal_matrix(m, out) {
+    var col[72];
+    var j = 0;
+    var finite = 1;
+    while (j < 3) {
+        var i = 0;
+        while (i < 3) {
+            var x: f64 = f32_to(load32(m + j * 16 + i * 4));
+            store64(&col + (j * 3 + i) * 8, x);
+            var dx: f64 = x - x;
+            if (dx != dx) { finite = 0; }         # x is ±∞ or NaN
+            i = i + 1;
+        }
+        j = j + 1;
+    }
+    if (finite == 0) { return _sr_mesh_nonfinite(&col, out); }
+    # cof[3i + j]: component i of col[(j + 1) mod 3] × col[(j + 2) mod 3], its f64 difference of exact products.
+    var cof[72];
+    var k = 0;
+    while (k < 9) {
+        var o = &_sr_mesh_off + k * 4;
+        var x1: f64 = load64(&col + load8(o) * 8);
+        var y2: f64 = load64(&col + load8(o + 1) * 8);
+        var x2: f64 = load64(&col + load8(o + 2) * 8);
+        var y1: f64 = load64(&col + load8(o + 3) * 8);
+        var pp: f64 = x1 * y2;
+        var qq: f64 = x2 * y1;
+        var cc: f64 = pp - qq;
+        store64(&cof + k * 8, cc);
+        k = k + 1;
+    }
+    var zero: f64 = 0.0;
+    var detf: f64 = 0.0;
+    var s: f64 = 0.0;
+    k = 0;
+    while (k < 3) {
+        var ak: f64 = load64(&col + k * 8);
+        var c0: f64 = load64(&cof + k * 24);
+        var term: f64 = ak * c0;
+        detf = detf + term;
+        if (term < zero) { term = zero - term; }
+        s = s + term;
+        k = k + 1;
+    }
+    var e: f64 = _sr_mesh_slack * s;
+    var two: f64 = 2.0;
+    var four: f64 = 4.0;
+    var ad: f64 = detf;
+    if (ad < zero) { ad = zero - ad; }
+    var t: f64 = f32_to(0x2EDBE6FF);              # 1e-10f32
+    # The threshold: f64 when |detf| is 2E or more from it (E is twice the error's bound), else the exact signs.
+    var nonsingular = 0 - 1;
+    if (ad > t) {
+        var g: f64 = ad - t;
+        if (g > two * e) { nonsingular = 1; }
+    } else {
+        var h: f64 = t - ad;
+        if (h > two * e) { nonsingular = 0; }
+    }
+    if (nonsingular < 0) {
+        nonsingular = 0;
+        var nt: f64 = zero - t;
+        if (_sr_mesh_det_cmp(&col, t) > 0 || _sr_mesh_det_cmp(&col, nt) < 0) { nonsingular = 1; }
+    }
+    var pq[48];
+    if (nonsingular == 0) {
+        k = 0;
+        while (k < 9) {
+            _sr_mesh_pq(&col, k / 3, k % 3, &pq);
+            store32(out + (k / 3) * 16 + (k % 3) * 4, _sr_mesh_cof32(&pq));
+            k = k + 1;
+        }
+    } else {
+        var fast = 0;
+        var rel2: f64 = 0.0;
+        if (ad > four * e) {
+            fast = 1;
+            var ed: f64 = four * e / ad;
+            var rl: f64 = _sr_mesh_slack + ed;
+            rel2 = two * rl;                      # twice the relative bound: _sr_xq_bracket's margin
+        }
+        var dsign = 1;
+        if (fast == 1) {
+            if (detf < zero) { dsign = 0 - 1; }
+        } elif (_sr_mesh_det_cmp(&col, zero) < 0) {
+            dsign = 0 - 1;
+        }
+        k = 0;
+        while (k < 9) {
+            var cv: f64 = load64(&cof + k * 8);
+            var v = 0 - 1;
+            if (cv == zero) {
+                var zs = _sr_mesh_signbit(cv);    # IEEE 754's sign of p − q, times det's
+                if (dsign < 0) { zs = zs ^ 1; }
+                v = zs * 0x80000000;
+            } elif (fast == 1) {
+                var xq: f64 = cv / detf;
+                var ax: f64 = xq;
+                if (ax < zero) { ax = zero - ax; }
+                var wq: f64 = ax * rel2;
+                var xl: f64 = xq - wq;
+                var xh: f64 = xq + wq;
+                var lo = f32_from(xl);
+                if (lo == f32_from(xh)) { v = lo; }
+            }
+            if (v < 0) {
+                _sr_mesh_pq(&col, k / 3, k % 3, &pq);
+                v = _sr_mesh_quot(&col, &pq, dsign, fast, detf, e);
+            }
+            store32(out + k * 4 + (k / 3) * 4, v);   # row k/3, column k mod 3: 16·(k/3) + 4·(k mod 3)
+            k = k + 1;
+        }
+    }
+    store32(out + 12, 0);
+    store32(out + 28, 0);
+    store32(out + 44, 0);
+    return out;
+}
+
+# Sets cam's model to the 16 f32 at model (copied bit for bit) and its normal matrix to the model's inverse-transpose,
+# exactly rounded (see the header). Mirrors `CameraUniforms::set_model`.
+fn SrCameraUniforms_set_model(cam, model) {
+    _sr_copy_words(cam + 64, model, 64);
+    _sr_normal_matrix(model, cam + 144);
+    return cam;
+}
+
 # --- render_graph.cyr ---
 
 # render_graph.cyr — Rust 1.2.0's src/render_graph.rs (M4 part c): named render passes with dependencies, ordered for

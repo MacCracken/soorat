@@ -1,0 +1,67 @@
+# mesh.bcyr — CameraUniforms::set_model (M6 part b). Rust 1.2.0 has no bench for it, so this is an extra: 1,000 model
+# matrices from compose_trs (rotations from unnormalized quaternions, scales 2^±3), each normal matrix exactly rounded
+# (ADR 0002 #71).
+
+include "tests/lib.cyr"
+
+var _sink = 0;
+var _mb_seed = 0x6D657368;
+
+# The next of a 64-bit xorshift sequence.
+fn mb_rand(): i64 {
+    var x = _mb_seed;
+    x = x ^ (x << 13);
+    x = x ^ (x >> 7);
+    x = x ^ (x << 17);
+    _mb_seed = x;
+    return x;
+}
+
+# An f32 (bits): a random significand and sign, an exponent within ±spread of 0.
+fn mb_f32(spread): i64 {
+    var r = mb_rand();
+    var e = 127 + ((r >> 3) & 0xFFFF) % (2 * spread + 1) - spread;
+    return (((r >> 40) & 1) << 31) | (e << 23) | ((r >> 8) & 0x7FFFFF);
+}
+
+# Runs the set_model bench.
+fn main(): i64 {
+    alloc_init();
+    var models = alloc(1000 * 64);
+    var t[16];
+    var q[16];
+    var s[16];
+    var j = 0;
+    while (j < 1000) {
+        var k = 0;
+        while (k < 3) {
+            store32(&t + k * 4, mb_f32(6));
+            store32(&q + k * 4, mb_f32(1));
+            store32(&s + k * 4, mb_f32(3));
+            k = k + 1;
+        }
+        store32(&q + 12, mb_f32(1));
+        sr_compose_trs(&t, &q, &s, models + j * 64);
+        j = j + 1;
+    }
+    var cam[192];
+    SrCameraUniforms_default(&cam);
+    var b = bench_new("mesh/set_model_1000");
+    bench_batch_start(b);
+    var i = 0;
+    while (i < 20) {
+        j = 0;
+        while (j < 1000) {
+            SrCameraUniforms_set_model(&cam, models + j * 64);
+            _sink = _sink + load32(&cam + 144);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    bench_batch_stop(b, 20);
+    bench_report(b);
+    return 0;
+}
+
+var exit_code = main();
+sys_exit_group(exit_code);

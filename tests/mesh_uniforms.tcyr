@@ -1,0 +1,298 @@
+# mesh_uniforms.tcyr — the ported tests of Rust 1.2.0's src/mesh_pipeline.rs that need no device (M6 part b): 13 of its
+# 15 (depth_buffer_format is tests/mesh_pipeline.tcyr's; the rest wait on the pipeline). Rust's tests check properties
+# within a tolerance (1e-5, 0.001); they are kept as written, while tests/golden/mesh.tsv (tests/parity.tcyr) checks
+# every entry exactly. Then soorat's own: the exact path against the fast one.
+#
+# **The exact path.** With `_sr_mesh_slack` at 2^40 every f64 bound fails, so the threshold is decided by exact signs
+# and every quotient by bisection from its sign alone; each of 600 matrices (seeded: compose_trs's, general ones with
+# entries 2^±30, near-singular integer ones, the threshold's edges) must give the same 12 entries as with the default
+# slack.
+
+include "tests/lib.cyr"
+include "tests/support.cyr"
+
+# Rust's shade_normal: the normal matrix's rows dotted with n (f32 values), normalized (sr_normalize3), into out.
+fn mu_shade(cam, n, out) {
+    var v: u8[12];
+    var r = 0;
+    while (r < 3) {
+        var row = cam + 144 + r * 16;
+        var s: f64 = 0.0;
+        var k = 0;
+        while (k < 3) {
+            var x: f64 = f32_to(load32(row + k * 4));
+            var y: f64 = f32_to(load32(n + k * 4));
+            var xy: f64 = x * y;
+            s = s + xy;
+            k = k + 1;
+        }
+        store32(&v + r * 4, f32_from(s));
+        r = r + 1;
+    }
+    return sr_normalize3(&v, out);
+}
+
+# 1 when |f32 at p − e| < tol (e and tol f64).
+fn mu_near(p, e: f64, tol: f64): i64 {
+    var x: f64 = f32_to(load32(p));
+    var d: f64 = x - e;
+    var ad: f64 = _sr_abs64(d);
+    if (ad < tol) { return 1; }
+    return 0;
+}
+
+# 1 when the three f32 at p are within 1e-5 of (x, y, z).
+fn mu_vec_near(p, x: f64, y: f64, z: f64): i64 {
+    var tol: f64 = 0.00001;
+    return mu_near(p, x, tol) & mu_near(p + 4, y, tol) & mu_near(p + 8, z, tol);
+}
+
+# 1 when none of the 12 normal-matrix f32 of cam is a NaN.
+fn mu_no_nan(cam): i64 {
+    var i = 0;
+    while (i < 12) {
+        if (_sr_f32_is_nan(load32(cam + 144 + i * 4)) == 1) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# Three f32 (bits) at out.
+fn mu_v3(out, x, y, z) {
+    store32(out, x);
+    store32(out + 4, y);
+    store32(out + 8, z);
+    return out;
+}
+
+# Rust's tests of set_model.
+fn mu_set_model() {
+    var h = 0x3F3504F3;                           # FRAC_1_SQRT_2
+    var cam: u8[192];
+    var model: u8[64];
+    var t: u8[12];
+    var q: u8[16];
+    var s: u8[12];
+    var n: u8[12];
+    var o: u8[12];
+    var zero: f64 = 0.0;
+    var one: f64 = 1.0;
+    var m1: f64 = 0.0 - 1.0;
+
+    test_group("normal_matrix_follows_rotation");
+    mu_v3(&t, 0x40400000, 0xC0000000, 0x3F800000);
+    mu_v3(&q, 0, 0, h);
+    store32(&q + 12, h);
+    mu_v3(&s, 0x3F800000, 0x3F800000, 0x3F800000);
+    sr_compose_trs(&t, &q, &s, &model);
+    SrCameraUniforms_default(&cam);
+    SrCameraUniforms_set_model(&cam, &model);
+    mu_shade(&cam, mu_v3(&n, 0x3F800000, 0, 0), &o);
+    assert_eq(mu_vec_near(&o, zero, one, zero), 1, "+X -> +Y");
+    mu_shade(&cam, mu_v3(&n, 0, 0x3F800000, 0), &o);
+    assert_eq(mu_vec_near(&o, m1, zero, zero), 1, "+Y -> -X");
+    mu_shade(&cam, mu_v3(&n, 0, 0, 0x3F800000), &o);
+    assert_eq(mu_vec_near(&o, zero, zero, one), 1, "+Z stays");
+
+    test_group("normal_matrix_rotation_with_non_uniform_scale");
+    mu_v3(&t, 0, 0, 0);
+    mu_v3(&q, 0, h, 0);
+    store32(&q + 12, h);
+    mu_v3(&s, 0x40800000, 0x3F800000, 0x3F000000);
+    sr_compose_trs(&t, &q, &s, &model);
+    SrCameraUniforms_set_model(&cam, &model);
+    var nn: u8[12];
+    sr_normalize3(mu_v3(&n, 0x3F800000, 0x3F800000, 0), &nn);
+    mu_shade(&cam, &nn, &o);
+    var d: f64 = 0.0;                             # dot(N n, M t), t = (1, −1, 0)
+    var r = 0;
+    while (r < 3) {
+        var a: f64 = f32_to(load32(&model + r * 4));
+        var b: f64 = f32_to(load32(&model + 16 + r * 4));
+        var mt: f64 = a - b;
+        var on: f64 = f32_to(load32(&o + r * 4));
+        var p: f64 = on * mt;
+        d = d + p;
+        r = r + 1;
+    }
+    var tol: f64 = 0.00001;
+    var ad: f64 = _sr_abs64(d);
+    assert(ad < tol, "the transformed normal stays perpendicular to the transformed tangent");
+
+    test_group("camera_set_model_computes_normals");
+    SrCameraUniforms_set_model(&cam, SR_IDENTITY_MAT4);
+    var thou: f64 = 0.001;
+    assert(mu_near(&cam + 144, one, thou) == 1 && mu_near(&cam + 164, one, thou) == 1
+      && mu_near(&cam + 184, one, thou) == 1, "identity -> identity");
+
+    test_group("camera_set_model_non_uniform_scale");
+    _sr_copy_words(&model, SR_IDENTITY_MAT4, 64);
+    store32(&model, 0x40000000);
+    store32(&model + 40, 0x3F000000);
+    SrCameraUniforms_set_model(&cam, &model);
+    var half: f64 = 0.5;
+    var two: f64 = 2.0;
+    assert(mu_near(&cam + 144, half, thou) == 1 && mu_near(&cam + 164, one, thou) == 1
+      && mu_near(&cam + 184, two, thou) == 1, "1/2, 1, 2");
+    assert(load32(&cam + 144) == 0x3F000000 && load32(&cam + 184) == 0x40000000, "exactly");
+
+    test_group("camera_uniforms_set_model_singular");
+    memset(&model, 0, 64);
+    SrCameraUniforms_set_model(&cam, &model);
+    assert_eq(mu_no_nan(&cam), 1, "the zero matrix: no NaN");
+    _sr_copy_words(&model, SR_IDENTITY_MAT4, 64);
+    store32(&model + 16, load32(&model));
+    store32(&model + 20, load32(&model + 4));
+    store32(&model + 24, load32(&model + 8));
+    SrCameraUniforms_set_model(&cam, &model);
+    assert_eq(mu_no_nan(&cam), 1, "two equal columns: no NaN");
+    return 0;
+}
+
+# Rust's tests of the sizes and defaults.
+fn mu_defaults() {
+    test_group("camera_uniforms_size");
+    assert_eq(sizeof(SrCameraUniforms), 192, "2 mat4 + 4 vec4");
+    test_group("light_uniforms_size");
+    assert_eq(sizeof(SrLightUniforms), 112, "3 vec4 + mat4");
+    test_group("shadow_pass_uniforms_size");
+    assert_eq(sizeof(SrShadowPassUniforms), 80, "mat4 + vec4");
+
+    test_group("camera_uniforms_default");
+    var cam: u8[192];
+    SrCameraUniforms_default(&cam);
+    assert(load32(&cam) == 0x3F800000 && load32(&cam + 20) == 0x3F800000 && load32(&cam + 40) == 0x3F800000
+      && load32(&cam + 60) == 0x3F800000, "view_proj's diagonal is 1");
+
+    test_group("light_uniforms_default");
+    var light: u8[112];
+    SrLightUniforms_default(&light);
+    assert_eq(load32(&light + 12), 0x3DCCCCCD, "ambient intensity 0.1f32");
+    assert(_sr_f32_lt(load32(&light + 20), 0) == 1, "pointing down");
+    var len2: f64 = 0.0;
+    var k = 0;
+    while (k < 3) {
+        var c: f64 = f32_to(load32(&light + 16 + k * 4));
+        var cc: f64 = c * c;
+        len2 = len2 + cc;
+        k = k + 1;
+    }
+    var len: f64 = f64_sqrt(len2);
+    var one: f64 = 1.0;
+    var dl: f64 = len - one;
+    var adl: f64 = _sr_abs64(dl);
+    var thou: f64 = 0.001;
+    assert(adl < thou, "a unit direction");
+
+    test_group("camera_uniforms_bytemuck");
+    assert_eq(sizeof(SrCameraUniforms), 192, "192 bytes");
+    test_group("shadow_pass_uniforms_default");
+    var sp: u8[80];
+    SrShadowPassUniforms_default(&sp);
+    assert(load32(&sp + 64) == 0x45000000 && load32(&sp) == 0x3F800000, "2048 and the identity");
+    test_group("shadow_pass_uniforms_bytemuck");
+    assert_eq(sizeof(SrShadowPassUniforms), 80, "80 bytes");
+    test_group("light_uniforms_bytemuck");
+    assert_eq(sizeof(SrLightUniforms), 112, "112 bytes");
+    return 0;
+}
+
+var _mu_seed = 0x6D657368;
+
+# The next of a 64-bit xorshift sequence.
+fn mu_rand(): i64 {
+    var x = _mu_seed;
+    x = x ^ (x << 13);
+    x = x ^ (x >> 7);
+    x = x ^ (x << 17);
+    _mu_seed = x;
+    return x;
+}
+
+# An f32 (bits): a random 24-bit significand, sign, and an exponent within ±spread of 0.
+fn mu_f32(spread): i64 {
+    var r = mu_rand();
+    var e = 127 + ((r >> 3) & 0xFFFF) % (2 * spread + 1) - spread;
+    return (((r >> 40) & 1) << 31) | (e << 23) | ((r >> 8) & 0x7FFFFF);
+}
+
+# 1 when the normal matrix of model is the same with the default slack and with every fast path disabled.
+fn mu_same(model): i64 {
+    var a: u8[48];
+    var b: u8[48];
+    _sr_normal_matrix(model, &a);
+    var keep: f64 = _sr_mesh_slack;
+    _sr_mesh_slack = 0x4270000000000000;          # 2^40
+    _sr_normal_matrix(model, &b);
+    _sr_mesh_slack = keep;
+    return memeq(&a, &b, 48);
+}
+
+# The exact path against the fast one.
+fn mu_exact() {
+    test_group("cyrius: with every fast path disabled, the same entries (600 matrices)");
+    var m: u8[64];
+    var same = 0;
+    var k = 0;
+    while (k < 200) {                             # general matrices, exponents within ±30
+        var i = 0;
+        while (i < 16) {
+            store32(&m + i * 4, mu_f32(30));
+            i = i + 1;
+        }
+        same = same + mu_same(&m);
+        k = k + 1;
+    }
+    var t: u8[12];
+    var q: u8[16];
+    var s: u8[12];
+    k = 0;
+    while (k < 200) {                             # compose_trs: unnormalized quaternions, scales 2^±6
+        mu_v3(&t, mu_f32(6), mu_f32(6), mu_f32(6));
+        mu_v3(&q, mu_f32(1), mu_f32(1), mu_f32(1));
+        store32(&q + 12, mu_f32(1));
+        mu_v3(&s, mu_f32(6), mu_f32(6), mu_f32(6));
+        sr_compose_trs(&t, &q, &s, &m);
+        same = same + mu_same(&m);
+        k = k + 1;
+    }
+    k = 0;
+    while (k < 200) {                             # small integers: near-singular and exactly singular ones
+        var j = 0;
+        while (j < 16) {
+            var v = (mu_rand() >> 20) % 7;
+            store32(&m + j * 4, _sr_i64_to_f32(v - 3));
+            j = j + 1;
+        }
+        same = same + mu_same(&m);
+        k = k + 1;
+    }
+    assert_eq(same, 600, "all 600");
+
+    test_group("cyrius: the threshold's edges, both ways");
+    _sr_copy_words(&m, SR_IDENTITY_MAT4, 64);
+    store32(&m, 0x2EDBE6FF);                      # det exactly 1e-10f32
+    assert_eq(mu_same(&m), 1, "det at the threshold");
+    store32(&m, 0x2EDBE700);
+    assert_eq(mu_same(&m), 1, "an ulp past it");
+    store32(&m, 0x2EDBE6FF);
+    store32(&m + 4, 0x8D800000);                  # a1 = −2^-100
+    store32(&m + 16, 0x2D800000);                 # b0 = 2^-36: det = 1e-10f32 + 2^-136
+    assert_eq(mu_same(&m), 1, "2^-136 past it");
+    store32(&m + 4, 0x0D800000);                  # a1 = 2^-100: det = 1e-10f32 − 2^-136
+    assert_eq(mu_same(&m), 1, "2^-136 short of it");
+    return 0;
+}
+
+# Runs the ported tests and soorat's own.
+fn main() {
+    alloc_init();
+    mu_set_model();
+    mu_defaults();
+    mu_exact();
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

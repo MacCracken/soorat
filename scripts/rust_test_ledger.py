@@ -86,7 +86,7 @@ FILES = {
     "src/render_target.rs": ("M6", ["tests/render_target.tcyr"]),
     "src/compute.rs": ("M6", ["tests/compute.tcyr"]),
     "src/pipeline.rs": ("M6", ["tests/batch.tcyr", "tests/sprite_pipeline.tcyr"]),
-    "src/mesh_pipeline.rs": ("M6", ["tests/mesh_pipeline.tcyr"]),
+    "src/mesh_pipeline.rs": ("M6", ["tests/mesh_pipeline.tcyr", "tests/mesh_uniforms.tcyr"]),
     "src/gpu.rs": ("M6", []),
     "src/hdr.rs": ("M8", ["tests/hdr.tcyr"]),
     "src/postprocess.rs": ("M8", ["tests/postprocess.tcyr"]),
