@@ -1,9 +1,10 @@
-# Agent hand-over — soorat (2026-11-18)
+# Agent hand-over — soorat (2026-12-03)
 
 For the next agent picking this repository up. Read this first, then `CLAUDE.md` (the rules) and
 [ADR 0003](../adr/0003-correctness-is-the-oracle.md) (the oracle). The [port plan](soorat-port-plan.md) is still the
-milestone map (§7 milestones, §8 mabda's render tier, §10 the upstream ledger, §14 tracking), but wherever it makes
-Rust's output the expectation (D1, D4 rule a, §5's classes), ADR 0003 overrides it. Keep this file current when you
+milestone map (§7 milestones, §8 mabda's render tier, §10 the upstream ledger, §14 tracking). Its §5 is ADR 0003's
+since Part 0f, and it marks its other superseded passages (D1, D4) inline: wherever it makes Rust's output the
+expectation, ADR 0003 overrides it. Keep this file current when you
 hand over. `CHANGELOG.md` stays the record of what changed.
 
 ## The direction: read this before touching anything
@@ -22,39 +23,16 @@ We are porting **away from Rust to Cyrius**.
 ## Where things stand
 
 - **Rust 1.2.0** (tag `1.2.0`) is frozen in `rust-old/` as the functionality reference.
-- **The Cyrius port (2.0.0) has M0–M5 ported: the whole CPU track** (last commit `f183f77`, "balloons").
-  - **What "passing" means today is not yet correctness everywhere.** The corpus (29 golden modules) holds 26,975
-    rows recorded from Rust by a Rust generator, plus 1,274 that Part 0 emitted. With Parts 0c to 0e complete, only
-    the 18 rows of `constants` still expect **Rust's outputs**. The other 28,231 expect the correct value:
-    - the 1,436 `math` rows, re-derived (0b);
-    - the 3,439 `color` rows, re-derived (0c), 42 of them emitted;
-    - the 1,077 `lights` rows, re-derived (0c), 11 of them emitted;
-    - the 5,259 `tables` rows, re-derived (0c), 44 of them emitted;
-    - the 1,762 `color_optics` rows, re-derived (0c), 58 of them emitted, and 7 of them pending on prakash;
-    - the 653 `sprite` rows, re-derived (0c), 15 of them emitted;
-    - the 492 `text` rows, re-derived (0c), 13 of them emitted;
-    - the 163 `debug` and 60 `debug_collider` rows, re-derived (0c), 12 of them emitted;
-    - the 35 `primitives` rows, re-derived (0c), 7 of them emitted;
-    - the 654 `viz` rows, re-derived (0c), 55 of them emitted;
-    - the 17 `terrain` rows, re-derived (0c), 7 of them emitted;
-    - the 1,844 `animation` rows, re-derived (0c), 67 emitted;
-    - the 69 `pbr_material` and 214 `env` rows, re-derived (0c), 17 emitted;
-    - the 7,027 `shadow` rows, re-derived (0c), 55 emitted;
-    - the 82 `acoustic`, 24 `thermo` and 22 `fluid` rows, re-derived (0c), 27 emitted;
-    - the 169 `fluid_render` rows, re-derived (0c), 26 emitted;
-    - the 309 `thermo_render` rows, re-derived (0c), 73 emitted;
-    - the 875 `acoustic_render` rows, re-derived (0c), 123 emitted;
-    - the 132 `pbr_optics` rows, re-derived (0c), 18 emitted;
-    - the 19 `layout` rows, from WGSL's layout rules (0d);
-    - the 435 `render_graph` rows, from its documented contract, the 776 `lod` rows, 6 emitted, and the 299 `json`
-      rows, 2 emitted (0e);
-    - the 888 `gltf` rows, from the glTF 2.0 specification (0e, ADR 0002 #62), 596 emitted. The port's verdicts and
-      reading are the specification's: it passes all 876 but the 12 that wait on bayan.
-    - No side table is left: no class C (`.cr.tsv`), E (Rust's formula in f64 with its f32 constants) or R (an adopted
-      formula's table).
-    - So for those 18 rows "all pass" means that the port reproduces Rust.
-    - Probe P2 found Rust's f32 matrix math correctly rounded on only 37–78 % of its outputs.
-    - Re-deriving the corpus from correctness is **Part 0** below, and it comes before M6.
+- **The Cyrius port (2.0.0) has M0–M5 ported, the whole CPU track, and Part 0 is complete** (2026-12-03). The
+  maintainer's last commit is `cc93397` ("matrix", the exact decomposition); Part 0f is uncommitted in this tree.
+  - **Every golden row expects the correct value** (ADR 0003): 28,249 rows in 29 modules, all class A, compared bit
+    for bit. 26,975 sit on the inputs the deleted Rust generator chose, and 1,274 were emitted for edges and
+    near-ties. Each header names its reference: `validate.py`, or `gen_layout.py` for `layout`. No side table is left.
+  - **The port passes every row but 24 pending:** 16 `_bayan_` rows (`json` 4, ADR 0002 #19; `gltf` 12, L23) and 7
+    `_prakash` rows (L26, L27) wait on their dependencies under their own names, and `MAX_PARTICLES` waits for
+    `gpu_particles` (M8).
+  - Rust 1.2.0's defects are ADR 0002 #32–#62; port-parity §6.10–§6.26 give each module's numbers. Probe P2 found
+    Rust's f32 matrix math correctly rounded on only 37–78 % of its outputs.
   - The Rust-test ledger counts 502 tests: 316 ported, 28 n/a, 40 deferred and 118 pending (M6 64, M7 4, M8 35, M9
     15). This is functionality, and it stays.
   - Surface: 499 of 912 public items ported. Benches: 34 of 35 Rust benches twinned, plus 36 extras. The Rust
@@ -70,86 +48,10 @@ We are porting **away from Rust to Cyrius**.
 - **P12 is set up but not measured:** `scripts/probes/bundle/p12_mabda450/` (mabda 4.5.0 as a `[deps.mabda]`
   dependency). It has its consumer, `tests/p12_mabda.tcyr`, committed in `c137b6f`. Its binary and static-data cost
   is not recorded yet. That measurement is step 2 of M6.
-- **Committed by the maintainer:** Part 0a and 0b (`c137b6f`, `9b95cb5`), and 0c's `color` (`413a573`), `lights`
-  (`2aab2ef`), `tables` (`358e5b5`), `color_optics` (`0d64c7e`), `sprite` (`73ee854`), `text` (`2500ba5`), `debug`
-  (`556a4f7`), `primitives` (`70f4573`), `viz` (`2528699`), `terrain` (`d1cd765`) and `animation`'s four
-  bites (`2023aa4`: brackets, linear interpolation, local transforms; `f09dcbb`: world transforms, joint matrices;
-  `d177fcf`: slerp, rotation tracks; `9b92f5f`: clip sampling's time wrap), and M4's first three bites
-  (`87ecb2b`: `pbr_material`, `env`'s codecs and box filter; `4ae7c79`: `env`'s mip chain; `822a54f`: `shadow`'s
-  point lights, atlas UVs and defaults; `f1893b0`: `shadow`'s directional matrices; `3279b10`: its cascade splits),
-  and M5's first bite (`6f35c72`: `acoustic`, `thermo` and `fluid`).
-- **Uncommitted in this tree:** M5's second bite (ADR 0002 #52): `fluid_render` exact.
-  - `src/fluid_render.cyr`: `_sr_fl_add2`, `_sr_fl_add3`, `_sr_fl_mul32`, `_sr_fl_safe`, `_sr_fl_spcmp`,
-    `_sr_fl_speed` (pravash's speed at its correct value), `_sr_fl_heat` (the heat map of an exact quotient),
-    `_sr_fl_heat_fast` (the velocity colour certified from pravash's estimate); the three renderers rewritten.
-  - `src/viz.cyr`: `_sr_hf_build` takes a common height scale (`sp[4]`, 1 for `heightfield_mesh` and
-    `src/terrain.cyr`), through `_sr_hf_rule`, `_sr_hf_axis`, `_sr_hf_sgn` and the new `_sr_hf_zsign`.
-  - `validate.py`: `_rn64_sqrt`, `fl_speed`, `heat_exact`, `fl_color`, `_fl_sum`, `quads_exact`, `boards_exact`,
-    `water_exact`, `fluid_render_reference`, `P27_*` and `fluid_render_extra_rows`; `check_fluid` on
-    `rederive_module` (the class-E models kept for probe P27); `fluid_render.e.tsv` retired.
-  - Probe P27 (`scripts/probes/math/p27_fluid.py`); `tests/fluid_render.tcyr` (the speed tie; the spacing past f32 now
-    builds its mesh); `tests/parity_fluids.tcyr`'s header; the golden files; the docs; a bench record (2026-12-02,
-    `6f35c72+wip`).
-- **Committed in `6f35c72`:** M5's first bite: `acoustic`, `thermo` and `fluid` re-derived (no source change; Rust
-  right on every row): `validate.py`'s `m5_core_reference`, `_lit32`, `_c4` and `m5_heat_extra`.
-- **Committed in `3279b10`:** M4's fifth bite (ADR 0002 #51): `shadow`'s cascade splits.
-  - `src/shadow_math.cyr`: `sr_compute_practical_splits` exact (`_sr_sp_slack` = 2^-49; `_sr_sp_frexp`,
-    `_sr_sp_pow`, `_sr_sp_root` certify `f64_pow`'s R), its comparator (`_sr_sp_cmp`, `_sr_sp_w`, `_sr_sp_term`,
-    `_sr_sp_rational`, `_sr_sp_iroot`, `_sr_sp_cmp_mp`, `_sr_sp_wbig`, `_sr_sp_powr`, `_sr_sp_trel`,
-    `_sr_sp_bsign`), rounded by the directional bite's `_sr_dl_round`.
-  - `validate.py`: `splits_sanitize`, `splits_cmp`, `splits_exact`, `P26_ROWS`; `check_shadow` is a plain
-    `rederive_module` (`SHADOW_KEEP` and `check_shadow_kept` removed), so `shadow.e.tsv` is retired.
-  - Probe P26 (`scripts/probes/math/p26_splits.py`); `tests/shadow_math.tcyr`'s `test_sp_exact`; `tests/parity.tcyr`'s
-    header; the golden files; the docs; a bench record (2026-12-02, `f1893b0+wip`).
-- **Committed in `f1893b0`:** M4's fourth bite (ADR 0002 #50): `shadow`'s directional matrices.
-  - `src/shadow_math.cyr`: `sr_directional_light_matrix_at` exact (the numerators e, g, d in f64; each entry in f64
-    with a bound, `_sr_dl_slack` = 2^-49), its exact path (`_sr_dl_short`, `_sr_dl_switch`, `_sr_dl_mono`,
-    `_sr_dl_build`, `_sr_dl_cmp_zw`, `_sr_dl_round`, `_sr_dl_slow`, `_sr_dl_ty`, `_sr_dl_cmp_t`, `_sr_dl_tctx`,
-    `_sr_dl_zero_inner`, `_sr_dl_tz_sign`, `_sr_dl_tz`) and `_sr_dl_f64` (a non-finite direction, Rust's operations).
-  - `validate.py`: `directional_exact` (`_zsgnf`, `_t2_cmp`, `_sqrt_q`, `_t2_inner_sign`), `P25_*` and
-    `P25_HAND` in `shadow_extra_rows`; `SHADOW_KEEP` is the splits alone, so `shadow.e.tsv` holds 796 rows.
-  - Probe P25 (`scripts/probes/math/p25_directional.py`); `tests/shadow_math.tcyr`'s `test_dl_exact` (the slack
-    widened to 2^-20 on 1,000 seeded matrices); the golden files; the docs; and a bench record (2026-12-02,
-    `822a54f+wip`), the first since `d1cd765`: it covers `animation`'s parts 2–4 and M4's four bites.
-- **Committed in `822a54f`:** M4's third bite (ADR 0002 #49): `shadow`'s point-light faces, atlas UVs and
-  defaults. `src/shadow_math.cyr`'s `SrPointShadowMap_new` (exact entries through `_sr_rq32`; `_sr_pt_sv`,
-  `_sr_unit_sign`, `_sr_pt_dot`, `_sr_pt_sgn`) and `sr_tile_uv_in`; `validate.py`'s `shadow_reference`,
-  `point_shadow_exact` (`_xa`, `_xm`), `shadow_extra_rows`, `check_shadow` on `rederive_module` with
-  `keep=SHADOW_KEEP` (`check_shadow_kept` for the directional matrices and splits, with `shadow.e.tsv`).
-- **Committed in `4ae7c79`:** M4's second bite (ADR 0002 #48): `env`'s exact mip chain. `src/env_cpu.cyr`'s chain
-  section (`_sr_ch_*`, `_sr_f16_from_n`), `src/crsum.cyr`'s `_sr_mp_root5`, `src/tables_data.cyr`'s f64 tables
-  (`_SR_SRGB8_DEC64`, `_SR_SRGB8_THR64`, from `gen_tables.py`), the `rs` paths and Rust's f32-sequence sRGB helpers
-  removed (`tables.cyr`, `color.cyr`); `validate.py`'s `env_chain_exact` (`check_env` with no `keep`;
-  `env.cr.tsv` retired), probe P24 (`scripts/probes/math/p24_chain_ties.py`), `tests/env_cpu.tcyr`'s
-  `test_chain_exact`.
-- **Committed in `87ecb2b`:** M4's first bite (ADR 0002 #47): `pbr_material` re-derived (copies; Rust right),
-  and `env`'s `decode_face`, `encode_face`, `downsample` and `mip_level_count`. `src/env_cpu.cyr` decodes through
-  `_sr_srgb8_decode`, encodes by `_SR_SRGB8_ENC`'s exact thresholds (new in `src/tables_data.cyr`, written by
-  `gen_tables.py` from `validate.py`'s `srgb8_encode_thresholds`), alpha by `_sr_color_q8`, and box-filters with
-  `_sr_cr_sum_f32`; the mip chain keeps Rust's sequence through `_rs`/`rs` paths (`PART0(env chain)`).
-  `validate.py`: `env_reference`, `env_extra_rows`, `check_env` on `rederive_module` with `keep=("face_mip_chain",)`
-  (`check_env_kept`), `pbr_material_reference`. `tests/env_cpu.tcyr` checks every threshold exactly.
-- **Committed in `9b92f5f`:** `animation`'s fourth bite (clip sampling's exact time wrap; ADR 0002 #46):
-  `src/animation.cyr`'s `_sr_wrap_time`, `_sr_bracket_w` (the time an exact f64 pair; `_sr_key_le`, `_sr_time_le`),
-  `_sr_rq32` and `_sr_rq_cmp`, `_sr_lerp_w`, `_sr_rot_bracket`, `_sr_cubic_bracket`; `validate.py`'s `sample_exact`
-  and `sample_extra_rows` (`check_anim`, `ANIM_KEEP` and the Rust models only they used removed;
-  `animation.e.tsv` retired); `tests/animation.tcyr`'s `test_time_pairs`; the golden files and the docs.
-- **Committed in `d177fcf`:** `animation`'s third bite (slerp and rotation tracks; ADR 0002 #45): `src/crsum.cyr`'s
-  arbitrary precision (`_sr_mp_*`), `src/animation.cyr`'s slerp tiers, probe P23.
-- **Committed in `f09dcbb` (for reference):** `animation`'s second bite (world transforms, joint matrices; ADR 0002 #44):
-  - `src/crsum.cyr`: exact dyadic numbers (`_sr_bn_*`: 26-bit limbs and an exponent, ±∞ and NaN);
-  - `src/animation.cyr`: the bounded f64 chain (`_sr_local64_rec`, `_sr_mul64_aff`, `_sr_rec_step`, `_sr_nz_mul`,
-    `_sr_world_round`, `_sr_joint_round`, `_sr_mul64_f32`), the double-double tier (`_sr_dd_*`) and the exact one
-    (`_sr_bn_world`, `_sr_bn_local`, `_sr_bn_matmul`, …); the old `_sr_compose_trs64`, `_sr_mul64_trs` and
-    `_sr_mul64_round` are gone, and the scratch is 25,728 bytes;
-  - `validate.py`'s `world_exact`, `world_out`, `_xr_*`, `_skel_tokens` and `world_extra_rows`; the world functions
-    left `ANIM_KEEP`;
-  - `tests/animation.tcyr`'s dyadic-number and chain-tier tests;
-  - ADR 0002 #44 (and #4), plan §5, port-parity §4.4 and §4.6;
-  - `tests/golden/animation.tsv` (1,816 rows) and `animation.e.tsv` (437), `CHANGELOG.md`, `state.md`, the oracle
-    README, `tests/parity.tcyr`'s header, this file, and the regenerated `dist/` bundles.
+- **Each Part 0 bite is committed by the maintainer** (`git log`; the CHANGELOG and port-parity §6 say what each
+  changed). **Uncommitted in this tree: Part 0f** (below).
 
-## Part 0: correctness becomes the oracle (before M6)
+## Part 0: correctness becomes the oracle (complete 2026-12-03)
 
 This is large, so take small bites (CLAUDE.md, *Task Sizing*), each gated.
 
@@ -577,10 +479,21 @@ This is large, so take small bites (CLAUDE.md, *Task Sizing*), each gated.
     `spec_matrix_exact.glb` holds the ties and near ties. tests/gltf.tcyr widens the fast path's bounds to send every
     decision exact and requires the same bits. **All 876 rows pass but bayan's 12**; `tests/gltf_pending.txt` and
     its harness hook are deleted. **0e is complete.**
-- **0f. Close Part 0.**
-  - Every TSV header names `validate.py` as its source, with no `cargo` line.
-  - Rewrite the classes in plan §5 and the "validate.py" section of `scripts/oracle/README.md`.
-  - Remove the Rust-generator wording from `state.md`, `port-parity.md` and the plan, and add a CHANGELOG entry.
+- **0f. Close Part 0: done 2026-12-03** (port-parity §6.26). **Part 0 is complete.**
+  - `constants` re-derived: `validate.py`'s `constants_table` evaluates each public constant's declaration exactly
+    (an integer as declared, an f32 field's decimal literal rounded once). `check_constants` finds each declaration
+    in `rust-old/src` and fails on a public constant without a row (the two wgpu `FORMAT`s are M6's). Rust right on
+    all 18. tests/parity.tcyr now dispatches `MAX_SPRITES_PER_BATCH` and `UvRect::FULL` (ported at M2, never
+    replayed), so only `MAX_PARTICLES` (M8) is pending.
+  - Every header names its reference: `validate.py`, or `gen_layout.py` for `layout` (CI checks both). None names
+    cargo or a libm. `validate.py`'s last side-table code is removed.
+  - Rewritten: `validate.py`'s docstring, `scripts/oracle/README.md` (status, rules, every module row, the format's
+    one class, the `validate.py` and `gen_tables.py` sections) and plan §5 (class A for the corpus; B, C, E, R and
+    B-img retired; G at M6). The plan's, state's and port-parity's generator-era passages carry their supersession
+    inline; the CHANGELOG has the entry.
+  - **Left, for a bite of its own:** `validate.py`'s 18 uncalled functions (279 lines, chiefly the class-E era's
+    emulations of Rust's f32 sequence), and tests/parity_core.cyr's classes B–E and R and side-table loading, which
+    no row reaches.
 
 ## Then M6, the GPU core
 
@@ -679,8 +592,8 @@ python3 -I -B scripts/vendor_crmath.py --check
   - An integer literal passed to an `f32` parameter goes through a variable first.
   - Assign an untyped-return call to an `f64` local before doing arithmetic with it.
   - Typed-pointer casts are helpers that return `*T`.
-- **The side tables are being retired.** Until a module is re-derived (Part 0), the harness reads `<module>.e.tsv`,
-  `.cr.tsv` and `.r.tsv` over the Rust-recorded rows. Don't add new rows in that form.
+- **The side tables are retired** (Part 0). `validate.py --write` fails if one reappears, and every row is class A;
+  tests/parity_core.cyr still reads `.e.tsv`, `.cr.tsv` and `.r.tsv`. Never add a row in that form.
 - **The scripts read plan §14:** a milestone is done when its Status cell has ✅. Closing one changes the ledgers'
   generated pages, so regenerate `rust-test-ledger.md` and `docs/benchmarks-rust-v-cyrius.md` afterwards.
 

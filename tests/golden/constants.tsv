@@ -1,6 +1,6 @@
 # soorat golden corpus, format 1: constants
-# recorded: soorat 1.2.0 (rust-old/, oracle feature); libm: glibc 2.44 x86_64 fma
-# regenerate: cargo run --release --locked --manifest-path scripts/oracle/Cargo.toml (never patch a row)
+# expected: the correct value (ADR 0003): each constant's declaration evaluated exactly: integers as declared, each f32 field its decimal literal rounded once (scripts/oracle/validate.py's constants_table)
+# regenerate: python3 -I -B scripts/oracle/validate.py . --write (never patch a row)
 # columns: fn<TAB>class<TAB>inputs<TAB>outputs<TAB>note (tokens: scripts/oracle/README.md)
 # rows: 18
 const::MAX_JOINTS	A	-	i:128	MAX_JOINTS = 128

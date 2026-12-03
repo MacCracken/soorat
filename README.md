@@ -78,7 +78,8 @@ fn main() {
 ## Building
 
 soorat is being ported to Cyrius (2.0.0). The repository root is the Cyrius project. The Rust 1.2.0 crate,
-the final Rust release, is frozen in `rust-old/` as the port's reference oracle. See
+the final Rust release, is frozen in `rust-old/` as the port's functionality reference; the oracle is correctness
+(ADR 0003), so no Rust runs in the port's tests. See
 `docs/development/soorat-port-plan.md` and `docs/development/state.md`.
 
 ```sh
@@ -87,7 +88,7 @@ cyrius deps
 cyrius build
 cyrius test
 
-# The Rust 1.2.0 oracle (Rust 1.100)
+# The frozen Rust 1.2.0 (Rust 1.100), for its own users; never part of the port's tests
 cd rust-old
 cargo test                      # includes naga validation of every WGSL shader
 cargo test --all-features       # GPU smoke tests run when an adapter is available

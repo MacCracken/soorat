@@ -5,8 +5,9 @@
 
 ## Version
 
-- **Rust 1.2.0** (tag `1.2.0`, `6625dc2`, released 2026-11-15) is the **final Rust release** and the oracle,
-  frozen in `rust-old/`. It is never edited.
+- **Rust 1.2.0** (tag `1.2.0`, `6625dc2`, released 2026-11-15) is the **final Rust release** and the functionality
+  reference, frozen in `rust-old/`: never edited, and never deleted until the port is finished. The oracle is
+  correctness (ADR 0003), not Rust's outputs.
 - **The Cyrius port** targets **2.0.0**. `VERSION` stays `1.2.0` until the 2.0.0 release (M10);
   `cyrius.cyml` reads it through `${file:VERSION}`.
 
@@ -14,7 +15,7 @@
 
 Plan of record: [`soorat-port-plan.md`](soorat-port-plan.md). Measurements: [`port-parity.md`](port-parity.md).
 Decisions: [ADR 0001](../adr/0001-cyrius-port-with-rust-oracle.md),
-[ADR 0002](../adr/0002-port-api-divergences.md).
+[ADR 0002](../adr/0002-port-api-divergences.md), [ADR 0003](../adr/0003-correctness-is-the-oracle.md).
 
 | Step | Status |
 |---|---|
@@ -40,8 +41,8 @@ Decisions: [ADR 0001](../adr/0001-cyrius-port-with-rust-oracle.md),
 | M5 part d: fluid renderers (`fluids`, pravash) | ✅ 2026-11-15 (below) |
 | M5 close: the gate on three targets; `em_render` to 2.1.0 (D7) | ✅ 2026-11-15: **M5 complete**, the CPU track done |
 | MB1–MB5 (mabda) | ✅ 2026-11-16 in mabda 4.3.0 and 4.3.1 |
-| Part 0 (ADR 0003): the corpus re-derived from correctness | 0a ✅ (Rust out of the test path), 0b ✅ (`math`), 0c: `color`, `lights`, `tables`, `color_optics` ✅ 2026-11-18/19, `sprite` ✅ 2026-11-20, `text` and `debug` ✅ 2026-12-01 (M2 done), `primitives`, `viz` and `terrain` ✅ 2026-12-01 (M3 part a done), `animation` ✅ 2026-12-01 (M3 part b done), `pbr_material` and `env` ✅ 2026-12-01, `shadow` ✅ 2026-12-01 (point lights, atlas and defaults; directional matrices; splits: M4 part a done), M5's `acoustic`, `thermo` and `fluid` ✅ 2026-12-01, `fluid_render` ✅ 2026-12-01, `thermo_render` ✅ 2026-12-01, `acoustic_render`'s rays, pressure slices and portals ✅ 2026-12-01, its room modes, balloons and decay curves ✅ 2026-12-02 (`acoustic_render` class A throughout), `pbr_optics` ✅ 2026-12-02 (0c done); 0d ✅ 2026-12-02 (`tables_data` and the GPU layouts); 0e ✅ 2026-12-02 (`render_graph`, `lod`, `json`, and `gltf` against the glTF 2.0 specification; the port's verdicts and reading are the specification's, every `gltf` row passing but bayan's 12); 0f ☐ |
-| M6–M10 | ☐ (after Part 0: see [handoff.md](handoff.md)) |
+| Part 0 (ADR 0003): the corpus re-derived from correctness | 0a ✅ (Rust out of the test path), 0b ✅ (`math`), 0c: `color`, `lights`, `tables`, `color_optics` ✅ 2026-11-18/19, `sprite` ✅ 2026-11-20, `text` and `debug` ✅ 2026-12-01 (M2 done), `primitives`, `viz` and `terrain` ✅ 2026-12-01 (M3 part a done), `animation` ✅ 2026-12-01 (M3 part b done), `pbr_material` and `env` ✅ 2026-12-01, `shadow` ✅ 2026-12-01 (point lights, atlas and defaults; directional matrices; splits: M4 part a done), M5's `acoustic`, `thermo` and `fluid` ✅ 2026-12-01, `fluid_render` ✅ 2026-12-01, `thermo_render` ✅ 2026-12-01, `acoustic_render`'s rays, pressure slices and portals ✅ 2026-12-01, its room modes, balloons and decay curves ✅ 2026-12-02 (`acoustic_render` class A throughout), `pbr_optics` ✅ 2026-12-02 (0c done); 0d ✅ 2026-12-02 (`tables_data` and the GPU layouts); 0e ✅ 2026-12-02 (`render_graph`, `lod`, `json`, and `gltf` against the glTF 2.0 specification; the port's verdicts and reading are the specification's, every `gltf` row passing but bayan's 12); 0f ✅ 2026-12-03 (`constants` from its declarations; every header names its reference; the generator-era wording retired): **Part 0 complete** |
+| M6–M10 | ☐ next: M6, the GPU core (see [handoff.md](handoff.md)) |
 
 **M1.** 13,793 golden rows over nine modules pass:
 - the 1,436 `math` rows hold the correct value since ADR 0003 (Part 0b, 2026-11-18), all bit-identical; Rust 1.2.0
@@ -170,7 +171,7 @@ so the cross-target builds use `--locked`.
 `version = "0.1.0"`, left `bench` out of `[test] stdlib`, and wrote undocumented stubs, all as cyrius issue
 `2026-11-08-cyrius-port-clobbers-project-docs-and-omits-bench.md` says. The repairs:
 - CLAUDE.md and the roadmap are restored;
-- CI checks both the Cyrius tree and the `rust-old/` oracle;
+- CI checks both the Cyrius tree and the `rust-old/` oracle (the `rust-old/` jobs left CI with ADR 0003);
 - `release.yml` is the Cyrius one: it matches only `N.N.N` tags and no longer publishes to crates.io;
 - `cyrius.cyml` reads `VERSION` and adds `bench` to `[test] stdlib`;
 - the stubs are documented;
@@ -179,7 +180,8 @@ so the cross-target builds use `--locked`.
 ## Toolchain
 
 - **Cyrius:** `6.7.18`, the `cyrius.cyml` `[package].cyrius` pin.
-- **Rust (the oracle only):** 1.100, MSRV 1.100, in `rust-old/` (`rust-old/rust-toolchain.toml`).
+- **Rust:** none. Nothing builds or runs Rust (ADR 0003); `rust-old/rust-toolchain.toml` (1.100) is the frozen
+  reference's own pin.
 
 ## Source
 
@@ -194,17 +196,18 @@ so the cross-target builds use `--locked`.
   `src/crmath_ext.cyr` are vendored (`scripts/vendor_crmath.py`). `src/main.cyr` is still the scaffold's smoke program.
 - **Port machinery (M0):**
   - `scripts/oracle/`: `validate.py` (the correctness reference, ADR 0003), `gen_layout.py` and `gen_tables.py`. The
-    Rust generator that recorded the corpus is deleted. `tests/golden/` holds 29 modules and 28,249 rows, no side table
-    (no class C, E or R is left), and the glTF fixtures in `tests/golden/gltf/`.
-    Re-derived from correctness: `math` (1,436 rows), `color` (3,439, 42 of them emitted), `lights` (1,077, 11 emitted),
-    `tables` (5,259, 44 emitted), `color_optics` (1,762, 58 emitted), `sprite` (653, 15 emitted), `text` (492, 13
-    emitted), `debug` (163, 12 emitted), `debug_collider` (60), `primitives` (35, 7 emitted), `viz` (654, 55 emitted),
-    `terrain` (17, 7 emitted), `animation` (1,844, 67 emitted), `pbr_material` (69), `env` (214, 17 emitted), `shadow`
-    (7,027, 55 emitted), `acoustic` (82, 1 emitted), `thermo` (24, 12 emitted), `fluid` (22, 14 emitted), `fluid_render`
-    (169, 26 emitted), `thermo_render` (309, 73 emitted), `acoustic_render` (875, 123 emitted), `pbr_optics` (132, 18
-    emitted) `layout` (19, from WGSL's layout rules), `render_graph` (435, from its contract), `lod` (776, 6 emitted),
-    `json` (299, 2 emitted) and `gltf` (888 from the glTF 2.0 specification, 596 emitted). The rest (`constants`, 18
-    rows) still expect the Rust-recorded outputs (Part 0f, handoff.md);
+    Rust generator that first recorded the corpus is deleted. `tests/golden/` holds 29 modules and 28,249 rows,
+    every one class A against the correct value and every header naming its reference, no side table, and the glTF
+    fixtures in `tests/golden/gltf/`. Re-derived from correctness: `constants` (18, from its declarations), `math`
+    (1,436 rows), `color` (3,439, 42 of them emitted), `lights` (1,077, 11 emitted), `tables` (5,259, 44 emitted),
+    `color_optics` (1,762, 58 emitted), `sprite` (653, 15 emitted), `text` (492, 13 emitted), `debug` (163, 12
+    emitted), `debug_collider` (60), `primitives` (35, 7 emitted), `viz` (654, 55 emitted), `terrain` (17, 7
+    emitted), `animation` (1,844, 67 emitted), `pbr_material` (69), `env` (214, 17 emitted), `shadow` (7,027, 55
+    emitted), `acoustic` (82, 1 emitted), `thermo` (24, 12 emitted), `fluid` (22, 14 emitted), `fluid_render` (169,
+    26 emitted), `thermo_render` (309, 73 emitted), `acoustic_render` (875, 123 emitted), `pbr_optics` (132, 18
+    emitted), `layout` (19, from WGSL's layout rules), `render_graph` (435, from its contract), `lod` (776, 6
+    emitted), `json` (299, 2 emitted) and `gltf` (888 from the glTF 2.0 specification, 596 emitted): 1,274 emitted
+    in all;
   - `tests/parity.tcyr` with `parity_core.cyr`, `ulp.cyr` and the generated `layout_probe.cyr`: the replay;
   - `scripts/render_ref/`: the class-G scene definitions. The Rust renderer is deleted, and its renders in
     `tests/golden/render/` are not an oracle (ADR 0003);
@@ -215,12 +218,9 @@ so the cross-target builds use `--locked`.
 - **Rust 1.2.0:** not built or run (ADR 0003). Its 502 tests are the functionality the Rust-test ledger tracks.
 - **Cyrius:**
   - `cyrius test` and `cyrius test --bounds` pass with zero warnings: 32 test files, among them 26 of ported tests
-    (316 Rust tests), the smoke test, and the five parity replays (core, features, acoustics, thermo, fluids). Of the
-    27,278 rows, 27,264 pass (2,921 of them accepted: E 2,846, cr 1, R 49, ADR #14 25; the 1,436 `math`, 3,439
-    `color`, 1,077 `lights`, 5,259 `tables`, 1,755 active `color_optics`, 653 `sprite`, 492 `text`, 163 `debug`, 60
-    `debug_collider`, 35 `primitives`, 654 `viz`, 17 `terrain` and 924 `animation` rows are class A against the correct
-    value); 14 are pending (3 constants of
-    later milestones, 4 bayan rows, 7 prakash rows);
+    (316 Rust tests), the smoke test, and the five parity replays (core, features, acoustics, thermo, fluids). All
+    28,249 rows are class A against the correct value: 28,225 pass bit for bit, and 24 are pending (16 bayan rows,
+    7 prakash rows, and `MAX_PARTICLES`, M8's) (2026-12-03, Part 0f);
   - `cyrius audit` exits 0; `cyrius distlib --check` is current; `cyrius vet` is clean;
   - at M5's close, all five parity harnesses and the M5 renderer tests gave the same outcome for every row on x86_64
     ELF, aarch64 (qemu) and x86_64 PE (wine) (port-parity §6.9; M4's close, §5.7).
@@ -260,9 +260,10 @@ kiran (rendering), salai (editor viewport), joshua (visualization): all still Ru
 
 ## Next
 
-**The GPU track, M6 (the GPU core), paused** while the maintainer finishes mabda's 4.4.0 and 4.5.0. mabda 4.3.0
-and 4.3.1 (2026-11-16) already shipped the whole render tier soorat asked for (MB1–MB5, L2–L6), with L17, L24 and L12,
-and soorat's GPU probes pass against 4.3.1. **The next agent starts from [handoff.md](handoff.md).** The `ranga`
+**Part 0 is complete (2026-12-03): every golden row expects the correct value.** Next is the GPU track, **M6 (the
+GPU core)**: mabda 4.4.0 and 4.5.0 have shipped, and soorat's GPU probes pass against 4.5.0. M6 starts by pinning
+mabda, measuring P12 and deciding class G's correctness reference with the maintainer. **The next agent starts from
+[handoff.md](handoff.md).** The `ranga`
 feature cannot be combined with `acoustics` or `thermo` until L18 lands, and `acoustics` with `fluids` warns on
 `logging_init` until L20 does.
 

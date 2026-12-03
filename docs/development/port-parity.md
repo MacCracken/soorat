@@ -8,7 +8,8 @@ the port proceeds: M0 probes first, then one section per milestone.
 - CPU: AMD Ryzen 7 5800H (Cezanne), with FMA and AVX2.
 - GPU: Radeon Vega, PCI `0x1638`; RADV reports it as RENOIR.
 - Software: Linux x86_64, glibc 2.44, rustc 1.100.0, Cyrius 6.7.18.
-- Oracle: soorat **1.2.0**, tag `1.2.0` at `6625dc2`, built with the hidden `oracle` feature.
+- Oracle: soorat **1.2.0**, tag `1.2.0` at `6625dc2`, built with the hidden `oracle` feature. *(Since ADR 0003,
+  1.2.0 is the functionality reference and the oracle is correctness; no Rust is built or run.)*
 
 The box is shared, so timing differences under ±20 % are noise.
 
@@ -19,7 +20,8 @@ Each probe is a small program, answered with numbers before M1 writes code.
   `gpu`), each with its own `cyrius.cyml`. Run `cyrius deps`, then `cyrius test --bounds tests/<probe>.tcyr`
   in that directory.
 - **Rust:** the `scripts/probes/rust/` crate, on soorat 1.2.0 by path with the `oracle` feature. Its
-  `Cargo.lock` is seeded from 1.2.0's lock. Run `cargo run --release --bin <probe>` there.
+  `Cargo.lock` is seeded from 1.2.0's lock. Run `cargo run --release --bin <probe>` there. *(Deleted by ADR 0003,
+  in git history at `3fee87b`: the Rust halves below are a record, not re-run.)*
 - Outputs go to `scripts/probes/<group>/out/`, which git ignores.
 
 ### 1.1 P1: GPU layouts (`p1_layout.rs` → `math/tests/p1_layout.tcyr`)
@@ -55,7 +57,8 @@ fields and no vector-type fields?
   time goes through a typed pointer: a `*SrM4` steps 64 bytes.
 
 **Decision.** P1 holds. Packed nested `f32` structs reproduce every soorat GPU layout exactly. In M1,
-`src/layout.cyr` is generated from the oracle by this probe's generator, and the layout rows are class A.
+`src/layout.cyr` is generated from the oracle by this probe's generator, and the layout rows are class A. *(Since
+Part 0d, `gen_layout.py` checks the table against WGSL's layout rules and writes the rows from that model, §6.20.)*
 
 ### 1.2 P2: f32 traps (`p2_math.rs`, `math/tests/p2_math.tcyr`, `math/p2_compare.py`)
 
@@ -2778,3 +2781,32 @@ hook in tests/parity.tcyr are deleted, and 0e is complete.
 - The first cut took 9.2 µs for the ten matrices: the determinant's exact sum on every matrix (3.2 µs of it), a tie's
   comparison in the 1,072-byte accumulator (2.6 µs for diag(−1, −1, 1)), and 27 calls to load nine values. The f64
   determinant, TwoProduct with crsum for the comparison, and direct loads brought it to 3.7 µs.
+
+### 6.26 Part 0f: Part 0 closed (2026-12-03)
+
+**`constants`**, the last table the Rust generator recorded, is re-derived. `validate.py`'s `constants_table` evaluates
+each public constant's declaration exactly: an integer as declared (`65_535 * WORKGROUP_SIZE` with `WORKGROUP_SIZE`
+64; `u32::MAX / 4` truncating, 1,073,741,823), and each f32 field its decimal literal rounded once (ADR 0003's
+constants rule, as §6.10 read `CORNFLOWER_BLUE`'s 0.392, 0.584 and 0.929). `check_constants` also finds each
+declaration in `rust-old/src`, whitespace collapsed, and fails on a public constant without a row; the two wgpu
+`FORMAT`s are M6's GPU types. Rust 1.2.0 was right on all 18 rows, so only the header changed: it names
+`validate.py`, where it named the cargo generator and glibc. The checks catch a changed literal, a missing row and an
+unlisted constant.
+
+**Every header names its reference.** All 29 modules' second line is `expected: the correct value (ADR 0003)`, naming
+`validate.py`'s reference (`gen_layout.py`'s model for `layout`); none names cargo or a libm. `validate.py --write`
+left the other 28 files byte-identical. Its last side-table code (the writer, the platform it read from a header, and
+the empty lists `check_fluid` returned) is removed; its docstring and `scripts/oracle/README.md` describe the
+correctness reference alone, plan §5 has one class for the corpus (A) with B, C, E, R and B-img retired, and the
+plan's, state's and this record's generator-era passages carry their supersession inline.
+
+**The corpus at Part 0's close.** 28,249 rows in 29 modules, every one class A against the correct value: 1,274
+emitted here for edges and near-ties, the rest on the generator's inputs. 23 wait on a dependency under their own
+names (`_bayan_` 16: ledger L23 and ADR 0002 #19; `_prakash` 7: L26, L27), and `MAX_PARTICLES` waits for
+`gpu_particles` (M8). tests/parity.tcyr now replays `MAX_SPRITES_PER_BATCH` and `UvRect::FULL`: the port has had
+both since M2, but no dispatcher read them, so they sat pending. Rust 1.2.0's defects are ADR 0002 #32–#62, module
+by module, with the counts in their sections here.
+
+**Left in the code** (not in 0f's scope): `validate.py` holds 18 functions that nothing calls (279 lines, chiefly the
+emulations of Rust's f32 sequence the class-E rows used), and tests/parity_core.cyr still reads classes B–E and R and
+the side tables, which no row reaches.

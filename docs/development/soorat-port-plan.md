@@ -88,7 +88,7 @@
 
 > **Plan of record** for porting soorat to Cyrius.
 >
-> - **Versions.** Rust **1.2.0** is the final Rust release and the oracle. It is 1.1.0 (the 2026-11 audit, released 2026-11-15) plus D1's hidden `oracle` feature and D2's fixes. The Cyrius port ships as **2.0.0**.
+> - **Versions.** Rust **1.2.0** is the final Rust release and the functionality reference (ADR 0003: the oracle is correctness, not Rust's outputs). It is 1.1.0 (the 2026-11 audit, released 2026-11-15) plus D1's hidden `oracle` feature and D2's fixes. The Cyrius port ships as **2.0.0**.
 > - **Method.** tanmatra's ([ADR 0006](../../../tanmatra/docs/adr/0006-cyrius-port-with-rust-oracle.md)), as adapted by impetus, kimiya, pravash, bijli and selah.
 > - **Models.**
 >   - **Process: pravash** ([its plan](../../../pravash/docs/development/pravash-port-plan.md)). It is the most recent completed port and close in size: 6.9k code lines against soorat's 7.6k.
@@ -106,7 +106,7 @@
 
 | Thing | Value | Source |
 |---|---|---|
-| Rust source | **soorat 1.2.0**, the oracle (`rust-old/`, tag `1.2.0` at `6625dc2`). The code-line counts are 1.1.0's; 1.2.0 has **280 public `pub fn`s** (plus 4 in `egui_bridge`) and 912 public items in all (`scripts/surface_parity.py`). 7,649 code lines in `src/` (no tests, comments or blank lines) across 44 modules, 267 `pub fn`s and 15 `#[repr(C)]` GPU-layout types, plus 9 WGSL shaders (1,009 lines) | `VERSION`; count of `src/` |
+| Rust source | **soorat 1.2.0**, the functionality reference (`rust-old/`, tag `1.2.0` at `6625dc2`). The code-line counts are 1.1.0's; 1.2.0 has **280 public `pub fn`s** (plus 4 in `egui_bridge`) and 912 public items in all (`scripts/surface_parity.py`). 7,649 code lines in `src/` (no tests, comments or blank lines) across 44 modules, 267 `pub fn`s and 15 `#[repr(C)]` GPU-layout types, plus 9 WGSL shaders (1,009 lines) | `VERSION`; count of `src/` |
 | Tests (1.2.0) | **502**: 460 unit, 12 integration, 9 GPU smoke (they skip without an adapter), 18 oracle-hook, 2 shader-validation (naga), 1 ignored doc test. The ledger (`docs/development/rust-test-ledger.md`, `scripts/rust_test_ledger.py`): **471 to port**, 28 n/a (the oracle hooks, `egui_bridge`, naga, error text, `Send + Sync`, `GpuContext`), 3 deferred (drm, L10) | `rust-old/src/`, `rust-old/tests/` |
 | Benchmarks | 35 criterion benches. History in `bench-history.csv`: a baseline and two post-audit runs (2026-11-15) | `benches/benchmarks.rs` |
 | Features | `optics` (prakash), `ranga`, `physics-debug` (impetus), `fluids` (pravash), `acoustics` (goonj + hisab), `em` (bijli), `thermo` (ushma), `screenshot` (selah, uuid, chrono), `drm` (agnosys, git), `full` | `Cargo.toml` |
@@ -132,8 +132,8 @@
 - **No deferral without a language check.** A Rust feature leaves the 2.0 scope only for a written reason against §1.1: a capability Cyrius lacks, a measured cost, or nothing to test against.
 - **The Rust crate is frozen.**
   - 1.2.0 moves to `rust-old/` and is never edited.
-  - A generator crate in `scripts/golden/` drives it by path.
-  - If a value 1.2.0 records is wrong, it is fixed in Rust as 1.2.x and the corpus is regenerated (as tanmatra).
+  - A generator crate in `scripts/golden/` drives it by path. *(Superseded by ADR 0003: no Rust runs in the test path. The generator is deleted, and `scripts/oracle/validate.py` derives every expected value from correctness.)*
+  - If a value 1.2.0 records is wrong, it is fixed in Rust as 1.2.x and the corpus is regenerated (as tanmatra). *(Superseded by ADR 0003: a value Rust 1.2.0 gets wrong is a Rust defect, recorded as an ADR 0002 row; Rust 1.2.x is never released to change the tests.)*
 - **No Rust 2.0.** API-shape fixes land in the Cyrius API only, through ADR 0002 ([kimiya's rule](../../../kimiya/handoff/memory/api-fixes-in-cyrius-port-only.md)).
 - **Upstream requests never block CPU work** (as pravash §0.1).
   - Every gap in a Cyrius library or the stdlib is filed with soorat's numbers.
@@ -141,17 +141,17 @@
   - **Exception: the GPU tier.** soorat reaches wgpu only through mabda, so a stand-in for a missing mabda feature would be a wgpu FFI call inside soorat, which is ruled out.
   - The mabda work is therefore **scheduled in this plan** as milestones MB1–MB5, done in mabda's repository (§8). It is not filed and waited on.
 - **Performance is measured, not gated.** Every Rust benchmark gets a Cyrius twin, and both columns are recorded in `docs/benchmarks-rust-v-cyrius.md`.
-- **Accuracy beats glibc, within D4's scope.** Correctly rounded primitives are used wherever soorat computes in f64. Quantized outputs keep Rust's f32 sequence (D4).
-- **Tables are generated, never retyped.** tanmatra's audit found 17 of 32 hand-transcribed AME rows wrong. The sRGB table, f16 edge rows and BRDF LUT rows come from the oracle.
+- **Accuracy beats glibc, within D4's scope.** Correctly rounded primitives are used wherever soorat computes in f64. Quantized outputs keep Rust's f32 sequence (D4). *(Superseded by ADR 0003: every output, quantized or not, is its exact value rounded once.)*
+- **Tables are generated, never retyped.** tanmatra's audit found 17 of 32 hand-transcribed AME rows wrong. The sRGB table, f16 edge rows and BRDF LUT rows come from the correctness reference (`scripts/oracle/`).
 
 ### 0.2 Decided 2026-11-15 (the maintainer took every recommendation)
 
 | # | Question | Decision | Not chosen |
 |---|---|---|---|
-| ✅ D1 | **Freezing the oracle.** At decision time 1.1.0 was believed uncommitted; it had already been tagged and released, so the hooks ship in 1.2.0 with D2's fixes. The golden generator needs private helpers: `viz`, `math_util`, animation's `slerp` and `bracket`, environment's f16/sRGB/downsample, and shadow's split and basis code | Add a hidden `oracle` feature that re-exports those helpers read-only, plus a test proving they are read-only (as pravash D1). They ship in 1.2.0, the oracle, which the maintainer tags | — |
+| ✅ D1 | **Freezing the oracle.** At decision time 1.1.0 was believed uncommitted; it had already been tagged and released, so the hooks ship in 1.2.0 with D2's fixes. The golden generator needs private helpers: `viz`, `math_util`, animation's `slerp` and `bracket`, environment's f16/sRGB/downsample, and shadow's split and basis code | Add a hidden `oracle` feature that re-exports those helpers read-only, plus a test proving they are read-only (as pravash D1). They ship in 1.2.0, the oracle, which the maintainer tags. *(Since ADR 0003, 1.2.0 is the functionality reference, not the oracle, and no generator calls the hooks.)* | — |
 | ✅ D2 | **Known value defects in 1.1.0's backlog.** CUBICSPLINE keeps values but drops tangents; particle damping is per step, not scaled by dt; shallow water ignores bathymetry; the bloom composite is unreachable, so bloom output is never used | **Fix all four in Rust 1.2.0 before the freeze** (each is effort S). Otherwise the corpus and the reference renders freeze wrong values that the port must reproduce, then fix again. The API-shaped items (per-draw model uniforms, depth load/clear) become Cyrius-only ADR 0002 rows. The feature-shaped items (GGX-prefiltered mips, cascade selection, node-centred heatmaps) wait until after 2.0 | Port 1.1.0 as it is and fix in 2.x |
 | ✅ D3 | **GPU route for 2.0** | **WGSL on mabda's wgpu-native backend.** The nine shaders carry over verbatim. Native AMD and NVIDIA follow once mabda has a render-capable shader path (§13). Two consequences: wgpu-on-AMD is deprecated in mabda 4.0.1 (a one-shot warning; `-D MABDA_AMD_WGPU_STRICT` must stay off), and mabda's v5.1 retirement gate waits on soorat going native | Hand-encoded GFX9 and SM75 shaders for 2.0: 9 × 2 programs, no compiler, and every GPU milestone blocked. SPIR-V on native AMD: the lowerer parses only `GLCompute` and caps a shader at 256 ids |
-| ✅ D4 | **Precision policy.** soorat computes in f32 because the GPU does; the Cyrius science crates now hand over f64 | **Three rules.** (a) Quantized or bit-defined outputs (u8 colours, sRGB tables, f16 packing, indices, counts, glyph lookups, UV rects) follow **Rust's f32 sequence exactly**: class A. (b) Geometry and matrices bound for the GPU are **computed in f64 and rounded once to f32** at packing: an ADR 0002 divergence, checked against Rust and against an f64 reference (§5). (c) Science inputs stay f64 until vertex packing | Bit-faithful f32 everywhere ("compute in Rust's precision, not more", ranga): the cheapest parity, but it gives up §6's gains. f64 everywhere: it flips quantized outputs (ranga: f32 `0x3f010101` gave 129 in Rust, 128 in f64) |
+| ✅ D4 | **Precision policy.** soorat computes in f32 because the GPU does; the Cyrius science crates now hand over f64 | **Three rules.** (a) Quantized or bit-defined outputs (u8 colours, sRGB tables, f16 packing, indices, counts, glyph lookups, UV rects) follow **Rust's f32 sequence exactly**: class A. (b) Geometry and matrices bound for the GPU are **computed in f64 and rounded once to f32** at packing: an ADR 0002 divergence, checked against Rust and against an f64 reference (§5). (c) Science inputs stay f64 until vertex packing. *(Superseded by ADR 0003: every output is its exact value rounded once, checked against the correct value, not Rust's; rule (c) stands.)* | Bit-faithful f32 everywhere ("compute in Rust's precision, not more", ranga): the cheapest parity, but it gives up §6's gains. f64 everywhere: it flips quantized outputs (ranga: f32 `0x3f010101` gave 129 in Rust, 128 in f64) |
 | ✅ D5 | **Who owns the window.** mabda's wgpu path already makes the application own the entry point: a C launcher calls `mabda_main(fn_table, preinit)` | **soorat 2.0 owns no window or event loop.** The application passes a mabda `GpuContext` and a surface. A shared Wayland window library is its own project: the `win_*` client exists in four copies, in puka, cyrius-doom, jalwa and thoth | A Wayland client inside soorat, which would be the fifth copy |
 | ✅ D6 | **glTF loading** | A soorat-owned `src/gltf.cyr`, built on bayan's JSON tree, `load8/16/32` and chitra for embedded images. It carries exactly 1.1.0's subset and validation: GLB plus embedded buffers, triangles only, index range checks, checked buffer views, skins, LINEAR/STEP/CUBICSPLINE. P9 (port-parity §1.6) widened it: 1.2.0 also loads **JSON-text `.gltf`**, and the `gltf` crate reads **sparse accessors**; bayan carries everything soorat reads (42 of 51 fixtures identical, and the rest are ADR 0002 #14) | A separate glTF package first. Only soorat needs one today; wait for the third instance |
 | ✅ D7 | **em_render and bijli** | Port `em_render` in M5 **if bijli 2.0.0 (its M7) has shipped**. Otherwise 2.0.0 ships without the `em` feature and `em_render` follows in 2.1.0. The EM axis-convention fix (roadmap backlog) goes in with it as an ADR 0002 row. **Applied at M5's close (2026-11-15):** bijli 2.0.0 had not shipped, so `em_render` follows in 2.1.0 | Hold 2.0.0 for bijli, or port against bijli's pre-M7 API |
@@ -164,7 +164,7 @@
 
 **Models.** Copy these and adapt them:
 - **pravash 2.0.1** is the template:
-  - `scripts/golden/` (the generator crate, glibc header and `validate.py`);
+  - `scripts/golden/` (the generator crate, glibc header and `validate.py`; soorat's generator and header were deleted by ADR 0003, and `validate.py` became the correctness reference);
   - `tests/parity_core.cyr` and `tests/ulp.cyr`;
   - `scripts/surface_parity.py`, `rust_test_ledger.py`, `bench_record.py`, `doc_examples.py` and `upstream_ledger.py`;
   - `src/mathx.cyr` (Rust-semantics helpers) and its stable merge sort (pravash ledger L9);
@@ -253,7 +253,7 @@ pravash's corpus is CPU arithmetic. Half of soorat's output is pixels. Class **G
 - the dev box's Cezanne, RADV;
 - the same wgpu-native 29 underneath both: Rust's wgpu 29 and mabda's wgpu-native 29.
 
-The corpus header records the adapter, the driver and the Mesa version, and `--check` refuses a corpus recorded on other hardware, as kimiya does for glibc.
+The corpus header records the adapter, the driver and the Mesa version, and `--check` refuses a corpus recorded on other hardware, as kimiya does for glibc. *(ADR 0003 #7: Rust's readbacks are data, not an oracle, and `scripts/render_ref/` is deleted. Class G's correctness reference is decided at M6.)*
 
 ### 2.3 f32 is the domain precision
 
@@ -411,7 +411,7 @@ Finalized at M0 step 2. Each row says how the harness still compares the functio
    - `[lib]`: bundle order;
    - `[build] dce = true`;
    - `[test]` with `bench`.
-4. ✅ **The golden generator** (done 2026-11-15): `scripts/oracle/`, driving `rust-old/` by path, its lock seeded from 1.2.0's. See `scripts/oracle/README.md`.
+4. ✅ **The golden generator** (done 2026-11-15): `scripts/oracle/`, driving `rust-old/` by path, its lock seeded from 1.2.0's. See `scripts/oracle/README.md`. *(ADR 0003 deleted the generator (git history `3fee87b`). Part 0 re-derived every row from `validate.py`'s correctness reference, keeping the inputs; Part 0f retired the platform header with the last Rust-recorded table, `constants.tsv`.)*
    - TSV rows as tanmatra's, with a new **f32 token** `g:<8 hex>` beside `f:<16 hex>`.
    - A header recording the platform (glibc, CPU FMA). `--check` refuses a corpus from another platform. The adapter and Mesa are recorded by the class-G corpus (step 6).
    - Deterministic: two runs are byte-identical.
@@ -424,9 +424,11 @@ Finalized at M0 step 2. Each row says how the harness still compares the functio
    - the `g:` token, and `ulp32_*` on the 32-bit ordered line;
    - class E, through `<module>.e.tsv` (pravash's `.d3.tsv` mechanism);
    - the correctly rounded `.cr.tsv` rows (ADR 0002 #16).
+
+   *(Since Part 0, every row is class A against the correct value and no side table is left.)*
    
    `tests/parity.tcyr` replays all 1,473 rows. At M0 every row is pending and the run exits 0. It runs in CI through `cyrius test`, and `validate.py` runs in CI too.
-6. ✅ **The render-reference harness (class G)** (done 2026-11-15): `scripts/render_ref/` renders the reference scenes with Rust 1.2.0's public API on the Cezanne and writes `tests/golden/render/`, 180 KB. See `scripts/render_ref/README.md`.
+6. ✅ **The render-reference harness (class G)** (done 2026-11-15): `scripts/render_ref/` renders the reference scenes with Rust 1.2.0's public API on the Cezanne and writes `tests/golden/render/`, 180 KB. See `scripts/render_ref/README.md`. *(ADR 0003 deleted its Rust crate; the renders are data, not an oracle, and `scenes.json` stays as the scene definitions. Class G's reference is decided at M6.)*
    - **The files:**
      - the scene definitions, `scenes.json`, which the renderer itself reads; every number is an exact f32;
      - the call sequences and fixed state, `scenes.md`;
@@ -455,20 +457,29 @@ Finalized at M0 step 2. Each row says how the harness still compares the functio
 
 ## 5. Parity policy
 
-tanmatra's classes, with selah's image classes and two additions for soorat.
+**The oracle is correctness** (ADR 0003, decided 2026-11-18; Part 0 re-derived the corpus by 2026-12-03). A golden
+row's expected output is the function's definition evaluated exactly and rounded once to the output type, or, for a
+non-numeric output, what its specification requires through an independent model (`scripts/oracle/validate.py`;
+`gen_layout.py` for the GPU layouts). Rust 1.2.0 says what each function does; its outputs are never the expected
+value.
 
-| Class | Tolerance | soorat examples |
+| Class | Tolerance | soorat |
 |---|---|---|
-| **A — exact** | identical bits or integers | u8 colours (`to_rgba8`, `from_hex`); sRGB tables; f16 packing at every edge (subnormal, overflow, NaN, ties); index buffers, winding, counts and clamps (`MAX_SEGMENTS`, `MAX_QUADS`, `MAX_PARTICLES`, `MAX_SPRITES_PER_BATCH`); glyph lookups; `UvRect` (computed in f64 in 1.1.0); keyframe brackets; glTF accept/reject verdicts; struct layouts (P1); the u8 BRDF LUT |
-| **B — arithmetic** | ≤ 2 ulp, expected 0 | f32 paths kept bit-faithful under D4(a): batch quad generation, sprite transforms, terrain normals (sqrt only), box-filter mips, colour lerp and luminance |
-| **C — transcendental** | ≤ K ulp by tanmatra's rule (K_F = 2·S·c + 2); 0 against the correctly rounded rows | f32 sin/cos tessellation where D4(a) keeps f32; `log10`/`ln`/`exp` in the viz modules; sRGB `powf` (the table itself is class A) |
-| **E — improved** *(new)* | the port evaluates Rust's formula in f64, with the f32 inputs and constants widened exactly, and rounds once. Where that differs from Rust's f32 outputs, the expectation is the row in `<module>.e.tsv` (`scripts/oracle/validate.py`), compared **bit for bit**. Elsewhere it equals Rust's, bit for bit. Each row's distance from Rust's f32 output is reported as the gain. *(Made exact at M0 step 4: the earlier draft said ≤ 0.5 ulp against an f64 reference.)* | D4(b) outputs: `look_at`, `perspective`, `ortho`, `directional_light_matrix_at`, `inverse_transpose_3x3`, joint matrices, slerp, cascade splits, sphere/cylinder/balloon vertices, viz normalization. The harness prints both distances, so each row shows the gain |
-| **G — image** *(new)* | on the same adapter and driver: **exact** where the CPU uploads are bit-identical. Where a class-E upload differs, per channel ≤ 1 LSB on ≤ 0.1 % of pixels (a provisional bound, set at M6 from measurement) | every reference scene in §4 step 6 |
-| **B-img** (selah) | against ground-truth pixels: mean ≤ Rust's + 0.05, max ≤ Rust's + 2 | JPEG-decoded textures (P10) |
-| **R — reference** | the tolerance stated in the test; for golden rows, the row in `<module>.r.tsv` (an independent evaluation of the adopted formula), bit for bit | winding against normals; unit normals; mip averages; white → white; slerp endpoints; joint chains against an independent f64 model; the 12 integration tests; prakash 2.15.2's BRDF LUT (#27) |
+| **A — correct** | identical bits or integers (NaN matches any NaN) | every golden row: 28,249 in 29 modules, among them colours and their bytes, sRGB tables, f16 packing, indices and counts, glyph lookups, every vertex, normal, UV and matrix, the shadow splits, animation, glTF verdicts and readers, the JSON reading, struct layouts, the BRDF LUT |
+| **Unit tests** | the tolerance stated in the test | the ported Rust tests and soorat's own (`tests/*.tcyr`): properties such as winding against normals, unit normals, white → white, slerp endpoints, the 12 integration tests |
+| **G — image** | decided at M6 (ADR 0003 #7) | the reference scenes in §4 step 6. Rust's renders in `tests/golden/render/` are data, not an oracle; the uploads are CPU math and take class A |
+
+Retired by ADR 0003 (historical in §6, §14 and port-parity): **B** (≤ 2 ulp, f32 paths kept bit-faithful to Rust),
+**C** (a transcendental's ulp bound, with `.cr.tsv` correctly rounded rows), **E** (Rust's formula in f64 rounded
+once, the differing rows in `.e.tsv`), **R** (an adopted formula's rows in `.r.tsv`) and selah's **B-img** (it
+returns with class G's reference). Each of their rows is now class A against the correct value, and no side table is
+left.
 
 Rules:
-- **Never widen a class to make a row pass.** A failure is a port defect, an upstream defect (filed), or a 1.2.0 defect (fixed as 1.2.x and regenerated). The exception is an ADR-accepted divergence, which the harness still names row by row.
+- **Never widen a tolerance to make a row pass.** A failure is a port defect, a reference defect (fixed in
+  `validate.py`, with a fixture or an emitted row that shows it), or an upstream defect: the row waits under its own
+  name (`_bayan_`, `_prakash`), with a request filed (§10). A row where Rust 1.2.0 is wrong is a Rust defect,
+  recorded as an ADR 0002 row; Rust 1.2.x is never released to change the tests.
 - **Branch points, tested on both sides:**
   - slerp's `cos > 0.9995` nlerp switch;
   - the shadow guards `extent ≤ 0`/NaN and `depth_span < 1e-10`;
@@ -533,14 +544,17 @@ Rules:
     refused) and a rotation "unit within the margin of floating-point precision"; image contents aren't decoded
     (port-parity §6.22). The port reads an accessor for its checks only up to 2^26 components and refuses a document
     with a larger one (§6.23); no fixture reaches it.
-- **Class G belongs to one machine.** The render corpus is recorded on the dev box and replayed there. CI runs classes A–E and R, and the GPU smoke tests skip without an adapter. Class G is gated per milestone locally, as mabda's HW gates are.
-- **D4(a) wins ties.** If a value is both bound for the GPU and quantized (for example a u8 vertex colour), it is quantized from Rust's f32 sequence.
+- **Class G belongs to one machine.** Its reference, decided at M6, is replayed on the dev box. CI runs the golden
+  corpus (class A) and the unit tests, and the GPU smoke tests skip without an adapter. Class G is gated per milestone
+  locally, as mabda's HW gates are.
+- **A quantized value is quantized from the correct value** (ADR 0003 supersedes D4(a)): a u8 colour is the byte of
+  the exact channel, not of Rust's f32 sequence.
 
 ---
 
 ## 6. Expected accuracy: Rust 1.2.0 → Cyrius 2.0.0
 
-The expectations below are **predictions with a mechanism**. Each is measured at its milestone and recorded in `port-parity.md`, so the claim becomes a number. The sibling measurements that back the method come first.
+The expectations below are **predictions with a mechanism**. Each is measured at its milestone and recorded in `port-parity.md`, so the claim becomes a number. The sibling measurements that back the method come first. *(Written at M0, before ADR 0003. The class column is history: every golden row is now class A against the correct value, and port-parity records how far Rust 1.2.0 was from it.)*
 
 ### 6.1 What the sibling ports measured
 
@@ -656,7 +670,7 @@ All of this is filed in mabda: `docs/development/issues/2026-11-15-render-tier-f
 
 ### 9.1 Math functions
 
-Every std f32 method in `src/` outside tests, as of 1.1.0:
+Every std f32 method in `src/` outside tests, as of 1.1.0. *(The Parity column is M0's plan. Since Part 0, every output these feed is class A against the correct value.)*
 
 | Rust (calls) | Cyrius | Parity |
 |---|---|---|
@@ -750,7 +764,7 @@ Where the gap matters (sprite batching at scale), the remedies are the sibling o
 | wgpu on AMD is deprecated; strict mode or the v5.1 retirement would cut soorat off | soorat cannot render on AMD | D3 keeps strict off; §13 plans the native path; mabda's own gate waits for soorat |
 | Result-ABI pitfalls (8-byte payloads, 16- and 32-byte structs, `callptr`) | crashes in otherwise correct code | out-pointers by convention (§9.2); fuzz harnesses on every entry that takes external data |
 | Bump allocator: per-frame allocation leaks | unbounded RSS in a render loop | frame arena (§9.4); P8 soak test gated |
-| The f32 operator rule (`x * 2.0` reads 0) | silent wrong values | `test --bounds` zero-warning gate; class B/E rows on every f32 function |
+| The f32 operator rule (`x * 2.0` reads 0) | silent wrong values | `test --bounds` zero-warning gate; class-A rows on every f32 function |
 | ~~The 24 MB preprocess cap~~ (retired by P11: the full bundle is ≈ 17.6 MB, 70 % of the cap; DCE takes the binary from 9.7 MB to 2.6 MB) | — | — |
 | **Dependency name clashes** (P11): the flat namespace makes two dependencies' same-named functions collide, as a compile error when arities differ and as a silently wrong result when they agree | `full` doesn't compile; ranga's sRGB is silently wrong | L18–L20 requests; P11's `names.py` scan rerun at every dependency bump |
 | Class G needs the dev box's GPU | GPU parity isn't checked in CI | CPU classes in CI on 3 targets; class G per milestone locally, as mabda's HW gates are |

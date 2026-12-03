@@ -207,6 +207,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `src/viz.cyr`'s height-field builder, which gains a common height scale. **Changed:** a shallow-water dx past f32's
     range now builds its mesh (vertices at ±∞) where it returned none. `fluid/particles_quads_1000` 280 → 319 µs,
     `fluid/particles_billboards_1000` 258 → 453 µs, `fluid/shallow_water_64x64` 451 → 488 µs.
+  - **Part 0 is closed** (Part 0f, 2026-12-03): every expected output in the corpus is the correct value. That is
+    28,249 rows in 29 modules, all class A, 1,274 of them emitted for edges and near-ties.
+    - **`constants` re-derived from its declarations:** `validate.py`'s `constants_table`. An integer is its
+      declaration evaluated exactly (`65_535 * WORKGROUP_SIZE`; `u32::MAX / 4` truncating), and an f32 field is its
+      decimal literal rounded once. `check_constants` also finds each declaration in `rust-old/src`, and fails on a
+      public constant without a row. Rust 1.2.0 was right on all 18 rows. tests/parity.tcyr now replays
+      `MAX_SPRITES_PER_BATCH` and `UvRect::FULL`, both ported at M2 but never dispatched, so only `MAX_PARTICLES` (M8)
+      is pending.
+    - **Every header names its reference:** `constants.tsv`'s header named the deleted cargo generator and glibc;
+      now, like all 29 headers, it names `validate.py` (or `gen_layout.py` for `layout`).
+    - **Removed:** `validate.py`'s last side-table code (the writer and the platform header it read).
+    - **Rewritten:** `validate.py`'s docstring and `scripts/oracle/README.md` describe the correctness reference
+      alone, and every module row there is current. Plan §5 has one corpus class (A); B, C, E, R and B-img are
+      retired. The plan's, state's and port-parity's generator-era passages carry their supersession inline, and
+      the README and CONTRIBUTING no longer call Rust 1.2.0 the oracle or ask contributors to run it.
   - **`gltf` re-derived from the glTF 2.0 specification** (Part 0e; ADR 0002 #62): `validate.py`'s `GlModel`, an
     independent model of the specification (its JSON schemas, enums closed by the Properties Reference, and the
     prose's MUSTs). By the user's decision every invalid asset is refused, as far as a MUST is decidable exactly from

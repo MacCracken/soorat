@@ -1,18 +1,17 @@
 # parity.tcyr — replays soorat's golden corpus (tests/golden/*.tsv) against the Cyrius port.
 #
 # Port plan §4 step 5, adapted from pravash's tests/parity.tcyr (impetus's, kimiya's, tanmatra's). Format and
-# comparison rules: scripts/oracle/README.md. The module list is tests/golden/modules.txt, which the generator
-# (scripts/oracle) writes. The replay machinery is tests/parity_core.cyr; this file holds the hooks and the
-# dispatchers.
+# comparison rules: scripts/oracle/README.md. The module list is tests/golden/modules.txt. Every expected output is
+# the correct value (ADR 0003), written by scripts/oracle/validate.py (layout's by gen_layout.py). The replay machinery
+# is tests/parity_core.cyr; this file holds the hooks and the dispatchers.
 #
-# Every row of every module is one of:
-# - ok: every output matched within its class (A exact, B ≤ 2 ulp, C its function's bound, E bit-identical to
-#   the f64-once outputs in <module>.e.tsv where they differ from Rust's, else to Rust's);
+# Every row is class A since Part 0, and is one of:
+# - ok: every output matched bit for bit (NaN matching any NaN);
 # - FAILED: an output differs; the first 10 per module are printed with the row's note and both bit patterns;
-# - measured: class C with no bound set yet (recorded, not gated);
-# - accepted (cr) / accepted (E): a pass against the correctly rounded (ADR 0002 #16) or class-E (ADR 0002 #4)
-#   outputs, where those differ from Rust 1.2.0's;
-# - pending: its function isn't ported yet (no dispatcher entry).
+# - pending: its function isn't ported yet (no dispatcher entry), or the row waits on a dependency (`_bayan_`,
+#   `_prakash`).
+# parity_core.cyr still reads the format's other classes and side tables (measured, accepted (cr), (E), (R)); no
+# soorat row reaches them.
 #
 # Each milestone adds its modules' dispatchers here (`_par_<module>`); the library comes in through tests/lib.cyr,
 # above parity_core. A function without a dispatcher entry is pending. The exit code is the number of modules with
@@ -20,11 +19,12 @@
 # - M1 part a: `math` (all 8 functions) and `constants`' IDENTITY_MAT4.
 # - M1 part b: `color` (all but the `optics` functions), the colour constants, and `layout` (every GPU type, measured
 #   in Cyrius by tests/layout_probe.cyr).
-# - M1 part c: `lights` (the spot cones class C at 0 ulp against lights.cr.tsv) and `lod`; `constants`' MAX_LIGHTS.
-# - M1 part d: `tables` (f16 class A; the sRGB transfer functions class C at 0 ulp against tables.cr.tsv).
-# - M1 part b2: `json` (`Color::from_json`). Its three `Color::from_json_bayan_*` rows, documents serde_json reads and
-#   bayan's tree can't, stay pending until bayan changes (ADR 0002 #19). `color_optics` needs the `optics` feature's
-#   prakash and is replayed by tests/parity_features.tcyr.
+# - M1 part c: `lights` and `lod`; `constants`' MAX_LIGHTS. Class A against the correct value since ADR 0003
+#   (lights.cr.tsv is folded in).
+# - M1 part d: `tables` (f16 and the sRGB transfer functions), class A since ADR 0003 (tables.cr.tsv is folded in).
+# - M1 part b2: `json` (`Color::from_json`), against RFC 8259 and serde's derive since Part 0e. Its four `_bayan_`
+#   rows, documents bayan's tree reads otherwise, stay pending until bayan changes (ADR 0002 #19). `color_optics`
+#   needs the `optics` feature's prakash and is replayed by tests/parity_features.tcyr.
 # - M2 part a: `sprite` (UvRect, Sprite, sort_by_z, batch_to_vertices; the limit batches as FNV-1a digests), class
 #   A against the correct value since ADR 0003 (Part 0c); sprite.cr.tsv is folded in.
 # - M2 part b: `text` (glyph rectangles, text and UI batches) and `debug` (the line batch and wire shapes), both class
@@ -51,7 +51,7 @@ alloc_init();
 
 include "tests/parity_core.cyr"
 
-# ── constants (M1: IDENTITY_MAT4; the rest arrive with their modules) ────────────────
+# ── constants (each with its module; MAX_PARTICLES waits for gpu_particles, M8) ──────
 
 fn _par_constants(fp, fl): i64 {
     if (_par_eq(fp, fl, "const::MAX_QUADS") == 1) {
@@ -89,6 +89,14 @@ fn _par_constants(fp, fl): i64 {
     }
     if (_par_eq(fp, fl, "const::IDENTITY_MAT4") == 1) {
         _par_got_g32s(SR_IDENTITY_MAT4, 16);
+        return 1;
+    }
+    if (_par_eq(fp, fl, "const::MAX_SPRITES_PER_BATCH") == 1) {
+        _par_got_i(SR_MAX_SPRITES_PER_BATCH);
+        return 1;
+    }
+    if (_par_eq(fp, fl, "const::UvRect::FULL") == 1) {
+        _par_got_g32s(SR_UV_RECT_FULL, 4);
         return 1;
     }
     var c = 0;
