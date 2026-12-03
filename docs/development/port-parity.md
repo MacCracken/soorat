@@ -2943,8 +2943,10 @@ linear data; TEXTURE_BINDING | COPY_DST, one mip, one sample), built from mabda'
 `texture_from_rgba` makes linear RGBA8 only; Rust's checks in its order, against the device's limit, 8192 (L28: no
 device-limits query; filed in mabda). `from_bytes` decodes with chitra within the largest texture's budget. The two mabda
 1.0 helpers 4.5.0 lacks are soorat's: `sr_create_default_sampler` (the SAMPLER_NEAREST preset, 1.0's descriptor) and
-`sr_copy_texture_to_texture`. `CubemapTexture` waits within M6 (mabda 4.5.0's cube texture is a context-API call, not
-1.0's constructor), and `from_pixel_buffer` for the `ranga` profile later in M6.
+`sr_copy_texture_to_texture`. `CubemapTexture` is mabda 4.5.0's own, as the other re-exports: `gpu_texture_create_cube`
+(6 layers, a cube view) and `gpu_texture_write_layer_level` per face do what 1.0's constructor did, face-size check
+included, in mabda's shape (its context and format ids, one call per face, the sampler separate). `from_pixel_buffer`
+waits for the `ranga` profile later in M6.
 
 **TextureCache**: soorat's own open-addressing table (the stdlib's u64 map can't hold key 0); an insert over an id
 releases the old texture and bind group.
@@ -2960,5 +2962,5 @@ padding; and a 4 × 4 texture-to-texture copy read back byte for byte.
 18 ns a lookup; `taskset -c 4`, three runs).
 
 **Ledgers.** Rust tests 325 → 330 ported (`texture.rs` 5 of 5); surface 501 → 529 ported (with lib.rs's
-re-exports), `texture::validate_dimensions` mabda's own, `CubemapTexture` and `from_pixel_buffer` pending.
+re-exports), `texture::validate_dimensions` and `CubemapTexture` mabda's own, `from_pixel_buffer` pending.
 

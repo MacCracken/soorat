@@ -150,6 +150,9 @@ EXCEPTIONS = {
     "render_target::RenderTarget": "mabda's RenderTarget: `render_target_*`; one namespace (ADR 0002 #3)",
     "render_target::RenderTargetBuilder": "mabda's RenderTargetBuilder: `rtb_*`; one namespace (ADR 0002 #3)",
     "texture::validate_dimensions": "mabda's `validate_dimensions(w, h, max_dim)`; one namespace (ADR 0002 #3)",
+    "texture::CubemapTexture": "mabda's cube texture: `gpu_texture_create_cube(ctx, size, fmt, mip_count)` (6 layers, a "
+                               "cube view) and `gpu_texture_write_layer_level` per face (each face's exact size "
+                               "checked), with `sr_create_default_sampler` for 1.0's sampler; one namespace (ADR 0002 #3)",
     "window::Window::new": "winit window creation and its GPU context (§3.2, D5, ADR 0002 #2): the application owns "
                            "both and calls `new_with_gpu`'s counterpart",
     "window::Window::winit_window": "the winit window (§3.2, D5): the application owns the window",

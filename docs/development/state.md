@@ -267,7 +267,7 @@ kiran (rendering), salai (editor viewport), joshua (visualization): all still Ru
 **Part 0 is complete (2026-12-03): every golden row expects the correct value.** **M6 (the GPU core) has begun:**
 mabda 4.5.0 is pinned as the `gpu` profile's optional dependency, probe P12 is measured, and class G's reference is
 decided, and part a's compute and texture are done, with a GPU harness (`scripts/gpu_test.sh`) that runs them on the
-Radeon. Left in part a: `CubemapTexture` and the `ranga` profile's `from_pixel_buffer`; then `material`. **The next
+Radeon. Left in part a: the `ranga` profile's `from_pixel_buffer` (`CubemapTexture` is mabda's own); then `material`. **The next
 agent starts from [handoff.md](handoff.md).** The `ranga`
 feature cannot be combined with `acoustics` or `thermo` until L18 lands, and `acoustics` with `fluids` warns on
 `logging_init` until L20 does.

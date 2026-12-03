@@ -527,11 +527,10 @@ This is large, so take small bites (CLAUDE.md, *Task Sizing*), each gated.
        `scripts/gpu_test.sh`**: `tests/gpu_<name>.cyr` programs built like mabda's consumers and run on the device,
        logging to `build/logs/gpu-*.log` first. It needs mabda's checkout beside this one with its static
        wgpu-native; CI can't run it, so it is the maintainer's dev-box gate.
-     - **Left in part a:** `CubemapTexture` (mabda 4.5.0's cube texture is `gpu_texture_create_cube`, a context-API
-       call, not Rust mabda 1.0's six-face constructor: decide between a soorat stand-in with an upstream request and
-       pointing consumers at mabda's call), and `Texture::from_pixel_buffer` in a `ranga` profile over `gpu` (the
-       maintainer's call: later in M6, measured as P31 measured chitra; ranga can't combine with acoustics or thermo
-       until L18). `texture/cache_lookup_1000` still needs a quiet full bench run to be recorded.
+     - **Left in part a:** `Texture::from_pixel_buffer` in a `ranga` profile over `gpu` (the maintainer's call:
+       later in M6, measured as P31 measured chitra; ranga can't combine with acoustics or thermo until L18).
+       `CubemapTexture` is mabda's own (`gpu_texture_create_cube`, `gpu_texture_write_layer_level` per face), as
+       the other re-exports. `texture/cache_lookup_1000` still needs a quiet full bench run to be recorded.
    - `pipeline.rs` (sprites), `debug_draw.rs` (lines) and `mesh_pipeline.rs`;
    - `gpu.rs`'s re-export (ADR 0002 #2, #3), and `profiler.rs` and `capabilities.rs` over mabda's `profiler_*` and
      `gpu_caps_*`;

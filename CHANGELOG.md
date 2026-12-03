@@ -670,8 +670,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
       device's limit 8192: L28, filed in mabda) with `from_bytes` on **chitra 1.4.1**, which joins the `gpu` feature
       (probe P31: +14,504 B of static data, about +192 KB with DCE; the maintainer's decision); `SrTextureCache` on
       soorat's own open-addressing table (the stdlib's u64 map can't hold key 0); the two mabda 1.0 helpers mabda 4.5.0
-      lacks, `sr_create_default_sampler` and `sr_copy_texture_to_texture`. `CubemapTexture` and `from_pixel_buffer` (the
-      `ranga` profile) come later in M6.
+      lacks, `sr_create_default_sampler` and `sr_copy_texture_to_texture`. `CubemapTexture` is mabda's own cube texture
+      (`gpu_texture_create_cube`, a face upload per layer), as the other re-exports are; `from_pixel_buffer` (the `ranga`
+      profile) comes later in M6.
     - **Tests:** tests/texture.tcyr, all 5 of Rust's tests and soorat's own (70 assertions); tests/gpu_texture.cyr on the
       Radeon (38 assertions: every constructor, a PNG decoded and two inputs refused, the sprite bind group, the cache,
       a padded storage buffer read back, a texture copy read back byte for byte). Three mutations each fail it.
