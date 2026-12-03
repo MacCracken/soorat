@@ -219,6 +219,14 @@ OK_VALID = {
     "no_scene": [_set(["scene"], _DEL)],
     "image_uri": [_set(["images", 0], {"uri": "textures/albedo.png"})],
     "camera_infinite": [_set(["cameras", 0, "perspective", "zfar"], _DEL)],
+    # exact JSON numbers, past binary64's resolution
+    "count_exponent": [_set(["accessors", 0, "count"], Raw("0.4e1"))],
+    "rotation_tiny_below_1": [_set(["nodes", 0, "rotation"], [0.0, 0.0, 0.0, Raw("0.99999999999999999999")])],
+    "xmag_tiny": [_set(["cameras", 1, "orthographic", "xmag"], Raw("1e-400"))],
+    "zfar_tiny_above": [_set(["cameras", 1, "orthographic", "zfar"], Raw("2.00000000000000000001")),
+                        _set(["cameras", 1, "orthographic", "znear"], Raw("2"))],
+    "min_version_20_v21": [_set(["asset", "minVersion"], "2.0"), _set(["asset", "version"], "2.1")],
+    "min_version_equal": [_set(["asset", "minVersion"], "2.0")],
 }
 
 OK_INVALID = {
@@ -227,6 +235,11 @@ OK_INVALID = {
     "null_sparse": [_set(["accessors", 0, "sparse"], None)],
     "null_count": [_set(["accessors", 0, "count"], None)],
     "count_fraction": [_set(["accessors", 0, "count"], Raw("4.5"))],
+    "count_fraction_tiny": [_set(["accessors", 0, "count"], Raw("4.0000000000000000001"))],
+    "rotation_above_1_tiny": [_set(["nodes", 0, "rotation"], [0.0, 0.0, 0.0, Raw("1.00000000000000000001")])],
+    "alpha_cutoff_tiny_negative": [_set(["materials", 0, "alphaCutoff"], Raw("-1e-400"))],
+    "zfar_tiny_below": [_set(["cameras", 1, "orthographic", "zfar"], Raw("1.99999999999999999999")),
+                        _set(["cameras", 1, "orthographic", "znear"], Raw("2"))],
     "count_zero": [_set(["accessors", 2, "count"], 0)],
     "extensions_array": [_set(["nodes", 0, "extensions"], [])],
     "extensions_null": [_set(["nodes", 0, "extensions"], None)],
@@ -321,6 +334,28 @@ OK_INVALID = {
     "asset_missing": [_set(["asset"], _DEL)],
     "asset_version_number": [_set(["asset", "version"], 2)],
     "root_array_empty": [_set(["samplers"], [])],
+    "translation_string": [_set(["nodes", 0, "translation"], [0.0, "1", 0.0])],
+    "meshes_number": [_set(["meshes"], [1])],
+    "component_type_string": [_set(["accessors", 2, "componentType"], "5126")],
+    "camera_ortho_missing": [_set(["cameras", 1, "orthographic"], _DEL)],
+    "targets_object": [_set(["meshes", 0, "primitives", 0, "targets"], {})],
+    "targets_empty": [_set(["meshes", 0, "primitives", 0, "targets"], [])],
+    "normal_scale_string": [_set(["materials", 0, "normalTexture", "scale"], "1")],
+    "pbr_string": [_set(["materials", 0, "pbrMetallicRoughness"], "x")],
+    "samplers_number": [_set(["samplers"], [1])],
+    "children_empty": [_set(["nodes", 1, "children"], [])],
+    "extensions_used_empty_alone": [_set(["materials", 0, "extensions"], _DEL), _set(["extensionsUsed"], [])],
+    "extensions_used_number": [_set(["materials", 0, "extensions"], _DEL), _set(["extensionsUsed"], [1])],
+    "target_number": [_set(["meshes", 0, "primitives", 0, "targets"], [5])],
+    "node_weights_no_mesh": [_set(["nodes", 1, "weights"], [0.5])],
+    "target_index_on_vertex": [_set(["bufferViews", 0, "target"], 34963)],
+    "index_bounds_wrong": [_set(["accessors", 3, "min"], [1]), _set(["accessors", 3, "max"], [3])],
+    "indices_sint16": [_set(["accessors", 3, "componentType"], 5122)],
+    "scene_child_of_node0": [_set(["nodes", 1, "children"], _DEL), _set(["nodes", 0, "children"], [2]),
+                             _set(["scenes", 0, "nodes"], [0, 1, 2])],
+    "camera_ortho_zfar_equal": [_set(["cameras", 1, "orthographic", "znear"], 100.0)],
+    "camera_persp_zfar_equal": [_set(["cameras", 0, "perspective", "zfar"], 0.01)],
+    "camera_persp_both": [_set(["cameras", 0, "orthographic"], {"xmag": 1.0, "ymag": 1.0, "zfar": 10.0, "znear": 0.0})],
 }
 
 
@@ -598,8 +633,9 @@ def matrix_joints():
 
 
 def float_stress():
-    """64 joints whose TRS decimals sit beside f32 midpoints: each reads as its binary64 (JSON rule 7), then narrows
-    to f32 once; where the binary64 is the midpoint itself, ties go to even."""
+    """400 joints whose 4,000 TRS decimals sit beside f32 midpoints: each reads as its binary64 (JSON rule 7), then
+    narrows to f32 once; where the binary64 is the midpoint itself, ties go to even. Also the glTF bench's large
+    document (tests/gltf.bcyr)."""
     import random
     rng = random.Random(20261202)
     b = Builder()
@@ -614,7 +650,7 @@ def float_stress():
         k = rng.choice([-1, 1]) * Decimal(rng.choice([1, 3, 7])) * Decimal(10) ** rng.randint(-26, -19) * abs(mid)
         return Raw(format(mid + k, ".25e"))
     joints = []
-    for i in range(64):
+    for i in range(400):
         node = {"translation": [near_mid(-100, 100) for _ in range(3)],
                 "rotation": [near_mid(-0.99, 0.99) for _ in range(4)],
                 "scale": [near_mid(0.01, 10) for _ in range(3)]}
@@ -739,6 +775,14 @@ def containers(doc, binary):
     out.append(("text_nan.gltf", pretty(tdoc).replace('"yfov": 0.8', '"yfov": NaN').encode()))
     out.append(("text_trailing_comma.gltf", pretty(tdoc).replace('"scene": 0', '"scene": 0,').encode()))
     out.append(("text_lone_cr_ws.gltf", pretty(tdoc).replace("\n", "\r").encode()))
+    out.append(("text_root_array.gltf", b"[]\n"))
+    t = pretty(tdoc).encode()
+    for name, bad in (("utf8_bad_continuation", b"q\xc3A"), ("utf8_overlong", b"q\xe0\x80\xaf"),
+                      ("utf8_surrogate", b"q\xed\xa0\x80"),
+                      ("utf8_surrogate_high", b"q\xed\xbf\xbf"), ("utf8_above_max", b"q\xf4\x90\x80\x80"),
+                      ("utf8_edges", b"q\xc2\x80\xe0\xa0\x80\xf0\x90\x80\x80\xf4\x8f\xbf\xbf\xed\x9f\xbf\xee\x80\x80")):
+        out.append((f"text_{name}.gltf", t.replace(b'"quad"', b'"' + bad + b'"', 1)))
+    out.append(("glb_no_bin_chunk.glb", _glb_chunks([(0x4E4F534A, _pad(pretty(doc).encode()))])))
     tjs = _pad(pretty(tdoc).encode())
     out.append(("glb_data_uri_no_bin.glb", _glb_chunks([(0x4E4F534A, tjs)])))
     out.append(("glb_chunk_past_end.glb", _glb_raw([(0x4E4F534A, tjs)], struct.pack("<II", 64, 0x5A595857) + bytes(8))))
@@ -807,14 +851,16 @@ def _pad_attr(d, bn, ct, typ, size, stride):
     _attr(d, "_PAD", _acc(d, _view(d, bn, raw, stride=stride), ct, typ, 4))
 
 
-def _unused_sparse(d, bn, idx_raw, idx_off, val_raw, val_off, count=2):
+def _unused_sparse(d, bn, idx_raw, idx_off, val_raw, val_off, count=2, acount=4, idx_len=None):
     iv, vv = _view(d, bn, idx_raw), _view(d, bn, val_raw)
+    if idx_len is not None:
+        d["bufferViews"][iv]["byteLength"] = idx_len
     sp = {"count": count, "indices": {"bufferView": iv, "componentType": 5123}, "values": {"bufferView": vv}}
     if idx_off:
         sp["indices"]["byteOffset"] = idx_off
     if val_off:
         sp["values"]["byteOffset"] = val_off
-    _acc(d, None, 5126, "SCALAR", 4, sparse=sp)
+    _acc(d, None, 5126, "SCALAR", acount, sparse=sp)
 
 
 def _index_view_shared(d, bn):
@@ -827,9 +873,9 @@ def _index_view_shared(d, bn):
                         "channels": [{"sampler": 0, "target": {"node": 0, "path": "translation"}}]}]
 
 
-def _points_strided(d, bn):
-    """A POINTS primitive of one vertex on a 12-byte view whose byteStride (16) exceeds its byteLength."""
-    v = _view(d, bn, struct.pack("<3f", 0.5, 0.5, 0.5), stride=16, target=34962)
+def _points_strided(d, bn, stride=16):
+    """A POINTS primitive of one vertex on a 12-byte view with byteStride stride (16 exceeds its byteLength)."""
+    v = _view(d, bn, struct.pack("<3f", 0.5, 0.5, 0.5), stride=stride, target=34962)
     a = _acc(d, v, 5126, "VEC3", 1, min=[0.5, 0.5, 0.5], max=[0.5, 0.5, 0.5])
     d["meshes"][0]["primitives"].append({"attributes": {"POSITION": a}, "mode": 0})
 
@@ -958,7 +1004,56 @@ ISOLATED = {
     "time_infinite": (anim, lambda d, bn: _anim_input(d, bn, 5126, [0.0, 0.5, float("inf")], [0.0], [Raw("1e39")]),
                       False),
     "cubic_one_key": (anim, _cubic_one_key, False),
+    # each of the port's checks broken alone (its mutation sweep)
+    "sparse_count_zero": (base_ok, lambda d, bn: _unused_sparse(d, bn, struct.pack("<2H", 1, 3), 0,
+                                                                struct.pack("<2f", 0.5, 1.5), 0, count=0), False),
+    "view_length_zero": (base_ok, lambda d, bn: d["bufferViews"].append({"buffer": 0, "byteLength": 0}), False),
+    "stride_252": (base_ok, lambda d, bn: _pad_attr(d, bn, 5121, "VEC2", 2, 252), True),
+    "stride_equals_length": (base_ok, lambda d, bn: _points_strided(d, bn, 12), True),
+    "sparse_full_exact": (base_ok, lambda d, bn: _unused_sparse(d, bn, struct.pack("<2H", 0, 1), 0,
+                                                                struct.pack("<2f", 0.5, 1.5), 0, count=2, acount=2),
+                          True),
+    "sparse_indices_overread": (base_ok, lambda d, bn: _unused_sparse(d, bn, struct.pack("<2H", 0, 1), 0,
+                                                                      struct.pack("<2f", 0.5, 1.5), 0, idx_len=2),
+                                False),
+    "sparse_indices_equal": (base_ok, lambda d, bn: _unused_sparse(d, bn, struct.pack("<2H", 1, 1), 0,
+                                                                   struct.pack("<2f", 0.5, 1.5), 0), False),
+    "unused_accessor_past_view": (base_ok, lambda d, bn: _acc(d, 2, 5126, "VEC2", 5), False),
+    "children_oob": (base_ok, lambda d, bn: _set(["nodes", 1, "children"], [3])(d), False),
+    "node_skin_no_mesh": (mesh_morph_skin, lambda d, bn: _set(["nodes", 1, "mesh"], _DEL)(d), False),
+    "normal_infinite": (base_ok, lambda d, bn: _patch_f32(d, bn, 1, 0, float("inf")), False),
+    "morph_infinite": (mesh_morph_skin, lambda d, bn: _morph_normal_inf(d, bn), False),
 }
+
+
+def _morph_normal_inf(d, bn):
+    a = _acc(d, _view(d, bn, struct.pack("<9f", 0.0, 0.0, float("inf"), 0, 0, 0, 0, 0, 0), target=34962), 5126,
+             "VEC3", 3)
+    d["meshes"][0]["primitives"][0]["targets"][0]["NORMAL"] = a
+
+
+def _text_external(doc, binary, views):
+    """doc as a .gltf: its buffer a data URL, but the given views read from an external file (buffer 1)."""
+    import base64
+    t = copy.deepcopy(doc)
+    t["buffers"] = [{"byteLength": len(binary), "uri": "data:application/octet-stream;base64," +
+                     base64.b64encode(binary).decode()}, {"byteLength": len(binary), "uri": "external.bin"}]
+    for v in views:
+        t["bufferViews"][v]["buffer"] = 1
+    return pretty(t).encode()
+
+
+def external_variants():
+    """A loader refuses data it needs from an external file: indices, NORMAL, TEXCOORD_0, bind matrices, an
+    animation's input and output."""
+    out = []
+    d, bn = base_ok()
+    for name, v in (("indices", 3), ("normal", 1), ("texcoord", 2)):
+        out.append((f"spec_text_external_{name}.gltf", _text_external(d, bn, [v])))
+    d, bn = anim()
+    for name, ai in (("bind_matrices", 11), ("input", 0), ("output", 3)):
+        out.append((f"spec_text_external_{name}.gltf", _text_external(d, bn, [d["accessors"][ai]["bufferView"]])))
+    return out
 
 
 def _patch_u8_at(d, bn, ai, el, value, comp=0):
@@ -1002,6 +1097,7 @@ def fixtures():
         out.append(_variant(base, [edit], f"spec_bad_{k}.glb"))
     for k, (base, edit, valid) in ISOLATED.items():
         out.append(_variant(base, [edit], f"spec_{'ok' if valid else 'bad'}_{k}.glb"))
+    out += external_variants()
     return out
 
 

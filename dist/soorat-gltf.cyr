@@ -15385,23 +15385,19 @@ fn sr_fluid_heat_map(t, out) {
 # (dist/soorat-gltf.cyr), outside `[lib]`, because bayan carries ~372 KB of tables into any binary that includes it
 # (#19). A consumer that loads glTF takes the bundle and adds "bayan" to its stdlib leaves.
 #
-# **What it reproduces.** Rust's loaders call `gltf::Gltf::from_slice` (gltf 1.4.1, default features: `names` on,
-# `extras` and `extensions` off), so their verdict is gltf-json's: serde's types (a missing required field, `null` where
-# the field is not an `Option`, a float where an integer goes, an index as `value as u32`) and the derived `validate()`
-# (index bounds, enum values, the accessor, primitive, camera, texture and root hooks). `_sr_gv_*` transcribe those
-# structs field by field. Then the loaders read the accessors as gltf's reader does: views and strides, sparse
-# accessors (a base view or zeros, then gltf's peek-ahead merge), the normalized integer formats (`x as f32 · (1 /
-# 255)` and so on, `max(−1)` for the signed ones), a node's matrix decomposed in f32 as `Transform::decomposed` does.
+# **The verdict is the glTF 2.0 specification's** (Part 0e, ADR 0002 #62; the user's decision, 2026-12-02): a document
+# that breaks any MUST decidable exactly from its JSON and binary data is refused, and src/gltf_check.cyr makes every
+# such check (the model is scripts/oracle/validate.py's GlModel). Rust's loaders took gltf-json's verdict instead (#14,
+# superseded). The loaders also refuse what they can't read: data in an external file, and a joint below a non-joint
+# node below a joint (SrSkeleton has no place for the middle node's transform).
 #
-# **Where it can't copy Rust** (ADR 0002 #14), the row is named in the harness:
-# - Rust 1.2.0 panics on 11 of the corpus's inputs (a stride below the element size, a POSITION accessor out of range,
-#   a float or u32 index or rotation type, an i16 UV, an unknown target path on a joint, a channel's node out of range,
-#   an image with a view and no MIME type or with neither view nor URI, and, under overflow checks, a header length
-#   below 12 or an accessor count of 0). Here each is Err(SR_ERR_MODEL), or a skipped primitive for the count of 0.
-# - bayan refuses 3 documents serde accepts: a duplicate key, an integer above i64::MAX, nesting deeper than 128.
-# - An object written as a JSON array (serde reads a struct's fields by position) is refused here.
-# - A decimal in the JSON reads correctly rounded (bayan's f64, then f32); serde_json misrounds about 1 % of
-#   adversarial 20-digit decimals (tests/golden/gltf.cr.tsv).
+# **The reading** is still Rust 1.2.0's, until the readers' bite (handoff.md): missing normals are (0, 1, 0) where the
+# specification has implicit flat normals, every colour is white where COLOR_0 gives it, a normalized integer is
+# `c · f32(1/255)` where it is c/255 rounded once, a node's matrix is decomposed in f32 as `Transform::decomposed`
+# does, and an image given as a `data:` URL is empty. tests/gltf_pending.txt lists the rows that differ.
+#
+# **bayan's limits** (L23): it refuses three valid documents, with a duplicate key (the later value wins, JSON Encoding
+# rule 4), an integer above i64::MAX, or nesting deeper than 128 (the `_bayan_` rows, pending).
 #
 # **API.** `sr_load_gltf_meshes(bytes, len, a, out)` and `sr_load_gltf_animations(bytes, len, a, out)` return 0, or
 # SR_ERR_MODEL with the reason in `sr_gltf_last_error()`. Their results (`SrGltfMeshes`, `SrGltfAnimations`) and
@@ -15419,6 +15415,7 @@ var _sr_gl_err = 0;
 var _sr_gl_root = 0;
 var _sr_gl_bin = 0;
 var _sr_gl_bin_len = 0;
+var _sr_gl_glb = 0;
 # The 13 top-level arrays (tree nodes, 0 when absent) and their lengths, by SR_GL_C_*.
 var _sr_gl_coll = 0;
 var _sr_gl_clen = 0;
@@ -15477,12 +15474,12 @@ fn _sr_jint_or(obj, key, dflt): i64 {
     return bayan_json_v_int(v);
 }
 
-# An index member: its value as u32 (`value as u32`, as gltf's Index reads one), or −1 when absent or null.
+# An index member (checked in range already): its value, or −1 when absent.
 #must_use
 fn _sr_jidx(obj, key): i64 {
     var v = _sr_jopt(obj, key);
     if (v == 0) { return 0 - 1; }
-    return bayan_json_v_int(v) & 0xFFFFFFFF;
+    return bayan_json_v_int(v);
 }
 
 # 1 when the string node s holds the C string lit.
@@ -15504,636 +15501,19 @@ fn _sr_gl_n(c): i64 { return load64(_sr_gl_clen + c * 8); }
 #must_use
 fn _sr_gl_item(c, i): i64 { return _sr_jat(_sr_gl_arr(c), i); }
 
-# ── the schema (gltf-json 1.4.1) ─────────────────────────────────────────────────────
-
-# How a field may be missing: required, an `Option` (missing or null is None), or `#[serde(default)]` (missing is the
-# default, null is refused).
-enum SrGltfPresence {
-    _SR_F_REQ = 0;
-    _SR_F_OPT = 1;
-    _SR_F_DEF = 2;
-}
-
-# What a field holds.
-enum SrGltfKind {
-    _SR_K_U64 = 1;
-    _SR_K_U32 = 2;
-    _SR_K_IDX = 3;
-    _SR_K_IDXN = 4;
-    _SR_K_IDXS = 5;
-    _SR_K_F32 = 6;
-    _SR_K_F32N = 7;
-    _SR_K_F32S = 8;
-    _SR_K_BOOL = 9;
-    _SR_K_STR = 10;
-    _SR_K_STRS = 11;
-    _SR_K_ENUMU = 12;
-    _SR_K_ENUMS = 13;
-    _SR_K_OBJ = 14;
-    _SR_K_OBJS = 15;
-    _SR_K_ANY = 16;
-    _SR_K_VOID = 17;
-    _SR_K_EMPTY = 18;
-    _SR_K_ATTRS = 19;
-}
-
-# The integer enums (`Checked<_>` read through `visit_u64`, then `value as u32`).
-enum SrGltfEnumU {
-    _SR_EU_MODE = 1;
-    _SR_EU_COMPONENT = 2;
-    _SR_EU_INDEX_COMPONENT = 3;
-    _SR_EU_MAG = 4;
-    _SR_EU_MIN = 5;
-    _SR_EU_WRAP = 6;
-    _SR_EU_TARGET = 7;
-}
-
-# The string enums.
-enum SrGltfEnumS {
-    _SR_ES_TYPE = 1;
-    _SR_ES_INTERP = 2;
-    _SR_ES_ALPHA = 3;
-    _SR_ES_CAMERA = 4;
-}
-
-# 1 when the u32 v is a valid value of the integer enum e.
-#must_use
-fn _sr_gl_enum_u(e, v): i64 {
-    if (e == _SR_EU_MODE) { if (v <= 6) { return 1; } return 0; }
-    if (e == _SR_EU_COMPONENT) {
-        if (v >= 5120 && v <= 5123) { return 1; }
-        if (v == 5125 || v == 5126) { return 1; }
-        return 0;
-    }
-    if (e == _SR_EU_INDEX_COMPONENT) {
-        if (v == 5121 || v == 5123 || v == 5125) { return 1; }
-        return 0;
-    }
-    if (e == _SR_EU_MAG) { if (v == 9728 || v == 9729) { return 1; } return 0; }
-    if (e == _SR_EU_MIN) {
-        if (v == 9728 || v == 9729) { return 1; }
-        if (v >= 9984 && v <= 9987) { return 1; }
-        return 0;
-    }
-    if (e == _SR_EU_WRAP) {
-        if (v == 33071 || v == 33648 || v == 10497) { return 1; }
-        return 0;
-    }
-    if (v == 34962 || v == 34963) { return 1; }
-    return 0;
-}
-
-# 1 when the string node s is a valid value of the string enum e.
-#must_use
-fn _sr_gl_enum_s(e, s): i64 {
-    if (e == _SR_ES_TYPE) {
-        if (_sr_jstr_is(s, "SCALAR") == 1 || _sr_jstr_is(s, "VEC2") == 1 || _sr_jstr_is(s, "VEC3") == 1) { return 1; }
-        if (_sr_jstr_is(s, "VEC4") == 1 || _sr_jstr_is(s, "MAT2") == 1 || _sr_jstr_is(s, "MAT3") == 1) { return 1; }
-        return _sr_jstr_is(s, "MAT4");
-    }
-    if (e == _SR_ES_INTERP) {
-        if (_sr_jstr_is(s, "LINEAR") == 1 || _sr_jstr_is(s, "STEP") == 1) { return 1; }
-        return _sr_jstr_is(s, "CUBICSPLINE");
-    }
-    if (e == _SR_ES_ALPHA) {
-        if (_sr_jstr_is(s, "OPAQUE") == 1 || _sr_jstr_is(s, "MASK") == 1) { return 1; }
-        return _sr_jstr_is(s, "BLEND");
-    }
-    if (_sr_jstr_is(s, "perspective") == 1) { return 1; }
-    return _sr_jstr_is(s, "orthographic");
-}
-
-# 1 when v is a JSON number serde reads into an f32: an integer, or a float whose f64 is finite (serde_json refuses
-# `1e400`; `1e300` is fine, and `as f32` makes it +∞).
-#must_use
-fn _sr_gl_is_num(v): i64 {
-    var t = _sr_jtag(v);
-    if (t == JTAG_INT) { return 1; }
-    if (t != JTAG_FLOAT) { return 0; }
-    var x: f64 = bayan_json_v_float(v);
-    return _sr_f64_finite(x);
-}
-
-# 1 when v is a JSON integer in 0 … 2^63 − 1 (serde's u64; bayan refuses larger ones).
-#must_use
-fn _sr_gl_is_uint(v): i64 {
-    if (_sr_jtag(v) != JTAG_INT) { return 0; }
-    if (bayan_json_v_int(v) < 0) { return 0; }
-    return 1;
-}
-
-# Checks an index value v into collection c (u32 by truncation, then in bounds): 1, or 0 with the reason recorded.
-fn _sr_gl_chk_idx(v, c, bound): i64 {
-    if (_sr_gl_is_uint(v) == 0) { return _sr_gl_fail("an index is not a non-negative integer"); }
-    if (bound == 1 && (bayan_json_v_int(v) & 0xFFFFFFFF) >= _sr_gl_n(c)) {
-        return _sr_gl_fail("an index is out of bounds");
-    }
-    return 1;
-}
-
-# A Rust u32 parse of [p + i, p + l) (an optional '+', then digits, below 2^32): 1 when it parses.
-#must_use
-fn _sr_gl_u32_ok(p, i, l): i64 {
-    var k = i;
-    if (k < l && load8(p + k) == 43) { k = k + 1; }
-    if (k >= l) { return 0; }
-    var n = 0;
-    while (k < l) {
-        var c = load8(p + k);
-        if (c < 48 || c > 57) { return 0; }
-        n = n * 10 + (c - 48);
-        if (n > 4294967295) { return 0; }
-        k = k + 1;
-    }
-    return 1;
-}
-
-# A semantic name (an attribute key, a Str): 1 POSITION, 2 NORMAL, 3 TANGENT, 4 COLOR_n, 5 TEXCOORD_n, 6 JOINTS_n,
-# 7 WEIGHTS_n, or 0 (Invalid: `_` names are Invalid too, without gltf's `extras` feature). The set n is in
-# _sr_gl_sem_set.
-var _sr_gl_sem_set = 0;
-fn _sr_gl_semantic(s): i64 {
-    var p = str_data(s);
-    var l = str_len(s);
-    _sr_gl_sem_set = 0;
-    if (l == 8 && memeq(p, "POSITION", 8) == 1) { return 1; }
-    if (l == 6 && memeq(p, "NORMAL", 6) == 1) { return 2; }
-    if (l == 7 && memeq(p, "TANGENT", 7) == 1) { return 3; }
-    var kind = 0;
-    var pre = 0;
-    if (l >= 6 && memeq(p, "COLOR_", 6) == 1) { kind = 4; pre = 6; }
-    if (l >= 9 && memeq(p, "TEXCOORD_", 9) == 1) { kind = 5; pre = 9; }
-    if (l >= 7 && memeq(p, "JOINTS_", 7) == 1) { kind = 6; pre = 7; }
-    if (l >= 8 && memeq(p, "WEIGHTS_", 8) == 1) { kind = 7; pre = 8; }
-    if (kind == 0) { return 0; }
-    if (_sr_gl_u32_ok(p, pre, l) == 0) { return 0; }
-    var k = pre;
-    if (load8(p + k) == 43) { k = k + 1; }
-    var n = 0;
-    while (k < l) {
-        n = n * 10 + (load8(p + k) - 48);
-        k = k + 1;
-    }
-    _sr_gl_sem_set = n;
-    return kind;
-}
-
-# Checks obj's member key: kind (_SR_K_*), presence (_SR_F_*), and arg (a collection, an enum, a length, or a struct
-# validator's address). Returns the member's node, or 0 when it is absent or null (or a failure was recorded).
-fn _sr_gf(obj, key, kind, presence, arg): i64 {
-    var v = _sr_jg(obj, key);
-    if (v == 0) {
-        if (presence == _SR_F_REQ) { return _sr_gl_fail("a required field is missing"); }
-        return 0;
-    }
-    var t = _sr_jtag(v);
-    if (t == JTAG_NULL) {
-        if (presence == _SR_F_OPT) { return 0; }
-        return _sr_gl_fail("a field that is not optional is null");
-    }
-    var i = 0;
-    var n = 0;
-    if (kind == _SR_K_U64) {
-        if (_sr_gl_is_uint(v) == 0) { return _sr_gl_fail("an unsigned integer field is not one"); }
-    } elif (kind == _SR_K_U32) {
-        if (_sr_gl_is_uint(v) == 0 || bayan_json_v_int(v) > 4294967295) {
-            return _sr_gl_fail("a u32 field is not one");
-        }
-    } elif (kind == _SR_K_IDX) {
-        if (_sr_gl_chk_idx(v, arg, 1) == 0) { return 0; }
-    } elif (kind == _SR_K_IDXN) {
-        if (_sr_gl_chk_idx(v, arg, 0) == 0) { return 0; }
-    } elif (kind == _SR_K_IDXS) {
-        if (t != JTAG_ARR) { return _sr_gl_fail("an index list is not an array"); }
-        n = _sr_jlen(v);
-        while (i < n) {
-            if (_sr_gl_chk_idx(_sr_jat(v, i), arg, 1) == 0) { return 0; }
-            i = i + 1;
-        }
-    } elif (kind == _SR_K_F32) {
-        if (_sr_gl_is_num(v) == 0) { return _sr_gl_fail("a number field is not a number"); }
-    } elif (kind == _SR_K_F32N || kind == _SR_K_F32S) {
-        if (t != JTAG_ARR) { return _sr_gl_fail("a number list is not an array"); }
-        n = _sr_jlen(v);
-        if (kind == _SR_K_F32N && n != arg) { return _sr_gl_fail("a fixed-length number list has the wrong length"); }
-        while (i < n) {
-            if (_sr_gl_is_num(_sr_jat(v, i)) == 0) { return _sr_gl_fail("a number list holds a non-number"); }
-            i = i + 1;
-        }
-    } elif (kind == _SR_K_BOOL) {
-        if (t != JTAG_BOOL) { return _sr_gl_fail("a boolean field is not a boolean"); }
-    } elif (kind == _SR_K_STR) {
-        if (t != JTAG_STR) { return _sr_gl_fail("a string field is not a string"); }
-    } elif (kind == _SR_K_STRS) {
-        if (t != JTAG_ARR) { return _sr_gl_fail("a string list is not an array"); }
-        n = _sr_jlen(v);
-        while (i < n) {
-            if (_sr_jtag(_sr_jat(v, i)) != JTAG_STR) { return _sr_gl_fail("a string list holds a non-string"); }
-            i = i + 1;
-        }
-    } elif (kind == _SR_K_ENUMU) {
-        if (_sr_gl_is_uint(v) == 0) { return _sr_gl_fail("an enum field is not an unsigned integer"); }
-        if (_sr_gl_enum_u(arg, bayan_json_v_int(v) & 0xFFFFFFFF) == 0) {
-            return _sr_gl_fail("an enum value is invalid");
-        }
-    } elif (kind == _SR_K_ENUMS) {
-        if (t != JTAG_STR) { return _sr_gl_fail("an enum field is not a string"); }
-        if (_sr_gl_enum_s(arg, v) == 0) { return _sr_gl_fail("an enum value is invalid"); }
-    } elif (kind == _SR_K_OBJ) {
-        if (t != JTAG_OBJ) { return _sr_gl_fail("an object field is not an object"); }
-        fncall1(arg, v);
-    } elif (kind == _SR_K_OBJS) {
-        if (t != JTAG_ARR) { return _sr_gl_fail("an object list is not an array"); }
-        n = _sr_jlen(v);
-        while (i < n) {
-            var e = _sr_jat(v, i);
-            if (_sr_jtag(e) != JTAG_OBJ) { return _sr_gl_fail("an object list holds a non-object"); }
-            fncall1(arg, e);
-            i = i + 1;
-        }
-    } elif (kind == _SR_K_VOID) {
-        # `extras` without gltf's `extras` feature: a struct of one defaulted unit field. serde reads it from an
-        # object (members ignored), or from an array of none or one null.
-        if (t == JTAG_ARR) {
-            n = _sr_jlen(v);
-            if (n == 0) { return v; }
-            if (n == 1 && _sr_jtag(_sr_jat(v, 0)) == JTAG_NULL) { return v; }
-            return _sr_gl_fail("extras is an array of values");
-        }
-        if (t != JTAG_OBJ) { return _sr_gl_fail("extras is not an object"); }
-    } elif (kind == _SR_K_EMPTY) {
-        # `extensions` without the `extensions` feature: a struct with no fields, from an object or an empty array.
-        if (t == JTAG_ARR && _sr_jlen(v) == 0) { return v; }
-        if (t != JTAG_OBJ) { return _sr_gl_fail("extensions is not an object"); }
-    } elif (kind == _SR_K_ATTRS) {
-        if (t != JTAG_OBJ) { return _sr_gl_fail("attributes is not an object"); }
-        n = bayan_json_v_obj_len(v);
-        while (i < n) {
-            if (_sr_gl_semantic(bayan_json_v_obj_key(v, i)) == 0) {
-                return _sr_gl_fail("an attribute's semantic is invalid");
-            }
-            if (_sr_gl_chk_idx(bayan_json_v_obj_val(v, i), SR_GL_C_ACCESSORS, 1) == 0) { return 0; }
-            i = i + 1;
-        }
-    }
-    return v;
-}
-
-# The `extensions` and `extras` every gltf-json struct carries.
-fn _sr_gv_ext(o) {
-    _sr_gf(o, "extensions", _SR_K_EMPTY, _SR_F_OPT, 0);
-    _sr_gf(o, "extras", _SR_K_VOID, _SR_F_DEF, 0);
-    return 0;
-}
-
-fn _sr_gv_asset(o) {
-    _sr_gf(o, "copyright", _SR_K_STR, _SR_F_OPT, 0);
-    _sr_gf(o, "generator", _SR_K_STR, _SR_F_OPT, 0);
-    _sr_gf(o, "minVersion", _SR_K_STR, _SR_F_OPT, 0);
-    _sr_gf(o, "version", _SR_K_STR, _SR_F_REQ, 0);
-    return _sr_gv_ext(o);
-}
-
-fn _sr_gv_buffer(o) {
-    _sr_gf(o, "byteLength", _SR_K_U64, _SR_F_DEF, 0);
-    _sr_gf(o, "name", _SR_K_STR, _SR_F_OPT, 0);
-    _sr_gf(o, "uri", _SR_K_STR, _SR_F_OPT, 0);
-    return _sr_gv_ext(o);
-}
-
-fn _sr_gv_view(o) {
-    _sr_gf(o, "buffer", _SR_K_IDX, _SR_F_REQ, SR_GL_C_BUFFERS);
-    _sr_gf(o, "byteLength", _SR_K_U64, _SR_F_REQ, 0);
-    _sr_gf(o, "byteOffset", _SR_K_U64, _SR_F_OPT, 0);
-    var st = _sr_gf(o, "byteStride", _SR_K_U64, _SR_F_OPT, 0);
-    if (st != 0) {
-        var s = bayan_json_v_int(st);
-        if (s < 4 || s > 252) { _sr_gl_fail("byteStride is outside 4 … 252"); }
-    }
-    _sr_gf(o, "name", _SR_K_STR, _SR_F_OPT, 0);
-    _sr_gf(o, "target", _SR_K_ENUMU, _SR_F_OPT, _SR_EU_TARGET);
-    return _sr_gv_ext(o);
-}
-
-fn _sr_gv_sparse_indices(o) {
-    _sr_gf(o, "bufferView", _SR_K_IDX, _SR_F_REQ, SR_GL_C_VIEWS);
-    _sr_gf(o, "byteOffset", _SR_K_U64, _SR_F_DEF, 0);
-    _sr_gf(o, "componentType", _SR_K_ENUMU, _SR_F_REQ, _SR_EU_INDEX_COMPONENT);
-    return _sr_gv_ext(o);
-}
-
-fn _sr_gv_sparse_values(o) {
-    _sr_gf(o, "bufferView", _SR_K_IDX, _SR_F_REQ, SR_GL_C_VIEWS);
-    _sr_gf(o, "byteOffset", _SR_K_U64, _SR_F_DEF, 0);
-    return _sr_gv_ext(o);
-}
-
-fn _sr_gv_sparse(o) {
-    _sr_gf(o, "count", _SR_K_U64, _SR_F_REQ, 0);
-    _sr_gf(o, "indices", _SR_K_OBJ, _SR_F_REQ, &_sr_gv_sparse_indices);
-    _sr_gf(o, "values", _SR_K_OBJ, _SR_F_REQ, &_sr_gv_sparse_values);
-    return _sr_gv_ext(o);
-}
-
-fn _sr_gv_accessor(o) {
-    var bv = _sr_gf(o, "bufferView", _SR_K_IDX, _SR_F_OPT, SR_GL_C_VIEWS);
-    _sr_gf(o, "byteOffset", _SR_K_U64, _SR_F_OPT, 0);
-    _sr_gf(o, "count", _SR_K_U64, _SR_F_REQ, 0);
-    _sr_gf(o, "componentType", _SR_K_ENUMU, _SR_F_REQ, _SR_EU_COMPONENT);
-    _sr_gf(o, "type", _SR_K_ENUMS, _SR_F_REQ, _SR_ES_TYPE);
-    _sr_gf(o, "min", _SR_K_ANY, _SR_F_OPT, 0);
-    _sr_gf(o, "max", _SR_K_ANY, _SR_F_OPT, 0);
-    _sr_gf(o, "name", _SR_K_STR, _SR_F_OPT, 0);
-    _sr_gf(o, "normalized", _SR_K_BOOL, _SR_F_DEF, 0);
-    var sp = _sr_gf(o, "sparse", _SR_K_OBJ, _SR_F_OPT, &_sr_gv_sparse);
-    if (bv == 0 && sp == 0) { _sr_gl_fail("an accessor has neither a bufferView nor sparse"); }
-    return _sr_gv_ext(o);
-}
-
-fn _sr_gv_target(o) {
-    _sr_gf(o, "node", _SR_K_IDXN, _SR_F_REQ, SR_GL_C_NODES);
-    _sr_gf(o, "path", _SR_K_STR, _SR_F_REQ, 0);
-    return _sr_gv_ext(o);
-}
-
-fn _sr_gv_channel(o) {
-    _sr_gf(o, "sampler", _SR_K_IDXN, _SR_F_REQ, 0);
-    _sr_gf(o, "target", _SR_K_OBJ, _SR_F_REQ, &_sr_gv_target);
-    return _sr_gv_ext(o);
-}
-
-fn _sr_gv_anim_sampler(o) {
-    _sr_gf(o, "input", _SR_K_IDX, _SR_F_REQ, SR_GL_C_ACCESSORS);
-    _sr_gf(o, "interpolation", _SR_K_ENUMS, _SR_F_DEF, _SR_ES_INTERP);
-    _sr_gf(o, "output", _SR_K_IDX, _SR_F_REQ, SR_GL_C_ACCESSORS);
-    return _sr_gv_ext(o);
-}
-
-# An animation: gltf-json validates its samplers and each channel's sampler bound, not the channels' targets (they
-# are read, and a bad one panics Rust, only when animations load).
-fn _sr_gv_animation(o) {
-    var cs = _sr_gf(o, "channels", _SR_K_OBJS, _SR_F_REQ, &_sr_gv_channel);
-    _sr_gf(o, "name", _SR_K_STR, _SR_F_OPT, 0);
-    var ss = _sr_gf(o, "samplers", _SR_K_OBJS, _SR_F_REQ, &_sr_gv_anim_sampler);
-    if (cs != 0 && ss != 0) {
-        var i = 0;
-        while (i < _sr_jlen(cs)) {
-            var si = _sr_jg(_sr_jat(cs, i), "sampler");
-            if (si != 0 && _sr_jtag(si) == JTAG_INT && (bayan_json_v_int(si) & 0xFFFFFFFF) >= _sr_jlen(ss)) {
-                _sr_gl_fail("a channel's sampler is out of bounds");
-            }
-            i = i + 1;
-        }
-    }
-    return _sr_gv_ext(o);
-}
-
-fn _sr_gv_ortho(o) {
-    _sr_gf(o, "xmag", _SR_K_F32, _SR_F_REQ, 0);
-    _sr_gf(o, "ymag", _SR_K_F32, _SR_F_REQ, 0);
-    _sr_gf(o, "zfar", _SR_K_F32, _SR_F_REQ, 0);
-    _sr_gf(o, "znear", _SR_K_F32, _SR_F_REQ, 0);
-    return _sr_gv_ext(o);
-}
-
-fn _sr_gv_persp(o) {
-    _sr_gf(o, "aspectRatio", _SR_K_F32, _SR_F_OPT, 0);
-    _sr_gf(o, "yfov", _SR_K_F32, _SR_F_REQ, 0);
-    _sr_gf(o, "zfar", _SR_K_F32, _SR_F_OPT, 0);
-    _sr_gf(o, "znear", _SR_K_F32, _SR_F_REQ, 0);
-    return _sr_gv_ext(o);
-}
-
-fn _sr_gv_camera(o) {
-    _sr_gf(o, "name", _SR_K_STR, _SR_F_OPT, 0);
-    var or = _sr_gf(o, "orthographic", _SR_K_OBJ, _SR_F_OPT, &_sr_gv_ortho);
-    var pe = _sr_gf(o, "perspective", _SR_K_OBJ, _SR_F_OPT, &_sr_gv_persp);
-    _sr_gf(o, "type", _SR_K_ENUMS, _SR_F_REQ, _SR_ES_CAMERA);
-    if (or == 0 && pe == 0) { _sr_gl_fail("a camera has neither projection"); }
-    return _sr_gv_ext(o);
-}
-
-fn _sr_gv_image(o) {
-    _sr_gf(o, "bufferView", _SR_K_IDX, _SR_F_OPT, SR_GL_C_VIEWS);
-    _sr_gf(o, "mimeType", _SR_K_STR, _SR_F_OPT, 0);
-    _sr_gf(o, "name", _SR_K_STR, _SR_F_OPT, 0);
-    _sr_gf(o, "uri", _SR_K_STR, _SR_F_OPT, 0);
-    return _sr_gv_ext(o);
-}
-
-fn _sr_gv_tex_info(o) {
-    _sr_gf(o, "index", _SR_K_IDX, _SR_F_REQ, SR_GL_C_TEXTURES);
-    _sr_gf(o, "texCoord", _SR_K_U32, _SR_F_DEF, 0);
-    return _sr_gv_ext(o);
-}
-
-fn _sr_gv_normal_tex(o) {
-    _sr_gf(o, "scale", _SR_K_F32, _SR_F_DEF, 0);
-    return _sr_gv_tex_info(o);
-}
-
-fn _sr_gv_occlusion_tex(o) {
-    _sr_gf(o, "strength", _SR_K_F32, _SR_F_DEF, 0);
-    return _sr_gv_tex_info(o);
-}
-
-fn _sr_gv_pbr(o) {
-    _sr_gf(o, "baseColorFactor", _SR_K_F32N, _SR_F_DEF, 4);
-    _sr_gf(o, "baseColorTexture", _SR_K_OBJ, _SR_F_OPT, &_sr_gv_tex_info);
-    _sr_gf(o, "metallicFactor", _SR_K_F32, _SR_F_DEF, 0);
-    _sr_gf(o, "roughnessFactor", _SR_K_F32, _SR_F_DEF, 0);
-    _sr_gf(o, "metallicRoughnessTexture", _SR_K_OBJ, _SR_F_OPT, &_sr_gv_tex_info);
-    return _sr_gv_ext(o);
-}
-
-fn _sr_gv_material(o) {
-    _sr_gf(o, "alphaCutoff", _SR_K_F32, _SR_F_OPT, 0);
-    _sr_gf(o, "alphaMode", _SR_K_ENUMS, _SR_F_DEF, _SR_ES_ALPHA);
-    _sr_gf(o, "doubleSided", _SR_K_BOOL, _SR_F_DEF, 0);
-    _sr_gf(o, "name", _SR_K_STR, _SR_F_OPT, 0);
-    _sr_gf(o, "pbrMetallicRoughness", _SR_K_OBJ, _SR_F_DEF, &_sr_gv_pbr);
-    _sr_gf(o, "normalTexture", _SR_K_OBJ, _SR_F_OPT, &_sr_gv_normal_tex);
-    _sr_gf(o, "occlusionTexture", _SR_K_OBJ, _SR_F_OPT, &_sr_gv_occlusion_tex);
-    _sr_gf(o, "emissiveTexture", _SR_K_OBJ, _SR_F_OPT, &_sr_gv_tex_info);
-    _sr_gf(o, "emissiveFactor", _SR_K_F32N, _SR_F_DEF, 3);
-    return _sr_gv_ext(o);
-}
-
-fn _sr_gv_morph(o) {
-    _sr_gf(o, "POSITION", _SR_K_IDX, _SR_F_OPT, SR_GL_C_ACCESSORS);
-    _sr_gf(o, "NORMAL", _SR_K_IDX, _SR_F_OPT, SR_GL_C_ACCESSORS);
-    _sr_gf(o, "TANGENT", _SR_K_IDX, _SR_F_OPT, SR_GL_C_ACCESSORS);
-    return 0;
-}
-
-# [f32; 3] from a serde_json Value (the POSITION accessor's min and max): an array of exactly three numbers.
-#must_use
-fn _sr_gl_is_f32x3(v): i64 {
-    if (v == 0) { return 0; }
-    if (_sr_jtag(v) != JTAG_ARR || _sr_jlen(v) != 3) { return 0; }
-    var i = 0;
-    while (i < 3) {
-        if (_sr_gl_is_num(_sr_jat(v, i)) == 0) { return 0; }
-        i = i + 1;
-    }
-    return 1;
-}
-
-# A primitive, and gltf-json's hook: POSITION is required, and its accessor needs `min` and `max` as [f32; 3]. Rust
-# indexes `accessors[POSITION]` before the bound is reported, so a POSITION out of range panics it (ADR 0002 #14).
-fn _sr_gv_primitive(o) {
-    var at = _sr_gf(o, "attributes", _SR_K_ATTRS, _SR_F_REQ, 0);
-    _sr_gf(o, "indices", _SR_K_IDX, _SR_F_OPT, SR_GL_C_ACCESSORS);
-    _sr_gf(o, "material", _SR_K_IDX, _SR_F_OPT, SR_GL_C_MATERIALS);
-    _sr_gf(o, "mode", _SR_K_ENUMU, _SR_F_DEF, _SR_EU_MODE);
-    _sr_gf(o, "targets", _SR_K_OBJS, _SR_F_OPT, &_sr_gv_morph);
-    _sr_gv_ext(o);
-    if (at == 0 || _sr_jtag(at) != JTAG_OBJ) { return 0; }
-    var pv = _sr_jg(at, "POSITION");
-    if (pv == 0) { return _sr_gl_fail("a primitive has no POSITION"); }
-    if (_sr_jtag(pv) != JTAG_INT) { return 0; }
-    var pi = bayan_json_v_int(pv) & 0xFFFFFFFF;
-    if (pi >= _sr_gl_n(SR_GL_C_ACCESSORS)) { return _sr_gl_fail("POSITION's accessor is out of bounds"); }
-    var pa = _sr_gl_item(SR_GL_C_ACCESSORS, pi);
-    if (_sr_gl_is_f32x3(_sr_jopt(pa, "min")) == 0) { return _sr_gl_fail("POSITION's accessor has no [f32; 3] min"); }
-    if (_sr_gl_is_f32x3(_sr_jopt(pa, "max")) == 0) { return _sr_gl_fail("POSITION's accessor has no [f32; 3] max"); }
-    return 0;
-}
-
-fn _sr_gv_mesh(o) {
-    _sr_gf(o, "name", _SR_K_STR, _SR_F_OPT, 0);
-    _sr_gf(o, "primitives", _SR_K_OBJS, _SR_F_REQ, &_sr_gv_primitive);
-    _sr_gf(o, "weights", _SR_K_F32S, _SR_F_OPT, 0);
-    return _sr_gv_ext(o);
-}
-
-fn _sr_gv_node(o) {
-    _sr_gf(o, "camera", _SR_K_IDX, _SR_F_OPT, SR_GL_C_CAMERAS);
-    _sr_gf(o, "children", _SR_K_IDXS, _SR_F_OPT, SR_GL_C_NODES);
-    _sr_gf(o, "matrix", _SR_K_F32N, _SR_F_OPT, 16);
-    _sr_gf(o, "mesh", _SR_K_IDX, _SR_F_OPT, SR_GL_C_MESHES);
-    _sr_gf(o, "name", _SR_K_STR, _SR_F_OPT, 0);
-    _sr_gf(o, "rotation", _SR_K_F32N, _SR_F_OPT, 4);
-    _sr_gf(o, "scale", _SR_K_F32N, _SR_F_OPT, 3);
-    _sr_gf(o, "translation", _SR_K_F32N, _SR_F_OPT, 3);
-    _sr_gf(o, "skin", _SR_K_IDX, _SR_F_OPT, SR_GL_C_SKINS);
-    _sr_gf(o, "weights", _SR_K_F32S, _SR_F_OPT, 0);
-    return _sr_gv_ext(o);
-}
-
-fn _sr_gv_tex_sampler(o) {
-    _sr_gf(o, "magFilter", _SR_K_ENUMU, _SR_F_OPT, _SR_EU_MAG);
-    _sr_gf(o, "minFilter", _SR_K_ENUMU, _SR_F_OPT, _SR_EU_MIN);
-    _sr_gf(o, "name", _SR_K_STR, _SR_F_OPT, 0);
-    _sr_gf(o, "wrapS", _SR_K_ENUMU, _SR_F_DEF, _SR_EU_WRAP);
-    _sr_gf(o, "wrapT", _SR_K_ENUMU, _SR_F_DEF, _SR_EU_WRAP);
-    return _sr_gv_ext(o);
-}
-
-fn _sr_gv_scene(o) {
-    _sr_gf(o, "name", _SR_K_STR, _SR_F_OPT, 0);
-    _sr_gf(o, "nodes", _SR_K_IDXS, _SR_F_REQ, SR_GL_C_NODES);
-    return _sr_gv_ext(o);
-}
-
-fn _sr_gv_skin(o) {
-    _sr_gf(o, "inverseBindMatrices", _SR_K_IDX, _SR_F_OPT, SR_GL_C_ACCESSORS);
-    _sr_gf(o, "joints", _SR_K_IDXS, _SR_F_REQ, SR_GL_C_NODES);
-    _sr_gf(o, "name", _SR_K_STR, _SR_F_OPT, 0);
-    _sr_gf(o, "skeleton", _SR_K_IDX, _SR_F_OPT, SR_GL_C_NODES);
-    return _sr_gv_ext(o);
-}
-
-# A texture: its source defaults to u32::MAX, which validates as Missing (no `allow_empty_texture`).
-fn _sr_gv_texture(o) {
-    _sr_gf(o, "name", _SR_K_STR, _SR_F_OPT, 0);
-    _sr_gf(o, "sampler", _SR_K_IDX, _SR_F_OPT, SR_GL_C_SAMPLERS);
-    _sr_gf(o, "source", _SR_K_IDX, _SR_F_REQ, SR_GL_C_IMAGES);
-    return _sr_gv_ext(o);
-}
-
-# The root's 13 arrays by SR_GL_C_*, in key order.
-var _SR_GL_KEYS = 0;
-fn _sr_gl_keys(): i64 {
-    if (_SR_GL_KEYS != 0) { return _SR_GL_KEYS; }
-    var k = alloc(13 * 8);
-    store64(k, "accessors");
-    store64(k + 8, "animations");
-    store64(k + 16, "buffers");
-    store64(k + 24, "bufferViews");
-    store64(k + 32, "cameras");
-    store64(k + 40, "images");
-    store64(k + 48, "materials");
-    store64(k + 56, "meshes");
-    store64(k + 64, "nodes");
-    store64(k + 72, "samplers");
-    store64(k + 80, "scenes");
-    store64(k + 88, "skins");
-    store64(k + 96, "textures");
-    _SR_GL_KEYS = k;
-    return k;
-}
-
-# The validators of the 13 arrays' elements, by SR_GL_C_*.
-fn _sr_gl_validator(c): i64 {
-    if (c == SR_GL_C_ACCESSORS) { return &_sr_gv_accessor; }
-    if (c == SR_GL_C_ANIMATIONS) { return &_sr_gv_animation; }
-    if (c == SR_GL_C_BUFFERS) { return &_sr_gv_buffer; }
-    if (c == SR_GL_C_VIEWS) { return &_sr_gv_view; }
-    if (c == SR_GL_C_CAMERAS) { return &_sr_gv_camera; }
-    if (c == SR_GL_C_IMAGES) { return &_sr_gv_image; }
-    if (c == SR_GL_C_MATERIALS) { return &_sr_gv_material; }
-    if (c == SR_GL_C_MESHES) { return &_sr_gv_mesh; }
-    if (c == SR_GL_C_NODES) { return &_sr_gv_node; }
-    if (c == SR_GL_C_SAMPLERS) { return &_sr_gv_tex_sampler; }
-    if (c == SR_GL_C_SCENES) { return &_sr_gv_scene; }
-    if (c == SR_GL_C_SKINS) { return &_sr_gv_skin; }
-    return &_sr_gv_texture;
-}
-
-# Validates the document at _sr_gl_root as gltf-json's deserialize and validate() do: 1, or 0 with the reason.
-fn _sr_gl_validate(): i64 {
-    var root = _sr_gl_root;
-    if (_sr_jtag(root) != JTAG_OBJ) { return _sr_gl_fail("the document is not a JSON object"); }
-    var keys = _sr_gl_keys();
-    var c = 0;
-    while (c < 13) {
-        var v = _sr_jg(root, load64(keys + c * 8));
-        store64(_sr_gl_coll + c * 8, 0);
-        store64(_sr_gl_clen + c * 8, 0);
-        if (v != 0 && _sr_jtag(v) == JTAG_ARR) {
-            store64(_sr_gl_coll + c * 8, v);
-            store64(_sr_gl_clen + c * 8, _sr_jlen(v));
-        }
-        c = c + 1;
-    }
-    _sr_gf(root, "asset", _SR_K_OBJ, _SR_F_REQ, &_sr_gv_asset);
-    c = 0;
-    while (c < 13) {
-        _sr_gf(root, load64(keys + c * 8), _SR_K_OBJS, _SR_F_DEF, _sr_gl_validator(c));
-        c = c + 1;
-    }
-    _sr_gf(root, "scene", _SR_K_IDX, _SR_F_OPT, SR_GL_C_SCENES);
-    _sr_gf(root, "extensionsUsed", _SR_K_STRS, _SR_F_DEF, 0);
-    var er = _sr_gf(root, "extensionsRequired", _SR_K_STRS, _SR_F_DEF, 0);
-    # No extension is enabled (gltf's default features), so any required one is Unsupported.
-    if (er != 0 && _sr_jlen(er) > 0) { _sr_gl_fail("an extension is required"); }
-    _sr_gv_ext(root);
-    if (_sr_gl_err != 0) { return 0; }
-    return 1;
-}
-
 # ── the container ────────────────────────────────────────────────────────────────────
 
-# Parses [buf, buf + n) as gltf's `Gltf::from_slice` does (GLB when it starts with "glTF", else JSON text) into
-# _sr_gl_root on the decode arena, then validates it: 1, or 0 with the reason. A GLB's JSON chunk must come first, and
-# a second chunk, when there is one, must be BIN; the header's length must not pass the data, and the chunks are read
-# from the rest of the data (as gltf does), not from the header's length.
+# Reads [buf, buf + n) as a GLB 2 container when it starts with "glTF", else as JSON text, checks the text (UTF-8, no
+# raw control byte in a string), parses it into _sr_gl_root on the decode arena, then checks the document against the
+# specification (src/gltf_check.cyr): 1, or 0 with the reason. A GLB (§4.4): version 2; its header's length the
+# data's; chunks whole and 4-byte aligned; the first chunk JSON, no second JSON chunk, a BIN chunk only second, and
+# any other chunk ignored.
 fn _sr_gl_load(buf, n): i64 {
     _sr_gl_err = 0;
     _sr_gl_root = 0;
     _sr_gl_bin = 0;
     _sr_gl_bin_len = 0;
+    _sr_gl_glb = 0;
     if (_sr_gl_arena == 0) { _sr_gl_arena = arena_allocator_growable(65536); }
     if (_sr_gl_coll == 0) { _sr_gl_coll = alloc(13 * 8); }
     if (_sr_gl_clen == 0) { _sr_gl_clen = alloc(13 * 8); }
@@ -16142,30 +15522,35 @@ fn _sr_gl_load(buf, n): i64 {
     var jp = buf;
     var jl = n;
     if (n >= 4 && memeq(buf, "glTF", 4) == 1) {
+        _sr_gl_glb = 1;
         if (n < 12) { return _sr_gl_fail("the GLB header is truncated"); }
-        var version = load32(buf + 4) & 0xFFFFFFFF;
-        var length = load32(buf + 8) & 0xFFFFFFFF;
-        if (length < 12) { return _sr_gl_fail("the GLB header's length is below 12"); }
-        if (length - 12 > n - 12) { return _sr_gl_fail("the GLB header's length passes the data"); }
-        if (version != 2) { return _sr_gl_fail("the GLB version is not 2"); }
-        var d = buf + 12;
-        var dl = n - 12;
-        if (dl < 8) { return _sr_gl_fail("the JSON chunk header is truncated"); }
-        jl = load32(d) & 0xFFFFFFFF;
-        if (memeq(d + 4, "JSON", 4) == 0) { return _sr_gl_fail("the first chunk is not JSON"); }
-        if (jl > dl - 8) { return _sr_gl_fail("the JSON chunk passes the data"); }
-        jp = d + 8;
-        var r = jp + jl;
-        var rl = dl - 8 - jl;
-        if (rl > 0) {
-            if (rl < 8) { return _sr_gl_fail("the BIN chunk header is truncated"); }
-            var bl = load32(r) & 0xFFFFFFFF;
-            if (memeq(r + 4, "BIN", 4) == 0) { return _sr_gl_fail("the second chunk is not BIN"); }
-            if (bl > rl - 8) { return _sr_gl_fail("the BIN chunk passes the data"); }
-            _sr_gl_bin = r + 8;
-            _sr_gl_bin_len = bl;
+        if ((load32(buf + 4) & 0xFFFFFFFF) != 2) { return _sr_gl_fail("the GLB container is not version 2"); }
+        if ((load32(buf + 8) & 0xFFFFFFFF) != n) { return _sr_gl_fail("the GLB header's length is not the data's"); }
+        var off = 12;
+        var k = 0;
+        while (off < n) {
+            if (n - off < 8) { return _sr_gl_fail("a chunk header past the end of the GLB"); }
+            var cl = load32(buf + off) & 0xFFFFFFFF;
+            var ct = load32(buf + off + 4) & 0xFFFFFFFF;
+            if (cl > n - off - 8) { return _sr_gl_fail("a chunk past the end of the GLB"); }
+            if (cl % 4 != 0) { return _sr_gl_fail("a chunk's end is not 4-byte aligned"); }
+            if (k == 0) {
+                if (ct != 0x4E4F534A) { return _sr_gl_fail("the first chunk is not JSON"); }
+                jp = buf + off + 8;
+                jl = cl;
+            } elif (ct == 0x4E4F534A) {
+                return _sr_gl_fail("a second JSON chunk");
+            } elif (ct == 0x004E4942) {
+                if (k != 1) { return _sr_gl_fail("a BIN chunk that is not the second"); }
+                _sr_gl_bin = buf + off + 8;
+                _sr_gl_bin_len = cl;
+            }
+            off = off + 8 + cl;
+            k = k + 1;
         }
+        if (k == 0) { return _sr_gl_fail("the first chunk is not JSON"); }
     }
+    if (_sr_gc_text(jp, jl) == 0) { return 0; }
     _sr_gl_root = bayan_json_v_parse_buf_a(_sr_gl_arena, jp, jl);
     if (_sr_gl_root == 0) { return _sr_gl_fail("the JSON does not parse (bayan)"); }
     return _sr_gl_validate();
@@ -16173,41 +15558,25 @@ fn _sr_gl_load(buf, n): i64 {
 
 # ── accessors ────────────────────────────────────────────────────────────────────────
 
-# The bytes of view vi within its buffer's data (the BIN chunk for a buffer without a URI, nothing for one with a
-# URI): pointer and length at out, and 1; 0 when the view passes the data.
+# The bytes of view vi (its buffer's data, src/gltf_check.cyr's _sr_gc_buffers): pointer and length at out, and 1;
+# 0 when the buffer's data is unavailable (an external file, or a `data:` URL that doesn't parse).
 fn _sr_gl_view_slice(vi, out): i64 {
-    var v = _sr_gl_item(SR_GL_C_VIEWS, vi);
-    var b = _sr_gl_item(SR_GL_C_BUFFERS, _sr_jidx(v, "buffer"));
-    var dp = 0;
-    var dl = 0;
-    if (_sr_jopt(b, "uri") == 0) {
-        dp = _sr_gl_bin;
-        dl = _sr_gl_bin_len;
-    }
-    var off = _sr_jint_or(v, "byteOffset", 0);
-    var len = bayan_json_v_int(_sr_jg(v, "byteLength"));
-    if (off > dl || len > dl - off) { return 0; }
-    store64(out, dp + off);
-    store64(out + 8, len);
+    var p = _sr_gc_view(vi);
+    if (p == 0) { return 0; }
+    store64(out, p);
+    store64(out + 8, _sr_gc_iv);
     return 1;
 }
 
-# count items of esize bytes from view vi at byte offset start (gltf's ItemIter: the view's stride, or esize), packed
-# into a new buffer on the decode arena: 1 with the buffer in _sr_gl_items_at; 0 when the range passes the view
-# (gltf's `get` gives None) or count is 0 (Rust's `count − 1` underflows: a panic under overflow checks); −4 when
-# the stride is below esize (Rust's item read asserts: a panic).
+# count items of esize bytes from view vi at byte offset start (the view's stride, or esize), packed into a new buffer
+# on the decode arena: 1 with the buffer in _sr_gl_items_at; 0 when the view's data is unavailable. The document is
+# valid, so the items lie within the view.
 var _sr_gl_items_at = 0;
 fn _sr_gl_items(vi, start, count, esize): i64 {
     var sl[16];
     if (_sr_gl_view_slice(vi, &sl) == 0) { return 0; }
-    if (count <= 0) { return 0; }
     var stride = _sr_jint_or(_sr_gl_item(SR_GL_C_VIEWS, vi), "byteStride", 0);
     if (stride == 0) { stride = esize; }
-    var len = load64(&sl + 8);
-    if (count - 1 > (2147483647 * 2147483647) / stride) { return 0; }
-    var span = stride * (count - 1) + esize;
-    if (start > len || span > len - start) { return 0; }
-    if (stride < esize) { return 0 - 4; }
     var dst = alloc_via(_sr_gl_arena, count * esize + 8);
     if (dst == 0) { return 0; }
     var src = load64(&sl) + start;
@@ -16226,11 +15595,9 @@ fn _sr_gl_items(vi, start, count, esize): i64 {
     return 1;
 }
 
-# Accessor ai's elements of esize bytes, as gltf's accessor Iter yields them, packed: 1 with the buffer in
-# _sr_gl_rd and the count in _sr_gl_rn; 0 for None; −4 where Rust panics. A sparse accessor starts from its view's
-# items (or count zeros without a view) and replaces the item at each sparse index with the next sparse value as
-# gltf merges them: in order, each index compared with the item counter once (an unsorted or repeated index is
-# passed by, as in gltf).
+# Accessor ai's elements of esize bytes, packed: 1 with the buffer in _sr_gl_rd and the count in _sr_gl_rn; 0 when a
+# view it reads is unavailable. A sparse accessor starts from its view's items (or count zeros without a view) and
+# replaces the item at each sparse index (strictly increasing, below count: checked) with its value.
 var _sr_gl_rd = 0;
 var _sr_gl_rn = 0;
 fn _sr_gl_read(ai, esize): i64 {
@@ -16239,22 +15606,11 @@ fn _sr_gl_read(ai, esize): i64 {
     var bv = _sr_jidx(acc, "bufferView");
     var off = _sr_jint_or(acc, "byteOffset", 0);
     var sp = _sr_jopt(acc, "sparse");
-    var r = 0;
-    if (sp == 0) {
-        if (bv < 0) { return 0; }
-        r = _sr_gl_items(bv, off, count, esize);
-        if (r != 1) { return r; }
-        _sr_gl_rd = _sr_gl_items_at;
-        _sr_gl_rn = count;
-        return 1;
-    }
     var base = 0;
     if (bv >= 0) {
-        r = _sr_gl_items(bv, off, count, esize);
-        if (r != 1) { return r; }
+        if (_sr_gl_items(bv, off, count, esize) == 0) { return 0; }
         base = _sr_gl_items_at;
     } else {
-        if (count > 268435456) { return 0; }
         base = alloc_via(_sr_gl_arena, count * esize + 8);
         if (base == 0) { return 0; }
         var z = 0;
@@ -16263,36 +15619,30 @@ fn _sr_gl_read(ai, esize): i64 {
             z = z + 1;
         }
     }
-    var sc = bayan_json_v_int(_sr_jg(sp, "count"));
-    var si = _sr_jg(sp, "indices");
-    var sv = _sr_jg(sp, "values");
-    var ict = bayan_json_v_int(_sr_jg(si, "componentType")) & 0xFFFFFFFF;
-    var isz = 4;
-    if (ict == 5121) { isz = 1; }
-    if (ict == 5123) { isz = 2; }
-    r = _sr_gl_items(_sr_jidx(si, "bufferView"), _sr_jint_or(si, "byteOffset", 0), sc, isz);
-    if (r != 1) { return r; }
-    var ib = _sr_gl_items_at;
-    r = _sr_gl_items(_sr_jidx(sv, "bufferView"), _sr_jint_or(sv, "byteOffset", 0), sc, esize);
-    if (r != 1) { return r; }
-    var vb = _sr_gl_items_at;
-    var next = 0;
-    var c = 0;
-    while (c < count) {
-        if (next < sc) {
-            var ix = load32(ib + next * 4) & 0xFFFFFFFF;
-            if (isz == 1) { ix = load8(ib + next); }
-            if (isz == 2) { ix = load16(ib + next * 2); }
-            if (ix == (c & 0xFFFFFFFF)) {
-                var i = 0;
-                while (i < esize) {
-                    store8(base + c * esize + i, load8(vb + next * esize + i));
-                    i = i + 1;
-                }
-                next = next + 1;
+    if (sp != 0) {
+        var sc = bayan_json_v_int(_sr_jg(sp, "count"));
+        var si = _sr_jg(sp, "indices");
+        var sv = _sr_jg(sp, "values");
+        var ict = bayan_json_v_int(_sr_jg(si, "componentType"));
+        var isz = 4;
+        if (ict == 5121) { isz = 1; }
+        if (ict == 5123) { isz = 2; }
+        if (_sr_gl_items(_sr_jidx(si, "bufferView"), _sr_jint_or(si, "byteOffset", 0), sc, isz) == 0) { return 0; }
+        var ib = _sr_gl_items_at;
+        if (_sr_gl_items(_sr_jidx(sv, "bufferView"), _sr_jint_or(sv, "byteOffset", 0), sc, esize) == 0) { return 0; }
+        var vb = _sr_gl_items_at;
+        var k = 0;
+        while (k < sc) {
+            var ix = load32(ib + k * 4) & 0xFFFFFFFF;
+            if (isz == 1) { ix = load8(ib + k); }
+            if (isz == 2) { ix = load16(ib + k * 2); }
+            var i = 0;
+            while (i < esize) {
+                store8(base + ix * esize + i, load8(vb + k * esize + i));
+                i = i + 1;
             }
+            k = k + 1;
         }
-        c = c + 1;
     }
     _sr_gl_rd = base;
     _sr_gl_rn = count;
@@ -16366,10 +15716,11 @@ fn _sr_gl_attr(at, kind, set): i64 {
 # ── load_gltf_meshes ─────────────────────────────────────────────────────────────────
 
 # The meshes and embedded images of the glTF in [bytes, bytes + len), into out (an SrGltfMeshes) from the allocator a:
-# 0, or SR_ERR_MODEL (sr_gltf_last_error() says why). A primitive that is not a triangle list, or whose index is out
-# of range, is skipped with a WARN event; one with no positions is skipped. Missing normals are (0, 1, 0), missing UVs
-# (0, 0), every colour white, and a mesh's material_index its primitive's material or SR_MATERIAL_NONE. An image is the
-# bytes of its view (copied), or empty for a URI or a view outside the data. Mirrors `load_gltf_meshes`.
+# 0, or SR_ERR_MODEL (sr_gltf_last_error() says why: an invalid document, or data it needs in an external file). A
+# primitive that is not a triangle list is skipped with a WARN event; one with no positions is skipped (§3.7.2.1).
+# Missing normals are (0, 1, 0), missing UVs (0, 0), every colour white, and a mesh's material_index its primitive's
+# material or SR_MATERIAL_NONE. An image is the bytes of its view (copied), or empty for a URI. Mirrors
+# `load_gltf_meshes`.
 fn sr_load_gltf_meshes(bytes, len, a, out): i64 {
     store64(out, 0);
     store64(out + 8, 0);
@@ -16388,10 +15739,6 @@ fn sr_load_gltf_meshes(bytes, len, a, out): i64 {
         store64(imgs + k * 16, 0);
         store64(imgs + k * 16 + 8, 0);
         if (iv >= 0) {
-            if (_sr_jopt(im, "mimeType") == 0) {
-                _sr_gl_fail("an image has a bufferView and no mimeType");
-                return SR_ERR_MODEL;
-            }
             if (_sr_gl_view_slice(iv, &sl) == 1 && load64(&sl + 8) > 0) {
                 var n = load64(&sl + 8);
                 var cp = alloc_via(a, n);
@@ -16404,9 +15751,6 @@ fn sr_load_gltf_meshes(bytes, len, a, out): i64 {
                 store64(imgs + k * 16, cp);
                 store64(imgs + k * 16 + 8, n);
             }
-        } elif (_sr_jopt(im, "uri") == 0) {
-            _sr_gl_fail("an image has neither a bufferView nor a uri");
-            return SR_ERR_MODEL;
         }
         k = k + 1;
     }
@@ -16438,51 +15782,46 @@ fn sr_load_gltf_meshes(bytes, len, a, out): i64 {
     return 0;
 }
 
-# One primitive of load_gltf_meshes into m (an SrMeshData) from a: 1 kept, 0 skipped, −1 an error (where Rust panics).
+# One primitive of load_gltf_meshes into m (an SrMeshData) from a: 1 kept, 0 skipped (not a triangle list, or no
+# positions), −1 an error (data it needs in an external resource, or out of memory).
 fn _sr_gl_primitive(p, a, m): i64 {
-    if ((_sr_jint_or(p, "mode", 4) & 0xFFFFFFFF) != 4) {
+    if (_sr_jint_or(p, "mode", 4) != 4) {
         _sr_warn("soorat::gltf_loader: skipping non-triangle-list glTF primitive");
         return 0;
     }
     var at = _sr_jg(p, "attributes");
-    var r = _sr_gl_read(_sr_gl_attr(at, 1, 0), 12);
-    if (r == 0 - 4) { _sr_gl_fail("POSITION's byteStride is below its element size"); return 0 - 1; }
-    if (r == 0 || _sr_gl_rn == 0) { return 0; }
+    var pa = _sr_gl_attr(at, 1, 0);
+    if (pa < 0) { return 0; }
+    if (_sr_gl_read(pa, 12) == 0) {
+        _sr_gl_fail("POSITION's data is in an external resource, which this loader doesn't read");
+        return 0 - 1;
+    }
     var pos = _sr_gl_rd;
     var n = _sr_gl_rn;
-    if (n > 4294967295) {
-        _sr_warn("soorat::gltf_loader: skipping glTF primitive: too many vertices");
-        return 0;
-    }
     var ix = 0;
     var ni = n;
     var ii = _sr_jidx(p, "indices");
-    var have = 0;
     if (ii >= 0) {
         var ct = _sr_gl_ctype(ii);
-        var isz = 0;
+        var isz = 4;
         if (ct == 5121) { isz = 1; }
         if (ct == 5123) { isz = 2; }
-        if (ct == 5125) { isz = 4; }
-        if (isz == 0) { _sr_gl_fail("an index accessor's componentType is not u8, u16 or u32"); return 0 - 1; }
-        r = _sr_gl_read(ii, isz);
-        if (r == 0 - 4) { _sr_gl_fail("an index view's byteStride is below its element size"); return 0 - 1; }
-        if (r == 1) {
-            have = 1;
-            ni = _sr_gl_rn;
-            ix = alloc_via(a, ni * 4 + 4);
-            if (ix == 0) { _sr_gl_fail("out of memory"); return 0 - 1; }
-            var q = 0;
-            while (q < ni) {
-                var v = load32(_sr_gl_rd + q * 4) & 0xFFFFFFFF;
-                if (isz == 1) { v = load8(_sr_gl_rd + q); }
-                if (isz == 2) { v = load16(_sr_gl_rd + q * 2); }
-                store32(ix + q * 4, v);
-                q = q + 1;
-            }
+        if (_sr_gl_read(ii, isz) == 0) {
+            _sr_gl_fail("the indices' data is in an external resource, which this loader doesn't read");
+            return 0 - 1;
         }
-    }
-    if (have == 0) {
+        ni = _sr_gl_rn;
+        ix = alloc_via(a, ni * 4 + 4);
+        if (ix == 0) { _sr_gl_fail("out of memory"); return 0 - 1; }
+        var q = 0;
+        while (q < ni) {
+            var v = load32(_sr_gl_rd + q * 4) & 0xFFFFFFFF;
+            if (isz == 1) { v = load8(_sr_gl_rd + q); }
+            if (isz == 2) { v = load16(_sr_gl_rd + q * 2); }
+            store32(ix + q * 4, v);
+            q = q + 1;
+        }
+    } else {
         ix = alloc_via(a, n * 4 + 4);
         if (ix == 0) { _sr_gl_fail("out of memory"); return 0 - 1; }
         var g = 0;
@@ -16491,24 +15830,16 @@ fn _sr_gl_primitive(p, a, m): i64 {
             g = g + 1;
         }
     }
-    var b = 0;
-    while (b < ni) {
-        if ((load32(ix + b * 4) & 0xFFFFFFFF) >= n) {
-            _sr_warn("soorat::gltf_loader: skipping glTF primitive: index out of range");
-            return 0;
-        }
-        b = b + 1;
-    }
     var nn = 0;
     var nrm = 0;
     var na = _sr_gl_attr(at, 2, 0);
     if (na >= 0) {
-        r = _sr_gl_read(na, 12);
-        if (r == 0 - 4) { _sr_gl_fail("NORMAL's byteStride is below its element size"); return 0 - 1; }
-        if (r == 1) {
-            nn = _sr_gl_rn;
-            nrm = _sr_gl_rd;
+        if (_sr_gl_read(na, 12) == 0) {
+            _sr_gl_fail("NORMAL's data is in an external resource, which this loader doesn't read");
+            return 0 - 1;
         }
+        nn = _sr_gl_rn;
+        nrm = _sr_gl_rd;
     }
     var nu = 0;
     var uv = 0;
@@ -16516,17 +15847,15 @@ fn _sr_gl_primitive(p, a, m): i64 {
     var ua = _sr_gl_attr(at, 5, 0);
     if (ua >= 0) {
         uct = _sr_gl_ctype(ua);
-        var usz = 0;
-        if (uct == 5126) { usz = 8; }
+        var usz = 8;
         if (uct == 5121) { usz = 2; }
         if (uct == 5123) { usz = 4; }
-        if (usz == 0) { _sr_gl_fail("TEXCOORD_0's componentType is not f32, u8 or u16"); return 0 - 1; }
-        r = _sr_gl_read(ua, usz);
-        if (r == 0 - 4) { _sr_gl_fail("TEXCOORD_0's byteStride is below its element size"); return 0 - 1; }
-        if (r == 1) {
-            nu = _sr_gl_rn;
-            uv = _sr_gl_rd;
+        if (_sr_gl_read(ua, usz) == 0) {
+            _sr_gl_fail("TEXCOORD_0's data is in an external resource, which this loader doesn't read");
+            return 0 - 1;
         }
+        nu = _sr_gl_rn;
+        uv = _sr_gl_rd;
     }
     var vb = alloc_via(a, n * 48 + 8);
     if (vb == 0) { _sr_gl_fail("out of memory"); return 0 - 1; }
@@ -16718,14 +16047,15 @@ fn _sr_gl_joint(nd, ib, j) {
 }
 
 # The skeletons and animation clips of the glTF in [bytes, bytes + len), into out (an SrGltfAnimations) from the
-# allocator a: 0, or SR_ERR_MODEL (sr_gltf_last_error() says why).
-# - Each skin is a skeleton: its joints' parents from the node hierarchy (only joints of the same skin count), their
-#   transforms from the nodes, their inverse binds from the skin's accessor (the identity past its end). More than
-#   SR_MAX_JOINTS joints are all loaded, with a WARN event.
-# - Each animation is a clip (named "unnamed" when it has no name) over the first skin's joints: a channel whose node is
-#   not one of them is skipped (DEBUG), as is a `weights` channel and one whose output can't be read. Its keyframes
-#   are sr_build_keyframes' pairing, CUBICSPLINE tangents kept (ADR 0002 #13); its duration the largest finite last
-#   input time.
+# allocator a: 0, or SR_ERR_MODEL (sr_gltf_last_error() says why: an invalid document, data it needs in an external
+# file, or a joint below a non-joint node below a joint).
+# - Each skin is a skeleton: its joints' parents from the node hierarchy (a joint's parent node, when that is a joint of
+#   the skin), their transforms from the nodes, their inverse binds from the skin's accessor (the identity without
+#   one). More than SR_MAX_JOINTS joints are all loaded, with a WARN event.
+# - Each animation is a clip (named "unnamed" when it has no name) over the first skin's joints: a channel without a
+#   node is ignored, and one whose node is not such a joint is skipped (DEBUG), as is a `weights` channel. Its
+#   keyframes are sr_build_keyframes' pairing, CUBICSPLINE tangents kept (ADR 0002 #13); its duration the largest
+#   last input time of the channels it keeps.
 # Mirrors `load_gltf_animations`.
 fn sr_load_gltf_animations(bytes, len, a, out): i64 {
     store64(out, 0);
@@ -16747,12 +16077,12 @@ fn sr_load_gltf_animations(bytes, len, a, out): i64 {
         var ibm = 0;
         var bi = _sr_jidx(sk, "inverseBindMatrices");
         if (bi >= 0) {
-            var r = _sr_gl_read(bi, 64);
-            if (r == 0 - 4) { _sr_gl_fail("the inverse binds' byteStride is below 64"); return SR_ERR_MODEL; }
-            if (r == 1) {
-                nib = _sr_gl_rn;
-                ibm = _sr_gl_rd;
+            if (_sr_gl_read(bi, 64) == 0) {
+                _sr_gl_fail("the bind matrices' data is in an external resource, which this loader doesn't read");
+                return SR_ERR_MODEL;
             }
+            nib = _sr_gl_rn;
+            ibm = _sr_gl_rd;
         }
         var js = _sr_jg(sk, "joints");
         var nj = _sr_jlen(js);
@@ -16770,18 +16100,34 @@ fn sr_load_gltf_animations(bytes, len, a, out): i64 {
         }
         q = 0;
         while (q < nj) {
-            store64(jon + (bayan_json_v_int(_sr_jat(js, q)) & 0xFFFFFFFF) * 8, q);
+            store64(jon + bayan_json_v_int(_sr_jat(js, q)) * 8, q);
             store64(par + q * 8, 0 - 1);
             q = q + 1;
         }
         q = 0;
         while (q < nj) {
-            var ch = _sr_jopt(_sr_gl_item(SR_GL_C_NODES, bayan_json_v_int(_sr_jat(js, q)) & 0xFFFFFFFF), "children");
+            var ch = _sr_jopt(_sr_gl_item(SR_GL_C_NODES, bayan_json_v_int(_sr_jat(js, q))), "children");
             var c = 0;
             while (ch != 0 && c < _sr_jlen(ch)) {
-                var cj = load64(jon + (bayan_json_v_int(_sr_jat(ch, c)) & 0xFFFFFFFF) * 8);
+                var cj = load64(jon + bayan_json_v_int(_sr_jat(ch, c)) * 8);
                 if (cj >= 0) { store64(par + cj * 8, q); }
                 c = c + 1;
+            }
+            q = q + 1;
+        }
+        # A joint whose parent node is not a joint of the skin but has one above it: SrSkeleton has no place for the
+        # middle node's transform, so the loader refuses it.
+        q = 0;
+        while (q < nj) {
+            if (load64(par + q * 8) < 0) {
+                var up = load64(_sr_gc_par + bayan_json_v_int(_sr_jat(js, q)) * 8);
+                while (up >= 0) {
+                    if (load64(jon + up * 8) >= 0) {
+                        _sr_gl_fail("a joint below a non-joint node below a joint, which a skeleton can't hold");
+                        return SR_ERR_MODEL;
+                    }
+                    up = load64(_sr_gc_par + up * 8);
+                }
             }
             q = q + 1;
         }
@@ -16790,7 +16136,7 @@ fn sr_load_gltf_animations(bytes, len, a, out): i64 {
             var jp = joints + q * 112;
             var ib = ident;
             if (q < nib) { ib = ibm + q * 64; }
-            _sr_gl_joint(_sr_gl_item(SR_GL_C_NODES, bayan_json_v_int(_sr_jat(js, q)) & 0xFFFFFFFF), ib, jp);
+            _sr_gl_joint(_sr_gl_item(SR_GL_C_NODES, bayan_json_v_int(_sr_jat(js, q))), ib, jp);
             store64(jp, load64(par + q * 8));
             q = q + 1;
         }
@@ -16818,7 +16164,8 @@ fn sr_load_gltf_animations(bytes, len, a, out): i64 {
 }
 
 # One animation of sr_load_gltf_animations into the clip cl from a (jon: the first skin's node → joint map, or 0): 1,
-# or 0 on an error (where Rust panics, or out of memory).
+# or 0 on an error (data it needs in an external resource, or out of memory). A channel without a node is ignored
+# (§3.11.2), and its input is read before the channel is kept or skipped.
 fn _sr_gl_clip(an, jon, nn, a, cl): i64 {
     var cs = _sr_jg(an, "channels");
     var ss = _sr_jg(an, "samplers");
@@ -16831,8 +16178,15 @@ fn _sr_gl_clip(an, jon, nn, a, cl): i64 {
         var c = _sr_jat(cs, k);
         k = k + 1;
         var tg = _sr_jg(c, "target");
-        var node = bayan_json_v_int(_sr_jg(tg, "node")) & 0xFFFFFFFF;
-        if (node >= nn) { return _sr_gl_fail("a channel's target node is out of bounds"); }
+        var nv0 = _sr_jg(tg, "node");
+        if (nv0 == 0) { continue; }
+        var node = bayan_json_v_int(nv0);
+        var sm = _sr_jat(ss, bayan_json_v_int(_sr_jg(c, "sampler")));
+        if (_sr_gl_read(_sr_jidx(sm, "input"), 4) == 0) {
+            return _sr_gl_fail("an animation input's data is in an external resource, which this loader doesn't read");
+        }
+        var nt = _sr_gl_rn;
+        var times = _sr_gl_rd;
         var ji = 0 - 1;
         if (jon != 0) { ji = load64(jon + node * 8); }
         if (ji < 0) {
@@ -16844,19 +16198,7 @@ fn _sr_gl_clip(an, jon, nn, a, cl): i64 {
         if (_sr_jstr_is(path, "translation") == 1) { prop = SR_ANIMATION_PROPERTY_TRANSLATION; }
         if (_sr_jstr_is(path, "rotation") == 1) { prop = SR_ANIMATION_PROPERTY_ROTATION; }
         if (_sr_jstr_is(path, "scale") == 1) { prop = SR_ANIMATION_PROPERTY_SCALE; }
-        if (prop < 0) {
-            if (_sr_jstr_is(path, "weights") == 1) { continue; }
-            return _sr_gl_fail("a channel's target path is not translation, rotation, scale or weights");
-        }
-        var sm = _sr_jat(ss, bayan_json_v_int(_sr_jg(c, "sampler")) & 0xFFFFFFFF);
-        var r = _sr_gl_read(_sr_jidx(sm, "input"), 4);
-        if (r == 0 - 4) { return _sr_gl_fail("an input view's byteStride is below 4"); }
-        var nt = 0;
-        var times = 0;
-        if (r == 1) {
-            nt = _sr_gl_rn;
-            times = _sr_gl_rd;
-        }
+        if (prop < 0) { continue; }
         var oa = _sr_jidx(sm, "output");
         var oct = 5126;
         var width = 3;
@@ -16864,15 +16206,13 @@ fn _sr_gl_clip(an, jon, nn, a, cl): i64 {
         if (prop == SR_ANIMATION_PROPERTY_ROTATION) {
             width = 4;
             oct = _sr_gl_ctype(oa);
-            osz = 0;
-            if (oct == 5126) { osz = 16; }
+            osz = 16;
             if (oct == 5120 || oct == 5121) { osz = 4; }
             if (oct == 5122 || oct == 5123) { osz = 8; }
-            if (osz == 0) { return _sr_gl_fail("a rotation output's componentType is u32"); }
         }
-        r = _sr_gl_read(oa, osz);
-        if (r == 0 - 4) { return _sr_gl_fail("an output view's byteStride is below its element size"); }
-        if (r == 0) { continue; }
+        if (_sr_gl_read(oa, osz) == 0) {
+            return _sr_gl_fail("an animation output's data is in an external resource, which this loader doesn't read");
+        }
         var nv = _sr_gl_rn;
         var vals = alloc_via(a, nv * width * 4 + 8);
         var tcopy = alloc_via(a, nt * 4 + 8);
@@ -16925,5 +16265,2624 @@ fn _sr_gl_clip(an, jon, nn, a, cl): i64 {
     store64(cl + 16, dur);
     store64(cl + 24, chs);
     store64(cl + 32, nch);
+    return 1;
+}
+
+# --- gltf_check.cyr ---
+
+# gltf_check.cyr — the glTF 2.0 specification's verdict on a document (Part 0e, ADR 0002 #62).
+#
+# A document that breaks any MUST of the glTF 2.0 specification decidable exactly from its JSON and binary data is
+# refused (SR_ERR_MODEL): the user's decision of 2026-12-02. The model is scripts/oracle/validate.py's `GlModel`, and
+# this file checks in its order, after src/gltf.cyr's `_sr_gl_load` has read the container and bayan the JSON:
+# - the JSON text: UTF-8 throughout and no raw control byte in a string (RFC 8259; bayan reads both, ledger L23);
+# - the schema (the published JSON schemas, each enum closed as the normative Properties Reference lists it): types,
+#   required and dependent properties, ranges, lengths, unique items; `null` is no property's value; an integer MAY
+#   be written `100.0` or `1e2` (JSON Encoding rule 5); `extras` may be anything; every extension an object listed in
+#   `extensionsUsed`; every index in range;
+# - the prose: the asset's version, buffers (a GLB's BIN chunk, `data:` URLs), buffer views, accessors (bounds,
+#   alignment, strides, sparse indices, min/max equal to the data), meshes (the attribute, index and morph tables,
+#   counts per topology, finite data, joints and weights), the node hierarchy and matrices, skins, animations,
+#   cameras and materials' texture coordinates.
+# Not checked: "close to one" (a matrix's normalized determinant; only zero is refused) and "unit within the margin of
+# floating-point precision" (rotations), which have no exact test, and image contents.
+#
+# Numbers are exact. bayan's tree holds a number with a fraction or an exponent as the binary64 nearest it. Rounding to
+# nearest is monotonic and the schema's bounds (0, ±1) are binary64s, so that binary64 decides a comparison unless it
+# equals the bound (or the other number), and a binary64 that isn't an integer decides integrality. Only then is the
+# node paired with its text (the n-th FLOAT node in document order with the n-th such token, both found on the first
+# such question) and decided on the decimal: `4.0000000000000000001` is no integer, and `1.00000000000000000001` is
+# above 1.
+#
+# Part of the `[lib.gltf]` profile with src/gltf.cyr, whose state (the root, the collections, the BIN chunk, the decode
+# arena) it reads. Per-document tables live on the decode arena, reset by each load.
+
+# ── per-document state ─────────────────────────────────────────────────────────────────
+
+var _sr_gc_used = 0;     # the root's extensionsUsed array, or 0
+var _sr_gc_nsamp = 0;    # the animation being checked: its sampler count (a channel's `sampler` bound)
+var _sr_gc_iv = 0;       # the value of the integer _sr_gc_int last accepted
+var _sr_gc_vmaj = 0;     # the version string _sr_gc_version last read
+var _sr_gc_vmin = 0;
+var _sr_gc_bdp = 0;      # per buffer: its data, and the data's length (−1: unavailable)
+var _sr_gc_bdl = 0;
+var _sr_gc_use = 0;      # per accessor: _SR_GU_* bits
+var _sr_gc_el = 0;       # per accessor: its elements' raw components (count × components i64), 0 when unavailable
+var _sr_gc_at = 0;       # per accessor: type (_SR_GT_*), count, componentType, normalized
+var _sr_gc_ac = 0;
+var _sr_gc_act = 0;
+var _sr_gc_an = 0;
+var _sr_gc_vk = 0;       # per view: _SR_GK_* bits, attribute accessors, and 1 when an accessor or sparse refers to it
+var _sr_gc_vn = 0;
+var _sr_gc_vx = 0;
+var _sr_gc_par = 0;      # per node: parent (−1 for none) and root
+var _sr_gc_rt = 0;
+var _sr_gc_mt = 0;       # per mesh: morph targets
+var _sr_gc_ntok = 0;     # the JSON's number tokens with a fraction or an exponent: count, starts and lengths, and the
+var _sr_gc_tks = 0;      # FLOAT nodes bayan built from them, both in document order
+var _sr_gc_tkl = 0;
+var _sr_gc_tkn = 0;
+var _sr_gc_tkk = 0;
+var _sr_gc_tkmono = 0;   # 1 when the nodes' addresses increase with the tokens (bayan allocates in document order)
+var _sr_gc_jp = 0;       # the JSON text, and 1 once its tokens are paired with the nodes
+var _sr_gc_jl = 0;
+var _sr_gc_tkdone = 0;
+
+enum SrGltfUse {
+    _SR_GU_INDEX = 1;
+    _SR_GU_ATTR = 2;
+    _SR_GU_IBM = 4;
+    _SR_GU_INPUT = 8;
+    _SR_GU_OUTPUT = 16;
+}
+
+enum SrGltfViewKind {
+    _SR_GK_INDEX = 1;
+    _SR_GK_ATTR = 2;
+    _SR_GK_IBM = 4;
+    _SR_GK_OTHER = 8;
+    _SR_GK_SPARSE = 16;
+    _SR_GK_IMAGE = 32;
+}
+
+enum SrGltfType {
+    _SR_GT_SCALAR = 1;
+    _SR_GT_VEC2 = 2;
+    _SR_GT_VEC3 = 3;
+    _SR_GT_VEC4 = 4;
+    _SR_GT_MAT2 = 5;
+    _SR_GT_MAT3 = 6;
+    _SR_GT_MAT4 = 7;
+}
+
+# The integer enums.
+enum SrGltfEnumI {
+    _SR_GE_COMPONENT = 1;
+    _SR_GE_INDEX = 2;
+    _SR_GE_MODE = 3;
+    _SR_GE_TARGET = 4;
+    _SR_GE_MAG = 5;
+    _SR_GE_MIN = 6;
+    _SR_GE_WRAP = 7;
+}
+
+# The string enums.
+enum SrGltfEnumS {
+    _SR_GS_TYPE = 1;
+    _SR_GS_PATH = 2;
+    _SR_GS_INTERP = 3;
+    _SR_GS_ALPHA = 4;
+    _SR_GS_CAMERA = 5;
+    _SR_GS_MIME = 6;
+}
+
+# Number ranges: any, [0, 1], > 0, ≥ 0, [−1, 1].
+enum SrGltfRange {
+    _SR_GR_ANY = 0;
+    _SR_GR_UNIT = 1;
+    _SR_GR_POS = 2;
+    _SR_GR_NONNEG = 3;
+    _SR_GR_SUNIT = 4;
+}
+
+# ── values ─────────────────────────────────────────────────────────────────────────────
+
+# 1 when v is an integer (an INT, or a FLOAT whose decimal is integral: `100.0`, `1e2`), its value in _sr_gc_iv (2^62
+# in magnitude past 10^18, which every bound refuses).
+#must_use
+fn _sr_gc_int(v): i64 {
+    var t = _sr_jtag(v);
+    if (t == JTAG_INT) {
+        _sr_gc_iv = bayan_json_v_int(v);
+        return 1;
+    }
+    if (t != JTAG_FLOAT) { return 0; }
+    var y: f64 = bayan_json_v_float(v);
+    var lim: f64 = 0x43D0000000000000;
+    var nlim: f64 = 0xC3D0000000000000;
+    if (y > nlim && y < lim) {
+        var yi: f64 = f64_from(f64_to(y));
+        if (yi != y) { return 0; }
+    } elif (y != y) {
+        return 0;
+    }
+    var d[32];
+    if (_sr_gc_dec(v, &d) == 0) { return 0; }
+    var dl = load64(&d + 16);
+    var e = load64(&d + 24);
+    if (dl == 0) {
+        _sr_gc_iv = 0;
+        return 1;
+    }
+    if (dl > e) { return 0; }
+    var n = 4611686018427387904;
+    if (e <= 18) {
+        n = 0;
+        var i = 0;
+        while (i < e) {
+            var dig = 0;
+            if (i < dl) { dig = load8(load64(&d + 8) + i) - 48; }
+            n = n * 10 + dig;
+            i = i + 1;
+        }
+    }
+    if (load64(&d) == 1) { n = 0 - n; }
+    _sr_gc_iv = n;
+    return 1;
+}
+
+# 1 when v is a JSON number.
+#must_use
+fn _sr_gc_is_num(v): i64 {
+    var t = _sr_jtag(v);
+    if (t == JTAG_INT || t == JTAG_FLOAT) { return 1; }
+    return 0;
+}
+
+# A number's value as f64 bits (an integer through f64, rounded as JSON Encoding rule 7 reads it).
+#must_use
+fn _sr_gc_val(v): i64 {
+    if (_sr_jtag(v) == JTAG_INT) { return f64_from(bayan_json_v_int(v)); }
+    return bayan_json_v_float(v);
+}
+
+# A number's value narrowed to f32 bits (its binary64, then once to f32).
+#must_use
+fn _sr_gc_f32(v): i64 {
+    var x: f64 = _sr_gc_val(v);
+    return f32_from(x);
+}
+
+# 1 when the number v lies in range r (_SR_GR_*), exactly.
+#must_use
+fn _sr_gc_in_range(v, r): i64 {
+    if (r == _SR_GR_ANY) { return 1; }
+    if (r == _SR_GR_POS) {
+        if (_sr_gc_cmp_c(v, 0) > 0) { return 1; }
+        return 0;
+    }
+    if (r == _SR_GR_SUNIT) {
+        if (_sr_gc_cmp_c(v, 0 - 1) < 0) { return 0; }
+    } elif (_sr_gc_cmp_c(v, 0) < 0) {
+        return 0;
+    }
+    if (r == _SR_GR_NONNEG) { return 1; }
+    if (_sr_gc_cmp_c(v, 1) > 0) { return 0; }
+    return 1;
+}
+
+# 1 when the integer x is a value of the integer enum e.
+#must_use
+fn _sr_gc_enum_ok(e, x): i64 {
+    if (e == _SR_GE_COMPONENT) {
+        if (x >= 5120 && x <= 5123) { return 1; }
+        if (x == 5125 || x == 5126) { return 1; }
+        return 0;
+    }
+    if (e == _SR_GE_INDEX) {
+        if (x == 5121 || x == 5123 || x == 5125) { return 1; }
+        return 0;
+    }
+    if (e == _SR_GE_MODE) {
+        if (x >= 0 && x <= 6) { return 1; }
+        return 0;
+    }
+    if (e == _SR_GE_TARGET) {
+        if (x == 34962 || x == 34963) { return 1; }
+        return 0;
+    }
+    if (e == _SR_GE_MAG) {
+        if (x == 9728 || x == 9729) { return 1; }
+        return 0;
+    }
+    if (e == _SR_GE_MIN) {
+        if (x == 9728 || x == 9729) { return 1; }
+        if (x >= 9984 && x <= 9987) { return 1; }
+        return 0;
+    }
+    if (x == 10497 || x == 33071 || x == 33648) { return 1; }
+    return 0;
+}
+
+# 1 when the string node s is a value of the string enum e.
+#must_use
+fn _sr_gc_senum_ok(e, s): i64 {
+    if (e == _SR_GS_TYPE) {
+        if (_sr_gc_type_of(s) > 0) { return 1; }
+        return 0;
+    }
+    if (e == _SR_GS_PATH) {
+        if (_sr_gc_path_of(s) >= 0) { return 1; }
+        return 0;
+    }
+    if (e == _SR_GS_INTERP) {
+        if (_sr_jstr_is(s, "LINEAR") == 1 || _sr_jstr_is(s, "STEP") == 1) { return 1; }
+        return _sr_jstr_is(s, "CUBICSPLINE");
+    }
+    if (e == _SR_GS_ALPHA) {
+        if (_sr_jstr_is(s, "OPAQUE") == 1 || _sr_jstr_is(s, "MASK") == 1) { return 1; }
+        return _sr_jstr_is(s, "BLEND");
+    }
+    if (e == _SR_GS_CAMERA) {
+        if (_sr_jstr_is(s, "perspective") == 1) { return 1; }
+        return _sr_jstr_is(s, "orthographic");
+    }
+    if (_sr_jstr_is(s, "image/jpeg") == 1) { return 1; }
+    return _sr_jstr_is(s, "image/png");
+}
+
+# An accessor type string's _SR_GT_* code, or 0.
+#must_use
+fn _sr_gc_type_of(s): i64 {
+    if (_sr_jstr_is(s, "SCALAR") == 1) { return _SR_GT_SCALAR; }
+    if (_sr_jstr_is(s, "VEC2") == 1) { return _SR_GT_VEC2; }
+    if (_sr_jstr_is(s, "VEC3") == 1) { return _SR_GT_VEC3; }
+    if (_sr_jstr_is(s, "VEC4") == 1) { return _SR_GT_VEC4; }
+    if (_sr_jstr_is(s, "MAT2") == 1) { return _SR_GT_MAT2; }
+    if (_sr_jstr_is(s, "MAT3") == 1) { return _SR_GT_MAT3; }
+    if (_sr_jstr_is(s, "MAT4") == 1) { return _SR_GT_MAT4; }
+    return 0;
+}
+
+# An animation path's code (0 translation, 1 rotation, 2 scale, 3 weights), or −1.
+#must_use
+fn _sr_gc_path_of(s): i64 {
+    if (_sr_jstr_is(s, "translation") == 1) { return 0; }
+    if (_sr_jstr_is(s, "rotation") == 1) { return 1; }
+    if (_sr_jstr_is(s, "scale") == 1) { return 2; }
+    if (_sr_jstr_is(s, "weights") == 1) { return 3; }
+    return 0 - 1;
+}
+
+# The components of an accessor type.
+#must_use
+fn _sr_gc_ncomp(t): i64 {
+    if (t <= _SR_GT_VEC4) { return t; }
+    if (t == _SR_GT_MAT2) { return 4; }
+    if (t == _SR_GT_MAT3) { return 9; }
+    return 16;
+}
+
+# A componentType's byte size.
+#must_use
+fn _sr_gc_csize(ct): i64 {
+    if (ct == 5120 || ct == 5121) { return 1; }
+    if (ct == 5122 || ct == 5123) { return 2; }
+    return 4;
+}
+
+# An element's byte size (§3.6.2.3: a matrix's columns each padded to 4 bytes).
+#must_use
+fn _sr_gc_esize(ct, t): i64 {
+    var cs = _sr_gc_csize(ct);
+    if (t <= _SR_GT_VEC4) { return cs * t; }
+    var n = t - 3;
+    return n * (((cs * n + 3) / 4) * 4);
+}
+
+# Component k's byte offset within an element.
+#must_use
+fn _sr_gc_coff(ct, t, k): i64 {
+    var cs = _sr_gc_csize(ct);
+    if (t <= _SR_GT_VEC4) { return k * cs; }
+    var n = t - 3;
+    return (k / n) * (((cs * n + 3) / 4) * 4) + (k % n) * cs;
+}
+
+# ── the JSON text ──────────────────────────────────────────────────────────────────────
+
+# 1 when [p, p + n) is UTF-8 (no overlong form, surrogate, or code point past U+10FFFF) with no raw byte below 0x20
+# inside a string (RFC 8259 §7–8): what bayan, which reads both (L23), leaves to the caller.
+fn _sr_gc_text(p, n): i64 {
+    var i = 0;
+    var in_str = 0;
+    while (i < n) {
+        var c = load8(p + i);
+        if (c < 128) {
+            if (in_str == 1) {
+                if (c < 32) { return _sr_gl_fail("a raw control byte in a JSON string"); }
+                if (c == 92) {
+                    i = i + 1;
+                } elif (c == 34) {
+                    in_str = 0;
+                }
+            } elif (c == 34) {
+                in_str = 1;
+            }
+            i = i + 1;
+            continue;
+        }
+        var need = 0;
+        var cp = 0;
+        var lo = 0;
+        if (c >= 0xC2 && c <= 0xDF) {
+            need = 1;
+            cp = c & 0x1F;
+            lo = 0x80;
+        } elif (c >= 0xE0 && c <= 0xEF) {
+            need = 2;
+            cp = c & 0x0F;
+            lo = 0x800;
+        } elif (c >= 0xF0 && c <= 0xF4) {
+            need = 3;
+            cp = c & 0x07;
+            lo = 0x10000;
+        } else {
+            return _sr_gl_fail("the JSON is not UTF-8");
+        }
+        if (i + need > n - 1) { return _sr_gl_fail("the JSON is not UTF-8"); }
+        var k = 1;
+        while (k <= need) {
+            var d = load8(p + i + k);
+            if ((d & 0xC0) != 0x80) { return _sr_gl_fail("the JSON is not UTF-8"); }
+            cp = (cp << 6) | (d & 0x3F);
+            k = k + 1;
+        }
+        if (cp < lo || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+            return _sr_gl_fail("the JSON is not UTF-8");
+        }
+        i = i + need + 1;
+    }
+    _sr_gc_jp = p;
+    _sr_gc_jl = n;
+    _sr_gc_tkdone = 0;
+    return 1;
+}
+
+# Pairs the text's fraction-or-exponent tokens with bayan's FLOAT nodes, once per document: 1, or 0 on a failure.
+fn _sr_gc_pair(): i64 {
+    if (_sr_gc_tkdone == 1) { return 1; }
+    _sr_gc_tkdone = 1;
+    if (_sr_gc_tokens(_sr_gc_jp, _sr_gc_jl) == 0) { return 0; }
+    _sr_gc_tkk = 0;
+    _sr_gc_tkmono = 1;
+    if (_sr_gc_walk(_sr_gl_root) == 0) { return 0; }
+    if (_sr_gc_tkk != _sr_gc_ntok) { return _sr_gl_fail("internal: fewer numbers in the tree than in the text"); }
+    return 1;
+}
+
+# Records the start and length of each number token with a fraction or an exponent in [p, p + n) (outside strings),
+# in document order, on the decode arena.
+fn _sr_gc_tokens(p, n): i64 {
+    var pass = 0;
+    while (pass < 2) {
+        var i = 0;
+        var in_str = 0;
+        var k = 0;
+        while (i < n) {
+            var c = load8(p + i);
+            if (in_str == 1) {
+                if (c == 92) {
+                    i = i + 1;
+                } elif (c == 34) {
+                    in_str = 0;
+                }
+                i = i + 1;
+                continue;
+            }
+            if (c == 34) {
+                in_str = 1;
+                i = i + 1;
+                continue;
+            }
+            if (c == 45 || (c >= 48 && c <= 57)) {
+                var st = i;
+                var fl = 0;
+                while (i < n) {
+                    var d = load8(p + i);
+                    if (d == 46 || d == 101 || d == 69) { fl = 1; }
+                    if ((d >= 48 && d <= 57) || d == 46 || d == 101 || d == 69 || d == 43 || d == 45) {
+                        i = i + 1;
+                    } else {
+                        break;
+                    }
+                }
+                if (fl == 1) {
+                    if (pass == 1) {
+                        store64(_sr_gc_tks + k * 8, p + st);
+                        store64(_sr_gc_tkl + k * 8, i - st);
+                    }
+                    k = k + 1;
+                }
+                continue;
+            }
+            i = i + 1;
+        }
+        if (pass == 0) {
+            _sr_gc_ntok = k;
+            _sr_gc_tks = alloc_via(_sr_gl_arena, k * 8 + 8);
+            _sr_gc_tkl = alloc_via(_sr_gl_arena, k * 8 + 8);
+            _sr_gc_tkn = alloc_via(_sr_gl_arena, k * 8 + 8);
+            if (_sr_gc_tks == 0 || _sr_gc_tkl == 0 || _sr_gc_tkn == 0) { return _sr_gl_fail("out of memory"); }
+        }
+        pass = pass + 1;
+    }
+    return 1;
+}
+
+# Pairs the FLOAT nodes under v, in document order (arrays in order, objects' members in order), with the tokens.
+fn _sr_gc_walk(v): i64 {
+    var t = _sr_jtag(v);
+    var i = 0;
+    if (t == JTAG_FLOAT) {
+        if (_sr_gc_tkk >= _sr_gc_ntok) { return _sr_gl_fail("internal: more numbers in the tree than in the text"); }
+        if (_sr_gc_tkk > 0 && v <= load64(_sr_gc_tkn + (_sr_gc_tkk - 1) * 8)) { _sr_gc_tkmono = 0; }
+        store64(_sr_gc_tkn + _sr_gc_tkk * 8, v);
+        _sr_gc_tkk = _sr_gc_tkk + 1;
+    } elif (t == JTAG_ARR) {
+        while (i < _sr_jlen(v)) {
+            if (_sr_gc_walk(_sr_jat(v, i)) == 0) { return 0; }
+            i = i + 1;
+        }
+    } elif (t == JTAG_OBJ) {
+        while (i < bayan_json_v_obj_len(v)) {
+            if (_sr_gc_walk(bayan_json_v_obj_val(v, i)) == 0) { return 0; }
+            i = i + 1;
+        }
+    }
+    return 1;
+}
+
+# The token index of the FLOAT node v, or −1.
+#must_use
+fn _sr_gc_tok_of(v): i64 {
+    if (_sr_gc_tkmono == 1) {
+        var lo = 0;
+        var hi = _sr_gc_ntok - 1;
+        while (lo <= hi) {
+            var mid = (lo + hi) / 2;
+            var x = load64(_sr_gc_tkn + mid * 8);
+            if (x == v) { return mid; }
+            if (x < v) { lo = mid + 1; } else { hi = mid - 1; }
+        }
+        return 0 - 1;
+    }
+    var k = 0;
+    while (k < _sr_gc_ntok) {
+        if (load64(_sr_gc_tkn + k * 8) == v) { return k; }
+        k = k + 1;
+    }
+    return 0 - 1;
+}
+
+# ── exact decimals ─────────────────────────────────────────────────────────────────────
+# A decimal d (32 bytes): +0 sign (1 negative), +8 its significant digits (ASCII, no leading or trailing zero; none
+# for zero), +16 their count, +24 the exponent E, the value being 0.<digits> · 10^E.
+
+# The number node v as a decimal into d: an INT's digits, or a FLOAT's token text.
+fn _sr_gc_dec(v, d): i64 {
+    var buf = alloc_via(_sr_gl_arena, 32);
+    if (buf == 0) { return _sr_gl_fail("out of memory"); }
+    store64(d, 0);
+    if (_sr_jtag(v) == JTAG_INT) {
+        var x = bayan_json_v_int(v);
+        if (x < 0) { store64(d, 1); }
+        var tmp[24];
+        var n = 0;
+        while (x != 0) {
+            var r = x % 10;
+            if (r < 0) { r = 0 - r; }
+            store8(&tmp + n, 48 + r);
+            x = x / 10;
+            n = n + 1;
+        }
+        var i = 0;
+        while (i < n) {
+            store8(buf + i, load8(&tmp + n - 1 - i));
+            i = i + 1;
+        }
+        while (n > 0 && load8(buf + n - 1) == 48) { n = n - 1; }
+        store64(d + 8, buf);
+        store64(d + 16, n);
+        store64(d + 24, 0);
+        if (n > 0) {
+            var e = 0;
+            var y = bayan_json_v_int(v);
+            while (y != 0) {
+                y = y / 10;
+                e = e + 1;
+            }
+            store64(d + 24, e);
+        }
+        return 1;
+    }
+    if (_sr_gc_pair() == 0) { return 0; }
+    var k = _sr_gc_tok_of(v);
+    if (k < 0) { return _sr_gl_fail("internal: a number with no token"); }
+    var p = load64(_sr_gc_tks + k * 8);
+    var l = load64(_sr_gc_tkl + k * 8);
+    var dg = alloc_via(_sr_gl_arena, l + 8);
+    if (dg == 0) { return _sr_gl_fail("out of memory"); }
+    var j = 0;
+    if (load8(p) == 45) {
+        store64(d, 1);
+        j = 1;
+    }
+    var dl = 0;
+    var ex = 0;
+    while (j < l && load8(p + j) >= 48 && load8(p + j) <= 57) {
+        store8(dg + dl, load8(p + j));
+        dl = dl + 1;
+        ex = ex + 1;
+        j = j + 1;
+    }
+    if (j < l && load8(p + j) == 46) {
+        j = j + 1;
+        while (j < l && load8(p + j) >= 48 && load8(p + j) <= 57) {
+            store8(dg + dl, load8(p + j));
+            dl = dl + 1;
+            j = j + 1;
+        }
+    }
+    if (j < l && (load8(p + j) == 101 || load8(p + j) == 69)) {
+        j = j + 1;
+        var sg = 1;
+        if (j < l && load8(p + j) == 45) {
+            sg = 0 - 1;
+            j = j + 1;
+        } elif (j < l && load8(p + j) == 43) {
+            j = j + 1;
+        }
+        var ev = 0;
+        while (j < l) {
+            if (ev < 1000000000) { ev = ev * 10 + load8(p + j) - 48; }
+            j = j + 1;
+        }
+        ex = ex + sg * ev;
+    }
+    var s0 = 0;
+    while (s0 < dl && load8(dg + s0) == 48) {
+        s0 = s0 + 1;
+        ex = ex - 1;
+    }
+    dl = dl - s0;
+    while (dl > 0 && load8(dg + s0 + dl - 1) == 48) { dl = dl - 1; }
+    store64(d + 8, dg + s0);
+    store64(d + 16, dl);
+    store64(d + 24, ex);
+    return 1;
+}
+
+# sign(a − b) for decimals.
+#must_use
+fn _sr_gc_dcmp(a, b): i64 {
+    var sa = 0;
+    var sb = 0;
+    if (load64(a + 16) > 0) {
+        sa = 1;
+        if (load64(a) == 1) { sa = 0 - 1; }
+    }
+    if (load64(b + 16) > 0) {
+        sb = 1;
+        if (load64(b) == 1) { sb = 0 - 1; }
+    }
+    if (sa != sb) {
+        if (sa > sb) { return 1; }
+        return 0 - 1;
+    }
+    if (sa == 0) { return 0; }
+    var r = 0;
+    if (load64(a + 24) != load64(b + 24)) {
+        r = 0 - 1;
+        if (load64(a + 24) > load64(b + 24)) { r = 1; }
+    } else {
+        var pa = load64(a + 8);
+        var pb = load64(b + 8);
+        var la = load64(a + 16);
+        var lb = load64(b + 16);
+        var i = 0;
+        while (r == 0 && i < la && i < lb) {
+            if (load8(pa + i) > load8(pb + i)) { r = 1; }
+            if (load8(pa + i) < load8(pb + i)) { r = 0 - 1; }
+            i = i + 1;
+        }
+        if (r == 0 && la > lb) { r = 1; }
+        if (r == 0 && la < lb) { r = 0 - 1; }
+    }
+    return sa * r;
+}
+
+# sign(v − c) for the number node v and c ∈ {−1, 0, 1}, exactly.
+#must_use
+fn _sr_gc_cmp_c(v, c): i64 {
+    if (_sr_jtag(v) == JTAG_INT) {
+        var x = bayan_json_v_int(v);
+        if (x > c) { return 1; }
+        if (x < c) { return 0 - 1; }
+        return 0;
+    }
+    var y: f64 = bayan_json_v_float(v);
+    var cf: f64 = f64_from(c);
+    if (y > cf) { return 1; }
+    if (y < cf) { return 0 - 1; }
+    var d[32];
+    if (_sr_gc_dec(v, &d) == 0) { return 0; }
+    var k[32];
+    store64(&k, 0);
+    store64(&k + 8, "1");
+    store64(&k + 16, 1);
+    store64(&k + 24, 1);
+    if (c == 0) { store64(&k + 16, 0); }
+    if (c < 0) { store64(&k, 1); }
+    return _sr_gc_dcmp(&d, &k);
+}
+
+# sign(a − b) for number nodes, exactly.
+#must_use
+fn _sr_gc_cmp(a, b): i64 {
+    var x: f64 = _sr_gc_val(a);
+    var y: f64 = _sr_gc_val(b);
+    if (x > y) { return 1; }
+    if (x < y) { return 0 - 1; }
+    var da[32];
+    var db[32];
+    if (_sr_gc_dec(a, &da) == 0 || _sr_gc_dec(b, &db) == 0) { return 0; }
+    return _sr_gc_dcmp(&da, &db);
+}
+
+# ── the schema ─────────────────────────────────────────────────────────────────────────
+
+# obj's member key, or 0 when absent (a failure when req is 1). A null is a value, and every check below refuses it.
+fn _sr_gs_get(o, key, req): i64 {
+    var v = _sr_jg(o, key);
+    if (v == 0 && req == 1) { return _sr_gl_fail("a required property is missing"); }
+    return v;
+}
+
+# An index into a collection of n elements.
+fn _sr_gs_id(o, key, req, n): i64 {
+    var v = _sr_gs_get(o, key, req);
+    if (v == 0) { return 0; }
+    if (_sr_gc_int(v) == 0 || _sr_gc_iv < 0) { return _sr_gl_fail("an index is not a non-negative integer"); }
+    if (_sr_gc_iv >= n) { return _sr_gl_fail("an index is out of range"); }
+    return v;
+}
+
+# An integer of at least lo.
+fn _sr_gs_int(o, key, req, lo): i64 {
+    var v = _sr_gs_get(o, key, req);
+    if (v == 0) { return 0; }
+    if (_sr_gc_int(v) == 0) { return _sr_gl_fail("an integer property is not an integer"); }
+    if (_sr_gc_iv < lo) { return _sr_gl_fail("an integer property is below its minimum"); }
+    return v;
+}
+
+# A buffer view's byteStride: an integer from 4 to 252, a multiple of 4.
+fn _sr_gs_stride(o): i64 {
+    var v = _sr_gs_int(o, "byteStride", 0, 4);
+    if (v == 0) { return 0; }
+    if (_sr_gc_iv > 252) { return _sr_gl_fail("byteStride is above 252"); }
+    if (_sr_gc_iv % 4 != 0) { return _sr_gl_fail("byteStride is not a multiple of 4"); }
+    return v;
+}
+
+# A value of the integer enum e.
+fn _sr_gs_enum(o, key, req, e): i64 {
+    var v = _sr_gs_get(o, key, req);
+    if (v == 0) { return 0; }
+    if (_sr_gc_int(v) == 0) { return _sr_gl_fail("an enum property is not an integer"); }
+    if (_sr_gc_enum_ok(e, _sr_gc_iv) == 0) { return _sr_gl_fail("an enum property has a value not allowed"); }
+    return v;
+}
+
+# A number in range r.
+fn _sr_gs_num(o, key, req, r): i64 {
+    var v = _sr_gs_get(o, key, req);
+    if (v == 0) { return 0; }
+    if (_sr_gc_is_num(v) == 0) { return _sr_gl_fail("a number property is not a number"); }
+    if (_sr_gc_in_range(v, r) == 0) { return _sr_gl_fail("a number property is out of its range"); }
+    return v;
+}
+
+# A string.
+fn _sr_gs_str(o, key, req): i64 {
+    var v = _sr_gs_get(o, key, req);
+    if (v == 0) { return 0; }
+    if (_sr_jtag(v) != JTAG_STR) { return _sr_gl_fail("a string property is not a string"); }
+    return v;
+}
+
+# A value of the string enum e.
+fn _sr_gs_senum(o, key, req, e): i64 {
+    var v = _sr_gs_str(o, key, req);
+    if (v == 0) { return 0; }
+    if (_sr_gc_senum_ok(e, v) == 0) { return _sr_gl_fail("an enum property has a value not allowed"); }
+    return v;
+}
+
+# The digits run of a version part at [p + i, p + l): its end, or −1 (`0`, or 1–9 digits without a leading zero).
+fn _sr_gc_vpart(p, i, l): i64 {
+    var k = i;
+    while (k < l && load8(p + k) >= 48 && load8(p + k) <= 57) { k = k + 1; }
+    if (k == i || k - i > 9) { return 0 - 1; }
+    if (k - i > 1 && load8(p + i) == 48) { return 0 - 1; }
+    return k;
+}
+
+# 1 when the string node s is `<major>.<minor>` (the asset version pattern), the parts in _sr_gc_vmaj, _sr_gc_vmin
+# (both −1 when it is not).
+#must_use
+fn _sr_gc_version(s): i64 {
+    _sr_gc_vmaj = 0 - 1;
+    _sr_gc_vmin = 0 - 1;
+    var t = bayan_json_v_str(s);
+    var p = str_data(t);
+    var l = str_len(t);
+    var a = _sr_gc_vpart(p, 0, l);
+    if (a < 0 || a >= l || load8(p + a) != 46) { return 0; }
+    var b = _sr_gc_vpart(p, a + 1, l);
+    if (b != l) { return 0; }
+    var x = 0;
+    var k = 0;
+    while (k < a) {
+        x = x * 10 + load8(p + k) - 48;
+        k = k + 1;
+    }
+    var y = 0;
+    k = a + 1;
+    while (k < l) {
+        y = y * 10 + load8(p + k) - 48;
+        k = k + 1;
+    }
+    _sr_gc_vmaj = x;
+    _sr_gc_vmin = y;
+    return 1;
+}
+
+# A version string.
+fn _sr_gs_version(o, key, req): i64 {
+    var v = _sr_gs_str(o, key, req);
+    if (v == 0) { return 0; }
+    if (_sr_gc_version(v) == 0) { return _sr_gl_fail("a version is not <major>.<minor>"); }
+    return v;
+}
+
+# A boolean.
+fn _sr_gs_bool(o, key): i64 {
+    var v = _sr_gs_get(o, key, 0);
+    if (v == 0) { return 0; }
+    if (_sr_jtag(v) != JTAG_BOOL) { return _sr_gl_fail("a boolean property is not a boolean"); }
+    return v;
+}
+
+# An object, checked by the validator vf.
+fn _sr_gs_obj(o, key, req, vf): i64 {
+    var v = _sr_gs_get(o, key, req);
+    if (v == 0) { return 0; }
+    if (_sr_jtag(v) != JTAG_OBJ) { return _sr_gl_fail("an object property is not an object"); }
+    fncall1(vf, v);
+    return v;
+}
+
+# A non-empty array of objects, each checked by vf.
+fn _sr_gs_objs(o, key, req, vf): i64 {
+    var v = _sr_gs_get(o, key, req);
+    if (v == 0) { return 0; }
+    if (_sr_jtag(v) != JTAG_ARR) { return _sr_gl_fail("an array property is not an array"); }
+    var n = _sr_jlen(v);
+    if (n < 1) { return _sr_gl_fail("an array property is empty"); }
+    var i = 0;
+    while (i < n) {
+        var e = _sr_jat(v, i);
+        if (_sr_jtag(e) != JTAG_OBJ) { return _sr_gl_fail("an array holds a non-object"); }
+        fncall1(vf, e);
+        i = i + 1;
+    }
+    return v;
+}
+
+# A non-empty array of distinct indices into a collection of n elements.
+fn _sr_gs_ids(o, key, req, n): i64 {
+    var v = _sr_gs_get(o, key, req);
+    if (v == 0) { return 0; }
+    if (_sr_jtag(v) != JTAG_ARR) { return _sr_gl_fail("an array property is not an array"); }
+    var m = _sr_jlen(v);
+    if (m < 1) { return _sr_gl_fail("an array property is empty"); }
+    var seen = alloc_via(_sr_gl_arena, n + 8);
+    if (seen == 0) { return _sr_gl_fail("out of memory"); }
+    var z = 0;
+    while (z < n) {
+        store8(seen + z, 0);
+        z = z + 1;
+    }
+    var i = 0;
+    while (i < m) {
+        var e = _sr_jat(v, i);
+        if (_sr_gc_int(e) == 0 || _sr_gc_iv < 0) { return _sr_gl_fail("an index is not a non-negative integer"); }
+        if (_sr_gc_iv >= n) { return _sr_gl_fail("an index is out of range"); }
+        if (load8(seen + _sr_gc_iv) != 0) { return _sr_gl_fail("an array's items are not unique"); }
+        store8(seen + _sr_gc_iv, 1);
+        i = i + 1;
+    }
+    return v;
+}
+
+# An array of lo to hi numbers (hi < 0: no maximum), each in range r.
+fn _sr_gs_nums(o, key, req, lo, hi, r): i64 {
+    var v = _sr_gs_get(o, key, req);
+    if (v == 0) { return 0; }
+    if (_sr_jtag(v) != JTAG_ARR) { return _sr_gl_fail("an array property is not an array"); }
+    var m = _sr_jlen(v);
+    if (m < lo) { return _sr_gl_fail("an array property has too few items"); }
+    if (hi >= 0 && m > hi) { return _sr_gl_fail("an array property has too many items"); }
+    var i = 0;
+    while (i < m) {
+        var e = _sr_jat(v, i);
+        if (_sr_gc_is_num(e) == 0) { return _sr_gl_fail("a number array holds a non-number"); }
+        if (_sr_gc_in_range(e, r) == 0) { return _sr_gl_fail("a number is out of its range"); }
+        i = i + 1;
+    }
+    return v;
+}
+
+# 1 when the string nodes a and b hold the same text.
+#must_use
+fn _sr_gc_str_eq(a, b): i64 {
+    var s = bayan_json_v_str(a);
+    var t = bayan_json_v_str(b);
+    if (str_len(s) != str_len(t)) { return 0; }
+    return memeq(str_data(s), str_data(t), str_len(s));
+}
+
+# A non-empty array of distinct strings.
+fn _sr_gs_strs(o, key): i64 {
+    var v = _sr_gs_get(o, key, 0);
+    if (v == 0) { return 0; }
+    if (_sr_jtag(v) != JTAG_ARR) { return _sr_gl_fail("an array property is not an array"); }
+    var m = _sr_jlen(v);
+    if (m < 1) { return _sr_gl_fail("an array property is empty"); }
+    var i = 0;
+    while (i < m) {
+        var e = _sr_jat(v, i);
+        if (_sr_jtag(e) != JTAG_STR) { return _sr_gl_fail("a string array holds a non-string"); }
+        var j = 0;
+        while (j < i) {
+            if (_sr_gc_str_eq(_sr_jat(v, j), e) == 1) { return _sr_gl_fail("an array's items are not unique"); }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return v;
+}
+
+# The object node m as an attribute map: at least minp members, each an index into the accessors.
+fn _sr_gc_map(m, minp): i64 {
+    if (_sr_jtag(m) != JTAG_OBJ) { return _sr_gl_fail("attributes are not an object"); }
+    var n = bayan_json_v_obj_len(m);
+    if (n < minp) { return _sr_gl_fail("attributes are empty"); }
+    var i = 0;
+    while (i < n) {
+        var x = bayan_json_v_obj_val(m, i);
+        if (_sr_gc_int(x) == 0 || _sr_gc_iv < 0) { return _sr_gl_fail("an attribute is not an accessor index"); }
+        if (_sr_gc_iv >= _sr_gl_n(SR_GL_C_ACCESSORS)) { return _sr_gl_fail("an attribute's accessor is out of range"); }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# 1 when the string key s is listed in extensionsUsed.
+#must_use
+fn _sr_gc_ext_listed(s): i64 {
+    if (_sr_gc_used == 0) { return 0; }
+    var n = _sr_jlen(_sr_gc_used);
+    var i = 0;
+    while (i < n) {
+        var u = bayan_json_v_str(_sr_jat(_sr_gc_used, i));
+        if (str_len(u) == str_len(s) && memeq(str_data(u), str_data(s), str_len(s)) == 1) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# What every glTF object may carry: `extensions` (an object of objects, each name in extensionsUsed) and `extras`
+# (any value); child is 1 for an element of a top-level array, which may have a string `name`.
+fn _sr_gs_common(o, child): i64 {
+    var e = _sr_jg(o, "extensions");
+    if (e != 0) {
+        if (_sr_jtag(e) != JTAG_OBJ) { return _sr_gl_fail("extensions is not an object"); }
+        var n = bayan_json_v_obj_len(e);
+        var i = 0;
+        while (i < n) {
+            if (_sr_jtag(bayan_json_v_obj_val(e, i)) != JTAG_OBJ) {
+                return _sr_gl_fail("an extension is not an object");
+            }
+            if (_sr_gc_ext_listed(bayan_json_v_obj_key(e, i)) == 0) {
+                return _sr_gl_fail("an extension is not listed in extensionsUsed");
+            }
+            i = i + 1;
+        }
+    }
+    if (child == 1) { _sr_gs_str(o, "name", 0); }
+    return 1;
+}
+
+# Each object type's schema.
+
+fn _sr_gv_asset(o) {
+    _sr_gs_str(o, "copyright", 0);
+    _sr_gs_str(o, "generator", 0);
+    _sr_gs_version(o, "version", 1);
+    _sr_gs_version(o, "minVersion", 0);
+    return _sr_gs_common(o, 0);
+}
+
+fn _sr_gv_buffer(o) {
+    _sr_gs_str(o, "uri", 0);
+    _sr_gs_int(o, "byteLength", 1, 1);
+    return _sr_gs_common(o, 1);
+}
+
+fn _sr_gv_view(o) {
+    _sr_gs_id(o, "buffer", 1, _sr_gl_n(SR_GL_C_BUFFERS));
+    _sr_gs_int(o, "byteOffset", 0, 0);
+    _sr_gs_int(o, "byteLength", 1, 1);
+    _sr_gs_stride(o);
+    _sr_gs_enum(o, "target", 0, _SR_GE_TARGET);
+    return _sr_gs_common(o, 1);
+}
+
+fn _sr_gv_sparse_indices(o) {
+    _sr_gs_id(o, "bufferView", 1, _sr_gl_n(SR_GL_C_VIEWS));
+    _sr_gs_int(o, "byteOffset", 0, 0);
+    _sr_gs_enum(o, "componentType", 1, _SR_GE_INDEX);
+    return _sr_gs_common(o, 0);
+}
+
+fn _sr_gv_sparse_values(o) {
+    _sr_gs_id(o, "bufferView", 1, _sr_gl_n(SR_GL_C_VIEWS));
+    _sr_gs_int(o, "byteOffset", 0, 0);
+    return _sr_gs_common(o, 0);
+}
+
+fn _sr_gv_sparse(o) {
+    _sr_gs_int(o, "count", 1, 1);
+    _sr_gs_obj(o, "indices", 1, &_sr_gv_sparse_indices);
+    _sr_gs_obj(o, "values", 1, &_sr_gv_sparse_values);
+    return _sr_gs_common(o, 0);
+}
+
+fn _sr_gv_accessor(o) {
+    _sr_gs_id(o, "bufferView", 0, _sr_gl_n(SR_GL_C_VIEWS));
+    _sr_gs_int(o, "byteOffset", 0, 0);
+    _sr_gs_enum(o, "componentType", 1, _SR_GE_COMPONENT);
+    _sr_gs_bool(o, "normalized");
+    _sr_gs_int(o, "count", 1, 1);
+    _sr_gs_senum(o, "type", 1, _SR_GS_TYPE);
+    _sr_gs_nums(o, "max", 0, 1, 16, _SR_GR_ANY);
+    _sr_gs_nums(o, "min", 0, 1, 16, _SR_GR_ANY);
+    _sr_gs_obj(o, "sparse", 0, &_sr_gv_sparse);
+    if (_sr_jg(o, "byteOffset") != 0 && _sr_jg(o, "bufferView") == 0) {
+        _sr_gl_fail("an accessor has a byteOffset and no bufferView");
+    }
+    return _sr_gs_common(o, 1);
+}
+
+fn _sr_gv_target(o) {
+    _sr_gs_id(o, "node", 0, _sr_gl_n(SR_GL_C_NODES));
+    _sr_gs_senum(o, "path", 1, _SR_GS_PATH);
+    return _sr_gs_common(o, 0);
+}
+
+fn _sr_gv_channel(o) {
+    _sr_gs_id(o, "sampler", 1, _sr_gc_nsamp);
+    _sr_gs_obj(o, "target", 1, &_sr_gv_target);
+    return _sr_gs_common(o, 0);
+}
+
+fn _sr_gv_anim_sampler(o) {
+    _sr_gs_id(o, "input", 1, _sr_gl_n(SR_GL_C_ACCESSORS));
+    _sr_gs_senum(o, "interpolation", 0, _SR_GS_INTERP);
+    _sr_gs_id(o, "output", 1, _sr_gl_n(SR_GL_C_ACCESSORS));
+    return _sr_gs_common(o, 0);
+}
+
+# An animation: its samplers first, whose count bounds each channel's `sampler`.
+fn _sr_gv_animation(o) {
+    var ss = _sr_gs_objs(o, "samplers", 1, &_sr_gv_anim_sampler);
+    _sr_gc_nsamp = 0;
+    if (ss != 0) { _sr_gc_nsamp = _sr_jlen(ss); }
+    _sr_gs_objs(o, "channels", 1, &_sr_gv_channel);
+    return _sr_gs_common(o, 1);
+}
+
+fn _sr_gv_ortho(o) {
+    _sr_gs_num(o, "xmag", 1, _SR_GR_ANY);
+    _sr_gs_num(o, "ymag", 1, _SR_GR_ANY);
+    _sr_gs_num(o, "zfar", 1, _SR_GR_POS);
+    _sr_gs_num(o, "znear", 1, _SR_GR_NONNEG);
+    return _sr_gs_common(o, 0);
+}
+
+fn _sr_gv_persp(o) {
+    _sr_gs_num(o, "aspectRatio", 0, _SR_GR_POS);
+    _sr_gs_num(o, "yfov", 1, _SR_GR_POS);
+    _sr_gs_num(o, "zfar", 0, _SR_GR_POS);
+    _sr_gs_num(o, "znear", 1, _SR_GR_POS);
+    return _sr_gs_common(o, 0);
+}
+
+fn _sr_gv_camera(o) {
+    _sr_gs_obj(o, "orthographic", 0, &_sr_gv_ortho);
+    _sr_gs_obj(o, "perspective", 0, &_sr_gv_persp);
+    _sr_gs_senum(o, "type", 1, _SR_GS_CAMERA);
+    return _sr_gs_common(o, 1);
+}
+
+fn _sr_gv_image(o) {
+    _sr_gs_str(o, "uri", 0);
+    _sr_gs_senum(o, "mimeType", 0, _SR_GS_MIME);
+    var bv = _sr_gs_id(o, "bufferView", 0, _sr_gl_n(SR_GL_C_VIEWS));
+    var hu = 0;
+    var hv = 0;
+    if (_sr_jg(o, "uri") != 0) { hu = 1; }
+    if (_sr_jg(o, "bufferView") != 0) { hv = 1; }
+    if (hu == hv) { _sr_gl_fail("an image has not exactly one of uri and bufferView"); }
+    if (hv == 1 && _sr_jg(o, "mimeType") == 0) { _sr_gl_fail("an image has a bufferView and no mimeType"); }
+    return _sr_gs_common(o, 1);
+}
+
+fn _sr_gv_tex_info(o) {
+    _sr_gs_id(o, "index", 1, _sr_gl_n(SR_GL_C_TEXTURES));
+    _sr_gs_int(o, "texCoord", 0, 0);
+    return _sr_gs_common(o, 0);
+}
+
+fn _sr_gv_normal_tex(o) {
+    _sr_gs_num(o, "scale", 0, _SR_GR_ANY);
+    return _sr_gv_tex_info(o);
+}
+
+fn _sr_gv_occlusion_tex(o) {
+    _sr_gs_num(o, "strength", 0, _SR_GR_UNIT);
+    return _sr_gv_tex_info(o);
+}
+
+fn _sr_gv_pbr(o) {
+    _sr_gs_nums(o, "baseColorFactor", 0, 4, 4, _SR_GR_UNIT);
+    _sr_gs_obj(o, "baseColorTexture", 0, &_sr_gv_tex_info);
+    _sr_gs_num(o, "metallicFactor", 0, _SR_GR_UNIT);
+    _sr_gs_num(o, "roughnessFactor", 0, _SR_GR_UNIT);
+    _sr_gs_obj(o, "metallicRoughnessTexture", 0, &_sr_gv_tex_info);
+    return _sr_gs_common(o, 0);
+}
+
+fn _sr_gv_material(o) {
+    _sr_gs_obj(o, "pbrMetallicRoughness", 0, &_sr_gv_pbr);
+    _sr_gs_obj(o, "normalTexture", 0, &_sr_gv_normal_tex);
+    _sr_gs_obj(o, "occlusionTexture", 0, &_sr_gv_occlusion_tex);
+    _sr_gs_obj(o, "emissiveTexture", 0, &_sr_gv_tex_info);
+    _sr_gs_nums(o, "emissiveFactor", 0, 3, 3, _SR_GR_UNIT);
+    _sr_gs_senum(o, "alphaMode", 0, _SR_GS_ALPHA);
+    _sr_gs_num(o, "alphaCutoff", 0, _SR_GR_NONNEG);
+    _sr_gs_bool(o, "doubleSided");
+    return _sr_gs_common(o, 1);
+}
+
+fn _sr_gv_primitive(o) {
+    var at = _sr_gs_get(o, "attributes", 1);
+    if (at != 0) { _sr_gc_map(at, 1); }
+    _sr_gs_id(o, "indices", 0, _sr_gl_n(SR_GL_C_ACCESSORS));
+    _sr_gs_id(o, "material", 0, _sr_gl_n(SR_GL_C_MATERIALS));
+    _sr_gs_enum(o, "mode", 0, _SR_GE_MODE);
+    var tg = _sr_gs_get(o, "targets", 0);
+    if (tg != 0) {
+        if (_sr_jtag(tg) != JTAG_ARR) { return _sr_gl_fail("targets is not an array"); }
+        if (_sr_jlen(tg) < 1) { return _sr_gl_fail("targets is empty"); }
+        var i = 0;
+        while (i < _sr_jlen(tg)) {
+            _sr_gc_map(_sr_jat(tg, i), 0);
+            i = i + 1;
+        }
+    }
+    return _sr_gs_common(o, 0);
+}
+
+fn _sr_gv_mesh(o) {
+    _sr_gs_objs(o, "primitives", 1, &_sr_gv_primitive);
+    _sr_gs_nums(o, "weights", 0, 1, 0 - 1, _SR_GR_ANY);
+    return _sr_gs_common(o, 1);
+}
+
+fn _sr_gv_node(o) {
+    _sr_gs_id(o, "camera", 0, _sr_gl_n(SR_GL_C_CAMERAS));
+    _sr_gs_ids(o, "children", 0, _sr_gl_n(SR_GL_C_NODES));
+    _sr_gs_id(o, "skin", 0, _sr_gl_n(SR_GL_C_SKINS));
+    _sr_gs_nums(o, "matrix", 0, 16, 16, _SR_GR_ANY);
+    _sr_gs_id(o, "mesh", 0, _sr_gl_n(SR_GL_C_MESHES));
+    _sr_gs_nums(o, "rotation", 0, 4, 4, _SR_GR_SUNIT);
+    _sr_gs_nums(o, "scale", 0, 3, 3, _SR_GR_ANY);
+    _sr_gs_nums(o, "translation", 0, 3, 3, _SR_GR_ANY);
+    _sr_gs_nums(o, "weights", 0, 1, 0 - 1, _SR_GR_ANY);
+    var hm = 0;
+    if (_sr_jg(o, "mesh") != 0) { hm = 1; }
+    if (hm == 0 && (_sr_jg(o, "skin") != 0 || _sr_jg(o, "weights") != 0)) {
+        _sr_gl_fail("a node has a skin or weights and no mesh");
+    }
+    if (_sr_jg(o, "matrix") != 0) {
+        if (_sr_jg(o, "translation") != 0 || _sr_jg(o, "rotation") != 0 || _sr_jg(o, "scale") != 0) {
+            _sr_gl_fail("a node has a matrix and TRS properties");
+        }
+    }
+    return _sr_gs_common(o, 1);
+}
+
+fn _sr_gv_tex_sampler(o) {
+    _sr_gs_enum(o, "magFilter", 0, _SR_GE_MAG);
+    _sr_gs_enum(o, "minFilter", 0, _SR_GE_MIN);
+    _sr_gs_enum(o, "wrapS", 0, _SR_GE_WRAP);
+    _sr_gs_enum(o, "wrapT", 0, _SR_GE_WRAP);
+    return _sr_gs_common(o, 1);
+}
+
+fn _sr_gv_scene(o) {
+    _sr_gs_ids(o, "nodes", 0, _sr_gl_n(SR_GL_C_NODES));
+    return _sr_gs_common(o, 1);
+}
+
+fn _sr_gv_skin(o) {
+    _sr_gs_id(o, "inverseBindMatrices", 0, _sr_gl_n(SR_GL_C_ACCESSORS));
+    _sr_gs_id(o, "skeleton", 0, _sr_gl_n(SR_GL_C_NODES));
+    _sr_gs_ids(o, "joints", 1, _sr_gl_n(SR_GL_C_NODES));
+    return _sr_gs_common(o, 1);
+}
+
+fn _sr_gv_texture(o) {
+    _sr_gs_id(o, "sampler", 0, _sr_gl_n(SR_GL_C_SAMPLERS));
+    _sr_gs_id(o, "source", 0, _sr_gl_n(SR_GL_C_IMAGES));
+    return _sr_gs_common(o, 1);
+}
+
+# The root's 13 arrays by SR_GL_C_*, in key order.
+var _SR_GL_KEYS = 0;
+fn _sr_gl_keys(): i64 {
+    if (_SR_GL_KEYS != 0) { return _SR_GL_KEYS; }
+    var k = alloc(13 * 8);
+    store64(k, "accessors");
+    store64(k + 8, "animations");
+    store64(k + 16, "buffers");
+    store64(k + 24, "bufferViews");
+    store64(k + 32, "cameras");
+    store64(k + 40, "images");
+    store64(k + 48, "materials");
+    store64(k + 56, "meshes");
+    store64(k + 64, "nodes");
+    store64(k + 72, "samplers");
+    store64(k + 80, "scenes");
+    store64(k + 88, "skins");
+    store64(k + 96, "textures");
+    _SR_GL_KEYS = k;
+    return k;
+}
+
+# The validators of the 13 arrays' elements, by SR_GL_C_*.
+fn _sr_gl_validator(c): i64 {
+    if (c == SR_GL_C_ACCESSORS) { return &_sr_gv_accessor; }
+    if (c == SR_GL_C_ANIMATIONS) { return &_sr_gv_animation; }
+    if (c == SR_GL_C_BUFFERS) { return &_sr_gv_buffer; }
+    if (c == SR_GL_C_VIEWS) { return &_sr_gv_view; }
+    if (c == SR_GL_C_CAMERAS) { return &_sr_gv_camera; }
+    if (c == SR_GL_C_IMAGES) { return &_sr_gv_image; }
+    if (c == SR_GL_C_MATERIALS) { return &_sr_gv_material; }
+    if (c == SR_GL_C_MESHES) { return &_sr_gv_mesh; }
+    if (c == SR_GL_C_NODES) { return &_sr_gv_node; }
+    if (c == SR_GL_C_SAMPLERS) { return &_sr_gv_tex_sampler; }
+    if (c == SR_GL_C_SCENES) { return &_sr_gv_scene; }
+    if (c == SR_GL_C_SKINS) { return &_sr_gv_skin; }
+    return &_sr_gv_texture;
+}
+
+# The root object: extensionsUsed first (the extension check reads it), then the collections, whose lengths bound
+# every index, then the rest.
+fn _sr_gc_schema(): i64 {
+    var root = _sr_gl_root;
+    if (_sr_jtag(root) != JTAG_OBJ) { return _sr_gl_fail("the JSON root is not an object"); }
+    _sr_gc_used = _sr_gs_strs(root, "extensionsUsed");
+    _sr_gs_strs(root, "extensionsRequired");
+    var keys = _sr_gl_keys();
+    var c = 0;
+    while (c < 13) {
+        var v = _sr_jg(root, load64(keys + c * 8));
+        store64(_sr_gl_coll + c * 8, 0);
+        store64(_sr_gl_clen + c * 8, 0);
+        if (v != 0 && _sr_jtag(v) == JTAG_ARR) {
+            store64(_sr_gl_coll + c * 8, v);
+            store64(_sr_gl_clen + c * 8, _sr_jlen(v));
+        }
+        c = c + 1;
+    }
+    _sr_gs_obj(root, "asset", 1, &_sr_gv_asset);
+    c = 0;
+    while (c < 13) {
+        _sr_gs_objs(root, load64(keys + c * 8), 0, _sr_gl_validator(c));
+        c = c + 1;
+    }
+    if (_sr_jg(root, "scene") != 0 && _sr_jg(root, "scenes") == 0) { _sr_gl_fail("a scene with no scenes"); }
+    _sr_gs_id(root, "scene", 0, _sr_gl_n(SR_GL_C_SCENES));
+    _sr_gs_common(root, 0);
+    if (_sr_gl_err != 0) { return 0; }
+    return 1;
+}
+
+# ── the asset and extensions (§3.2, §3.12) ──────────────────────────────────────────────
+
+fn _sr_gc_asset(): i64 {
+    var asset = _sr_jg(_sr_gl_root, "asset");
+    var r = _sr_gc_version(_sr_jg(asset, "version"));     # both versions passed the schema
+    var maj = _sr_gc_vmaj;
+    var mnr = _sr_gc_vmin;
+    var mv = _sr_jg(asset, "minVersion");
+    if (mv != 0) {
+        r = _sr_gc_version(mv);
+        if (_sr_gc_vmaj > maj || (_sr_gc_vmaj == maj && _sr_gc_vmin > mnr)) {
+            return _sr_gl_fail("asset.minVersion is greater than asset.version");
+        }
+        if (_sr_gc_vmaj > 2 || (_sr_gc_vmaj == 2 && _sr_gc_vmin > 0)) {
+            return _sr_gl_fail("asset.minVersion needs a glTF version this loader doesn't support (2.0)");
+        }
+    } elif (maj != 2) {
+        return _sr_gl_fail("asset.version is not glTF 2");
+    }
+    # Each required extension must be in extensionsUsed (§3.12), but this loader supports none, so any is refused.
+    var er = _sr_jg(_sr_gl_root, "extensionsRequired");
+    if (er != 0) { return _sr_gl_fail("an extension is required, and this loader supports none"); }
+    return 1;
+}
+
+# ── buffers (§3.6.1) and `data:` URLs (RFC 2397) ────────────────────────────────────────
+
+# The sextet of the base64 character c, or −1.
+#must_use
+fn _sr_gc_b64(c): i64 {
+    if (c >= 65 && c <= 90) { return c - 65; }
+    if (c >= 97 && c <= 122) { return c - 71; }
+    if (c >= 48 && c <= 57) { return c + 4; }
+    if (c == 43) { return 62; }
+    if (c == 47) { return 63; }
+    return 0 - 1;
+}
+
+# The bytes of a `data:` URL's payload [p, p + n), base64 (b64 = 1) or percent-encoded, into a new buffer on the decode
+# arena: its pointer with the length in _sr_gc_iv, or 0 when it doesn't decode (base64: the standard alphabet, its
+# length a multiple of 4 with at most two `=` at the end).
+fn _sr_gc_decode(p, n, b64): i64 {
+    var out = alloc_via(_sr_gl_arena, n + 8);
+    if (out == 0) { return 0; }
+    var k = 0;
+    var i = 0;
+    if (b64 == 0) {
+        while (i < n) {
+            var c = load8(p + i);
+            if (c == 37) {
+                if (i + 2 >= n) { return 0; }
+                var hi = _sr_gc_hex(load8(p + i + 1));
+                var lo = _sr_gc_hex(load8(p + i + 2));
+                if (hi < 0 || lo < 0) { return 0; }
+                store8(out + k, hi * 16 + lo);
+                i = i + 3;
+            } else {
+                if (c >= 128) { return 0; }
+                store8(out + k, c);
+                i = i + 1;
+            }
+            k = k + 1;
+        }
+        _sr_gc_iv = k;
+        return out;
+    }
+    if (n % 4 != 0) { return 0; }
+    var m = n;
+    var pad = 0;
+    while (m > 0 && pad < 2 && load8(p + m - 1) == 61) {
+        m = m - 1;
+        pad = pad + 1;
+    }
+    if (pad > 0 && (n - m) != pad) { return 0; }
+    var acc = 0;
+    var bits = 0;
+    while (i < m) {
+        var v = _sr_gc_b64(load8(p + i));
+        if (v < 0) { return 0; }
+        acc = ((acc << 6) | v) & 0xFFFFFF;
+        bits = bits + 6;
+        if (bits >= 8) {
+            bits = bits - 8;
+            store8(out + k, (acc >> bits) & 255);
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    _sr_gc_iv = k;
+    return out;
+}
+
+# The value of the hex digit c, or −1.
+#must_use
+fn _sr_gc_hex(c): i64 {
+    if (c >= 48 && c <= 57) { return c - 48; }
+    if (c >= 65 && c <= 70) { return c - 55; }
+    if (c >= 97 && c <= 102) { return c - 87; }
+    return 0 - 1;
+}
+
+# 1 when [p, p + n) equals the lower-case ASCII text lit, ignoring case.
+#must_use
+fn _sr_gc_ieq(p, n, lit): i64 {
+    if (n != strlen(lit)) { return 0; }
+    var i = 0;
+    while (i < n) {
+        var c = load8(p + i);
+        if (c >= 65 && c <= 90) { c = c + 32; }
+        if (c != load8(lit + i)) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# A `data:` URL in the string node s: its decoded bytes (the length in _sr_gc_iv) with its media type's class in
+# _sr_gc_vmaj (1 application/octet-stream or application/gltf-buffer, 0 another); 0 for another IRI or a `data:` URL
+# that doesn't parse or decode, which, like an external file, is a resource this loader can't resolve.
+fn _sr_gc_data_url(s): i64 {
+    var t = bayan_json_v_str(s);
+    var p = str_data(t);
+    var n = str_len(t);
+    if (n < 5 || _sr_gc_ieq(p, 5, "data:") == 0) { return 0; }
+    var comma = 5;
+    while (comma < n && load8(p + comma) != 44) { comma = comma + 1; }
+    if (comma >= n) { return 0; }
+    var hp = p + 5;
+    var hl = comma - 5;
+    var b64 = 0;
+    if (hl >= 7 && _sr_gc_ieq(hp + hl - 7, 7, ";base64") == 1) {
+        b64 = 1;
+        hl = hl - 7;
+    }
+    var tl = 0;
+    while (tl < hl && load8(hp + tl) != 59) { tl = tl + 1; }
+    var ok = 0;
+    if (_sr_gc_ieq(hp, tl, "application/octet-stream") == 1 || _sr_gc_ieq(hp, tl, "application/gltf-buffer") == 1) {
+        ok = 1;
+    }
+    var out = _sr_gc_decode(p + comma + 1, n - comma - 1, b64);
+    _sr_gc_vmaj = ok;
+    return out;
+}
+
+# Each buffer's data: the GLB's BIN chunk for buffers[0] without a URI (which must exist and be long enough), a
+# `data:` URL's bytes (application/octet-stream or application/gltf-buffer, at least byteLength of them), or none
+# (an external file, another buffer without a URI, a `data:` URL that doesn't parse): unavailable, so the checks that
+# read data skip it, and a loader that needs it refuses.
+fn _sr_gc_buffers(): i64 {
+    var nb = _sr_gl_n(SR_GL_C_BUFFERS);
+    _sr_gc_bdp = alloc_via(_sr_gl_arena, nb * 8 + 8);
+    _sr_gc_bdl = alloc_via(_sr_gl_arena, nb * 8 + 8);
+    if (_sr_gc_bdp == 0 || _sr_gc_bdl == 0) { return _sr_gl_fail("out of memory"); }
+    var i = 0;
+    while (i < nb) {
+        var b = _sr_gl_item(SR_GL_C_BUFFERS, i);
+        var bl = bayan_json_v_int(_sr_jg(b, "byteLength"));
+        store64(_sr_gc_bdp + i * 8, 0);
+        store64(_sr_gc_bdl + i * 8, 0 - 1);
+        var uri = _sr_jg(b, "uri");
+        if (uri == 0) {
+            if (_sr_gl_glb == 1 && i == 0) {
+                if (_sr_gl_bin == 0) { return _sr_gl_fail("buffers[0] is GLB-stored and the GLB has no BIN chunk"); }
+                if (_sr_gl_bin_len < bl) { return _sr_gl_fail("the BIN chunk is shorter than buffers[0].byteLength"); }
+                store64(_sr_gc_bdp + i * 8, _sr_gl_bin);
+                store64(_sr_gc_bdl + i * 8, bl);
+            }
+        } else {
+            var d = _sr_gc_data_url(uri);
+            if (d != 0) {
+                if (_sr_gc_vmaj == 0) { return _sr_gl_fail("a buffer's data URL is not application/octet-stream"); }
+                if (_sr_gc_iv < bl) { return _sr_gl_fail("a buffer's data URL holds fewer than byteLength bytes"); }
+                store64(_sr_gc_bdp + i * 8, d);
+                store64(_sr_gc_bdl + i * 8, bl);
+            }
+        }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# View vi's bytes: the pointer, with the length in _sr_gc_iv, or 0 when its buffer's data is unavailable.
+fn _sr_gc_view(vi): i64 {
+    var v = _sr_gl_item(SR_GL_C_VIEWS, vi);
+    var bi = bayan_json_v_int(_sr_jg(v, "buffer"));
+    if (load64(_sr_gc_bdl + bi * 8) < 0) { return 0; }
+    _sr_gc_iv = bayan_json_v_int(_sr_jg(v, "byteLength"));
+    return load64(_sr_gc_bdp + bi * 8) + _sr_jint_or(v, "byteOffset", 0);
+}
+
+# ── what each accessor and view is used for ────────────────────────────────────────────
+
+fn _sr_gc_use_acc(ai, bit) {
+    store64(_sr_gc_use + ai * 8, load64(_sr_gc_use + ai * 8) | bit);
+    return 0;
+}
+
+fn _sr_gc_uses(): i64 {
+    var na = _sr_gl_n(SR_GL_C_ACCESSORS);
+    var nv = _sr_gl_n(SR_GL_C_VIEWS);
+    _sr_gc_use = alloc_via(_sr_gl_arena, na * 8 + 8);
+    _sr_gc_at = alloc_via(_sr_gl_arena, na * 8 + 8);
+    _sr_gc_ac = alloc_via(_sr_gl_arena, na * 8 + 8);
+    _sr_gc_act = alloc_via(_sr_gl_arena, na * 8 + 8);
+    _sr_gc_an = alloc_via(_sr_gl_arena, na * 8 + 8);
+    _sr_gc_el = alloc_via(_sr_gl_arena, na * 8 + 8);
+    _sr_gc_vk = alloc_via(_sr_gl_arena, nv * 8 + 8);
+    _sr_gc_vn = alloc_via(_sr_gl_arena, nv * 8 + 8);
+    _sr_gc_vx = alloc_via(_sr_gl_arena, nv * 8 + 8);
+    if (_sr_gc_use == 0 || _sr_gc_at == 0 || _sr_gc_ac == 0 || _sr_gc_act == 0 || _sr_gc_an == 0) {
+        return _sr_gl_fail("out of memory");
+    }
+    if (_sr_gc_el == 0 || _sr_gc_vk == 0 || _sr_gc_vn == 0 || _sr_gc_vx == 0) { return _sr_gl_fail("out of memory"); }
+    var i = 0;
+    while (i < na) {
+        var a = _sr_gl_item(SR_GL_C_ACCESSORS, i);
+        store64(_sr_gc_use + i * 8, 0);
+        store64(_sr_gc_el + i * 8, 0);
+        store64(_sr_gc_at + i * 8, _sr_gc_type_of(_sr_jg(a, "type")));
+        store64(_sr_gc_ac + i * 8, bayan_json_v_int(_sr_jg(a, "count")));
+        store64(_sr_gc_act + i * 8, bayan_json_v_int(_sr_jg(a, "componentType")));
+        var nz = _sr_jg(a, "normalized");
+        var nf = 0;
+        if (nz != 0 && bayan_json_v_bool(nz) != 0) { nf = 1; }
+        store64(_sr_gc_an + i * 8, nf);
+        i = i + 1;
+    }
+    i = 0;
+    while (i < nv) {
+        store64(_sr_gc_vk + i * 8, 0);
+        store64(_sr_gc_vn + i * 8, 0);
+        store64(_sr_gc_vx + i * 8, 0);
+        i = i + 1;
+    }
+    var mi = 0;
+    while (mi < _sr_gl_n(SR_GL_C_MESHES)) {
+        var prims = _sr_jg(_sr_gl_item(SR_GL_C_MESHES, mi), "primitives");
+        var pj = 0;
+        while (pj < _sr_jlen(prims)) {
+            var p = _sr_jat(prims, pj);
+            var ix = _sr_jg(p, "indices");
+            if (ix != 0) { _sr_gc_use_acc(bayan_json_v_int(ix), _SR_GU_INDEX); }
+            var at = _sr_jg(p, "attributes");
+            var k = 0;
+            while (k < bayan_json_v_obj_len(at)) {
+                _sr_gc_use_acc(bayan_json_v_int(bayan_json_v_obj_val(at, k)), _SR_GU_ATTR);
+                k = k + 1;
+            }
+            var tg = _sr_jg(p, "targets");
+            var t = 0;
+            while (tg != 0 && t < _sr_jlen(tg)) {
+                var tt = _sr_jat(tg, t);
+                k = 0;
+                while (k < bayan_json_v_obj_len(tt)) {
+                    _sr_gc_use_acc(bayan_json_v_int(bayan_json_v_obj_val(tt, k)), _SR_GU_ATTR);
+                    k = k + 1;
+                }
+                t = t + 1;
+            }
+            pj = pj + 1;
+        }
+        mi = mi + 1;
+    }
+    i = 0;
+    while (i < _sr_gl_n(SR_GL_C_SKINS)) {
+        var ib = _sr_jg(_sr_gl_item(SR_GL_C_SKINS, i), "inverseBindMatrices");
+        if (ib != 0) { _sr_gc_use_acc(bayan_json_v_int(ib), _SR_GU_IBM); }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < _sr_gl_n(SR_GL_C_ANIMATIONS)) {
+        var ss = _sr_jg(_sr_gl_item(SR_GL_C_ANIMATIONS, i), "samplers");
+        var s = 0;
+        while (s < _sr_jlen(ss)) {
+            var sm = _sr_jat(ss, s);
+            _sr_gc_use_acc(bayan_json_v_int(_sr_jg(sm, "input")), _SR_GU_INPUT);
+            _sr_gc_use_acc(bayan_json_v_int(_sr_jg(sm, "output")), _SR_GU_OUTPUT);
+            s = s + 1;
+        }
+        i = i + 1;
+    }
+    # Each view's kinds of data: an accessor's by its use (index, attribute or bind matrices; any other use is
+    # `other`; an accessor nothing uses adds none), sparse indices and values, images.
+    i = 0;
+    while (i < na) {
+        var a2 = _sr_gl_item(SR_GL_C_ACCESSORS, i);
+        var u = load64(_sr_gc_use + i * 8);
+        var bv = _sr_jg(a2, "bufferView");
+        if (bv != 0) {
+            var vi = bayan_json_v_int(bv);
+            store64(_sr_gc_vx + vi * 8, 1);
+            var kind = 0;
+            if (u != 0) {
+                kind = u & (_SR_GU_INDEX | _SR_GU_ATTR | _SR_GU_IBM);
+                if (kind == 0) { kind = _SR_GK_OTHER; }
+            }
+            store64(_sr_gc_vk + vi * 8, load64(_sr_gc_vk + vi * 8) | kind);
+            if ((u & _SR_GU_ATTR) != 0) { store64(_sr_gc_vn + vi * 8, load64(_sr_gc_vn + vi * 8) + 1); }
+        }
+        var sp = _sr_jg(a2, "sparse");
+        if (sp != 0) {
+            var siv = bayan_json_v_int(_sr_jg(_sr_jg(sp, "indices"), "bufferView"));
+            var svv = bayan_json_v_int(_sr_jg(_sr_jg(sp, "values"), "bufferView"));
+            store64(_sr_gc_vk + siv * 8, load64(_sr_gc_vk + siv * 8) | _SR_GK_SPARSE);
+            store64(_sr_gc_vk + svv * 8, load64(_sr_gc_vk + svv * 8) | _SR_GK_SPARSE);
+            store64(_sr_gc_vx + siv * 8, 1);
+            store64(_sr_gc_vx + svv * 8, 1);
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < _sr_gl_n(SR_GL_C_IMAGES)) {
+        var iv = _sr_jg(_sr_gl_item(SR_GL_C_IMAGES, i), "bufferView");
+        if (iv != 0) {
+            var vj = bayan_json_v_int(iv);
+            store64(_sr_gc_vk + vj * 8, load64(_sr_gc_vk + vj * 8) | _SR_GK_IMAGE);
+        }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# ── buffer views (§3.6.1.2) ────────────────────────────────────────────────────────────
+
+# 1 when the kind bits k hold more than one kind.
+#must_use
+fn _sr_gc_many(k): i64 {
+    if ((k & (k - 1)) != 0) { return 1; }
+    return 0;
+}
+
+fn _sr_gc_views(): i64 {
+    var i = 0;
+    while (i < _sr_gl_n(SR_GL_C_VIEWS)) {
+        var v = _sr_gl_item(SR_GL_C_VIEWS, i);
+        var off = _sr_jint_or(v, "byteOffset", 0);
+        var ln = bayan_json_v_int(_sr_jg(v, "byteLength"));
+        var b = _sr_gl_item(SR_GL_C_BUFFERS, bayan_json_v_int(_sr_jg(v, "buffer")));
+        if (off + ln > bayan_json_v_int(_sr_jg(b, "byteLength"))) {
+            return _sr_gl_fail("a buffer view runs past its buffer");
+        }
+        var st = _sr_jint_or(v, "byteStride", 0);
+        if (st > ln) { return _sr_gl_fail("a buffer view's byteStride exceeds its byteLength"); }
+        var k = load64(_sr_gc_vk + i * 8);
+        var special = _SR_GK_INDEX;
+        while (special <= _SR_GK_IBM) {
+            if ((k & special) != 0 && _sr_gc_many(k) == 1) {
+                return _sr_gl_fail("a buffer view holds two kinds of data");
+            }
+            special = special * 2;
+        }
+        if ((k & _SR_GK_IMAGE) != 0 && load64(_sr_gc_vx + i * 8) == 1) {
+            return _sr_gl_fail("a buffer view is an image's and an accessor's");
+        }
+        var tg = _sr_jg(v, "target");
+        if (tg != 0) {
+            if (bayan_json_v_int(tg) == 34963 && (k & ~_SR_GK_INDEX) != 0) {
+                return _sr_gl_fail("a buffer view's target doesn't match its data");
+            }
+            if (bayan_json_v_int(tg) == 34962 && (k & ~_SR_GK_ATTR) != 0) {
+                return _sr_gl_fail("a buffer view's target doesn't match its data");
+            }
+        }
+        if (st != 0 && (k & ~_SR_GK_ATTR) != 0) {
+            return _sr_gl_fail("a buffer view defines byteStride for other data");
+        }
+        if (load64(_sr_gc_vn + i * 8) > 1 && st == 0) {
+            return _sr_gl_fail("a buffer view shared by vertex attributes has no byteStride");
+        }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# ── accessors (§3.6.2) ─────────────────────────────────────────────────────────────────
+
+# The raw value of the component of componentType ct at p: an integer, or f32 bits.
+#must_use
+fn _sr_gc_comp(p, ct): i64 {
+    if (ct == 5121) { return load8(p); }
+    if (ct == 5123) { return load16(p); }
+    if (ct == 5126 || ct == 5125) { return load32(p) & 0xFFFFFFFF; }
+    if (ct == 5120) {
+        var b = load8(p);
+        if (b >= 128) { b = b - 256; }
+        return b;
+    }
+    var h = load16(p);
+    if (h >= 32768) { h = h - 65536; }
+    return h;
+}
+
+# Accessor ai's elements as raw components into dst (count × components i64), read from [vp, …) at offset off with
+# stride st.
+fn _sr_gc_fill(ai, dst, vp, off, st, cnt) {
+    var ct = load64(_sr_gc_act + ai * 8);
+    var t = load64(_sr_gc_at + ai * 8);
+    var nc = _sr_gc_ncomp(t);
+    var e = 0;
+    while (e < cnt) {
+        var k = 0;
+        while (k < nc) {
+            store64(dst + (e * nc + k) * 8, _sr_gc_comp(vp + off + e * st + _sr_gc_coff(ct, t, k), ct));
+            k = k + 1;
+        }
+        e = e + 1;
+    }
+    return 0;
+}
+
+# Accessor ai's elements (sparse applied) into _sr_gc_el: 1, 0 when a view it reads is unavailable, or −1 after a
+# failure (sparse indices not strictly increasing or past count, an accessor too large to read).
+fn _sr_gc_read(ai): i64 {
+    var a = _sr_gl_item(SR_GL_C_ACCESSORS, ai);
+    var ct = load64(_sr_gc_act + ai * 8);
+    var t = load64(_sr_gc_at + ai * 8);
+    var cnt = load64(_sr_gc_ac + ai * 8);
+    var nc = _sr_gc_ncomp(t);
+    var size = _sr_gc_esize(ct, t);
+    if (cnt > 67108864 / nc) {
+        _sr_gl_fail("an accessor too large for this loader to read");
+        return 0 - 1;
+    }
+    var dst = alloc_via(_sr_gl_arena, cnt * nc * 8 + 8);
+    if (dst == 0) {
+        _sr_gl_fail("out of memory");
+        return 0 - 1;
+    }
+    var bv = _sr_jg(a, "bufferView");
+    if (bv != 0) {
+        var vi = bayan_json_v_int(bv);
+        var vp = _sr_gc_view(vi);
+        if (vp == 0) { return 0; }
+        var st = _sr_jint_or(_sr_gl_item(SR_GL_C_VIEWS, vi), "byteStride", 0);
+        if (st == 0) { st = size; }
+        _sr_gc_fill(ai, dst, vp, _sr_jint_or(a, "byteOffset", 0), st, cnt);
+    } else {
+        var z = 0;
+        while (z < cnt * nc) {
+            store64(dst + z * 8, 0);
+            z = z + 1;
+        }
+    }
+    var sp = _sr_jg(a, "sparse");
+    if (sp != 0) {
+        var sc = bayan_json_v_int(_sr_jg(sp, "count"));
+        var si = _sr_jg(sp, "indices");
+        var sv = _sr_jg(sp, "values");
+        var ip = _sr_gc_view(bayan_json_v_int(_sr_jg(si, "bufferView")));
+        if (ip == 0) { return 0; }
+        var vp2 = _sr_gc_view(bayan_json_v_int(_sr_jg(sv, "bufferView")));
+        if (vp2 == 0) { return 0; }
+        var ict = bayan_json_v_int(_sr_jg(si, "componentType"));
+        var isz = _sr_gc_csize(ict);
+        var ioff = _sr_jint_or(si, "byteOffset", 0);
+        var voff = _sr_jint_or(sv, "byteOffset", 0);
+        var prev = 0 - 1;
+        var j = 0;
+        while (j < sc) {
+            var x = _sr_gc_comp(ip + ioff + j * isz, ict);
+            if (x <= prev) {
+                _sr_gl_fail("an accessor's sparse indices don't strictly increase");
+                return 0 - 1;
+            }
+            if (x >= cnt) {
+                _sr_gl_fail("an accessor's sparse index is past its count");
+                return 0 - 1;
+            }
+            prev = x;
+            var k = 0;
+            while (k < nc) {
+                store64(dst + (x * nc + k) * 8, _sr_gc_comp(vp2 + voff + j * size + _sr_gc_coff(ct, t, k), ct));
+                k = k + 1;
+            }
+            j = j + 1;
+        }
+    }
+    store64(_sr_gc_el + ai * 8, dst);
+    return 1;
+}
+
+# 1 when the f32 bits x are a NaN.
+#must_use
+fn _sr_gc_nan(x): i64 { return _sr_f32_is_nan(x); }
+
+# 1 when the f32 bits x are finite.
+#must_use
+fn _sr_gc_fin(x): i64 {
+    if ((x & 0x7F800000) == 0x7F800000) { return 0; }
+    return 1;
+}
+
+# §3.6.2.5: min and max equal the data accessed (an integer type's as integers before normalization; a float's
+# after rounding the JSON value to f32).
+fn _sr_gc_bounds(ai): i64 {
+    var a = _sr_gl_item(SR_GL_C_ACCESSORS, ai);
+    var el = load64(_sr_gc_el + ai * 8);
+    var ct = load64(_sr_gc_act + ai * 8);
+    var nc = _sr_gc_ncomp(load64(_sr_gc_at + ai * 8));
+    var cnt = load64(_sr_gc_ac + ai * 8);
+    var w = 0;
+    while (w < 2) {
+        var arr = _sr_jg(a, "min");
+        if (w == 1) { arr = _sr_jg(a, "max"); }
+        var c = 0;
+        while (arr != 0 && c < nc) {
+            var jv = _sr_jat(arr, c);
+            var best = load64(el + c * 8);
+            var e = 0;
+            while (e < cnt) {
+                var x = load64(el + (e * nc + c) * 8);
+                if (ct == 5126) {
+                    if (_sr_gc_nan(x) == 1) { return _sr_gl_fail("an accessor with min or max holds a NaN"); }
+                    if (w == 0 && _sr_f32_lt(x, best) == 1) { best = x; }
+                    if (w == 1 && _sr_f32_lt(best, x) == 1) { best = x; }
+                } else {
+                    if (w == 0 && x < best) { best = x; }
+                    if (w == 1 && x > best) { best = x; }
+                }
+                e = e + 1;
+            }
+            if (ct == 5126) {
+                var bf: f64 = f32_to(best);
+                var jf: f64 = f32_to(_sr_gc_f32(jv));
+                if (bf != jf) { return _sr_gl_fail("an accessor's min or max doesn't match its data"); }
+            } else {
+                if (_sr_gc_int(jv) == 0 || _sr_gc_iv != best) {
+                    return _sr_gl_fail("an accessor's min or max doesn't match its data");
+                }
+            }
+            c = c + 1;
+        }
+        w = w + 1;
+    }
+    return 1;
+}
+
+fn _sr_gc_accessors(): i64 {
+    var i = 0;
+    while (i < _sr_gl_n(SR_GL_C_ACCESSORS)) {
+        var a = _sr_gl_item(SR_GL_C_ACCESSORS, i);
+        var ct = load64(_sr_gc_act + i * 8);
+        var t = load64(_sr_gc_at + i * 8);
+        var cnt = load64(_sr_gc_ac + i * 8);
+        var u = load64(_sr_gc_use + i * 8);
+        var nc = _sr_gc_ncomp(t);
+        if (load64(_sr_gc_an + i * 8) == 1 && (ct == 5125 || ct == 5126)) {
+            return _sr_gl_fail("a float or UNSIGNED_INT accessor is normalized");
+        }
+        if (ct == 5125 && (u == 0 || (u & ~_SR_GU_INDEX) != 0)) {
+            return _sr_gl_fail("an UNSIGNED_INT accessor outside indices");
+        }
+        var mn = _sr_jg(a, "min");
+        var mx = _sr_jg(a, "max");
+        if ((mn != 0 && _sr_jlen(mn) != nc) || (mx != 0 && _sr_jlen(mx) != nc)) {
+            return _sr_gl_fail("an accessor's min or max has the wrong length");
+        }
+        var cs = _sr_gc_csize(ct);
+        var size = _sr_gc_esize(ct, t);
+        var bv = _sr_jg(a, "bufferView");
+        if (bv != 0) {
+            var v = _sr_gl_item(SR_GL_C_VIEWS, bayan_json_v_int(bv));
+            var off = _sr_jint_or(a, "byteOffset", 0);
+            var voff = _sr_jint_or(v, "byteOffset", 0);
+            var st0 = _sr_jint_or(v, "byteStride", 0);
+            var st = st0;
+            if (st == 0) { st = size; }
+            if (off % cs != 0 || voff % cs != 0) {
+                return _sr_gl_fail("an accessor's offset is not a multiple of its component");
+            }
+            if (off + (cnt - 1) * st + size > bayan_json_v_int(_sr_jg(v, "byteLength"))) {
+                return _sr_gl_fail("an accessor runs past its buffer view");
+            }
+            if (st0 != 0 && st0 < size) { return _sr_gl_fail("an accessor's byteStride is below its element size"); }
+            if ((u & _SR_GU_ATTR) != 0 && (off % 4 != 0 || (cs % 4 != 0 && st0 == 0))) {
+                return _sr_gl_fail("a vertex attribute accessor is not 4-byte aligned");
+            }
+        }
+        var sp = _sr_jg(a, "sparse");
+        if (sp != 0) {
+            var sc = bayan_json_v_int(_sr_jg(sp, "count"));
+            if (sc > cnt) { return _sr_gl_fail("an accessor's sparse count exceeds its count"); }
+            var si = _sr_jg(sp, "indices");
+            var sv = _sr_jg(sp, "values");
+            var isz = _sr_gc_csize(bayan_json_v_int(_sr_jg(si, "componentType")));
+            var iv = _sr_gl_item(SR_GL_C_VIEWS, bayan_json_v_int(_sr_jg(si, "bufferView")));
+            var vv = _sr_gl_item(SR_GL_C_VIEWS, bayan_json_v_int(_sr_jg(sv, "bufferView")));
+            var ioff = _sr_jint_or(si, "byteOffset", 0);
+            var voff2 = _sr_jint_or(sv, "byteOffset", 0);
+            if (ioff % isz != 0 || _sr_jint_or(iv, "byteOffset", 0) % isz != 0) {
+                return _sr_gl_fail("an accessor's sparse indices are misaligned");
+            }
+            if (voff2 % cs != 0 || _sr_jint_or(vv, "byteOffset", 0) % cs != 0) {
+                return _sr_gl_fail("an accessor's sparse values are misaligned");
+            }
+            if (ioff + sc * isz > bayan_json_v_int(_sr_jg(iv, "byteLength"))) {
+                return _sr_gl_fail("an accessor's sparse indices run past their view");
+            }
+            if (voff2 + sc * size > bayan_json_v_int(_sr_jg(vv, "byteLength"))) {
+                return _sr_gl_fail("an accessor's sparse values run past their view");
+            }
+        }
+        var r = _sr_gc_read(i);
+        if (r < 0) { return 0; }
+        if (r == 1 && (mn != 0 || mx != 0)) {
+            if (_sr_gc_bounds(i) == 0) { return 0; }
+        }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# ── meshes (§3.7.2) ────────────────────────────────────────────────────────────────────
+
+# A semantic name (the string key s): 1 POSITION, 2 NORMAL, 3 TANGENT, 4 COLOR_n, 5 TEXCOORD_n, 6 JOINTS_n, 7
+# WEIGHTS_n (n in _sr_gl_sem_set), 0 another name (application-specific, an extension's, or outside the
+# Specification: allowed), or −1 for TEXCOORD_, COLOR_, JOINTS_ or WEIGHTS_ without a valid index (`0`, or 1–9 digits
+# without a leading zero).
+var _sr_gl_sem_set = 0;
+fn _sr_gl_semantic(s): i64 {
+    var p = str_data(s);
+    var l = str_len(s);
+    _sr_gl_sem_set = 0;
+    if (l == 8 && memeq(p, "POSITION", 8) == 1) { return 1; }
+    if (l == 6 && memeq(p, "NORMAL", 6) == 1) { return 2; }
+    if (l == 7 && memeq(p, "TANGENT", 7) == 1) { return 3; }
+    var kind = 0;
+    var pre = 0;
+    if (l >= 6 && memeq(p, "COLOR_", 6) == 1) {
+        kind = 4;
+        pre = 6;
+    }
+    if (l >= 9 && memeq(p, "TEXCOORD_", 9) == 1) {
+        kind = 5;
+        pre = 9;
+    }
+    if (l >= 7 && memeq(p, "JOINTS_", 7) == 1) {
+        kind = 6;
+        pre = 7;
+    }
+    if (l >= 8 && memeq(p, "WEIGHTS_", 8) == 1) {
+        kind = 7;
+        pre = 8;
+    }
+    if (kind == 0) { return 0; }
+    if (_sr_gc_vpart(p, pre, l) != l) { return 0 - 1; }
+    var n = 0;
+    var k = pre;
+    while (k < l) {
+        n = n * 10 + load8(p + k) - 48;
+        k = k + 1;
+    }
+    _sr_gl_sem_set = n;
+    return kind;
+}
+
+# The effective component class of accessor ai: 1 float32, 2 a normalized integer (snorm8, unorm8, snorm16,
+# unorm16), 3 an unsigned integer (uint8, uint16, uint32), 4 a signed one.
+#must_use
+fn _sr_gc_class(ai): i64 {
+    var ct = load64(_sr_gc_act + ai * 8);
+    if (ct == 5126) { return 1; }
+    if (load64(_sr_gc_an + ai * 8) == 1) { return 2; }
+    if (ct == 5120 || ct == 5122) { return 4; }
+    return 3;
+}
+
+# 1 when accessor ai is unorm8 or unorm16.
+#must_use
+fn _sr_gc_unorm(ai): i64 {
+    var ct = load64(_sr_gc_act + ai * 8);
+    if (load64(_sr_gc_an + ai * 8) == 1 && (ct == 5121 || ct == 5123)) { return 1; }
+    return 0;
+}
+
+# 1 when accessor ai's type and effective component type suit attribute kind (morph = 1: as a morph target).
+#must_use
+fn _sr_gc_attr_ok(ai, kind, morph): i64 {
+    var t = load64(_sr_gc_at + ai * 8);
+    var c = _sr_gc_class(ai);
+    var ct = load64(_sr_gc_act + ai * 8);
+    var unorm = _sr_gc_unorm(ai);
+    if (kind <= 3) {
+        if (c != 1) { return 0; }
+        if (kind == 3 && morph == 0) {
+            if (t == _SR_GT_VEC4) { return 1; }
+            return 0;
+        }
+        if (t == _SR_GT_VEC3) { return 1; }
+        return 0;
+    }
+    if (kind == 6) {
+        if (morph == 1 || t != _SR_GT_VEC4 || c != 3 || ct == 5125) { return 0; }
+        return 1;
+    }
+    if (kind == 7) {
+        if (morph == 1 || t != _SR_GT_VEC4) { return 0; }
+        if (c == 1 || unorm == 1) { return 1; }
+        return 0;
+    }
+    if (kind == 5 && t != _SR_GT_VEC2) { return 0; }
+    if (kind == 4 && t != _SR_GT_VEC3 && t != _SR_GT_VEC4) { return 0; }
+    if (c == 1 || unorm == 1) { return 1; }
+    if (morph == 1 && c == 2) { return 1; }
+    return 0;
+}
+
+# 1 when every component of float accessor ai's data is finite (or its data is unavailable, or it isn't float).
+#must_use
+fn _sr_gc_finite(ai): i64 {
+    if (load64(_sr_gc_act + ai * 8) != 5126) { return 1; }
+    var el = load64(_sr_gc_el + ai * 8);
+    if (el == 0) { return 1; }
+    var n = load64(_sr_gc_ac + ai * 8) * _sr_gc_ncomp(load64(_sr_gc_at + ai * 8));
+    var i = 0;
+    while (i < n) {
+        if (_sr_gc_fin(load64(el + i * 8)) == 0) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# §3.7.3.3 on one primitive's JOINTS_n/WEIGHTS_n pairs (accessors at ja and wa, np of them): unorm-only weights sum
+# to exactly 1 (Σ 257·u8 + u16 = 65535), and a joint with a nonzero weight appears once per vertex.
+fn _sr_gc_weights(ja, wa, np): i64 {
+    if (np == 0) { return 1; }
+    var k = 0;
+    var allu = 1;
+    while (k < np) {
+        if (load64(_sr_gc_el + load64(ja + k * 8) * 8) == 0) { return 1; }
+        if (load64(_sr_gc_el + load64(wa + k * 8) * 8) == 0) { return 1; }
+        if (_sr_gc_unorm(load64(wa + k * 8)) == 0) { allu = 0; }
+        k = k + 1;
+    }
+    var seen = alloc_via(_sr_gl_arena, np * 32 + 8);
+    if (seen == 0) { return _sr_gl_fail("out of memory"); }
+    var n = load64(_sr_gc_ac + load64(ja) * 8);
+    var vtx = 0;
+    while (vtx < n) {
+        var total = 0;
+        var ns = 0;
+        k = 0;
+        while (k < np) {
+            var jel = load64(_sr_gc_el + load64(ja + k * 8) * 8);
+            var wi = load64(wa + k * 8);
+            var wel = load64(_sr_gc_el + wi * 8);
+            var wct = load64(_sr_gc_act + wi * 8);
+            var c = 0;
+            while (c < 4) {
+                var jc = load64(jel + (vtx * 4 + c) * 8);
+                var wc = load64(wel + (vtx * 4 + c) * 8);
+                var nz = 0;
+                if (wct == 5126) {
+                    if ((wc & 0x7FFFFFFF) != 0) { nz = 1; }
+                } else {
+                    if (wc != 0) { nz = 1; }
+                    if (wct == 5121) { total = total + wc * 257; } else { total = total + wc; }
+                }
+                if (nz == 1) {
+                    var q = 0;
+                    while (q < ns) {
+                        if (load64(seen + q * 8) == jc) { return _sr_gl_fail("a joint repeats with a nonzero weight"); }
+                        q = q + 1;
+                    }
+                    store64(seen + ns * 8, jc);
+                    ns = ns + 1;
+                }
+                c = c + 1;
+            }
+            k = k + 1;
+        }
+        if (allu == 1 && total != 65535) { return _sr_gl_fail("unorm weights that don't sum to 1"); }
+        vtx = vtx + 1;
+    }
+    return 1;
+}
+
+# One primitive p of mesh mi; the mesh's morph target count so far is in *ntp (−1 for none yet).
+fn _sr_gc_primitive(p, ntp): i64 {
+    var at = _sr_jg(p, "attributes");
+    var na = bayan_json_v_obj_len(at);
+    # Per indexed semantic (COLOR, TEXCOORD, JOINTS, WEIGHTS): how many sets, and the largest set index; the sets have
+    # no gap when the largest is one below the count (the keys are distinct, so the indices are).
+    var sets = alloc_via(_sr_gl_arena, 8 * 8 + 8);
+    var ja = alloc_via(_sr_gl_arena, na * 8 + 8);
+    var wa = alloc_via(_sr_gl_arena, na * 8 + 8);
+    if (sets == 0 || ja == 0 || wa == 0) { return _sr_gl_fail("out of memory"); }
+    var s = 0;
+    while (s < 4) {
+        store64(sets + s * 16, 0);
+        store64(sets + s * 16 + 8, 0 - 1);
+        s = s + 1;
+    }
+    var nverts = 0 - 1;
+    var i = 0;
+    while (i < na) {
+        var kind = _sr_gl_semantic(bayan_json_v_obj_key(at, i));
+        var set = _sr_gl_sem_set;
+        var ai = bayan_json_v_int(bayan_json_v_obj_val(at, i));
+        if (kind < 0) { return _sr_gl_fail("an attribute's indexed semantic has no valid index"); }
+        var cnt = load64(_sr_gc_ac + ai * 8);
+        if (nverts >= 0 && cnt != nverts) { return _sr_gl_fail("a primitive's attribute accessors differ in count"); }
+        nverts = cnt;
+        if (kind > 0) {
+            if (_sr_gc_attr_ok(ai, kind, 0) == 0) { return _sr_gl_fail("an attribute accessor has the wrong type"); }
+            if (_sr_gc_finite(ai) == 0) { return _sr_gl_fail("float attribute data that isn't finite"); }
+            var el = load64(_sr_gc_el + ai * 8);
+            var a = _sr_gl_item(SR_GL_C_ACCESSORS, ai);
+            if (kind == 1 && (_sr_jg(a, "min") == 0 || _sr_jg(a, "max") == 0)) {
+                return _sr_gl_fail("a POSITION accessor without min and max");
+            }
+            var e = 0;
+            if (kind == 3 && el != 0) {
+                while (e < cnt) {
+                    if ((load64(el + (e * 4 + 3) * 8) & 0x7FFFFFFF) != 0x3F800000) {
+                        return _sr_gl_fail("a TANGENT w that is not ±1");
+                    }
+                    e = e + 1;
+                }
+            }
+            var nc = _sr_gc_ncomp(load64(_sr_gc_at + ai * 8));
+            if (kind == 4 && set == 0 && el != 0 && load64(_sr_gc_act + ai * 8) == 5126) {
+                e = 0;
+                while (e < cnt * nc) {
+                    var x = load64(el + e * 8);
+                    if (_sr_f32_lt(x, 0) == 1 || _sr_f32_lt(0x3F800000, x) == 1) {
+                        return _sr_gl_fail("a COLOR_0 component outside [0, 1]");
+                    }
+                    e = e + 1;
+                }
+            }
+            if (kind == 7 && el != 0 && load64(_sr_gc_act + ai * 8) == 5126) {
+                e = 0;
+                while (e < cnt * nc) {
+                    if (_sr_f32_lt(load64(el + e * 8), 0) == 1) { return _sr_gl_fail("a negative weight"); }
+                    e = e + 1;
+                }
+            }
+            if (kind >= 4) {
+                var sp = sets + (kind - 4) * 16;
+                store64(sp, load64(sp) + 1);
+                if (set > load64(sp + 8)) { store64(sp + 8, set); }
+                if (kind == 6 && set < na) { store64(ja + set * 8, ai); }
+                if (kind == 7 && set < na) { store64(wa + set * 8, ai); }
+            }
+        }
+        i = i + 1;
+    }
+    s = 0;
+    while (s < 4) {
+        if (load64(sets + s * 16 + 8) + 1 != load64(sets + s * 16)) {
+            return _sr_gl_fail("an indexed semantic's sets have a gap");
+        }
+        s = s + 1;
+    }
+    var np = load64(sets + 2 * 16);
+    if (np != load64(sets + 3 * 16)) { return _sr_gl_fail("JOINTS_n without WEIGHTS_n"); }
+    if (_sr_gc_weights(ja, wa, np) == 0) { return 0; }
+    var n = nverts;
+    var ix = _sr_jg(p, "indices");
+    if (ix != 0) {
+        var ii = bayan_json_v_int(ix);
+        var ict = load64(_sr_gc_act + ii * 8);
+        if (load64(_sr_gc_at + ii * 8) != _SR_GT_SCALAR || _sr_gc_class(ii) != 3) {
+            return _sr_gl_fail("an indices accessor is not unsigned integer scalars");
+        }
+        var iel = load64(_sr_gc_el + ii * 8);
+        var restart = 4294967295;
+        if (ict == 5121) { restart = 255; }
+        if (ict == 5123) { restart = 65535; }
+        n = load64(_sr_gc_ac + ii * 8);
+        var q = 0;
+        while (iel != 0 && q < n) {
+            var v = load64(iel + q * 8);
+            if (v >= nverts) { return _sr_gl_fail("an index past the vertex count"); }
+            if (v == restart) { return _sr_gl_fail("a primitive restart index"); }
+            q = q + 1;
+        }
+    }
+    var mode = _sr_jint_or(p, "mode", 4);
+    var good = 1;
+    if (mode == 1 && n % 2 != 0) { good = 0; }
+    if ((mode == 2 || mode == 3) && n < 2) { good = 0; }
+    if (mode == 4 && n % 3 != 0) { good = 0; }
+    if ((mode == 5 || mode == 6) && n < 3) { good = 0; }
+    if (n < 1) { good = 0; }
+    if (good == 0) { return _sr_gl_fail("a primitive's vertex count doesn't suit its mode"); }
+    var tg = _sr_jg(p, "targets");
+    if (tg != 0) {
+        if (load64(ntp) >= 0 && load64(ntp) != _sr_jlen(tg)) {
+            return _sr_gl_fail("a mesh's primitives have different morph target counts");
+        }
+        store64(ntp, _sr_jlen(tg));
+        var t = 0;
+        while (t < _sr_jlen(tg)) {
+            var tt = _sr_jat(tg, t);
+            var k = 0;
+            while (k < bayan_json_v_obj_len(tt)) {
+                var name = bayan_json_v_obj_key(tt, k);
+                var tai = bayan_json_v_int(bayan_json_v_obj_val(tt, k));
+                if (bayan_json_v_obj_get_by_str(at, name) == 0) {
+                    return _sr_gl_fail("a morph target's semantic is not among the attributes");
+                }
+                var tkind = _sr_gl_semantic(name);
+                if (load64(_sr_gc_ac + tai * 8) != nverts) { return _sr_gl_fail("a morph target's count differs"); }
+                if (tkind > 0) {
+                    # JOINTS_n and WEIGHTS_n are not morphable: _sr_gc_attr_ok refuses them as targets.
+                    if (_sr_gc_attr_ok(tai, tkind, 1) == 0) { return _sr_gl_fail("a morph target has the wrong type"); }
+                    var ta = _sr_gl_item(SR_GL_C_ACCESSORS, tai);
+                    if (tkind == 1 && (_sr_jg(ta, "min") == 0 || _sr_jg(ta, "max") == 0)) {
+                        return _sr_gl_fail("a POSITION morph target without min and max");
+                    }
+                    if (_sr_gc_finite(tai) == 0) { return _sr_gl_fail("float morph data that isn't finite"); }
+                }
+                k = k + 1;
+            }
+            t = t + 1;
+        }
+    }
+    return 1;
+}
+
+fn _sr_gc_meshes(): i64 {
+    var nm = _sr_gl_n(SR_GL_C_MESHES);
+    _sr_gc_mt = alloc_via(_sr_gl_arena, nm * 8 + 8);
+    if (_sr_gc_mt == 0) { return _sr_gl_fail("out of memory"); }
+    var nt[8];
+    var mi = 0;
+    while (mi < nm) {
+        var m = _sr_gl_item(SR_GL_C_MESHES, mi);
+        var prims = _sr_jg(m, "primitives");
+        store64(&nt, 0 - 1);
+        var pj = 0;
+        while (pj < _sr_jlen(prims)) {
+            if (_sr_gc_primitive(_sr_jat(prims, pj), &nt) == 0) { return 0; }
+            pj = pj + 1;
+        }
+        var t = load64(&nt);
+        if (t < 0) { t = 0; }
+        store64(_sr_gc_mt + mi * 8, t);
+        var w = _sr_jg(m, "weights");
+        if (w != 0 && _sr_jlen(w) != t) { return _sr_gl_fail("a mesh's weights don't match its morph targets"); }
+        mi = mi + 1;
+    }
+    return 1;
+}
+
+# ── nodes (§3.5) ──────────────────────────────────────────────────────────────────────
+
+# Stores the triple product m[i]·m[j]·m[k] of the f32 bits at m into slot t as two f64 summing to it exactly (m[i]·m[j]
+# is exact in f64; TwoProduct splits the rest), negated when neg is 1.
+fn _sr_gc_tp(m, i, j, k, neg, t) {
+    var a: f64 = f32_to(load32(m + i * 4) & 0xFFFFFFFF);
+    var b: f64 = f32_to(load32(m + j * 4) & 0xFFFFFFFF);
+    var c: f64 = f32_to(load32(m + k * 4) & 0xFFFFFFFF);
+    var ab: f64 = a * b;
+    var hi, lo = _sr_km_two_prod(ab, c);
+    store64(t, hi);
+    store64(t + 8, lo);
+    if (neg == 1) {
+        store64(t, load64(t) ^ 0x8000000000000000);
+        store64(t + 8, load64(t + 8) ^ 0x8000000000000000);
+    }
+    return 0;
+}
+
+# The sign of the exact determinant of the upper-left 3×3 of the column-major f32 matrix at m (16 f32 bits): the six
+# triple products m0·m5·m10 − m0·m6·m9 − m4·m1·m10 + m4·m2·m9 + m8·m1·m6 − m8·m2·m5, summed exactly (crsum).
+#must_use
+fn _sr_gc_det3_sign(m): i64 {
+    var t[96];
+    _sr_gc_tp(m, 0, 5, 10, 0, &t);
+    _sr_gc_tp(m, 0, 6, 9, 1, &t + 16);
+    _sr_gc_tp(m, 4, 1, 10, 1, &t + 32);
+    _sr_gc_tp(m, 4, 2, 9, 0, &t + 48);
+    _sr_gc_tp(m, 8, 1, 6, 0, &t + 64);
+    _sr_gc_tp(m, 8, 2, 5, 1, &t + 80);
+    return _sr_exact_sign(&t, 12);
+}
+
+fn _sr_gc_nodes(): i64 {
+    var nn = _sr_gl_n(SR_GL_C_NODES);
+    _sr_gc_par = alloc_via(_sr_gl_arena, nn * 8 + 8);
+    _sr_gc_rt = alloc_via(_sr_gl_arena, nn * 8 + 8);
+    if (_sr_gc_par == 0 || _sr_gc_rt == 0) { return _sr_gl_fail("out of memory"); }
+    var i = 0;
+    while (i < nn) {
+        store64(_sr_gc_par + i * 8, 0 - 1);
+        i = i + 1;
+    }
+    i = 0;
+    while (i < nn) {
+        var ch = _sr_jg(_sr_gl_item(SR_GL_C_NODES, i), "children");
+        var k = 0;
+        while (ch != 0 && k < _sr_jlen(ch)) {
+            var c = bayan_json_v_int(_sr_jat(ch, k));
+            if (load64(_sr_gc_par + c * 8) >= 0) { return _sr_gl_fail("a node has two parents"); }
+            store64(_sr_gc_par + c * 8, i);
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < nn) {
+        var x = i;
+        var steps = 0;
+        while (load64(_sr_gc_par + x * 8) >= 0) {
+            x = load64(_sr_gc_par + x * 8);
+            steps = steps + 1;
+            if (steps > nn) { return _sr_gl_fail("the node hierarchy has a cycle"); }
+        }
+        store64(_sr_gc_rt + i * 8, x);
+        i = i + 1;
+    }
+    i = 0;
+    while (i < _sr_gl_n(SR_GL_C_SCENES)) {
+        var sn = _sr_jg(_sr_gl_item(SR_GL_C_SCENES, i), "nodes");
+        var k2 = 0;
+        while (sn != 0 && k2 < _sr_jlen(sn)) {
+            if (load64(_sr_gc_par + bayan_json_v_int(_sr_jat(sn, k2)) * 8) >= 0) {
+                return _sr_gl_fail("a scene's node is not a root");
+            }
+            k2 = k2 + 1;
+        }
+        i = i + 1;
+    }
+    var m[64];
+    i = 0;
+    while (i < nn) {
+        var nd = _sr_gl_item(SR_GL_C_NODES, i);
+        var mv = _sr_jg(nd, "matrix");
+        if (mv != 0) {
+            var zero: f64 = 0.0;
+            var one: f64 = 1.0;
+            var r3: f64 = _sr_gc_val(_sr_jat(mv, 3));
+            var r7: f64 = _sr_gc_val(_sr_jat(mv, 7));
+            var r11: f64 = _sr_gc_val(_sr_jat(mv, 11));
+            var r15: f64 = _sr_gc_val(_sr_jat(mv, 15));
+            if (r3 != zero || r7 != zero || r11 != zero || r15 != one) {
+                return _sr_gl_fail("a node matrix's last row is not (0, 0, 0, 1)");
+            }
+            var q = 0;
+            while (q < 16) {
+                store32(&m + q * 4, _sr_gc_f32(_sr_jat(mv, q)));
+                q = q + 1;
+            }
+            # No column all zeros (§3.5.2) follows: such a column makes the determinant zero.
+            if (_sr_gc_det3_sign(&m) == 0) { return _sr_gl_fail("a node matrix has a zero determinant"); }
+        }
+        var me = _sr_jg(nd, "mesh");
+        var w = _sr_jg(nd, "weights");
+        if (me != 0 && w != 0 && _sr_jlen(w) != load64(_sr_gc_mt + bayan_json_v_int(me) * 8)) {
+            return _sr_gl_fail("a node's weights don't match its mesh's morph targets");
+        }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# 1 when node a is node x or one of its ancestors.
+#must_use
+fn _sr_gc_above(a, x): i64 {
+    var y = x;
+    while (y >= 0) {
+        if (y == a) { return 1; }
+        y = load64(_sr_gc_par + y * 8);
+    }
+    return 0;
+}
+
+# 1 when node x belongs to scene si (its root is among the scene's nodes).
+#must_use
+fn _sr_gc_in_scene(x, si): i64 {
+    var sn = _sr_jg(_sr_gl_item(SR_GL_C_SCENES, si), "nodes");
+    var r = load64(_sr_gc_rt + x * 8);
+    var k = 0;
+    while (sn != 0 && k < _sr_jlen(sn)) {
+        if (bayan_json_v_int(_sr_jat(sn, k)) == r) { return 1; }
+        k = k + 1;
+    }
+    return 0;
+}
+
+# ── skins (§3.7.3) ────────────────────────────────────────────────────────────────────
+
+fn _sr_gc_skins(): i64 {
+    var s = 0;
+    while (s < _sr_gl_n(SR_GL_C_SKINS)) {
+        var sk = _sr_gl_item(SR_GL_C_SKINS, s);
+        var js = _sr_jg(sk, "joints");
+        var nj = _sr_jlen(js);
+        var r0 = load64(_sr_gc_rt + bayan_json_v_int(_sr_jat(js, 0)) * 8);
+        var skel = _sr_jg(sk, "skeleton");
+        var q = 0;
+        while (q < nj) {
+            var j = bayan_json_v_int(_sr_jat(js, q));
+            if (load64(_sr_gc_rt + j * 8) != r0) { return _sr_gl_fail("a skin's joints have no common ancestor"); }
+            if (skel != 0 && _sr_gc_above(bayan_json_v_int(skel), j) == 0) {
+                return _sr_gl_fail("a skin's skeleton is not every joint's ancestor");
+            }
+            q = q + 1;
+        }
+        var ib = _sr_jg(sk, "inverseBindMatrices");
+        if (ib != 0) {
+            var ai = bayan_json_v_int(ib);
+            if (load64(_sr_gc_at + ai * 8) != _SR_GT_MAT4 || _sr_gc_class(ai) != 1) {
+                return _sr_gl_fail("a skin's inverseBindMatrices are not float MAT4");
+            }
+            if (load64(_sr_gc_ac + ai * 8) < nj) { return _sr_gl_fail("a skin has fewer bind matrices than joints"); }
+            var el = load64(_sr_gc_el + ai * 8);
+            q = 0;
+            while (el != 0 && q < nj) {
+                var c = 0;
+                while (c < 16) {
+                    if (_sr_gc_fin(load64(el + (q * 16 + c) * 8)) == 0) {
+                        return _sr_gl_fail("a bind matrix that isn't finite");
+                    }
+                    c = c + 1;
+                }
+                var z = 0;
+                if ((load64(el + (q * 16 + 3) * 8) & 0x7FFFFFFF) != 0) { z = 1; }
+                if ((load64(el + (q * 16 + 7) * 8) & 0x7FFFFFFF) != 0) { z = 1; }
+                if ((load64(el + (q * 16 + 11) * 8) & 0x7FFFFFFF) != 0) { z = 1; }
+                if (load64(el + (q * 16 + 15) * 8) != 0x3F800000) { z = 1; }
+                if (z == 1) { return _sr_gl_fail("a bind matrix's last row is not (0, 0, 0, 1)"); }
+                q = q + 1;
+            }
+        }
+        s = s + 1;
+    }
+    var ni = 0;
+    while (ni < _sr_gl_n(SR_GL_C_NODES)) {
+        var nd = _sr_gl_item(SR_GL_C_NODES, ni);
+        var sv = _sr_jg(nd, "skin");
+        if (sv != 0) {
+            var js2 = _sr_jg(_sr_gl_item(SR_GL_C_SKINS, bayan_json_v_int(sv)), "joints");
+            var nj2 = _sr_jlen(js2);
+            var prims = _sr_jg(_sr_gl_item(SR_GL_C_MESHES, bayan_json_v_int(_sr_jg(nd, "mesh"))), "primitives");
+            var pj = 0;
+            while (pj < _sr_jlen(prims)) {
+                var at = _sr_jg(_sr_jat(prims, pj), "attributes");
+                if (_sr_jg(at, "JOINTS_0") == 0 || _sr_jg(at, "WEIGHTS_0") == 0) {
+                    return _sr_gl_fail("a skinned primitive without JOINTS_0 and WEIGHTS_0");
+                }
+                var k = 0;
+                while (k < bayan_json_v_obj_len(at)) {
+                    if (_sr_gl_semantic(bayan_json_v_obj_key(at, k)) == 6) {
+                        var ai2 = bayan_json_v_int(bayan_json_v_obj_val(at, k));
+                        var jel = load64(_sr_gc_el + ai2 * 8);
+                        var e = 0;
+                        while (jel != 0 && e < load64(_sr_gc_ac + ai2 * 8) * 4) {
+                            if (load64(jel + e * 8) >= nj2) {
+                                return _sr_gl_fail("a joint index past its skin's joints");
+                            }
+                            e = e + 1;
+                        }
+                    }
+                    k = k + 1;
+                }
+                pj = pj + 1;
+            }
+            var sc = 0;
+            while (sc < _sr_gl_n(SR_GL_C_SCENES)) {
+                if (_sr_gc_in_scene(ni, sc) == 1) {
+                    var q2 = 0;
+                    while (q2 < nj2) {
+                        if (_sr_gc_in_scene(bayan_json_v_int(_sr_jat(js2, q2)), sc) == 0) {
+                            return _sr_gl_fail("a skinned node's joints are outside its scene");
+                        }
+                        q2 = q2 + 1;
+                    }
+                }
+                sc = sc + 1;
+            }
+        }
+        ni = ni + 1;
+    }
+    return 1;
+}
+
+# ── animations (§3.11) ────────────────────────────────────────────────────────────────
+
+fn _sr_gc_animations(): i64 {
+    var ai = 0;
+    while (ai < _sr_gl_n(SR_GL_C_ANIMATIONS)) {
+        var an = _sr_gl_item(SR_GL_C_ANIMATIONS, ai);
+        var cs = _sr_jg(an, "channels");
+        var ss = _sr_jg(an, "samplers");
+        var nc = _sr_jlen(cs);
+        var keys = alloc_via(_sr_gl_arena, nc * 8 + 8);
+        if (keys == 0) { return _sr_gl_fail("out of memory"); }
+        var nk = 0;
+        var c = 0;
+        while (c < nc) {
+            var ch = _sr_jat(cs, c);
+            var tg = _sr_jg(ch, "target");
+            var nv = _sr_jg(tg, "node");
+            c = c + 1;
+            if (nv == 0) { continue; }
+            var node = bayan_json_v_int(nv);
+            var path = _sr_gc_path_of(_sr_jg(tg, "path"));
+            var key = node * 4 + path;
+            var q = 0;
+            while (q < nk) {
+                if (load64(keys + q * 8) == key) { return _sr_gl_fail("an animation targets a property twice"); }
+                q = q + 1;
+            }
+            store64(keys + nk * 8, key);
+            nk = nk + 1;
+            var nd = _sr_gl_item(SR_GL_C_NODES, node);
+            var morph = 0;
+            var me = _sr_jg(nd, "mesh");
+            if (me != 0) { morph = load64(_sr_gc_mt + bayan_json_v_int(me) * 8); }
+            if (path == 3) {
+                if (morph == 0) { return _sr_gl_fail("weights animated on a node without morph targets"); }
+            } elif (_sr_jg(nd, "matrix") != 0) {
+                return _sr_gl_fail("a node with a matrix is animated");
+            }
+            var sm = _sr_jat(ss, bayan_json_v_int(_sr_jg(ch, "sampler")));
+            var oa = bayan_json_v_int(_sr_jg(sm, "output"));
+            var ot = load64(_sr_gc_at + oa * 8);
+            var oc = _sr_gc_class(oa);
+            var ok = 0;
+            if ((path == 0 || path == 2) && ot == _SR_GT_VEC3 && oc == 1) { ok = 1; }
+            if (path == 1 && ot == _SR_GT_VEC4 && (oc == 1 || oc == 2)) { ok = 1; }
+            if (path == 3 && ot == _SR_GT_SCALAR && (oc == 1 || oc == 2)) { ok = 1; }
+            if (ok == 0) { return _sr_gl_fail("an animation output's type doesn't suit its path"); }
+            var width = 1;
+            if (path == 3) { width = morph; }
+            var need = load64(_sr_gc_ac + bayan_json_v_int(_sr_jg(sm, "input")) * 8) * width;
+            if (_sr_jstr_is(_sr_jg(sm, "interpolation"), "CUBICSPLINE") == 1) { need = need * 3; }
+            if (load64(_sr_gc_ac + oa * 8) != need) {
+                return _sr_gl_fail("an animation output's count doesn't match its keyframes");
+            }
+        }
+        var s = 0;
+        while (s < _sr_jlen(ss)) {
+            var sm2 = _sr_jat(ss, s);
+            var ia = bayan_json_v_int(_sr_jg(sm2, "input"));
+            var iacc = _sr_gl_item(SR_GL_C_ACCESSORS, ia);
+            if (load64(_sr_gc_at + ia * 8) != _SR_GT_SCALAR || _sr_gc_class(ia) != 1) {
+                return _sr_gl_fail("an animation input is not float scalars");
+            }
+            if (_sr_jg(iacc, "min") == 0 || _sr_jg(iacc, "max") == 0) {
+                return _sr_gl_fail("an animation input without min and max");
+            }
+            var el = load64(_sr_gc_el + ia * 8);
+            var cnt = load64(_sr_gc_ac + ia * 8);
+            var e = 0;
+            while (el != 0 && e < cnt) {
+                var x = load64(el + e * 8);
+                if (_sr_gc_fin(x) == 0) { return _sr_gl_fail("an animation time that isn't finite"); }
+                if (_sr_f32_lt(x, 0) == 1) { return _sr_gl_fail("a negative animation time"); }
+                if (e > 0 && _sr_f32_le(x, load64(el + (e - 1) * 8)) == 1) {
+                    return _sr_gl_fail("animation times that don't strictly increase");
+                }
+                e = e + 1;
+            }
+            if (_sr_jstr_is(_sr_jg(sm2, "interpolation"), "CUBICSPLINE") == 1 && cnt < 2) {
+                return _sr_gl_fail("a CUBICSPLINE sampler with one keyframe");
+            }
+            if (_sr_gc_finite(bayan_json_v_int(_sr_jg(sm2, "output"))) == 0) {
+                return _sr_gl_fail("animation output data that isn't finite");
+            }
+            s = s + 1;
+        }
+        ai = ai + 1;
+    }
+    return 1;
+}
+
+# ── cameras (§3.10) and materials (§3.9) ───────────────────────────────────────────────
+
+fn _sr_gc_cameras(): i64 {
+    var i = 0;
+    while (i < _sr_gl_n(SR_GL_C_CAMERAS)) {
+        var c = _sr_gl_item(SR_GL_C_CAMERAS, i);
+        var o = _sr_jg(c, "orthographic");
+        var p = _sr_jg(c, "perspective");
+        if (_sr_jstr_is(_sr_jg(c, "type"), "orthographic") == 1) {
+            if (o == 0) { return _sr_gl_fail("an orthographic camera without its orthographic object"); }
+            if (p != 0) { return _sr_gl_fail("a camera with both projections"); }
+            if (_sr_gc_cmp_c(_sr_jg(o, "xmag"), 0) == 0 || _sr_gc_cmp_c(_sr_jg(o, "ymag"), 0) == 0) {
+                return _sr_gl_fail("an orthographic camera with a zero magnification");
+            }
+            if (_sr_gc_cmp(_sr_jg(o, "zfar"), _sr_jg(o, "znear")) <= 0) {
+                return _sr_gl_fail("a camera's zfar is not beyond its znear");
+            }
+        } else {
+            if (p == 0) { return _sr_gl_fail("a perspective camera without its perspective object"); }
+            if (o != 0) { return _sr_gl_fail("a camera with both projections"); }
+            var pz = _sr_jg(p, "zfar");
+            if (pz != 0 && _sr_gc_cmp(pz, _sr_jg(p, "znear")) <= 0) {
+                return _sr_gl_fail("a camera's zfar is not beyond its znear");
+            }
+        }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# 1 when primitive attributes at have TEXCOORD_<texCoord of the texture info ti> (or ti is absent).
+#must_use
+fn _sr_gc_texcoord(at, ti): i64 {
+    if (ti == 0) { return 1; }
+    var k = _sr_jint_or(ti, "texCoord", 0);
+    var i = 0;
+    while (i < bayan_json_v_obj_len(at)) {
+        if (_sr_gl_semantic(bayan_json_v_obj_key(at, i)) == 5 && _sr_gl_sem_set == k) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn _sr_gc_materials(): i64 {
+    var mi = 0;
+    while (mi < _sr_gl_n(SR_GL_C_MESHES)) {
+        var prims = _sr_jg(_sr_gl_item(SR_GL_C_MESHES, mi), "primitives");
+        var pj = 0;
+        while (pj < _sr_jlen(prims)) {
+            var p = _sr_jat(prims, pj);
+            var mv = _sr_jg(p, "material");
+            if (mv != 0) {
+                var m = _sr_gl_item(SR_GL_C_MATERIALS, bayan_json_v_int(mv));
+                var at = _sr_jg(p, "attributes");
+                var pbr = _sr_jg(m, "pbrMetallicRoughness");
+                var ok = 1;
+                if (pbr != 0) {
+                    ok = ok & _sr_gc_texcoord(at, _sr_jg(pbr, "baseColorTexture"));
+                    ok = ok & _sr_gc_texcoord(at, _sr_jg(pbr, "metallicRoughnessTexture"));
+                }
+                ok = ok & _sr_gc_texcoord(at, _sr_jg(m, "normalTexture"));
+                ok = ok & _sr_gc_texcoord(at, _sr_jg(m, "occlusionTexture"));
+                ok = ok & _sr_gc_texcoord(at, _sr_jg(m, "emissiveTexture"));
+                if (ok == 0) { return _sr_gl_fail("a primitive lacks the TEXCOORD_n its material's texture uses"); }
+            }
+            pj = pj + 1;
+        }
+        mi = mi + 1;
+    }
+    return 1;
+}
+
+# ── the verdict ────────────────────────────────────────────────────────────────────────
+
+# The document at _sr_gl_root against the specification, in GlModel's order: 1, or 0 with the reason in
+# sr_gltf_last_error().
+fn _sr_gl_validate(): i64 {
+    _sr_gc_used = 0;
+    if (_sr_gc_schema() == 0) { return 0; }
+    if (_sr_gc_asset() == 0) { return 0; }
+    if (_sr_gc_buffers() == 0) { return 0; }
+    if (_sr_gc_uses() == 0) { return 0; }
+    if (_sr_gc_views() == 0) { return 0; }
+    if (_sr_gc_accessors() == 0) { return 0; }
+    if (_sr_gc_meshes() == 0) { return 0; }
+    if (_sr_gc_nodes() == 0) { return 0; }
+    if (_sr_gc_skins() == 0) { return 0; }
+    if (_sr_gc_animations() == 0) { return 0; }
+    if (_sr_gc_cameras() == 0) { return 0; }
+    if (_sr_gc_materials() == 0) { return 0; }
     return 1;
 }

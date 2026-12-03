@@ -2559,11 +2559,11 @@ specification:
 
 **The fixtures.** Of the 146 recorded fixtures only 9 are valid: most were written to exercise gltf-json and share bases
 that break a MUST (`schema_ok` writes `"sparse": null`; the `anim_*` base has an unused UNSIGNED_INT accessor and inputs
-without min/max). `scripts/oracle/gen_gltf.py` writes 228 more, deterministically: valid bases (`spec_ok` with every
+without min/max). `scripts/oracle/gen_gltf.py` writes 285 more, deterministically: valid bases (`spec_ok` with every
 object type; meshes with flat normals, normalized attributes, interleaved views, sparse accessors and every topology;
 morph and skinned meshes; a skin with clips over every rotation encoding and interpolation; matrix joints through every
 Shepperd branch; 64 joints of decimals beside f32 midpoints) and variants, valid ones pinning the specification's
-leniencies (31 valid in all) and 197 invalid ones, each written to break one MUST, so a verdict is tested on its own.
+leniencies (47 valid in all) and 238 invalid ones, each written to break one MUST, so a verdict is tested on its own.
 A mutation sweep disables each of the model's 125 refusals in turn, and each changes at least one row's verdict.
 The first sweep found 54 that changed none: 48 broken only alongside another rule (now each has a fixture breaking it
 alone); 5 implied by others and removed (the root an object, which the schema checks; `extensionsRequired` within
@@ -2572,10 +2572,58 @@ which two other rules make; a stride a multiple of the component size, which the
 matrix column, which makes the determinant zero); and a `data:` URL that doesn't parse, now read as a resource the
 loader can't resolve, like an external file, rather than as an invalid asset.
 
-**The result.** 748 rows, 78 loading. Rust 1.2.0 was right on 163 of its 292 rows and wrong on 129: 105 invalid
+**The result.** 862 rows, 104 loading. Rust 1.2.0 was right on 163 of its 292 rows and wrong on 129: 105 invalid
 documents it loaded, 13 panics (all on invalid documents), 6 valid documents it refused and 5 it read otherwise
-(flat normals). The port still checks what gltf-json checked: it passes 399 rows, and the 337 it doesn't are listed in
-`tests/gltf_pending.txt` (pending, not replayed) until its spec-loader bites; 12 rows wait on bayan (`_bayan_`:
+(flat normals). The port's checks follow in §6.23; the rows it doesn't pass yet are listed in `tests/gltf_pending.txt`
+(pending, not replayed) until its readers' bites, and 12 rows wait on bayan (`_bayan_`:
 duplicate keys, an integer above i64::MAX, nesting deeper than 128). `gltf.cr.tsv` is retired: the decimals it held
 are the composition rule's, and its fixture (`float_stress.glb`, rotations outside [−1, 1]) is invalid;
 `spec_float_stress.glb` replaces it.
+
+### 6.23 Part 0e: the port's glTF verdicts against the specification (2026-12-02)
+
+**What changed.** `src/gltf_check.cyr` replaces the gltf-json transcription (`_sr_gv_*` read serde's types) with the
+glTF 2.0 specification's checks, in `GlModel`'s order: the JSON text (UTF-8 throughout, no raw control byte in a
+string: what bayan reads, L23), the schema with every index in range, then the asset's version, buffers (the BIN chunk,
+`data:` URLs, decoded into the decode arena), buffer views, accessors (bounds, alignment, strides, sparse indices,
+min/max equal to the data, which each accessor's elements are read for), meshes, the node hierarchy and matrices
+(a zero determinant decided exactly: six triple products, each two f64 by TwoProduct, summed by crsum), skins,
+animations, cameras and materials. `src/gltf.cyr`'s container follows §4.4 (the header's length the data's, chunks
+whole and aligned, an unknown chunk ignored), and its readers take their bytes from the same buffer table and refuse
+data they need from an external file, and a joint below a non-joint below a joint.
+
+**Exact numbers.** bayan's tree holds a number with a fraction or an exponent as its binary64, which would read
+`4.0000000000000000001` as an integer and `1.00000000000000000001` as 1. The text scan records each such token, and a
+walk of the tree in document order pairs bayan's FLOAT nodes with them (bayan builds a FLOAT node exactly for those
+tokens, in order); integrality, the schema's bounds (0, ±1) and the cameras' comparisons are decided on the decimal
+text. 8 fixtures pin it (`spec_*_tiny`, `spec_ok_count_exponent`, `spec_ok_xmag_tiny`: 1e-400 is not zero).
+
+**Coverage.** Two checks, beyond the model's own sweep (§6.22):
+- a census of the reasons: every refusal message but out-of-memory, three internal consistency checks and the size
+  limit is the first failure of some fixture;
+- a mutation sweep of the port's checks (each disabled, and each comparison in its condition flipped; a mutant is
+  killed when the gltf replay or tests/gltf.tcyr fails): 197 mutants, 171 killed. Its first runs found about 30
+  checks no fixture broke alone (helpers sharing a message, which the census can't tell apart; bounds with no valid
+  fixture at the limit, such as byteStride 252 or zfar equal to znear; UTF-8's continuation, overlong, surrogate and
+  range rules), each now with its fixture, and three port faults: the asset phase returned the version's parse
+  rather than 1, a 64-bit mask capped an indexed semantic at 64 sets (65 TEXCOORD sets are valid), and a version that
+  doesn't parse left the previous document's numbers. The 26 survivors change no verdict: type checks bayan's reads
+  already make (a non-array reads as empty, a non-object root lacks `asset`), memory guards (index bounds, the bind
+  matrices' count, the UTF-8 truncation guard), rules others imply (no BIN chunk by the BIN's length, `scene` without
+  `scenes` by its index bound, an empty attribute map by the vertex count, weights without morph targets by the
+  output count), the size limit, and comparisons that can't differ.
+
+**The port's own limit.** An accessor is read for its checks only up to 2^26 components (an accessor without a buffer
+view could otherwise ask for any count); past it the document is refused. No fixture reaches it.
+
+**The result.** The port passes 839 of the 862 rows. The 11 pending ones (`tests/gltf_pending.txt`) are the readers'
+outputs, still Rust's: flat normals, COLOR_0, normalized integers c/k, the exact decomposition, a clip's duration over
+every channel with a node, an image given as a `data:` URL. 12 rows wait on bayan. The unit tests (tests/gltf.tcyr, 78
+assertions) now check the specification's verdicts, on valid fixtures for Rust's five ported tests.
+
+**Speed.** The benches moved to valid documents (`gltf/load_spec_ok`, `gltf/load_spec_float_stress`; Rust's `rich.glb`
+and `float_stress.glb` are invalid). Interleaved against HEAD's gltf-json port on the same documents (taskset, 3
+rounds): `spec_ok.glb` 200 → 252 µs (+26 %), `spec_float_stress.glb` 11.2 → 12.4 ms (+11 %): the specification's checks
+cost about 50 µs on a 2.2 KB document. The exact decimals cost nothing on their own: a binary64 decides every
+comparison but a tie with the bound, and the tokens are paired only then (the first cut paired every document, 293 µs
+and 19.4 ms); an index array's uniqueness is a bitmap, not every pair (400 joints).

@@ -348,6 +348,7 @@ modules = [
     "src/thermo.cyr",
     "src/fluid.cyr",
     "src/gltf.cyr",
+    "src/gltf_check.cyr",
 ]
 
 # The `physics-debug` feature's bundle, dist/soorat-physics-debug.cyr: the library plus LineBatch::collider (impetus).

@@ -106,8 +106,10 @@ EXTRA = {
     "render_graph/build_forward_with_effects": "M4: `forward_with_effects` built (7 passes, 8 dependencies) and dropped; no Rust bench",
     "render_graph/order_forward_with_effects": "M4: `execution_order` of `forward_with_effects` (7 passes); no Rust bench",
     # The glTF loader (M3 part c, the `gltf` profile) has no Rust bench.
-    "gltf/load_rich": "M3: both glTF loaders on rich.glb (4.8 KB of JSON, every feature read); no Rust bench",
-    "gltf/load_float_stress": "M3: both glTF loaders on float_stress.glb (125 KB of JSON, 400 joints); no Rust bench",
+    "gltf/load_spec_ok": "M3: both glTF loaders on spec_ok.glb (2.2 KB of JSON, every object type), spec checks "
+                         "included (Part 0e); no Rust bench",
+    "gltf/load_spec_float_stress": "M3: both glTF loaders on spec_float_stress.glb (151 KB of JSON, 400 joints), "
+                                   "spec checks included (Part 0e); no Rust bench",
     "noop": "the scaffold's harness check: an empty call, i.e. loop and call overhead (tests/soorat.bcyr)",
     # Text layout (M2 part b) has no Rust bench; a UI lays out its labels each frame (tests/text.bcyr).
     "text/draw_text_40": "M2: a 40-character line as glyph sprites, each position and size correctly rounded (Part 0c); no Rust bench",

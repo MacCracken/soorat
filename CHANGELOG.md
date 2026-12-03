@@ -212,10 +212,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     prose's MUSTs). By the user's decision every invalid asset is refused, as far as a MUST is decidable exactly from
     the JSON and binary data; a valid one reads per the specification (implicit flat normals, COLOR_0, data URLs,
     normalized integers c/k rounded once, a matrix decomposed with every step exact). `scripts/oracle/gen_gltf.py`
-    writes 228 fixtures (31 valid, 197 invalid, each breaking one MUST) beside the 146 recorded, of which 9 are valid:
-    748 rows. Rust 1.2.0 was right on 163 of its 292 rows (105 invalid documents loaded, 13 panics, 6 valid ones
-    refused, 5 read otherwise). `gltf.cr.tsv` is retired. The port, still gltf-json's, passes 399 rows; the 337 it
-    doesn't wait in `tests/gltf_pending.txt` for its spec-loader bites, and 12 wait on bayan.
+    writes 285 fixtures (47 valid, 238 invalid, each breaking one MUST) beside the 146 recorded, of which 9 are valid:
+    862 rows. Rust 1.2.0 was right on 163 of its 292 rows (105 invalid documents loaded, 13 panics, 6 valid ones
+    refused, 5 read otherwise). `gltf.cr.tsv` is retired.
+  - **The port's glTF verdicts are the specification's** (Part 0e; ADR 0002 #62; `src/gltf_check.cyr`, new in the
+    `gltf` profile): the JSON text, the schema with every index in range, and the prose's checks over the document and
+    its data, JSON numbers exact on their decimal text; the GLB container per §4.4; `data:` URL buffers decoded; data
+    a loader needs from an external file, and a joint below a non-joint below a joint, refused. **Changed:** the loaders
+    refuse the invalid documents Rust loaded (and panicked on), and load the valid ones it refused. The port passes 839
+    of 862 rows; the 11 pending in `tests/gltf_pending.txt` are the readers' outputs, still Rust's, and 12 wait on
+    bayan. tests/gltf.tcyr checks the specification's verdicts. The `gltf/load_rich` and `gltf/load_float_stress`
+    benches measured fixtures that are now invalid: they are `gltf/load_spec_ok` and `gltf/load_spec_float_stress`.
+    Against HEAD's port on the same documents: `gltf/load_spec_ok` 200 → 252 µs, `gltf/load_spec_float_stress` 11.2 →
+    12.4 ms (the checks' cost).
   - **`json` re-derived from RFC 8259 and serde's derive** (Part 0e): `validate.py`'s `json_reference`, each number
     through bayan's typed result (an integer exactly, a float the binary64 nearest it) then `as f32`. Rust 1.2.0 was
     right on all 297 recorded rows; 2 emitted rows pin the number reading; no port change.

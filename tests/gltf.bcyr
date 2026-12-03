@@ -1,9 +1,12 @@
-# gltf.bcyr — the glTF loader's load time (M3 part c). Rust 1.2.0 has no glTF bench, so these are extras: both loaders
-# on rich.glb (a 4.8 KB JSON chunk: every feature soorat reads) and on float_stress.glb (125 KB: 400 joints, 4,000
-# decimals), each into a frame arena reset per iteration.
+# gltf.bcyr — the glTF loader's load time (M3 part c), the specification's checks included (Part 0e). Rust 1.2.0 has
+# no glTF bench, so these are extras: both loaders on spec_ok.glb (a 2.2 KB JSON chunk using every object type) and on
+# spec_float_stress.glb (151 KB: 400 joints, 4,000 decimals), each into a frame arena reset per iteration. Both
+# are valid; Rust's rich.glb and float_stress.glb, which the gltf/load_rich and gltf/load_float_stress records
+# measured, are not.
 
 include "tests/lib.cyr"
 include "src/gltf.cyr"
+include "src/gltf_check.cyr"
 
 var _sink = 0;
 
@@ -40,10 +43,10 @@ fn main(): i64 {
     var a = arena_allocator_growable(1 << 20);
     var out = alloc(32);
     var buf = alloc(262144);
-    var n = fixture("rich.glb", buf, 262144);
-    bench_load(bench_new("gltf/load_rich"), buf, n, a, out, 2000);
-    n = fixture("float_stress.glb", buf, 262144);
-    bench_load(bench_new("gltf/load_float_stress"), buf, n, a, out, 50);
+    var n = fixture("spec_ok.glb", buf, 262144);
+    bench_load(bench_new("gltf/load_spec_ok"), buf, n, a, out, 2000);
+    n = fixture("spec_float_stress.glb", buf, 262144);
+    bench_load(bench_new("gltf/load_spec_float_stress"), buf, n, a, out, 50);
     return 0;
 }
 

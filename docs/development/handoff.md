@@ -24,8 +24,8 @@ We are porting **away from Rust to Cyrius**.
 - **Rust 1.2.0** (tag `1.2.0`) is frozen in `rust-old/` as the functionality reference.
 - **The Cyrius port (2.0.0) has M0–M5 ported: the whole CPU track** (last commit `f183f77`, "balloons").
   - **What "passing" means today is not yet correctness everywhere.** The corpus (29 golden modules) holds 26,975
-    rows recorded from Rust by a Rust generator, plus 1,134 that Part 0 emitted. With Parts 0c to 0e complete, only
-    the 18 rows of `constants` still expect **Rust's outputs**. The other 28,091 expect the correct value:
+    rows recorded from Rust by a Rust generator, plus 1,248 that Part 0 emitted. With Parts 0c to 0e complete, only
+    the 18 rows of `constants` still expect **Rust's outputs**. The other 28,205 expect the correct value:
     - the 1,436 `math` rows, re-derived (0b);
     - the 3,439 `color` rows, re-derived (0c), 42 of them emitted;
     - the 1,077 `lights` rows, re-derived (0c), 11 of them emitted;
@@ -48,9 +48,9 @@ We are porting **away from Rust to Cyrius**.
     - the 19 `layout` rows, from WGSL's layout rules (0d);
     - the 435 `render_graph` rows, from its documented contract, the 776 `lod` rows, 6 emitted, and the 299 `json`
       rows, 2 emitted (0e);
-    - the 748 `gltf` rows, from the glTF 2.0 specification (0e, ADR 0002 #62), 456 emitted. The port still mirrors
-      gltf-json: it passes 399, and 337 are pending in `tests/gltf_pending.txt` until its spec-loader bites; 12 wait
-      on bayan.
+    - the 862 `gltf` rows, from the glTF 2.0 specification (0e, ADR 0002 #62), 570 emitted. The port's verdicts are
+      the specification's: it passes 839, and 11 (its readers' outputs) are pending in `tests/gltf_pending.txt`; 12
+      wait on bayan.
     - No side table is left: no class C (`.cr.tsv`), E (Rust's formula in f64 with its f32 constants) or R (an adopted
       formula's table).
     - So for those 18 rows "all pass" means that the port reproduces Rust.
@@ -530,7 +530,7 @@ This is large, so take small bites (CLAUDE.md, *Task Sizing*), each gated.
     emitted (its three-rounding f64), the previous port on the same 4; the LUT rows agree with the retired R table. The
     LUT inherits prakash's f64 integration, not correctly rounded (plan §5's gap; no texel of the rows is affected).
     `pbr/from_ior_256` (new) 5.9 → 8.1 µs; the LUT unchanged.
-  - **0e, the non-numeric modules** (below): done; the port's glTF spec loader follows, then 0f.
+  - **0e, the non-numeric modules** (below): done, and the port's glTF verdicts; its glTF readers follow, then 0f.
   - Class C rows (`.cr.tsv`): done (`gltf.cr.tsv`, the last, retired by #62).
   - Class R: done (`pbr_optics.r.tsv` retired, #60; the LUT rows hold its formula's exact value).
 - **0d. The generated sources taken from Rust's values.**
@@ -556,29 +556,26 @@ This is large, so take small bites (CLAUDE.md, *Task Sizing*), each gated.
   - `gltf`: **the corpus done 2026-12-02** (ADR 0002 #62, port-parity §6.22). `validate.py`'s `GlModel` models the
     glTF 2.0 specification (schemas with enums closed by the Properties Reference, and the prose's MUSTs); the user
     decided that every invalid asset is refused, as far as a MUST is decidable exactly from the JSON and binary data.
-    `scripts/oracle/gen_gltf.py` writes 228 fixtures (31 valid, 197 invalid, each breaking one MUST); 748 rows, 78
+    `scripts/oracle/gen_gltf.py` writes 285 fixtures (47 valid, 238 invalid, each breaking one MUST); 862 rows, 104
     loading. Rust right on 163 of its 292 rows. The specification: https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html;
     its schemas: KhronosGroup/glTF, `specification/2.0/schema`.
-  - **Next: the port's glTF spec loader**, emptying `tests/gltf_pending.txt` (337 rows) in small bites. After each,
-    replay `gltf` with the list emptied (a scratch copy of `tests/parity.tcyr` whose `_par_skip` keeps only `gltf`, and
-    of `parity_core.cyr` printing every failure's row) and keep only the rows that still fail.
-    1. **The verdicts** (`src/gltf.cyr`'s `_sr_gv_*`, which transcribe gltf-json, become `GlModel`'s checks): `null`
-       refused wherever a type goes; an integer written as a decimal accepted (bayan's float node, integral; past 2^53
-       every such value is out of range anyway); `extras` any type, `extensions` an object of objects, each extension
-       name in `extensionsUsed`, a required one refused; a pre-scan of the JSON chunk for raw control bytes and bad
-       UTF-8, which bayan reads (L23); the GLB container (the header's length is the data's, chunk alignment and order,
-       the BIN chunk at least `buffers[0].byteLength`, an unknown chunk after BIN ignored); enums closed; then the
-       prose rules in `GlModel`'s order (`_refs`, `_asset_and_extensions`, `_buffers`, `_views`, `_accessors` with
-       min/max against the data, `_meshes`, `_hierarchy`, `_skins`, `_animations`, `_cameras`, `_materials`).
-    2. **The readers**: data URLs (base64); COLOR_0; normalized integers as f64 c/k narrowed, which is c/k rounded
-       once for every 8- and 16-bit c (checked exhaustively); implicit flat normals (the cross product is an exact sum
-       of 6 f32 products, crsum's; each component c/|c| rounded once: f64 within a bound, else exact); a clip's
-       duration over every channel with a node; refusing a joint below a non-joint below a joint, and external buffer
-       data.
-    3. **The exact decomposition**: comparisons and roundings in Q(√A0, √A1, √A2), as `GlRad` does (signs by
+  - **The port's verdicts: done 2026-12-02** (port-parity §6.23): `src/gltf_check.cyr` makes `GlModel`'s checks in its
+    order, JSON numbers exact on their decimal text (each FLOAT node paired with its token); the container per §4.4;
+    `data:` URL buffers decoded; the readers refuse data from an external file and a joint below a non-joint below a
+    joint. Every refusal fires first on some fixture, and the port's mutation sweep leaves only verdict-equivalent
+    mutants. tests/gltf.tcyr checks the specification's verdicts; the benches moved to `spec_ok.glb` and
+    `spec_float_stress.glb` (`gltf/load_spec_*`). 839 of 862 rows pass.
+  - **Next: the port's readers**, emptying `tests/gltf_pending.txt` (11 rows). After each bite, replay `gltf` with the
+    list ignored (a scratch copy of `tests/parity.tcyr` whose `_par_skip` keeps only `gltf` and whose
+    `_par_gltf_pending` reads no list, with `parity_core.cyr` printing every failure's row) and keep only the rows
+    that still fail.
+    1. **The readers**: COLOR_0 into the vertex colour; normalized integers as f64 c/k narrowed, which is c/k rounded
+       once for every 8- and 16-bit c (checked exhaustively); implicit flat normals (each triangle its own three
+       vertices; the cross product an exact sum of 6 f32 products, crsum's; each component c/|c| rounded once: f64
+       within a bound, else exact; a zero-area triangle (0, 0, 0)); a clip's duration over every channel with a node;
+       an image given as a `data:` URL decoded (`_sr_gc_data_url`).
+    2. **The exact decomposition**: comparisons and roundings in Q(√A0, √A1, √A2), as `GlRad` does (signs by
        recursive conjugates on big numbers), behind an f64 path with a bound.
-    Then rewrite `tests/gltf.tcyr` to the specification's verdicts and point `tests/gltf.bcyr` at valid fixtures
-    (`rich.glb` and `float_stress.glb` are now invalid; `spec_ok.glb` and `spec_float_stress.glb` are not).
 - **0f. Close Part 0.**
   - Every TSV header names `validate.py` as its source, with no `cargo` line.
   - Rewrite the classes in plan §5 and the "validate.py" section of `scripts/oracle/README.md`.

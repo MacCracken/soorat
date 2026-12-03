@@ -1,10 +1,13 @@
 # gltf.tcyr — the ported tests of Rust 1.2.0's src/gltf_loader.rs (M3 part c), all 5, then the Cyrius-only tests of
-# src/gltf.cyr: ADR 0002 #14's inputs (where Rust panics or bayan refuses), the CUBICSPLINE tangents the loader keeps
-# (#13), images, materials and memory. The fixtures are the golden corpus's (tests/golden/gltf/, written by the
-# oracle from soorat 1.2.0's own test builders); tests/parity.tcyr replays their rows.
+# src/gltf.cyr and src/gltf_check.cyr: the glTF 2.0 specification's verdicts (Part 0e, ADR 0002 #62: an invalid asset
+# is refused, a valid one loads), exact JSON numbers, the JSON text check, what the loaders can't read, bayan's three
+# limits (L23), the CUBICSPLINE tangents the loader keeps (#13), images, materials and memory. The fixtures are the
+# golden corpus's (tests/golden/gltf/: the recorded ones and scripts/oracle/gen_gltf.py's spec_*); tests/parity.tcyr
+# replays their rows.
 
 include "tests/lib.cyr"
 include "src/gltf.cyr"
+include "src/gltf_check.cyr"
 include "tests/support.cyr"
 
 var A = 0;
@@ -35,6 +38,20 @@ fn anims(name, out): i64 {
     return sr_load_gltf_animations(BUF, fixture(name), A, out);
 }
 
+# 1 when both loaders refuse the fixture name.
+fn refused(name, out): i64 {
+    if (meshes(name, out) != SR_ERR_MODEL) { return 0; }
+    if (anims(name, out) != SR_ERR_MODEL) { return 0; }
+    return 1;
+}
+
+# 1 when both loaders load the fixture name.
+fn loads(name, out): i64 {
+    if (meshes(name, out) != 0) { return 0; }
+    if (anims(name, out) != 0) { return 0; }
+    return 1;
+}
+
 # Runs the ported and Cyrius-only glTF tests.
 fn main() {
     alloc_init();
@@ -43,20 +60,21 @@ fn main() {
     var out = alloc(32);
     var one = 0x3F800000;
 
+    # Rust's test loaded a document whose malformed primitives it skipped; under the specification such a document is
+    # refused, and a valid one's primitives that aren't triangle lists, or have no positions, are what is skipped.
     test_group("load_meshes_skips_malformed_primitives");
-    assert_eq(meshes("mesh_edge_cases.glb", out), 0, "parses");
-    assert_eq(load64(out + 8), 1, "only the valid triangle list survives");
+    assert_eq(meshes("spec_mesh_layout.glb", out), 0, "parses");
+    assert_eq(load64(out + 8), 4, "four triangle lists survive; six other topologies and one without POSITION don't");
     var m = load64(out);
-    assert_eq(load64(m + 8), 3, "3 vertices");
+    assert_eq(load64(m + 8), 4, "4 vertices");
     var ix = load64(m + 16);
-    assert(load64(m + 24) == 3 && load32(ix) == 0 && load32(ix + 4) == 2 && load32(ix + 8) == 1, "indices 0, 2, 1");
+    assert(load64(m + 24) == 6 && load32(ix) == 0 && load32(ix + 8) == 2 && load32(ix + 12) == 2, "indices 0, 1, 2, 2");
     var v1 = load64(m) + 48;
-    assert(load32(v1 + 12) == 0 && load32(v1 + 16) == one && load32(v1 + 20) == 0, "missing normal: (0, 1, 0)");
-    assert(load32(v1) == one && load32(v1 + 4) == 0 && load32(v1 + 8) == 0, "position (1, 0, 0)");
-    assert(load64(out + 24) == 1 && load64(load64(out + 16) + 8) == 0, "an out-of-bounds image view: empty");
+    assert(load32(v1) == 0x40000000 && load32(v1 + 4) == 0 && load32(v1 + 8) == 0, "position (2, 0, 0)");
+    assert_eq(meshes("mesh_edge_cases.glb", out), SR_ERR_MODEL, "a buffer view past its buffer: refused");
 
     test_group("load_meshes_truncated_input_is_error");
-    var full = fixture("mesh_edge_cases.glb");
+    var full = fixture("spec_ok.glb");
     var cuts = alloc(48);
     store64(cuts, 0);
     store64(cuts + 8, 4);
@@ -67,7 +85,7 @@ fn main() {
     var all_err = 1;
     while (c < 5) {
         reset_via(A);
-        fixture("mesh_edge_cases.glb");
+        fixture("spec_ok.glb");
         if (sr_load_gltf_meshes(BUF, load64(cuts + c * 8), A, out) != SR_ERR_MODEL) { all_err = 0; }
         c = c + 1;
     }
@@ -99,27 +117,68 @@ fn main() {
 
     # ── Cyrius-only ──
 
-    test_group("adr14_rust_panics_are_errors");
-    assert_eq(meshes("position_stride4.glb", out), SR_ERR_MODEL, "POSITION stride below 12");
-    assert_eq(meshes("position_accessor_oob.glb", out), SR_ERR_MODEL, "POSITION accessor out of range");
-    assert_eq(meshes("indices_float.glb", out), SR_ERR_MODEL, "a float index type");
-    assert_eq(meshes("header_len_short.glb", out), SR_ERR_MODEL, "a header length below 12");
-    assert_eq(meshes("mesh_uv_i16.glb", out), SR_ERR_MODEL, "an i16 UV");
-    assert_eq(meshes("schema_image_view_no_mime.glb", out), SR_ERR_MODEL, "an image view without a MIME type");
-    assert_eq(meshes("schema_image_neither.glb", out), SR_ERR_MODEL, "an image with neither view nor URI");
-    assert_eq(anims("channel_bad_path.glb", out), SR_ERR_MODEL, "an unknown path on a joint");
-    assert_eq(anims("anim_target_node_oob.glb", out), SR_ERR_MODEL, "a channel's node out of range");
-    assert_eq(anims("anim_rot_u32.glb", out), SR_ERR_MODEL, "a u32 rotation");
-    assert_eq(meshes("anim_target_node_oob.glb", out), 0, "but its meshes load (Rust's do too)");
+    test_group("rust_panics_are_refusals");
+    assert(refused("position_stride4.glb", out) == 1, "a POSITION stride below its element");
+    assert(refused("position_accessor_oob.glb", out) == 1, "a POSITION accessor out of range");
+    assert(refused("indices_float.glb", out) == 1, "a float index type");
+    assert(refused("header_len_short.glb", out) == 1, "a header length below 12");
+    assert(refused("mesh_uv_i16.glb", out) == 1, "an i16 UV");
+    assert(refused("anim_rot_u32.glb", out) == 1, "a u32 rotation");
+    assert(refused("anim_target_node_oob.glb", out) == 1, "a channel's node out of range, for both loaders");
+    assert(refused("count_zero.glb", out) == 1, "an accessor count of 0");
 
-    test_group("adr14_count_zero_skips_the_primitive");
-    assert_eq(meshes("count_zero.glb", out), 0, "loads");
-    assert_eq(load64(out + 8), 0, "the count-0 primitive is skipped");
+    test_group("specification_refusals");
+    assert(refused("spec_bad_null_name.glb", out) == 1, "null for a typed property");
+    assert(refused("spec_bad_input_no_bounds.glb", out) == 1, "an animation input without min and max");
+    assert(refused("spec_bad_uint32_unused.glb", out) == 1, "an unused UNSIGNED_INT accessor");
+    assert(refused("spec_bad_index_restart_u8.glb", out) == 1, "a primitive restart index");
+    assert(refused("spec_bad_weights_sum.glb", out) == 1, "unorm weights that don't sum to 1");
+    assert(refused("spec_bad_matrix_singular.glb", out) == 1, "a node matrix with a zero determinant");
+    assert(refused("spec_bad_cycle.glb", out) == 1, "a cycle in the node hierarchy");
+    assert(refused("spec_glb_length_long.glb", out) == 1, "a GLB header length that isn't the data's");
+    assert(refused("spec_bad_extension_required.glb", out) == 1, "a required extension");
+    assert(sr_gltf_last_error() != 0, "a reason");
 
-    test_group("adr14_bayan_refusals");
-    assert_eq(meshes("dup_key_extras.glb", out), SR_ERR_MODEL, "a duplicate key");
-    assert_eq(meshes("huge_int.glb", out), SR_ERR_MODEL, "an integer above i64::MAX");
-    assert_eq(meshes("deep_nesting.glb", out), SR_ERR_MODEL, "nesting deeper than 128");
+    test_group("specification_leniencies_load");
+    assert(loads("spec_ok.glb", out) == 1, "the base document");
+    assert(loads("spec_ok_int_as_decimal.glb", out) == 1, "integers written 4.0, 3e0 and 0.0e5");
+    assert(loads("spec_ok_extras_any.glb", out) == 1, "extras of any type");
+    assert(loads("spec_glb_unknown_chunk.glb", out) == 1, "an unknown chunk after BIN");
+    assert(loads("spec_glb_data_uri_no_bin.glb", out) == 1, "a GLB with no BIN chunk, its buffer a data URL");
+    assert(loads("spec_text_data_uri.gltf", out) == 1, "JSON text with a data URL");
+    assert(loads("spec_ok_min_version_20.glb", out) == 1, "minVersion 2.0 in a 3.0 asset");
+    assert(loads("count_float.glb", out) == 1, "a count written 3.0 (Rust refused it)");
+    assert(loads("extras_array.glb", out) == 1, "an array in extras (Rust refused it)");
+
+    test_group("exact_json_numbers");
+    assert(loads("spec_ok_count_exponent.glb", out) == 1, "a count written 0.4e1");
+    assert(refused("spec_bad_count_fraction_tiny.glb", out) == 1, "a count of 4.0000000000000000001");
+    assert(refused("spec_bad_rotation_above_1_tiny.glb", out) == 1, "a rotation component of 1.00000000000000000001");
+    assert(loads("spec_ok_rotation_tiny_below_1.glb", out) == 1, "0.99999999999999999999");
+    assert(loads("spec_ok_xmag_tiny.glb", out) == 1, "an xmag of 1e-400, not zero");
+    assert(refused("spec_bad_alpha_cutoff_tiny_negative.glb", out) == 1, "an alphaCutoff of -1e-400, below 0");
+    assert(loads("spec_ok_zfar_tiny_above.glb", out) == 1, "zfar 2.00000000000000000001 beyond znear 2");
+    assert(refused("spec_bad_zfar_tiny_below.glb", out) == 1, "zfar 1.99999999999999999999 short of znear 2");
+
+    test_group("json_text_check");
+    assert(refused("raw_control.glb", out) == 1, "a raw control byte in a string (bayan reads it)");
+    assert(refused("bad_utf8.glb", out) == 1, "bytes that aren't UTF-8 (bayan reads them)");
+    assert(refused("spec_text_root_array.gltf", out) == 1, "a root that isn't an object");
+
+    test_group("what_the_loaders_cannot_read");
+    assert_eq(meshes("spec_text_external_indices.gltf", out), SR_ERR_MODEL, "indices in an external file");
+    assert_eq(anims("spec_text_external_indices.gltf", out), 0, "which the animations don't need");
+    assert_eq(anims("spec_text_external_input.gltf", out), SR_ERR_MODEL, "an animation input in an external file");
+    assert(loads("spec_text_external_unused.gltf", out) == 1, "an external buffer nothing reads");
+    assert_eq(anims("spec_joint_intermediate.glb", out), SR_ERR_MODEL, "a joint below a non-joint below a joint");
+    assert_eq(meshes("spec_joint_intermediate.glb", out), 0, "whose meshes load");
+    assert_eq(meshes("spec_ok_image_uri.glb", out), 0, "an external image loads");
+    assert(load64(out + 24) == 1 && load64(load64(out + 16) + 8) == 0, "as an empty image");
+
+    test_group("bayan_limits");
+    assert_eq(meshes("dup_key_extras.glb", out), SR_ERR_MODEL, "a duplicate key (valid: the later value wins)");
+    assert_eq(meshes("huge_int.glb", out), SR_ERR_MODEL, "an integer above i64::MAX (valid)");
+    assert_eq(meshes("deep_nesting.glb", out), SR_ERR_MODEL, "nesting deeper than 128 (valid)");
     assert_eq(meshes("nesting_100.glb", out), 0, "nesting 100 deep is fine");
 
     test_group("cubicspline_keeps_its_tangents");
@@ -133,27 +192,29 @@ fn main() {
     assert_eq(load64(load64(clip + 24) + 32), SR_INTERPOLATION_STEP, "the rotation channel is STEP");
 
     test_group("materials_and_images");
-    assert_eq(meshes("rich.glb", out), 0, "rich.glb loads");
-    assert_eq(load64(load64(out) + 32), 0, "its first primitive's material is 0");
-    assert_eq(load64(load64(out) + 40 + 32), SR_MATERIAL_NONE, "its second has none");
+    assert_eq(meshes("spec_ok.glb", out), 0, "spec_ok.glb loads");
+    assert_eq(load64(load64(out) + 32), 0, "its primitive's material is 0");
     var im = load64(out + 16);
-    assert(load64(out + 24) == 2 && load64(im + 8) == 8 && load8(load64(im) + 1) == 80, "the embedded image's 8 bytes");
-    assert_eq(load64(im + 24), 0, "a URI image is empty");
+    assert(load64(out + 24) == 1 && load64(im + 8) == 40 && load8(load64(im) + 1) == 80, "the image's 40 bytes");
     assert(sr_gltf_last_error() == 0, "no reason after a success");
+    assert_eq(meshes("spec_mesh_layout.glb", out), 0, "spec_mesh_layout.glb loads");
+    assert_eq(load64(load64(out) + 32), SR_MATERIAL_NONE, "its first primitive has no material");
 
     test_group("sparse_and_matrix_joints");
-    assert_eq(meshes("sparse.glb", out), 0, "sparse.glb loads");
-    var sm = load64(out);
-    assert(load32(load64(sm) + 48) == 0x40A00000, "sparse value (5, 5, 5) at vertex 1");
-    assert_eq(anims("matrix_joints.glb", out), 0, "matrix_joints.glb loads");
+    assert_eq(meshes("spec_mesh_layout.glb", out), 0, "spec_mesh_layout.glb loads");
+    var sm = load64(out) + 3 * 40;
+    var sv = load64(sm) + 2 * 48;
+    assert(load32(sv + 4) == 0x40400000 && load32(sv + 8) == 0xBF800000, "sparse value (0, 3, -1) at vertex 2");
+    assert_eq(anims("spec_matrix_joints.glb", out), 0, "spec_matrix_joints.glb loads");
     var j1 = load64(load64(out)) + 112;
-    var sc = j1 + 100;
-    assert(load32(sc) == 0x40000000 && load32(sc + 4) == 0x40400000 && load32(sc + 8) == 0x40800000, "scale (2, 3, 4)");
     var tt = j1 + 72;
     assert(load32(tt) == one && load32(tt + 4) == 0x40000000 && load32(tt + 8) == 0x40400000, "translation (1, 2, 3)");
+    var j5 = load64(load64(out)) + 5 * 112;
+    var sc = j5 + 100;
+    assert(load32(sc) == 0x40000000 && load32(sc + 4) == 0x40000000 && load32(sc + 8) == 0xC0000000, "scale 2, 2, -2");
 
     test_group("decode_arena_does_not_grow");
-    var rn = fixture("rich.glb");
+    var rn = fixture("spec_ok.glb");
     reset_via(A);
     sr_load_gltf_meshes(BUF, rn, A, out);
     var used = alloc_used();

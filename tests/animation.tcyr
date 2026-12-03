@@ -7,6 +7,7 @@
 
 include "tests/lib.cyr"
 include "src/gltf.cyr"
+include "src/gltf_check.cyr"
 include "tests/support.cyr"
 
 var A = 0;

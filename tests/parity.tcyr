@@ -44,6 +44,7 @@
 include "tests/lib.cyr"
 include "src/json.cyr"
 include "src/gltf.cyr"
+include "src/gltf_check.cyr"
 include "tests/layout_probe.cyr"
 include "tests/ulp.cyr"
 
