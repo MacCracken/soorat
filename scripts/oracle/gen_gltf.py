@@ -281,6 +281,13 @@ OK_INVALID = {
                                                          0.0, 0.0, 1.0, 0.0, 4.0, 5.0, 6.0, 1.0])],
     "matrix_singular": [_set(["nodes", 2, "matrix"], [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0,
                                                       0.0, 0.0, 1.0, 0.0, 4.0, 5.0, 6.0, 1.0])],
+    # column 2 = column 0 + column 1 exactly (23-bit values): singular, though f64's sum of the six triple products
+    # rounds to -2^-52
+    "matrix_singular_inexact": [_set(["nodes", 2, "matrix"], [
+        0.9181721210479736, 0.5698553323745728, 0.7406629323959351, 0.0,
+        0.5907129049301147, 0.9245191812515259, 0.5591104030609131, 0.0,
+        0.9181721210479736 + 0.5907129049301147, 0.5698553323745728 + 0.9245191812515259,
+        0.7406629323959351 + 0.5591104030609131, 0.0, 4.0, 5.0, 6.0, 1.0])],
     "children_dup": [_set(["nodes", 1, "children"], [2, 2])],
     "two_parents": [_set(["nodes", 0, "children"], [2])],
     "cycle": [_set(["nodes", 2, "children"], [1]), _set(["scenes", 0, "nodes"], [0])],
@@ -705,6 +712,52 @@ def matrix_joints():
     b = Builder()
     for m in mats:
         b.add("nodes", {"matrix": [float(x) for x in m]})
+    root = b.add("nodes", {"children": list(range(len(mats)))})
+    b.add("skins", {"joints": list(range(len(mats)))})
+    b.add("scenes", {"nodes": [root]})
+    return b.finish()
+
+
+def _fbits(b):
+    return struct.unpack("<f", struct.pack("<I", b))[0]
+
+
+# (e1, e2) as f32 bits for columns (1, 0, e1), (0, 1, e2), (0, 0, 1): q_w beside 1 − 2^-25 (two), q_x beside a midpoint
+# (two), each so close that an f64 estimate (the port's fast path) rounds it the wrong way; found by a search that
+# solves for one coordinate and tries the f32 values around it
+DC_NEAR_TIES = [(0x395B6E80, 0x3A2C81C2), (0x396A8756, 0x3A2B42C7), (0x3B4B1380, 0x3A16CBFB),
+                (0x395350EF, 0x3A365C92)]
+
+
+def matrix_exact():
+    """Matrix joints whose decomposition needs exact decisions: the trace exactly 0 with a nonzero diagonal (columns of
+    length 3); x_00 = x_11 = −1/√2, an irrational tie between diagonal entries; a column of length 2^24 + 1, an f32
+    midpoint (ties to even: 2^24), and one 2^-4 longer in its third coordinate, which an f64 sum can't see (2^24 + 2);
+    a column whose length rounds past the largest f32 (∞); a quaternion component of −2^-151 (−0); the near ties;
+    x_00 = x_11 = x_22 = −1/3 (ties that pick branch 2; the columns are orthogonal, so every branch agrees), and
+    x_00 = x_11 = −1/3 above x_22 = −2/3 in columns that aren't (the tie picks branch 1, which differs from branch 0's
+    quaternion); a general matrix in branch 0 and in branch 2, and one in
+    branch 1 whose x_00 = −0.6 lies below x_11 = −4/√89 though its numerator is the smaller (columns of different
+    lengths); x_00 = x_11 exactly in columns of 24-bit integers, of equal length by 50 = 5² + 5² = 1² + 7² (their
+    squares' products need more than 53 bits), which picks branch 1."""
+    def m(c0, c1, c2, t=(0.0, 0.0, 0.0)):
+        return [float(v) for v in list(c0) + [0] + list(c1) + [0] + list(c2) + [0] + list(t) + [1]]
+    big = 1.5 * 2.0 ** 127
+    mats = [m((1, 2, 2), (2, 1, 2), (2, -1, -2)),
+            m((-1, 0, 1), (0, -1, 1), (0, 0, -1)),
+            m((2 ** 24 - 1, 2 ** 13, 0), (0, 0, 1), (0, 1, 0)),
+            m((2 ** 24 - 1, 2 ** 13, 2.0 ** -4), (0, 0, 1), (0, 1, 0)),
+            m((big, big, 0), (0, 0, 1), (-1, 1, 0)),
+            m((1, 0, 0), (0, 1, -(2.0 ** -149)), (0, 0, 1))]
+    mats += [m((1, 0, _fbits(e1)), (0, 1, _fbits(e2)), (0, 0, 1)) for e1, e2 in DC_NEAR_TIES]
+    mats += [m((-1, 2, 2), (2, -1, 2), (2, 2, -1)), m((-1, 2, 2), (2, -1, -2), (1, 2, -2)),
+             m((1, 3, 9), (3, -5, 4), (2, 1, -3)),
+             m((-4, 1, 2), (2, -3, 1), (1, 2, 5)), m((-3, 4, 0), (3, -4, 8), (0, 3, -4))]
+    k = 2 ** 21 + 1
+    mats.append(m((-16777215, 5 * k, 5 * k), (k, -16777215, 7 * k), (5, 5, -9)))
+    b = Builder()
+    for mt in mats:
+        b.add("nodes", {"matrix": mt})
     root = b.add("nodes", {"children": list(range(len(mats)))})
     b.add("skins", {"joints": list(range(len(mats)))})
     b.add("scenes", {"nodes": [root]})
@@ -1177,7 +1230,7 @@ def fixtures():
     for name, data in containers(doc, binary):
         out.append((f"spec_{name}", data))
     for fn, name in ((mesh_flat, "mesh_flat"), (mesh_unorm, "mesh_unorm"), (mesh_layout, "mesh_layout"),
-                     (mesh_morph_skin, "mesh_morph_skin"), (anim, "anim"), (matrix_joints, "matrix_joints"),
+                     (mesh_morph_skin, "mesh_morph_skin"), (anim, "anim"), (matrix_joints, "matrix_joints"), (matrix_exact, "matrix_exact"),
                      (float_stress, "float_stress"), (joint_intermediate, "joint_intermediate"),
                      (mesh_flat_exact, "mesh_flat_exact"), (mesh_colors, "mesh_colors"), (anim_weights, "anim_weights")):
         d, bn = fn()

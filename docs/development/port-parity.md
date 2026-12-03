@@ -2706,4 +2706,75 @@ So the readers cost nothing on documents with normals. The two new benches:
 - `gltf/flat_normal_near_tie`: 19.5 µs. The first cut of the exact path compared the 144 products of position pairs
   (475 µs a near tie); comparing the distilled slots is 24× faster.
 
-A full bench run for `bench-history.csv` waits for a quiet machine.
+On a quiet machine (§6.25's run): `gltf/flat_normal_1000` 329 µs, `gltf/flat_normal_near_tie` 8.3 µs.
+
+### 6.25 Part 0e: a matrix joint decomposed exactly (2026-12-02)
+
+**What changed.** `src/gltf.cyr` decomposes a node's matrix as the model does, each output its exact value rounded
+once, replacing `Transform::decomposed`'s f32 chain:
+- the scale is (√A_0, √A_1, σ√A_2), A_c = |column c|² and σ the determinant's sign; it is ∞ from 2^128 − 2^103 on;
+- the rotation is Shepperd's quaternion of the normalized columns x = f / √A (column 2 times σ):
+  - the trace branch when the trace is ≥ 0, else the branch of the leading diagonal entry (the model's order);
+  - t = 1 ± x_00 ± x_11 ± x_22, which is ≥ 1 in every branch;
+  - the branch's own component √t / 2, the others n / (2√t), each n a sum of two entries.
+
+**How.**
+- **Fast path:** every quantity in f64 with an error bound, 2^-49 times a sum of magnitudes (at least twice the
+  error). A sign or a rounding is taken when the bound decides it. The determinant's sign (which the checks use too)
+  now takes this path as well, before the exact sum of its six triple products.
+- **Exact path, cheap cases:**
+  - a scale by the sign of A − m² at each midpoint m, in crsum's f32-product accumulator;
+  - a comparison of two entries, or a sum of two being zero, by the sign of p²·A_j − q²·A_i: six products of two
+    exact squares, split by TwoProduct and summed exactly.
+- **Exact path, general case:** the trace's sign and the quaternion's roundings, by exact signs in Q(√A_0, √A_1, √A_2)
+  on the big numbers (`_sr_bn_*`).
+  - Each quantity times L = A_0·A_1·A_2 has dyadic coefficients.
+  - A sign comes from recursive conjugates: P + Q·√A has P's sign times that of P² − Q²·A when their signs differ.
+  - A rounding bisects between the f32 bounds the fast interval proves. So a component whose estimate has cancelled
+    costs at most 31 comparisons and never depends on the estimate.
+
+**Fixtures.** `spec_matrix_exact.glb` (`gen_gltf.py`, 16 joints) covers:
+- a trace of exactly 0 with a nonzero diagonal;
+- ties between diagonal entries: irrational (−1/√2), rational in orthogonal columns (where every branch agrees) and
+  in columns that aren't (where the tie picks the branch), and in 24-bit integer columns of equal length, whose
+  squares' products need more than 53 bits;
+- a column of length 2^24 + 1, an f32 midpoint (2^24 by ties to even), and one 2^-4 longer in its third coordinate,
+  which an f64 sum can't see (2^24 + 2);
+- a length past the largest f32 (∞), and a component of −2^-151 (−0);
+- general matrices in branches 0, 1 and 2;
+- q_w and q_x near-ties where the port's f64 estimate rounds the wrong way, found by a search over columns
+  (1, 0, e1), (0, 1, e2), (0, 0, 1) that solves for one coordinate and tries the f32 values around it. The q_w ones
+  all fall the same way: in 30,000 tries none fell the other.
+
+`spec_bad_matrix_singular_inexact.glb` is singular (column 2 = column 0 + column 1, exactly), though the f64 sum of
+its six triple products is −2^-52: it pins the determinant's bound. That makes 888 rows on 444 fixtures.
+
+**Coverage.**
+- **Forced exact path:** tests/gltf.tcyr widens the fast path's bounds 2^50-fold (`_sr_gl_dc_slack`), so every sign
+  and rounding of both matrix fixtures goes exact, and requires the same bits.
+- **Mutation sweep:** 41 mutants on the final code, 40 killed. Its first runs found four gaps, each now with a matrix:
+  - a tie counted as "greater" (the only ties were in orthogonal matrices);
+  - the comparison's sign and the column it scales by (no forced comparison of unequal negative entries);
+  - a branch-0 plan entry (no branch-0 matrix with nonzero off-diagonals);
+  - TwoProduct's low parts (integer entries made them 0).
+- **One equivalent check removed:** the determinant's all-zero shortcut. It changes no output, and the f64 sign's
+  zero shortcut stays only as a speed path.
+- **The survivor** drops the relative term of a quotient's bound, which no input's actual error approaches.
+
+**The result.** The port passes all 876 `gltf` rows but the 12 that wait on bayan. `tests/gltf_pending.txt` and its
+hook in tests/parity.tcyr are deleted, and 0e is complete.
+
+**Speed.** On a quiet machine, interleaved against HEAD (`38ee906`, the f32 chain) on core 4, 3 rounds:
+
+| Bench | HEAD | Now |
+|---|---|---|
+| `gltf/decompose_matrix_joints` (ten matrices, every branch) | 2.39 µs | 3.69 µs (1.55×) |
+| `gltf/decompose_near_tie` (the exact path) | 0.24 µs | 91.6 µs |
+| `gltf/load_spec_ok` | 231 µs | 232 µs |
+| `gltf/load_spec_float_stress` | 11.29 ms | 11.32 ms |
+
+- The near tie's cost is the conjugate recursion, whose coefficients double in size at each of three levels. It runs
+  only for a component within about 2^-45 of an f32 midpoint.
+- The first cut took 9.2 µs for the ten matrices: the determinant's exact sum on every matrix (3.2 µs of it), a tie's
+  comparison in the 1,072-byte accumulator (2.6 µs for diag(−1, −1, 1)), and 27 calls to load nine values. The f64
+  determinant, TwoProduct with crsum for the comparison, and direct loads brought it to 3.7 µs.

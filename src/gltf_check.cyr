@@ -2218,10 +2218,41 @@ fn _sr_gc_tp(m, i, j, k, neg, t) {
     return 0;
 }
 
+var _SR_GC_EPS49: f64 = f32_to(0x27000000);          # 2^-49
+
 # The sign of the exact determinant of the upper-left 3×3 of the column-major f32 matrix at m (16 f32 bits): the six
-# triple products m0·m5·m10 − m0·m6·m9 − m4·m1·m10 + m4·m2·m9 + m8·m1·m6 − m8·m2·m5, summed exactly (crsum).
+# triple products m0·m5·m10 − m0·m6·m9 − m4·m1·m10 + m4·m2·m9 + m8·m1·m6 − m8·m2·m5. In f64 first: each m·m is exact
+# and the third factor rounds once, the sum five times, so it lies within 6u·Σ|t| and 2^-49·Σ|t| decides any sign
+# it exceeds. Else the six summed exactly (crsum).
 #must_use
 fn _sr_gc_det3_sign(m): i64 {
+    var m0: f64 = f32_to(load32(m) & 0xFFFFFFFF);
+    var m1: f64 = f32_to(load32(m + 4) & 0xFFFFFFFF);
+    var m2: f64 = f32_to(load32(m + 8) & 0xFFFFFFFF);
+    var m4: f64 = f32_to(load32(m + 16) & 0xFFFFFFFF);
+    var m5: f64 = f32_to(load32(m + 20) & 0xFFFFFFFF);
+    var m6: f64 = f32_to(load32(m + 24) & 0xFFFFFFFF);
+    var m8: f64 = f32_to(load32(m + 32) & 0xFFFFFFFF);
+    var m9: f64 = f32_to(load32(m + 36) & 0xFFFFFFFF);
+    var m10: f64 = f32_to(load32(m + 40) & 0xFFFFFFFF);
+    var t0: f64 = (m0 * m5) * m10;
+    var t1: f64 = (m0 * m6) * m9;
+    var t2: f64 = (m4 * m1) * m10;
+    var t3: f64 = (m4 * m2) * m9;
+    var t4: f64 = (m8 * m1) * m6;
+    var t5: f64 = (m8 * m2) * m5;
+    var d: f64 = ((((t0 - t1) - t2) + t3) + t4) - t5;
+    var a0: f64 = _sr_abs64(t0);
+    var a1: f64 = _sr_abs64(t1);
+    var a2: f64 = _sr_abs64(t2);
+    var a3: f64 = _sr_abs64(t3);
+    var a4: f64 = _sr_abs64(t4);
+    var a5: f64 = _sr_abs64(t5);
+    var e: f64 = (((((a0 + a1) + a2) + a3) + a4) + a5) * _SR_GC_EPS49;
+    var zero: f64 = 0.0;
+    var ne: f64 = zero - e;
+    if (d > e) { return 1; }
+    if (d < ne) { return 0 - 1; }
     var t[96];
     _sr_gc_tp(m, 0, 5, 10, 0, &t);
     _sr_gc_tp(m, 0, 6, 9, 1, &t + 16);

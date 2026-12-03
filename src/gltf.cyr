@@ -13,10 +13,10 @@
 #
 # **The reading** is the specification's, each value exact and rounded once: implicit flat normals where a primitive
 # has no NORMAL (§3.7.2.1), COLOR_0, a normalized integer as c/k (§3.6.2.2), a JSON number as its binary64 narrowed
-# (JSON Encoding rule 7), a clip's duration over every channel with a node (§3.11.3), and an image's `data:` URL
-# decoded. Rust 1.2.0 read (0, 1, 0), white, c · f32(1/k), an integer rounded straight to f32, the kept channels and an
-# empty image. One step is still Rust's, until its bite (handoff.md): a node's matrix is decomposed in f32 as
-# `Transform::decomposed` does (tests/gltf_pending.txt).
+# (JSON Encoding rule 7), a clip's duration over every channel with a node (§3.11.3), an image's `data:` URL decoded,
+# and a node's matrix decomposed into scale and quaternion with every step exact. Rust 1.2.0 read (0, 1, 0), white,
+# c · f32(1/k), an integer rounded straight to f32, the kept channels, an empty image and `Transform::decomposed`'s f32
+# chain.
 #
 # **bayan's limits** (L23): it refuses three valid documents, with a duplicate key (the later value wins, JSON Encoding
 # rule 4), an integer above i64::MAX, or nesting deeper than 128 (the `_bayan_` rows, pending).
@@ -703,106 +703,688 @@ fn _sr_gl_f32(v): i64 {
     return f32_from(x);
 }
 
-# √x for the f32 x (bits), correctly rounded (f32's sqrt, through f64).
-#must_use
-fn _sr_gl_sqrt32(x): i64 {
-    var w: f64 = f32_to(x & 0xFFFFFFFF);
-    return f32_from(f64_sqrt(w));
+# ── a node matrix decomposed exactly ───────────────────────────────────────────────────
+# The model (scripts/oracle/validate.py's decompose_exact) takes `Transform::decomposed`'s steps on the exact values:
+# with A_c = |column c|² and σ the sign of the 3×3 determinant, the scale is (√A_0, √A_1, σ√A_2), and the normalized
+# columns x_{c,r} = f_{c,r} / √A_c (column 2 times σ) give Shepperd's quaternion: the trace branch when the trace is
+# ≥ 0, else the branch of the diagonal entry that leads; t = 1 ± x_00 ± x_11 ± x_22 (t ≥ 1 in every branch), the
+# branch's component √t / 2 and the other three n / (2√t), each n a sum of two entries. Each output is its exact value
+# rounded once to f32.
+# - Fast path: every quantity in f64 with an error bound (2^-49 times a sum of magnitudes, at least twice the error),
+#   accepted when the bound decides it: a sign, or an interval that rounds to one f32.
+# - Exact path: a scale by the sign of A − m² for each midpoint m (src/crsum.cyr's f32-product accumulator); a
+#   comparison of two entries, or a sum of two being zero, by the sign of a²·A_j − b²·A_i (the same); the trace's sign
+#   and the quaternion's roundings by exact signs in Q(√A_0, √A_1, √A_2) on big numbers (the _sr_gq_* functions). Each
+#   rounding bisects between the f32 bounds the fast interval proves.
+
+var _SR_GL_DC_EPS: f64 = f32_to(0x27000000);             # 2^-49
+var _SR_GL_DC_OVER: f64 = 0.0;                           # 2^128 − 2^103: from here a value rounds to an f32 ∞
+var _sr_gl_dc_over_ok = _sr_gl_dc_over_init();
+var _sr_gl_dc_slack: f64 = 1.0;                          # every fast bound's factor (tests widen it to go exact)
+var _sr_gl_dc_bb = 0;                                    # the exact path's bigs (25 slots), built once per matrix
+var _sr_gl_dc_built = 0;
+
+fn _sr_gl_dc_over_init(): i64 {
+    store64(&_SR_GL_DC_OVER, 0x47EFFFFFF0000000);
+    return 1;
 }
 
-# Rust's f32::signum: NaN for NaN, else ±1 with x's sign (−0 gives −1).
+# The sign (−1, 0 or 1) of x.
 #must_use
-fn _sr_gl_signum32(x): i64 {
-    if (_sr_f32_is_nan(x) == 1) { return 0x7FC00000; }
-    return 0x3F800000 | (x & 0x80000000);
+fn _sr_gl_sg(x: f64): i64 {
+    var zero: f64 = 0.0;
+    if (x > zero) { return 1; }
+    if (x < zero) { return 0 - 1; }
+    return 0;
 }
 
-# a·a + b·b + c·c in f32, left to right, then its sqrt: gltf's Vector3::magnitude.
+# The sign of an f64 estimate v of a value within e of it: −1 or 1 when e decides it, 0 when e is 0 (every term was
+# exactly zero, so v is), else 2 (undecided).
 #must_use
-fn _sr_gl_mag(x, y, z): i64 {
-    return _sr_gl_sqrt32(_sr_f32_add(_sr_f32_add(_sr_f32_mul(x, x), _sr_f32_mul(y, y)), _sr_f32_mul(z, z)));
+fn _sr_gl_dc_fsign(v: f64, e: f64): i64 {
+    var zero: f64 = 0.0;
+    var ne: f64 = zero - e;
+    if (v > e) { return 1; }
+    if (v < ne) { return 0 - 1; }
+    if (e == zero) { return 0; }
+    return 2;
 }
 
-# The node matrix m (16 f32, column-major) decomposed into the joint j's translation, rotation and scale in f32, as
-# gltf's `Transform::decomposed` does: scale = the columns' lengths (the third signed by the determinant), the columns
-# divided by them (times the f32 reciprocal), then `Quaternion::from_matrix`'s four trace branches.
-fn _sr_gl_decompose(m, j) {
+# The f32 (bits, ≥ +0) nearest a value v ≥ 0, ties to even, given f32 bits lo ≤ RN32(v) ≤ hi (hi may be +∞) and
+# cmp(ctx), the sign of v − m for the midpoint m stored as an f64 at ctx: a bisection over the f32 values between.
+#must_use
+fn _sr_gl_dc_round(lo, hi, cmp, ctx): i64 {
+    var half: f64 = 0.5;
+    while (lo < hi) {
+        var c = (lo + hi) / 2;
+        var mid: f64 = _SR_GL_DC_OVER;
+        if (c < 0x7F7FFFFF) {
+            var a: f64 = f32_to(c);
+            var b: f64 = f32_to(c + 1);
+            mid = (a + b) * half;
+        }
+        store64(ctx, mid);
+        var s = fncall1(cmp, ctx);
+        if (s > 0) {
+            lo = c + 1;
+        } elif (s < 0) {
+            hi = c;
+        } else {
+            if ((c & 1) == 0) { return c; }
+            return c + 1;
+        }
+    }
+    return lo;
+}
+
+# The f32 bits bounding an estimate v ≥ 0 within e: lo at out, hi at out + 8 (lo is +0 when v − e < 0).
+fn _sr_gl_dc_bounds(v: f64, e: f64, out) {
+    var zero: f64 = 0.0;
+    var l: f64 = v - e;
+    var h: f64 = v + e;
+    var lo = 0;
+    if (l > zero) { lo = f32_from(l); }
+    store64(out, lo);
+    store64(out + 8, f32_from(h));
+    return out;
+}
+
+# _sr_gl_dc_round's comparator for a scale: the sign of A − m² for the column's three f32 at the address in ctx + 8.
+#must_use
+fn _sr_gl_dc_scmp(ctx): i64 {
+    var m: f64 = load64(ctx);
+    var col = load64(ctx + 8);
+    var acc[1072];
+    _sr_xs_clear(&acc);
+    var r = 0;
+    while (r < 3) {
+        var a: f64 = f32_to(load32(col + r * 4) & 0xFFFFFFFF);
+        _sr_xs_prod(&acc, a, a, 0);
+        r = r + 1;
+    }
+    _sr_xs_prod(&acc, m, m, 1);
+    return _sr_xs_sign(&acc);
+}
+
+# √A rounded once to f32 (bits) for the column of three f32 at col: f64 within 2^-52 (the squares exact, two
+# roundings in the sum, one in the root), else bisected by _sr_gl_dc_scmp; ∞ at or past 2^128 − 2^103.
+#must_use
+fn _sr_gl_dc_scale(col): i64 {
+    var a: f64 = f32_to(load32(col) & 0xFFFFFFFF);
+    var b: f64 = f32_to(load32(col + 4) & 0xFFFFFFFF);
+    var c: f64 = f32_to(load32(col + 8) & 0xFFFFFFFF);
+    var s: f64 = f64_sqrt(((a * a) + (b * b)) + (c * c));
+    var e: f64 = (s * _SR_GL_DC_EPS) * _sr_gl_dc_slack;
+    var bd[16];
+    _sr_gl_dc_bounds(s, e, &bd);
+    if (load64(&bd) == load64(&bd + 8)) { return load64(&bd); }
+    var ctx[16];
+    store64(&ctx + 8, col);
+    return _sr_gl_dc_round(load64(&bd), load64(&bd + 8), &_sr_gl_dc_scmp, &ctx);
+}
+
+# The f32 entry e (= 3·column + row) of the matrix m as an f64, times σ (sig) in column 2: the numerator of x_e.
+fn _sr_gl_dc_g(m, sig, e): f64 {
+    var c = e / 3;
+    var v: f64 = f32_to(load32(m + c * 16 + (e - c * 3) * 4) & 0xFFFFFFFF);
+    if (c == 2 && sig < 0) {
+        var neg: f64 = 0.0 - v;
+        return neg;
+    }
+    return v;
+}
+
+# The exact sign of sa·x_a − sb·x_b (sa, sb ±1) for entries a and b of the normalized columns of m: by the signs of
+# their numerators, else by the sign of p²·A_j − q²·A_i (p, q the signed numerators, i and j their columns): six
+# products of two exact squares (48 bits each), split exactly by TwoProduct and summed exactly (crsum).
+#must_use
+fn _sr_gl_dc_cmp2(m, sig, ia, sa, ib, sb): i64 {
+    var p: f64 = _sr_gl_dc_g(m, sig, ia);
+    var q: f64 = _sr_gl_dc_g(m, sig, ib);
+    var zero: f64 = 0.0;
+    if (sa < 0) { p = zero - p; }
+    if (sb < 0) { q = zero - q; }
+    var pp = _sr_gl_sg(p);
+    var pq = _sr_gl_sg(q);
+    if (pp >= 0 && pq <= 0) {
+        if (pp == 0 && pq == 0) { return 0; }
+        return 1;
+    }
+    if (pp <= 0 && pq >= 0) { return 0 - 1; }
+    var t: f64[12];
+    var p2: f64 = p * p;
+    var q2: f64 = q * q;
+    var ci = ia / 3;
+    var cj = ib / 3;
+    var r = 0;
+    while (r < 3) {
+        var fj: f64 = f32_to(load32(m + cj * 16 + r * 4) & 0xFFFFFFFF);
+        var fi: f64 = f32_to(load32(m + ci * 16 + r * 4) & 0xFFFFFFFF);
+        var sj: f64 = fj * fj;
+        var si: f64 = fi * fi;
+        var h1, l1 = _sr_km_two_prod(p2, sj);
+        var h2, l2 = _sr_km_two_prod(q2, si);
+        t[r * 4] = h1;
+        t[r * 4 + 1] = l1;
+        t[r * 4 + 2] = zero - h2;
+        t[r * 4 + 3] = zero - l2;
+        r = r + 1;
+    }
+    return pp * _sr_exact_sign(&t, 12);
+}
+
+# ── exact signs in Q(√A_0, √A_1, √A_2) ───────────────────────────────────────────────
+# An element is eight big coefficients (0: zero) at e + 8·S, S the bit mask of the radicals in its basis element
+# √(Π_{i∈S} A_i); the A_i are the bigs at _sr_gq_a. A failed allocation sets _sr_gq_oom (its term is then dropped).
+
+var _sr_gq_a = 0;
+var _sr_gq_oom = 0;
+
+# Frees an element's coefficients and zeroes them.
+fn _sr_gq_free(e) {
+    var s = 0;
+    while (s < 8) {
+        _sr_bn_free(load64(e + s * 8));
+        store64(e + s * 8, 0);
+        s = s + 1;
+    }
+    return e;
+}
+
+# A big's copy, negated when neg is 1, or 0 (out of memory: _sr_gq_oom).
+fn _sr_gq_copy(c, neg): i64 {
+    var r = _sr_bn_copy(c);
+    if (r == 0) {
+        _sr_gq_oom = 1;
+        return 0;
+    }
+    if (neg == 1 && load64(r + 24) != 0) { store64(r + 8, 1 - load64(r + 8)); }
+    return r;
+}
+
+# e[s] ± c (neg 1 subtracts; c stays the caller's).
+fn _sr_gq_acc(e, s, c, neg) {
+    if (c == 0) { return e; }
+    var old = load64(e + s * 8);
+    var r = 0;
+    if (old == 0) {
+        r = _sr_gq_copy(c, neg);
+    } else {
+        r = _sr_bn_add(old, c, neg);
+        if (r == 0) { _sr_gq_oom = 1; }
+        _sr_bn_free(old);
+    }
+    store64(e + s * 8, r);
+    return e;
+}
+
+# r = x·y over the first n radicals (r zeroed here, distinct from x and y): basis S·T = (Π_{S∩T} A_i)·basis S⊕T.
+fn _sr_gq_mul(x, y, r, n) {
+    var s = 0;
+    while (s < 8) {
+        store64(r + s * 8, 0);
+        s = s + 1;
+    }
+    var nm = 1 << n;
+    var a = 0;
+    while (a < nm) {
+        var xa = load64(x + a * 8);
+        var b = 0;
+        while (xa != 0 && b < nm) {
+            var yb = load64(y + b * 8);
+            if (yb != 0) {
+                var p = _sr_bn_mul(xa, yb);
+                var i = 0;
+                while (i < n) {
+                    if (p != 0 && (((a & b) >> i) & 1) == 1) {
+                        var q = _sr_bn_mul(p, load64(_sr_gq_a + i * 8));
+                        _sr_bn_free(p);
+                        p = q;
+                    }
+                    i = i + 1;
+                }
+                if (p == 0) { _sr_gq_oom = 1; }
+                _sr_gq_acc(r, a ^ b, p, 0);
+                _sr_bn_free(p);
+            }
+            b = b + 1;
+        }
+        a = a + 1;
+    }
+    return r;
+}
+
+# The exact sign of the element e over the first n radicals: split by the last one, e = P + Q·√A_{n−1}; when P and Q
+# have opposite nonzero signs, the sign is P's times that of P² − Q²·A_{n−1} (recursive conjugates).
+#must_use
+fn _sr_gq_sign(e, n): i64 {
+    if (n == 0) {
+        var c = load64(e);
+        if (c == 0) { return 0; }
+        if (_sr_bn_is0(c) == 1) { return 0; }
+        if (_sr_bn_sgn(c) == 1) { return 0 - 1; }
+        return 1;
+    }
+    var bit = 1 << (n - 1);
+    var p[64];
+    var q[64];
+    var s = 0;
+    while (s < 8) {
+        store64(&p + s * 8, 0);
+        store64(&q + s * 8, 0);
+        s = s + 1;
+    }
+    s = 0;
+    while (s < bit) {
+        store64(&p + s * 8, load64(e + s * 8));
+        store64(&q + s * 8, load64(e + (s | bit) * 8));
+        s = s + 1;
+    }
+    var sp = _sr_gq_sign(&p, n - 1);
+    var sq = _sr_gq_sign(&q, n - 1);
+    if (sq == 0) { return sp; }
+    if (sp == 0 || sp == sq) { return sq; }
+    var p2[64];
+    var q2[64];
+    _sr_gq_mul(&p, &p, &p2, n - 1);
+    _sr_gq_mul(&q, &q, &q2, n - 1);
+    s = 0;
+    while (s < bit) {
+        var qs = load64(&q2 + s * 8);
+        if (qs != 0) {
+            var t = _sr_bn_mul(qs, load64(_sr_gq_a + (n - 1) * 8));
+            if (t == 0) { _sr_gq_oom = 1; }
+            _sr_gq_acc(&p2, s, t, 1);
+            _sr_bn_free(t);
+        }
+        s = s + 1;
+    }
+    var sd = _sr_gq_sign(&p2, n - 1);
+    _sr_gq_free(&p2);
+    _sr_gq_free(&q2);
+    return sp * sd;
+}
+
+# The exact path's bigs for the matrix m, in _sr_gl_dc_bb's 25 slots: the numerators G_e (0–8, column 2 times σ), the
+# A_c (9–11), W_c = A_{c+1}·A_{c+2} (12–14), L = A_0·A_1·A_2 (15) and the entries scaled by L, x_e·L = G_e·W_c·√A_c,
+# as the coefficients G_e·W_c (16–24). Built once per matrix: 1, or 0 (out of memory).
+fn _sr_gl_dc_bigs(m, sig): i64 {
+    if (_sr_gl_dc_built == 1) { return 1 - _sr_gq_oom; }
+    _sr_gl_dc_built = 1;
+    if (_sr_gl_dc_bb == 0) { _sr_gl_dc_bb = alloc(25 * 8); }
+    if (_sr_gl_dc_bb == 0) { return 0; }
+    var bb = _sr_gl_dc_bb;
+    var i = 0;
+    while (i < 25) {
+        store64(bb + i * 8, 0);
+        i = i + 1;
+    }
+    _sr_gq_a = bb + 9 * 8;
+    i = 0;
+    while (i < 9) {
+        var g: f64 = _sr_gl_dc_g(m, sig, i);
+        store64(bb + i * 8, _sr_bn_f64(g));
+        if (load64(bb + i * 8) == 0) { _sr_gq_oom = 1; }
+        i = i + 1;
+    }
+    if (_sr_gq_oom == 1) { return 0; }
+    var c = 0;
+    while (c < 3) {
+        var sq[64];
+        var r = 0;
+        while (r < 8) {
+            store64(&sq + r * 8, 0);
+            r = r + 1;
+        }
+        r = 0;
+        while (r < 3) {
+            var g2 = _sr_bn_mul(load64(bb + (c * 3 + r) * 8), load64(bb + (c * 3 + r) * 8));
+            if (g2 == 0) { _sr_gq_oom = 1; }
+            _sr_gq_acc(&sq, 0, g2, 0);
+            _sr_bn_free(g2);
+            r = r + 1;
+        }
+        store64(bb + (9 + c) * 8, load64(&sq));
+        c = c + 1;
+    }
+    if (_sr_gq_oom == 1) { return 0; }
+    c = 0;
+    while (c < 3) {
+        var ap = load64(bb + (9 + (c + 1) % 3) * 8);
+        var aq = load64(bb + (9 + (c + 2) % 3) * 8);
+        store64(bb + (12 + c) * 8, _sr_bn_mul(ap, aq));
+        if (load64(bb + (12 + c) * 8) == 0) { return 0; }
+        c = c + 1;
+    }
+    store64(bb + 15 * 8, _sr_bn_mul(load64(bb + 12 * 8), load64(bb + 9 * 8)));
+    if (load64(bb + 15 * 8) == 0) { return 0; }
+    i = 0;
+    while (i < 9) {
+        store64(bb + (16 + i) * 8, _sr_bn_mul(load64(bb + i * 8), load64(bb + (12 + i / 3) * 8)));
+        if (load64(bb + (16 + i) * 8) == 0) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# Frees the exact path's bigs.
+fn _sr_gl_dc_unbuild() {
+    if (_sr_gl_dc_built == 1 && _sr_gl_dc_bb != 0) {
+        var i = 0;
+        while (i < 25) {
+            _sr_bn_free(load64(_sr_gl_dc_bb + i * 8));
+            store64(_sr_gl_dc_bb + i * 8, 0);
+            i = i + 1;
+        }
+    }
+    _sr_gl_dc_built = 0;
+    return 0;
+}
+
+# _sr_gl_dc_round's comparator for the branch's component √t / 2: the sign of t − 4m², as L·t − 4m²·L with L·t the
+# element at the address in ctx + 8 (its rational coefficient is L, the big at ctx + 16).
+#must_use
+fn _sr_gl_dc_kcmp(ctx): i64 {
+    var m: f64 = load64(ctx);
+    var four: f64 = 4.0;
+    var q: f64 = (m * m) * four;
+    var tt = load64(ctx + 8);
+    var qb = _sr_bn_f64(q);
+    var lq = 0;
+    if (qb != 0) { lq = _sr_bn_mul(load64(ctx + 16), qb); }
+    var c0 = 0;
+    if (lq != 0 && load64(tt) != 0) { c0 = _sr_bn_add(load64(tt), lq, 1); }
+    if (c0 == 0) { _sr_gq_oom = 1; }
+    var v[64];
+    store64(&v, c0);
+    var s = 1;
+    while (s < 8) {
+        store64(&v + s * 8, load64(tt + s * 8));
+        s = s + 1;
+    }
+    var r = _sr_gq_sign(&v, 3);
+    _sr_bn_free3(qb, lq, c0);
+    return r;
+}
+
+# _sr_gl_dc_round's comparator for a component |n| / (2√t): the sign of n² − 4m²·t, as (L·n)² − 4m²·L·(L·t) with L·t
+# and L·n the elements at the addresses in ctx + 8 and ctx + 16, L the big at ctx + 24.
+#must_use
+fn _sr_gl_dc_ncmp(ctx): i64 {
+    var m: f64 = load64(ctx);
+    var four: f64 = 4.0;
+    var q: f64 = (m * m) * four;
+    var tt = load64(ctx + 8);
+    var qb = _sr_bn_f64(q);
+    var ql = 0;
+    if (qb != 0) { ql = _sr_bn_mul(qb, load64(ctx + 24)); }
+    if (ql == 0) { _sr_gq_oom = 1; }
+    var d[64];
+    _sr_gq_mul(load64(ctx + 16), load64(ctx + 16), &d, 3);
+    var s = 0;
+    while (ql != 0 && s < 8) {
+        var ts = load64(tt + s * 8);
+        if (ts != 0) {
+            var t = _sr_bn_mul(ql, ts);
+            if (t == 0) { _sr_gq_oom = 1; }
+            _sr_gq_acc(&d, s, t, 1);
+            _sr_bn_free(t);
+        }
+        s = s + 1;
+    }
+    var r = _sr_gq_sign(&d, 3);
+    _sr_gq_free(&d);
+    _sr_bn_free(qb);
+    _sr_bn_free(ql);
+    return r;
+}
+
+# One component of a plan: its index, and n = sa·x_a + sb·x_b, at p + 8·(4 + 5·k).
+fn _sr_gl_dc_num(p, k, idx, a, sa, b, sb) {
+    var q = p + (4 + 5 * k) * 8;
+    store64(q, idx);
+    store64(q + 8, a);
+    store64(q + 16, sa);
+    store64(q + 24, b);
+    store64(q + 32, sb);
+    return p;
+}
+
+# Shepperd's branch b (3 the trace's; 0, 1, 2 the leading diagonal entry's) as the plan p (19 slots): the component k
+# that is √t / 2, the signs of x_00, x_11 and x_22 in t, and the other three components (_sr_gl_dc_num). Entries are
+# 3·column + row: xx 0, xy 1, xz 2, yx 3, yy 4, yz 5, zx 6, zy 7, zz 8.
+fn _sr_gl_dc_plan(b, p) {
+    var m1 = 0 - 1;
+    store64(p, b);
+    store64(p + 8, 1);
+    store64(p + 16, 1);
+    store64(p + 24, 1);
+    if (b == 3) {
+        _sr_gl_dc_num(p, 0, 0, 5, 1, 7, m1);
+        _sr_gl_dc_num(p, 1, 1, 6, 1, 2, m1);
+        _sr_gl_dc_num(p, 2, 2, 1, 1, 3, m1);
+    } elif (b == 0) {
+        store64(p + 16, m1);
+        store64(p + 24, m1);
+        _sr_gl_dc_num(p, 0, 1, 3, 1, 1, 1);
+        _sr_gl_dc_num(p, 1, 2, 2, 1, 6, 1);
+        _sr_gl_dc_num(p, 2, 3, 5, 1, 7, m1);
+    } elif (b == 1) {
+        store64(p + 8, m1);
+        store64(p + 24, m1);
+        _sr_gl_dc_num(p, 0, 2, 7, 1, 5, 1);
+        _sr_gl_dc_num(p, 1, 0, 3, 1, 1, 1);
+        _sr_gl_dc_num(p, 2, 3, 6, 1, 2, m1);
+    } else {
+        store64(p + 8, m1);
+        store64(p + 16, m1);
+        _sr_gl_dc_num(p, 0, 0, 2, 1, 6, 1);
+        _sr_gl_dc_num(p, 1, 1, 7, 1, 5, 1);
+        _sr_gl_dc_num(p, 2, 3, 1, 1, 3, m1);
+    }
+    return p;
+}
+
+# 1 when x_a > x_b exactly, for entries a and b of the normalized columns (estimates at x): f64 within its bound, else
+# _sr_gl_dc_cmp2.
+#must_use
+fn _sr_gl_dc_gt(m, sig, x, a, b): i64 {
+    var va: f64 = load64(x + a * 8);
+    var vb: f64 = load64(x + b * 8);
+    var d: f64 = va - vb;
+    var aa: f64 = _sr_abs64(va);
+    var ab: f64 = _sr_abs64(vb);
+    var e: f64 = ((aa + ab) * _SR_GL_DC_EPS) * _sr_gl_dc_slack;
+    var s = _sr_gl_dc_fsign(d, e);
+    if (s == 2) { s = _sr_gl_dc_cmp2(m, sig, a, 1, b, 1); }
+    if (s > 0) { return 1; }
+    return 0;
+}
+
+# Shepperd's branch for the normalized columns (estimates at x): 3 when the trace is ≥ 0, else 0 when x_00 exceeds both
+# x_11 and x_22, else 1 when x_11 exceeds x_22, else 2 (the model's order), each sign exact. The trace's exact sign,
+# when f64 can't decide it, is that of x_00·L + x_11·L + x_22·L in Q(√A_0, √A_1, √A_2); 0 when out of memory.
+#must_use
+fn _sr_gl_dc_branch(m, sig, x): i64 {
+    var a0: f64 = load64(x);
+    var a4: f64 = load64(x + 32);
+    var a8: f64 = load64(x + 64);
+    var tr: f64 = (a0 + a4) + a8;
+    var b0: f64 = _sr_abs64(a0);
+    var b4: f64 = _sr_abs64(a4);
+    var b8: f64 = _sr_abs64(a8);
+    var e: f64 = (((b0 + b4) + b8) * _SR_GL_DC_EPS) * _sr_gl_dc_slack;
+    var s = _sr_gl_dc_fsign(tr, e);
+    if (s == 2) {
+        s = 0;
+        if (_sr_gl_dc_bigs(m, sig) == 1) {
+            var v[64];
+            var k = 0;
+            while (k < 8) {
+                store64(&v + k * 8, 0);
+                k = k + 1;
+            }
+            store64(&v + 8, load64(_sr_gl_dc_bb + 16 * 8));
+            store64(&v + 16, load64(_sr_gl_dc_bb + 20 * 8));
+            store64(&v + 32, load64(_sr_gl_dc_bb + 24 * 8));
+            s = _sr_gq_sign(&v, 3);
+        }
+    }
+    if (s >= 0) { return 3; }
+    if (_sr_gl_dc_gt(m, sig, x, 0, 4) == 1 && _sr_gl_dc_gt(m, sig, x, 0, 8) == 1) { return 0; }
+    if (_sr_gl_dc_gt(m, sig, x, 4, 8) == 1) { return 1; }
+    return 2;
+}
+
+# The element L·t (t = 1 + ε_0·x_00 + ε_1·x_11 + ε_2·x_22 by the plan p) into e, owned; the bigs must be built.
+fn _sr_gl_dc_tt(p, e) {
+    var s = 0;
+    while (s < 8) {
+        store64(e + s * 8, 0);
+        s = s + 1;
+    }
+    _sr_gq_acc(e, 0, load64(_sr_gl_dc_bb + 15 * 8), 0);
+    var c = 0;
+    while (c < 3) {
+        var neg = 0;
+        if (load64(p + 8 + c * 8) < 0) { neg = 1; }
+        _sr_gq_acc(e, 1 << c, load64(_sr_gl_dc_bb + (16 + 4 * c) * 8), neg);
+        c = c + 1;
+    }
+    return e;
+}
+
+# The element L·n (n = sa·x_a + sb·x_b, component k of the plan p) into e, owned; the bigs must be built.
+fn _sr_gl_dc_nn(p, k, e) {
+    var q = p + (4 + 5 * k) * 8;
+    var s = 0;
+    while (s < 8) {
+        store64(e + s * 8, 0);
+        s = s + 1;
+    }
+    var a = load64(q + 8);
+    var b = load64(q + 24);
+    var na = 0;
+    if (load64(q + 16) < 0) { na = 1; }
+    var nb = 0;
+    if (load64(q + 32) < 0) { nb = 1; }
+    _sr_gq_acc(e, 1 << (a / 3), load64(_sr_gl_dc_bb + (16 + a) * 8), na);
+    _sr_gq_acc(e, 1 << (b / 3), load64(_sr_gl_dc_bb + (16 + b) * 8), nb);
+    return e;
+}
+
+# The node matrix m (16 f32, column-major) decomposed into the joint j's translation (column 3), rotation and scale,
+# each exact and rounded once (see above): j, or 0 when the exact path runs out of memory.
+fn _sr_gl_decompose(m, j): i64 {
     store32(j + 72, load32(m + 48));
     store32(j + 76, load32(m + 52));
     store32(j + 80, load32(m + 56));
-    var xx = load32(m) & 0xFFFFFFFF;
-    var xy = load32(m + 4) & 0xFFFFFFFF;
-    var xz = load32(m + 8) & 0xFFFFFFFF;
-    var yx = load32(m + 16) & 0xFFFFFFFF;
-    var yy = load32(m + 20) & 0xFFFFFFFF;
-    var yz = load32(m + 24) & 0xFFFFFFFF;
-    var zx = load32(m + 32) & 0xFFFFFFFF;
-    var zy = load32(m + 36) & 0xFFFFFFFF;
-    var zz = load32(m + 40) & 0xFFFFFFFF;
-    var sx = _sr_gl_mag(xx, xy, xz);
-    var sy = _sr_gl_mag(yx, yy, yz);
-    var c1 = _sr_f32_sub(_sr_f32_mul(yy, zz), _sr_f32_mul(zy, yz));
-    var c2 = _sr_f32_sub(_sr_f32_mul(xy, zz), _sr_f32_mul(zy, xz));
-    var c3 = _sr_f32_sub(_sr_f32_mul(xy, yz), _sr_f32_mul(yy, xz));
-    var det = _sr_f32_add(_sr_f32_sub(_sr_f32_mul(xx, c1), _sr_f32_mul(yx, c2)), _sr_f32_mul(zx, c3));
-    var sz = _sr_f32_mul(_sr_gl_signum32(det), _sr_gl_mag(zx, zy, zz));
-    var one = 0x3F800000;
-    var half = 0x3F000000;
-    var rx = _sr_f32_div(one, sx);
-    var ry = _sr_f32_div(one, sy);
-    var rz = _sr_f32_div(one, sz);
-    xx = _sr_f32_mul(xx, rx);
-    xy = _sr_f32_mul(xy, rx);
-    xz = _sr_f32_mul(xz, rx);
-    yx = _sr_f32_mul(yx, ry);
-    yy = _sr_f32_mul(yy, ry);
-    yz = _sr_f32_mul(yz, ry);
-    zx = _sr_f32_mul(zx, rz);
-    zy = _sr_f32_mul(zy, rz);
-    zz = _sr_f32_mul(zz, rz);
-    var tr = _sr_f32_add(_sr_f32_add(xx, yy), zz);
-    var qx = 0;
-    var qy = 0;
-    var qz = 0;
-    var qw = 0;
-    var s = 0;
-    var s2 = 0;
-    if (_sr_f32_le(0, tr) == 1) {
-        s = _sr_gl_sqrt32(_sr_f32_add(one, tr));
-        qw = _sr_f32_mul(half, s);
-        s2 = _sr_f32_div(half, s);
-        qx = _sr_f32_mul(_sr_f32_sub(yz, zy), s2);
-        qy = _sr_f32_mul(_sr_f32_sub(zx, xz), s2);
-        qz = _sr_f32_mul(_sr_f32_sub(xy, yx), s2);
-    } elif (_sr_f32_lt(yy, xx) == 1 && _sr_f32_lt(zz, xx) == 1) {
-        s = _sr_gl_sqrt32(_sr_f32_add(_sr_f32_sub(_sr_f32_sub(xx, yy), zz), one));
-        qx = _sr_f32_mul(half, s);
-        s2 = _sr_f32_div(half, s);
-        qy = _sr_f32_mul(_sr_f32_add(yx, xy), s2);
-        qz = _sr_f32_mul(_sr_f32_add(xz, zx), s2);
-        qw = _sr_f32_mul(_sr_f32_sub(yz, zy), s2);
-    } elif (_sr_f32_lt(zz, yy) == 1) {
-        s = _sr_gl_sqrt32(_sr_f32_add(_sr_f32_sub(_sr_f32_sub(yy, xx), zz), one));
-        qy = _sr_f32_mul(half, s);
-        s2 = _sr_f32_div(half, s);
-        qz = _sr_f32_mul(_sr_f32_add(zy, yz), s2);
-        qx = _sr_f32_mul(_sr_f32_add(yx, xy), s2);
-        qw = _sr_f32_mul(_sr_f32_sub(zx, xz), s2);
-    } else {
-        s = _sr_gl_sqrt32(_sr_f32_add(_sr_f32_sub(_sr_f32_sub(zz, xx), yy), one));
-        qz = _sr_f32_mul(half, s);
-        s2 = _sr_f32_div(half, s);
-        qx = _sr_f32_mul(_sr_f32_add(xz, zx), s2);
-        qy = _sr_f32_mul(_sr_f32_add(zy, yz), s2);
-        qw = _sr_f32_mul(_sr_f32_sub(xy, yx), s2);
-    }
-    store32(j + 84, qx);
-    store32(j + 88, qy);
-    store32(j + 92, qz);
-    store32(j + 96, qw);
-    store32(j + 100, sx);
-    store32(j + 104, sy);
+    var sig = _sr_gc_det3_sign(m);
+    store32(j + 100, _sr_gl_dc_scale(m));
+    store32(j + 104, _sr_gl_dc_scale(m + 16));
+    var sz = _sr_gl_dc_scale(m + 32);
+    if (sig < 0) { sz = sz | 0x80000000; }
     store32(j + 108, sz);
+    _sr_gq_oom = 0;
+    _sr_gl_dc_built = 0;
+    var zero: f64 = 0.0;
+    var one: f64 = 1.0;
+    var half: f64 = 0.5;
+    var x: f64[9];
+    var c = 0;
+    while (c < 3) {
+        var f0: f64 = f32_to(load32(m + c * 16) & 0xFFFFFFFF);
+        var f1: f64 = f32_to(load32(m + c * 16 + 4) & 0xFFFFFFFF);
+        var f2: f64 = f32_to(load32(m + c * 16 + 8) & 0xFFFFFFFF);
+        var s: f64 = f64_sqrt(((f0 * f0) + (f1 * f1)) + (f2 * f2));
+        if (c == 2 && sig < 0) { s = zero - s; }
+        x[c * 3] = f0 / s;
+        x[c * 3 + 1] = f1 / s;
+        x[c * 3 + 2] = f2 / s;
+        c = c + 1;
+    }
+    var p[160];
+    _sr_gl_dc_plan(_sr_gl_dc_branch(m, sig, &x), &p);
+    # t = 1 ± x_00 ± x_11 ± x_22 ≥ 1, within et; the branch's component √t / 2, within ek.
+    var d0: f64 = x[0];
+    var d1: f64 = x[4];
+    var d2: f64 = x[8];
+    if (load64(&p + 8) < 0) { d0 = zero - d0; }
+    if (load64(&p + 16) < 0) { d1 = zero - d1; }
+    if (load64(&p + 24) < 0) { d2 = zero - d2; }
+    var t: f64 = ((d0 + d1) + d2) + one;
+    var ad0: f64 = _sr_abs64(d0);
+    var ad1: f64 = _sr_abs64(d1);
+    var ad2: f64 = _sr_abs64(d2);
+    var et: f64 = ((((ad0 + ad1) + ad2) + t) * _SR_GL_DC_EPS) * _sr_gl_dc_slack;
+    var rt: f64 = f64_sqrt(t);
+    var hk: f64 = rt * half;
+    var ek: f64 = et + ((hk * _SR_GL_DC_EPS) * _sr_gl_dc_slack);
+    var bd[16];
+    var tt[64];
+    var tbuilt = 0;
+    var ctx[32];
+    _sr_gl_dc_bounds(hk, ek, &bd);
+    var res = load64(&bd);
+    if (res != load64(&bd + 8)) {
+        res = 0;
+        if (_sr_gl_dc_bigs(m, sig) == 1) {
+            _sr_gl_dc_tt(&p, &tt);
+            tbuilt = 1;
+            store64(&ctx + 8, &tt);
+            store64(&ctx + 16, load64(_sr_gl_dc_bb + 15 * 8));
+            res = _sr_gl_dc_round(load64(&bd), load64(&bd + 8), &_sr_gl_dc_kcmp, &ctx);
+        }
+    }
+    store32(j + 84 + load64(&p) * 4, res);
+    # The other three: n / (2√t), n = sa·x_a + sb·x_b within en; the quotient within eq. Its sign first: n = 0 gives +0.
+    var k = 0;
+    while (k < 3) {
+        var q = &p + (4 + 5 * k) * 8;
+        var ia = load64(q + 8);
+        var ib = load64(q + 24);
+        var na: f64 = x[ia];
+        var nb: f64 = x[ib];
+        if (load64(q + 16) < 0) { na = zero - na; }
+        if (load64(q + 32) < 0) { nb = zero - nb; }
+        var n: f64 = na + nb;
+        var ana: f64 = _sr_abs64(na);
+        var anb: f64 = _sr_abs64(nb);
+        var en: f64 = ((ana + anb) * _SR_GL_DC_EPS) * _sr_gl_dc_slack;
+        var den: f64 = rt + rt;
+        var qv: f64 = n / den;
+        var aq: f64 = _sr_abs64(qv);
+        var eq: f64 = en + (aq * (et + (_SR_GL_DC_EPS * _sr_gl_dc_slack)));
+        var sg = _sr_gl_dc_fsign(n, en);
+        if (sg == 2) { sg = _sr_gl_dc_cmp2(m, sig, ia, load64(q + 16), ib, 0 - load64(q + 32)); }
+        res = 0;
+        if (sg != 0) {
+            _sr_gl_dc_bounds(aq, eq, &bd);
+            res = load64(&bd);
+            if (res != load64(&bd + 8)) {
+                res = 0;
+                if (_sr_gl_dc_bigs(m, sig) == 1) {
+                    if (tbuilt == 0) {
+                        _sr_gl_dc_tt(&p, &tt);
+                        tbuilt = 1;
+                    }
+                    var nn[64];
+                    _sr_gl_dc_nn(&p, k, &nn);
+                    store64(&ctx + 8, &tt);
+                    store64(&ctx + 16, &nn);
+                    store64(&ctx + 24, load64(_sr_gl_dc_bb + 15 * 8));
+                    res = _sr_gl_dc_round(load64(&bd), load64(&bd + 8), &_sr_gl_dc_ncmp, &ctx);
+                    _sr_gq_free(&nn);
+                }
+            }
+            if (sg < 0) { res = res | 0x80000000; }
+        }
+        store32(j + 84 + load64(q) * 4, res);
+        k = k + 1;
+    }
+    if (tbuilt == 1) { _sr_gq_free(&tt); }
+    _sr_gl_dc_unbuild();
+    if (_sr_gq_oom == 1) { return 0; }
     return j;
 }
 
@@ -823,8 +1405,9 @@ fn _sr_gl_node_f32s(nd, key, n, dflt, p) {
 }
 
 # The joint j from node nd (its parent set by the caller): the inverse bind ib (16 f32), and the node's matrix
-# decomposed, or its translation, rotation and scale (defaults (0, 0, 0), (0, 0, 0, 1), (1, 1, 1)).
-fn _sr_gl_joint(nd, ib, j) {
+# decomposed, or its translation, rotation and scale (defaults (0, 0, 0), (0, 0, 0, 1), (1, 1, 1)): j, or 0 when the
+# decomposition runs out of memory.
+fn _sr_gl_joint(nd, ib, j): i64 {
     _sr_copy_words(j + 8, ib, 64);
     var mv = _sr_jopt(nd, "matrix");
     if (mv != 0) {
@@ -934,7 +1517,10 @@ fn sr_load_gltf_animations(bytes, len, a, out): i64 {
             var jp = joints + q * 112;
             var ib = ident;
             if (q < nib) { ib = ibm + q * 64; }
-            _sr_gl_joint(_sr_gl_item(SR_GL_C_NODES, bayan_json_v_int(_sr_jat(js, q))), ib, jp);
+            if (_sr_gl_joint(_sr_gl_item(SR_GL_C_NODES, bayan_json_v_int(_sr_jat(js, q))), ib, jp) == 0) {
+                _sr_gl_fail("out of memory");
+                return SR_ERR_MODEL;
+            }
             store64(jp, load64(par + q * 8));
             q = q + 1;
         }

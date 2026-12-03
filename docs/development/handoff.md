@@ -24,8 +24,8 @@ We are porting **away from Rust to Cyrius**.
 - **Rust 1.2.0** (tag `1.2.0`) is frozen in `rust-old/` as the functionality reference.
 - **The Cyrius port (2.0.0) has M0–M5 ported: the whole CPU track** (last commit `f183f77`, "balloons").
   - **What "passing" means today is not yet correctness everywhere.** The corpus (29 golden modules) holds 26,975
-    rows recorded from Rust by a Rust generator, plus 1,270 that Part 0 emitted. With Parts 0c to 0e complete, only
-    the 18 rows of `constants` still expect **Rust's outputs**. The other 28,227 expect the correct value:
+    rows recorded from Rust by a Rust generator, plus 1,274 that Part 0 emitted. With Parts 0c to 0e complete, only
+    the 18 rows of `constants` still expect **Rust's outputs**. The other 28,231 expect the correct value:
     - the 1,436 `math` rows, re-derived (0b);
     - the 3,439 `color` rows, re-derived (0c), 42 of them emitted;
     - the 1,077 `lights` rows, re-derived (0c), 11 of them emitted;
@@ -48,9 +48,8 @@ We are porting **away from Rust to Cyrius**.
     - the 19 `layout` rows, from WGSL's layout rules (0d);
     - the 435 `render_graph` rows, from its documented contract, the 776 `lod` rows, 6 emitted, and the 299 `json`
       rows, 2 emitted (0e);
-    - the 884 `gltf` rows, from the glTF 2.0 specification (0e, ADR 0002 #62), 592 emitted. The port's verdicts and
-      reading are the specification's: it passes 871, and 1 (a matrix joint's decomposition) is pending in
-      `tests/gltf_pending.txt`; 12 wait on bayan.
+    - the 888 `gltf` rows, from the glTF 2.0 specification (0e, ADR 0002 #62), 596 emitted. The port's verdicts and
+      reading are the specification's: it passes all 876 but the 12 that wait on bayan.
     - No side table is left: no class C (`.cr.tsv`), E (Rust's formula in f64 with its f32 constants) or R (an adopted
       formula's table).
     - So for those 18 rows "all pass" means that the port reproduces Rust.
@@ -556,7 +555,7 @@ This is large, so take small bites (CLAUDE.md, *Task Sizing*), each gated.
   - `gltf`: **the corpus done 2026-12-02** (ADR 0002 #62, port-parity §6.22). `validate.py`'s `GlModel` models the
     glTF 2.0 specification (schemas with enums closed by the Properties Reference, and the prose's MUSTs); the user
     decided that every invalid asset is refused, as far as a MUST is decidable exactly from the JSON and binary data.
-    `scripts/oracle/gen_gltf.py` writes 296 fixtures (57 valid, 239 invalid, each breaking one MUST); 884 rows, 124
+    `scripts/oracle/gen_gltf.py` writes 298 fixtures (58 valid, 240 invalid, each breaking one MUST); 888 rows, 126
     loading. Rust right on 163 of its 292 rows. The specification: https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html;
     its schemas: KhronosGroup/glTF, `specification/2.0/schema`.
   - **The port's verdicts: done 2026-12-02** (port-parity §6.23): `src/gltf_check.cyr` makes `GlModel`'s checks in its
@@ -570,12 +569,14 @@ This is large, so take small bites (CLAUDE.md, *Task Sizing*), each gated.
     midpoint); COLOR_0; normalized integers c/k rounded once (f64 c/k narrowed, exact for every 8- and 16-bit c); a
     JSON number as its binary64, then f32, an integer too; a clip's duration over every channel with a node; an
     image's `data:` URL decoded. The model's `data:` URL parsing now follows RFC 2397 and RFC 3986/3987 strictly (three
-    fixes, each with a fixture). 871 of 884 rows pass.
-  - **Next: the exact decomposition**, emptying `tests/gltf_pending.txt` (1 row, `spec_matrix_joints.glb`), then
-    deleting the file and its harness hook. Comparisons and roundings in Q(√A0, √A1, √A2), as `GlRad` does (signs by
-    recursive conjugates on big numbers), behind an f64 path with a bound. After the bite, replay `gltf` with the list
-    ignored (a scratch copy of `tests/parity.tcyr` whose `_par_skip` keeps only `gltf` and whose `_par_gltf_pending`
-    reads no list, with `parity_core.cyr` printing every failure's row) and keep only the rows that still fail.
+    fixes, each with a fixture). 871 of the then 884 rows passed.
+  - **The exact decomposition: done 2026-12-02** (port-parity §6.25): a matrix joint's scale and quaternion, each
+    output exact and rounded once. f64 with bounds first; then crsum's f32-product accumulator for the scales and
+    for comparing two entries, and exact signs in Q(√A0, √A1, √A2) on big numbers for the trace and the quaternion
+    (recursive conjugates; each rounding bisected between the f32 bounds the fast interval proves).
+    `spec_matrix_exact.glb` holds the ties and near ties. tests/gltf.tcyr widens the fast path's bounds to send every
+    decision exact and requires the same bits. **All 876 rows pass but bayan's 12**; `tests/gltf_pending.txt` and
+    its harness hook are deleted. **0e is complete.**
 - **0f. Close Part 0.**
   - Every TSV header names `validate.py` as its source, with no `cargo` line.
   - Rewrite the classes in plan §5 and the "validate.py" section of `scripts/oracle/README.md`.

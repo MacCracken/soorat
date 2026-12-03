@@ -114,6 +114,10 @@ EXTRA = {
                              "rounded once (Part 0e); no Rust bench (Rust wrote (0, 1, 0))",
     "gltf/flat_normal_near_tie": "M3: one flat normal whose component lies beside an f32 midpoint, so it takes the "
                                  "exact path (crsum's exact sign); no Rust bench",
+    "gltf/decompose_matrix_joints": "M3: spec_matrix_joints.glb's ten node matrices decomposed, each output exact "
+                                    "and rounded once (Part 0e); no Rust bench",
+    "gltf/decompose_near_tie": "M3: one node matrix whose q_x lies beside an f32 midpoint, decomposed through the "
+                               "exact path (signs in Q(√A0, √A1, √A2)); no Rust bench",
     "noop": "the scaffold's harness check: an empty call, i.e. loop and call overhead (tests/soorat.bcyr)",
     # Text layout (M2 part b) has no Rust bench; a UI lays out its labels each frame (tests/text.bcyr).
     "text/draw_text_40": "M2: a 40-character line as glyph sprites, each position and size correctly rounded (Part 0c); no Rust bench",

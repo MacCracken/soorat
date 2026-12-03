@@ -212,8 +212,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     prose's MUSTs). By the user's decision every invalid asset is refused, as far as a MUST is decidable exactly from
     the JSON and binary data; a valid one reads per the specification (implicit flat normals, COLOR_0, data URLs,
     normalized integers c/k rounded once, a matrix decomposed with every step exact). `scripts/oracle/gen_gltf.py`
-    writes 296 fixtures (57 valid, 239 invalid, each breaking one MUST) beside the 146 recorded, of which 9 are valid:
-    884 rows. Rust 1.2.0 was right on 163 of its 292 rows (105 invalid documents loaded, 13 panics, 6 valid ones
+    writes 298 fixtures (58 valid, 240 invalid, each breaking one MUST) beside the 146 recorded, of which 9 are valid:
+    888 rows. Rust 1.2.0 was right on 163 of its 292 rows (105 invalid documents loaded, 13 panics, 6 valid ones
     refused, 5 read otherwise). `gltf.cr.tsv` is retired.
   - **The port's glTF verdicts are the specification's** (Part 0e; ADR 0002 #62; `src/gltf_check.cyr`, new in the
     `gltf` profile): the JSON text, the schema with every index in range, and the prose's checks over the document and
@@ -242,10 +242,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
     `validate.py`'s `data:` URL parsing follows RFC 2397 and RFC 3986/3987 strictly (`;base64` needs its `;`, the
     media type isn't trimmed, `%` takes exactly two hex digits, and a non-ASCII character stands for its UTF-8 bytes),
-    with a fixture for each fix. The port passes 871 of 884 rows. One is pending in `tests/gltf_pending.txt`, a matrix
-    joint's exact decomposition (the next bite), and 12 wait on bayan. Against HEAD, interleaved under load average 17:
-    `gltf/load_spec_ok` 570 → 569 µs. New: `gltf/flat_normal_1000` 773 µs and `gltf/flat_normal_near_tie` 19.5 µs
-    (the exact path's first cut took 475 µs).
+    with a fixture for each fix. Against HEAD, interleaved: `gltf/load_spec_ok` unchanged (570 → 569 µs under load
+    average 17). New, on a quiet machine: `gltf/flat_normal_1000` 329 µs and `gltf/flat_normal_near_tie` 8.3 µs (the
+    exact path's first cut took 475 µs under load, 19.5 µs after).
+  - **A matrix joint is decomposed exactly** (Part 0e; ADR 0002 #62; `src/gltf.cyr`): the scale (√A_0, √A_1, σ√A_2)
+    and Shepperd's quaternion of the normalized columns, each output its exact value rounded once.
+    - **How:** f64 with error bounds first. Then exact decisions: the scales and the comparison of two entries in exact
+      sums of f32 products, and the trace's sign and the quaternion's roundings by exact signs in
+      Q(√A_0, √A_1, √A_2) on big numbers. The determinant's sign, which the checks use too, now takes f64 first.
+    - **Changed:** Rust took `Transform::decomposed`'s f32 chain.
+    - **Result:** the port passes all 876 `gltf` rows but bayan's 12. `tests/gltf_pending.txt` and its harness hook are
+      deleted.
+    - **Speed:** against HEAD, interleaved on a quiet machine:
+      - `gltf/decompose_matrix_joints` (new): 2.39 → 3.69 µs for ten matrices;
+      - `gltf/decompose_near_tie` (new): 0.24 → 91.6 µs, the exact path, which runs only for a component within about
+        2^-45 of an f32 midpoint;
+      - `gltf/load_spec_ok` and `gltf/load_spec_float_stress`: unchanged (231 → 232 µs, 11.29 → 11.32 ms).
   - **`json` re-derived from RFC 8259 and serde's derive** (Part 0e): `validate.py`'s `json_reference`, each number
     through bayan's typed result (an integer exactly, a float the binary64 nearest it) then `as f32`. Rust 1.2.0 was
     right on all 297 recorded rows; 2 emitted rows pin the number reading; no port change.

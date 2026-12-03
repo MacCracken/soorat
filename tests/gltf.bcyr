@@ -3,7 +3,9 @@
 # spec_float_stress.glb (151 KB: 400 joints, 4,000 decimals), each into a frame arena reset per iteration. Both
 # are valid; Rust's rich.glb and float_stress.glb, which the gltf/load_rich and gltf/load_float_stress records
 # measured, are not. Then the implicit flat normals (Part 0e's readers): 1,000 random triangles a batch (the fast
-# path), and one near tie (spec_mesh_flat_exact.glb's first triangle, which takes the exact path).
+# path), and one near tie (spec_mesh_flat_exact.glb's first triangle, which takes the exact path). Then a matrix
+# joint's exact decomposition: spec_matrix_joints.glb's ten matrices a batch (every branch), and one q_x near tie of
+# spec_matrix_exact.glb (its exact path).
 
 include "tests/lib.cyr"
 include "src/gltf.cyr"
@@ -56,6 +58,90 @@ fn bench_flat(b, tri, m, n): i64 {
     return 0;
 }
 
+# Stores the matrix k of _sr_gl_bench_mats at p: 16 f32, column-major (the last row 0, 0, 0, 1).
+fn bench_mat(k, p) {
+    var i = 0;
+    while (i < 16) {
+        store32(p + i * 4, 0);
+        i = i + 1;
+    }
+    store32(p + 60, 0x3F800000);
+    if (k == 0) {
+        store32(p + 0, 0x3F800000);
+        store32(p + 20, 0x3F800000);
+        store32(p + 40, 0x3F800000);
+    } elif (k == 1) {
+        store32(p + 4, 0x3F800000);
+        store32(p + 24, 0x3F800000);
+        store32(p + 32, 0x3F800000);
+    } elif (k == 2) {
+        store32(p + 0, 0x3F800000);
+        store32(p + 20, 0xBF800000);
+        store32(p + 40, 0xBF800000);
+    } elif (k == 3) {
+        store32(p + 0, 0xBF800000);
+        store32(p + 20, 0x3F800000);
+        store32(p + 40, 0xBF800000);
+    } elif (k == 4) {
+        store32(p + 0, 0xBF800000);
+        store32(p + 20, 0xBF800000);
+        store32(p + 40, 0x3F800000);
+    } elif (k == 5) {
+        store32(p + 0, 0xC0000000);
+        store32(p + 20, 0x40000000);
+        store32(p + 40, 0x40000000);
+    } elif (k == 6) {
+        store32(p + 0, 0x3F5DB3D7);
+        store32(p + 4, 0x3F000000);
+        store32(p + 16, 0xBF000000);
+        store32(p + 20, 0x3F5DB3D7);
+        store32(p + 40, 0x3F800000);
+    } elif (k == 7) {
+        store32(p + 0, 0x3E8483EE);
+        store32(p + 4, 0x3F7746EA);
+        store32(p + 16, 0xBF7746EA);
+        store32(p + 20, 0x3E8483EE);
+        store32(p + 40, 0x3F800000);
+    } elif (k == 8) {
+        store32(p + 0, 0x40400000);
+        store32(p + 4, 0x40800000);
+        store32(p + 16, 0xC0800000);
+        store32(p + 20, 0x40400000);
+        store32(p + 40, 0x40A00000);
+    } elif (k == 9) {
+        store32(p + 0, 0x40000000);
+        store32(p + 20, 0x4007C3B6);
+        store32(p + 24, 0x4007C3B6);
+        store32(p + 36, 0xBEB504F3);
+        store32(p + 40, 0x3EB504F3);
+    } elif (k == 10) {
+        store32(p + 0, 0x3F800000);
+        store32(p + 8, 0x3B4B1380);
+        store32(p + 20, 0x3F800000);
+        store32(p + 24, 0x3A16CBFB);
+        store32(p + 40, 0x3F800000);
+    }
+    return p;
+}
+
+# Times n decompositions of the m matrices at mats (16 f32 each), round robin, as the bench b.
+fn bench_decompose(b, mats, m, n): i64 {
+    var jt[128];
+    bench_batch_start(b);
+    var i = 0;
+    var t = 0;
+    while (i < n) {
+        _sr_gl_decompose(mats + t * 64, &jt);
+        _sink = _sink + load32(&jt + 84);
+        t = t + 1;
+        if (t == m) { t = 0; }
+        i = i + 1;
+    }
+    bench_batch_stop(b, n / m);
+    bench_report(b);
+    return 0;
+}
+
 # Runs the glTF benches.
 fn main(): i64 {
     alloc_init();
@@ -90,6 +176,16 @@ fn main(): i64 {
     store32(tie + 28, 0x4A9FD47A);
     store32(tie + 32, 0x4983D940);
     bench_flat(bench_new("gltf/flat_normal_near_tie"), tie, 1, 2000);
+    var mats = alloc(10 * 64);
+    var k = 0;
+    while (k < 10) {
+        bench_mat(k, mats + k * 64);
+        k = k + 1;
+    }
+    bench_decompose(bench_new("gltf/decompose_matrix_joints"), mats, 10, 100000);
+    var nt = alloc(64);
+    bench_mat(10, nt);
+    bench_decompose(bench_new("gltf/decompose_near_tie"), nt, 1, 2000);
     return 0;
 }
 

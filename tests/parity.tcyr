@@ -34,9 +34,8 @@
 #   MAX_QUADS, MAX_SEGMENTS, XZ_QUAD_INDICES.
 # - M3 part b: `animation`, every function class A against the correct value since ADR 0003 (animation.e.tsv is
 #   retired).
-# - M3 part c: `gltf`, both loaders, class A against the glTF 2.0 specification since Part 0e (ADR 0002 #62). The
-#   rows the port doesn't pass yet are listed in tests/gltf_pending.txt and count as pending until its spec-loader
-#   bites; the `_bayan_` rows wait on bayan.
+# - M3 part c: `gltf`, both loaders, class A against the glTF 2.0 specification since Part 0e (ADR 0002 #62); the
+#   `_bayan_` rows wait on bayan.
 # - M4: `shadow` (part a), `env` and `pbr_material` (part b), every function class A against the correct value since
 #   ADR 0003 (shadow.e.tsv and env.cr.tsv are retired); `render_graph` (part c).
 
@@ -1518,41 +1517,7 @@ fn _par_got_u32s(p, n) {
     return 0;
 }
 
-# tests/gltf_pending.txt: the rows the port doesn't pass yet ("<fn> <fixture>" per line; # comments), read once.
-var _par_gl_pend = 0;
-var _par_gl_pend_n = 0;
-
-# 1 when the row (fn, fixture name nm of length nl) is listed in tests/gltf_pending.txt.
-#must_use
-fn _par_gltf_pending(fp, fl, nm, nl): i64 {
-    if (_par_gl_pend == 0) {
-        var lenw[8];
-        _par_gl_pend = file_read_whole("tests/gltf_pending.txt", &lenw);
-        if (_par_gl_pend == 0) {
-            _par_gl_pend = 1;
-            return 0;
-        }
-        _par_gl_pend_n = load64(&lenw);
-    }
-    if (_par_gl_pend == 1) { return 0; }
-    var p = _par_gl_pend;
-    var n = _par_gl_pend_n;
-    var line = 0;
-    while (line < n) {
-        var eol = _par_find(p, line, n, 10);
-        if (eol - line == fl + 1 + nl && load8(p + line) != 35) {
-            if (memeq(p + line, fp, fl) == 1 && load8(p + line + fl) == 32 && memeq(p + line + fl + 1, nm, nl) == 1) {
-                return 1;
-            }
-        }
-        line = eol + 1;
-    }
-    return 0;
-}
-
 fn _par_gltf(fp, fl): i64 {
-    var nm = _par_in_cstr(0);
-    if (nm != 0 && _par_gltf_pending(fp, fl, nm, strlen(nm)) == 1) { return 0; }
     if (_par_gl_arena == 0) { _par_gl_arena = arena_allocator_growable(1 << 20); }
     reset_via(_par_gl_arena);
     var a = _par_gl_arena;
