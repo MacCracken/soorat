@@ -23,6 +23,7 @@ dce = true
 [embed]
 SR_WGSL_SPRITE = "shaders/sprite.wgsl"
 SR_WGSL_LINE = "shaders/line.wgsl"
+SR_WGSL_PBR = "shaders/pbr.wgsl"
 
 # stdlib leaves, vendored into lib/ by `cyrius deps` and prepended to every compile:
 #   math / ganita — f64_sqrt and the f32 tier (f32_to / f32_from, ganita_f32_*), port plan §9.1
@@ -476,7 +477,7 @@ modules = [
     "src/mesh_pipeline.cyr",
     "src/line_pipeline.cyr",
 ]
-embed = ["SR_WGSL_SPRITE", "SR_WGSL_LINE"]
+embed = ["SR_WGSL_SPRITE", "SR_WGSL_LINE", "SR_WGSL_PBR"]
 
 # `ranga` (ADR 0002 #66): the gpu profile plus Texture::from_pixel_buffer, which src/texture_ranga.cyr includes ranga for.
 [lib.ranga]
@@ -519,4 +520,4 @@ modules = [
     "src/mesh_pipeline.cyr",
     "src/line_pipeline.cyr",
 ]
-embed = ["SR_WGSL_SPRITE", "SR_WGSL_LINE"]
+embed = ["SR_WGSL_SPRITE", "SR_WGSL_LINE", "SR_WGSL_PBR"]

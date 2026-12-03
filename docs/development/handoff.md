@@ -552,14 +552,10 @@ This is large, so take small bites (CLAUDE.md, *Task Sizing*), each gated.
        depths at least ⅛ from the cleared ½.
      - **Part b, third bite (a): the mesh pipeline's CPU half, done 2026-12-03** (port-parity §7.8, ADR 0002 #71):
        `src/mesh_uniforms.cyr` (core) with set_model's normal matrix exact; golden module `mesh` (142 rows).
-     - **Next: b3b, `Mesh` and `MeshPipeline` on the device** into `src/mesh_pipeline.cyr`, with `pbr.wgsl` verbatim
-       in `shaders/` and its `[embed]` entry and the profiles' `embed` lists. pbr.wgsl binds four groups: group 2 the
-       shadow map (a depth texture and a comparison sampler), group 3 the IBL cubes and the BRDF LUT. Build those by
-       hand with mabda in the tests; `create_shadow_bind_group` takes M7's `ShadowMap`, so move it to M7
-       (`surface_parity.py`'s SPLITS). Analytic scenes: with `light_count` 0 and the ambient intensity 0 the colour is an
-       exact 0 and the alpha `base_color.a`, so depth (Less, written), back-face culling and alpha-0 blending are exact.
-       It is the third pipeline: extract the sprite and line pipelines' shared steps (`_sr_spp_*`, `_sr_lp_*`: the
-       identity uniform and its bind group, the free-what-is-set drop) then, not before.
+     - **Part b, third bite (b): Mesh and MeshPipeline, done 2026-12-03** (port-parity §7.9, ADR 0002 #72):
+       `shaders/pbr.wgsl` (`SR_WGSL_PBR`); `create_shadow_bind_group` moved to M7; the pipelines share
+       `_sr_uniform_buffer` and `_sr_pass_begin`. tests/gpu_mesh.cyr's `gm_model` (black IBL, no lights: colour an
+       exact 0) and its hand-built shadow and IBL groups are the pattern for M7's tests.
      - **Then b3c:** the lit scenes, class G's sampled half (ADR 0003 #7). Derive the tolerance from WGSL's accuracy
        rules for pbr.wgsl's operations, including how far the interpolated varyings may stray (WebGPU leaves
        interpolation precision to the implementation, so find the governing bound first), and record it with the test.

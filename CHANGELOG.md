@@ -736,6 +736,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     - **Tests:** tests/mesh_uniforms.tcyr (Rust's 13 CPU tests; 600 matrices with every fast path off; 25 assertions).
       20 mutations each fail the replay or the tests.
     - **Speed:** `mesh/set_model_1000` (new) about 330 ns a matrix (first cut 573 ns; the fast path is now inline).
+  - **M6 part b, third bite (b): Mesh and MeshPipeline** (port-parity §7.9; ADR 0002 #72). `src/mesh_pipeline.cyr`
+    gains `SrMesh`, `SrMeshDrawParams` and the PBR `SrMeshPipeline`, with Rust's four bind groups, culling, blending
+    and depth (Less, written, cleared to 1 by each draw). Rust's `pbr.wgsl` is verbatim in `shaders/`
+    (`SR_WGSL_PBR`). `create_shadow_bind_group` moves to M7 with its `ShadowMap`. The sprite, line and mesh pipelines
+    now share `_sr_uniform_buffer` and `_sr_pass_begin`.
+    - **Class G:** black image-based lighting and no lights make pbr.wgsl's colour an exact 0, so coverage,
+      back-face culling, depth (an alpha-0 quad in front hides the one behind), `draw_into_pass`, a camera moved by
+      exact pixels and a material at alpha 0 are checked at every pixel.
+    - **Tests:** tests/mesh_pipeline.tcyr (21 assertions), tests/gpu_mesh.cyr on the Radeon (36). 16 mutations each
+      fail it.
 
 ### Fixed (M5)
 - The water's normals (`sr_shallow_water_to_mesh`, through `src/viz.cyr`'s height-field builder) took pravash's f64

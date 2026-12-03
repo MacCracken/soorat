@@ -1,0 +1,418 @@
+# gpu_mesh.cyr — the mesh pipeline on a real device (scripts/gpu_test.sh mesh; M6 part b), on mabda's @public API, with
+# mabda's error channel clear after each check. Rust 1.2.0's mesh smoke test (`pbr_mesh_with_shadow_and_ibl_renders`)
+# needs M7's shadow map and environment map; this program builds those groups by hand with mabda.
+#
+# **Class G, analytic (ADR 0003 #7).** pbr.wgsl's colour is ambient_ibl + direct. With no lights (the default light
+# array) and black image-based lighting (zero-initialized cubes, a black LUT), every term is a finite value times an
+# exact 0, so the colour is exactly (0, 0, 0) and the alpha base_color.a (texture × vertex colour × material factor,
+# each 0 or 1 here). So a pixel is the clear colour, opaque black (alpha 1 replaces), or left as it was (alpha 0 keeps),
+# and `gm_model` predicts each from the definitions:
+# - **coverage**: quads on whole pixels of a 32 × 16 target (NDC x = 2px/32 − 1, y = 1 − 2py/16, exact), a pixel
+#   covered when its centre is inside (as tests/gpu_sprite.cyr);
+# - **facing**: a quad wound counter-clockwise in NDC (y up) is front-facing and drawn; clockwise is culled;
+# - **depth**: the draw clears depth to 1; Less, written. Quads sit at z ¼ or ¾, far from each other, and the model
+#   draws a later quad only where no earlier one is nearer; an alpha-0 quad in front still writes depth, so it hides an
+#   opaque quad behind it. The depth buffer reads back exactly 1 wherever nothing was drawn (the cleared value).
+
+include "tests/lib.cyr"
+include "src/compute.cyr"
+include "src/texture.cyr"
+include "src/sprite_pipeline.cyr"
+include "src/mesh_pipeline.cyr"
+
+var _gm_ctx = 0;
+var _GM_W = 32;
+var _GM_H = 16;
+
+# 1 when mabda's error channel is clear, else 0 (its message printed); then clears it.
+fn gm_clean(): i64 {
+    if (gpu_last_error() == GPU_ERR_NONE) { return 1; }
+    print("    mabda: ", 11);
+    println(gpu_last_error_message());
+    gpu_error_clear();
+    return 0;
+}
+
+# ── Meshes and the model ─────────────────────────────────────────────────────────────
+
+# The model's quads, at most 8, 6 words each at _gm_quads + 48·i: x0, y0, x1, y1 (pixels), 8·z, alpha (0 or 1); a
+# culled quad is not recorded.
+var _gm_quads: u8[384];
+var _gm_nq = 0;
+
+# The f32 bits of n/d (a small exact quotient).
+fn gm_q(n, d): i64 {
+    return _sr_f32_div(_sr_i64_to_f32(n), _sr_i64_to_f32(d));
+}
+
+# Writes vertex k of the 48-byte SrVertex3D array v: NDC position of pixel (px, py) at depth z8/8, normal +Z, uv 0,
+# colour (1, 1, 1, alpha).
+fn gm_vertex(v, k, px, py, z8, alpha) {
+    var p = v + k * 48;
+    memset(p, 0, 48);
+    store32(p, gm_q(2 * px - _GM_W, _GM_W));
+    store32(p + 4, gm_q(_GM_H - 2 * py, _GM_H));
+    store32(p + 8, gm_q(z8, 8));
+    store32(p + 20, 0x3F800000);                  # normal (0, 0, 1)
+    store32(p + 32, 0x3F800000);
+    store32(p + 36, 0x3F800000);
+    store32(p + 40, 0x3F800000);
+    store32(p + 44, alpha * 0x3F800000);
+    return 0;
+}
+
+# Appends quad q (4 vertices from vertex 4q, 6 indices from index 6q) over pixels [x0, x1) × [y0, y1) at depth z8/8:
+# counter-clockwise in NDC (bottom-left, bottom-right, top-right, top-left), or clockwise when cw is 1 (then culled and
+# not recorded in the model).
+fn gm_quad(v, ix, q, x0, y0, x1, y1, z8, alpha, cw) {
+    gm_vertex(v, q * 4, x0, y1, z8, alpha);
+    gm_vertex(v, q * 4 + 1, x1, y1, z8, alpha);
+    gm_vertex(v, q * 4 + 2, x1, y0, z8, alpha);
+    gm_vertex(v, q * 4 + 3, x0, y0, z8, alpha);
+    var b = q * 4;
+    var i = ix + q * 24;
+    store32(i, b);
+    if (cw == 0) {
+        store32(i + 4, b + 1);
+        store32(i + 8, b + 2);
+        store32(i + 12, b);
+        store32(i + 16, b + 2);
+        store32(i + 20, b + 3);
+        var r = &_gm_quads + _gm_nq * 48;
+        store64(r, x0);
+        store64(r + 8, y0);
+        store64(r + 16, x1);
+        store64(r + 24, y1);
+        store64(r + 32, z8);
+        store64(r + 40, alpha);
+        _gm_nq = _gm_nq + 1;
+    } else {
+        store32(i + 4, b + 2);
+        store32(i + 8, b + 1);
+        store32(i + 12, b);
+        store32(i + 16, b + 3);
+        store32(i + 20, b + 2);
+    }
+    return 0;
+}
+
+# The model's image: the w × h RGBA8 at img holds `base` already (the clear, or the previous image when the draw
+# loads); each recorded quad, in order, draws where it covers a pixel and is nearer than every earlier quad there
+# (depth starts at 1 = 8/8): alpha 1 makes it opaque black, alpha 0 leaves it.
+fn gm_model(img, w, h) {
+    var py = 0;
+    while (py < h) {
+        var px = 0;
+        while (px < w) {
+            var depth = 8;
+            var k = 0;
+            while (k < _gm_nq) {
+                var r = &_gm_quads + k * 48;
+                if (px >= load64(r) && px < load64(r + 16) && py >= load64(r + 8) && py < load64(r + 24)) {
+                    if (load64(r + 32) < depth) {
+                        depth = load64(r + 32);
+                        if (load64(r + 40) == 1) { store32(img + (py * w + px) * 4, 0xFF000000); }
+                    }
+                }
+                k = k + 1;
+            }
+            px = px + 1;
+        }
+        py = py + 1;
+    }
+    return 0;
+}
+
+# Fills the w × h image at img with the u32 c.
+fn gm_fill(img, n, c) {
+    var i = 0;
+    while (i < n) {
+        store32(img + i * 4, c);
+        i = i + 1;
+    }
+    return 0;
+}
+
+# 1 when the n u32 at got equal those at want; else 0, the first differing ones printed.
+fn gm_same(got, want, n): i64 {
+    var bad = 0;
+    var i = 0;
+    while (i < n) {
+        if (load32(got + i * 4) != load32(want + i * 4)) {
+            if (bad < 4) {
+                print("    (", 5);
+                print_num(i % _GM_W);
+                print(", ", 2);
+                print_num(i / _GM_W);
+                print("): got ", 7);
+                fmt_hex(load32(got + i * 4));
+                print(" want ", 6);
+                fmt_hex(load32(want + i * 4));
+                println("");
+            }
+            bad = bad + 1;
+        }
+        i = i + 1;
+    }
+    if (bad == 0) { return 1; }
+    return 0;
+}
+
+# 1 when the colour target rt reads back as img.
+fn gm_image_is(rt, img): i64 {
+    var got: u8[2048];
+    memset(&got, 0x55, 2048);
+    if (gpu_render_target_read(_gm_ctx, rt, &got, 2048) != 0) { return 0; }
+    return gm_same(&got, img, 512);
+}
+
+# 1 when the depth buffer d reads exactly 1.0 wherever the model draws nothing, and below 1 wherever it draws.
+fn gm_depth_ok(d): i64 {
+    var got: u8[2048];
+    if (gpu_render_target_read(_gm_ctx, load64(d), &got, 2048) != 0) { return 0; }
+    var bad = 0;
+    var py = 0;
+    while (py < _GM_H) {
+        var px = 0;
+        while (px < _GM_W) {
+            var drawn = 0;
+            var k = 0;
+            while (k < _gm_nq) {
+                var r = &_gm_quads + k * 48;
+                if (px >= load64(r) && px < load64(r + 16) && py >= load64(r + 8) && py < load64(r + 24)) { drawn = 1; }
+                k = k + 1;
+            }
+            var dv = load32(&got + (py * _GM_W + px) * 4);
+            if (drawn == 0 && dv != 0x3F800000) { bad = bad + 1; }
+            if (drawn == 1 && _sr_f32_lt(dv, 0x3F800000) == 0) { bad = bad + 1; }
+            px = px + 1;
+        }
+        py = py + 1;
+    }
+    if (bad == 0) { return 1; }
+    print("    depth pixels wrong: ", 24);
+    print_num(bad);
+    println("");
+    return 0;
+}
+
+# ── The bind groups M7 will provide ─────────────────────────────────────────────────
+
+# The shadow group: a 1 × 1 depth target and a comparison sampler (LessEqual), in layout. The bind group, or 0.
+fn gm_shadow_group(layout, keep): i64 {
+    var ctx = _gm_ctx;
+    var d = SrDepthBuffer_new(ctx, 1, 1);
+    var s = gpu_sampler_object_create(ctx, GPU_FILTER_LINEAR, GPU_ADDRESS_CLAMP, GPU_COMPARE_LESS_EQUAL);
+    store64(keep, d);
+    store64(keep + 8, s);
+    if (d == 0 || s == 0) { return 0; }
+    var g = gpu_bind_group_new(layout);
+    gpu_bg_texture(g, 0, load64(d));
+    gpu_bg_sampler(g, 1, s);
+    return gpu_bind_group_create(ctx, g);
+}
+
+# The IBL group: two black 1 × 1 cubes (zero-initialized) and a black 1 × 1 LUT, each with a linear sampler, in
+# layout. The bind group, or 0.
+fn gm_ibl_group(layout, keep): i64 {
+    var ctx = _gm_ctx;
+    var c1 = gpu_texture_create_cube(ctx, 1, MABDA_TEXFMT_RGBA8, 1);
+    var c2 = gpu_texture_create_cube(ctx, 1, MABDA_TEXFMT_RGBA8, 1);
+    var px: u8[4];
+    store32(&px, 0);
+    var tl, lut = SrTexture_from_rgba_linear(ctx, &px, 4, 1, 1, sr_create_default_sampler(ctx));
+    var s = gpu_sampler_object_create(ctx, GPU_FILTER_LINEAR, GPU_ADDRESS_CLAMP, GPU_COMPARE_NONE);
+    store64(keep, c1);
+    store64(keep + 8, c2);
+    store64(keep + 16, lut);
+    store64(keep + 24, s);
+    if (c1 == 0 || c2 == 0 || is_ok(tl) != 1 || s == 0) { return 0; }
+    var g = gpu_bind_group_new(layout);
+    gpu_bg_texture(g, 0, c1);
+    gpu_bg_sampler(g, 1, s);
+    gpu_bg_texture(g, 2, c2);
+    gpu_bg_sampler(g, 3, s);
+    gpu_bg_texture(g, 4, load64(lut));
+    gpu_bg_sampler(g, 5, s);
+    return gpu_bind_group_create(ctx, g);
+}
+
+# ── The checks ───────────────────────────────────────────────────────────────────────
+
+var _gm_p = 0;
+var _gm_rt = 0;
+var _gm_depth = 0;
+var _gm_mat = 0;
+var _gm_shadow = 0;
+var _gm_ibl = 0;
+
+# Draws mesh m with draw's parameters (clear_color an SrColor or 0): its return code.
+fn gm_draw(m, clear_color): i64 {
+    var params: u8[56];
+    store64(&params, _gm_rt);
+    store64(&params + 8, _gm_depth);
+    store64(&params + 16, m);
+    store64(&params + 24, _gm_mat);
+    store64(&params + 32, _gm_shadow);
+    store64(&params + 40, _gm_ibl);
+    store64(&params + 48, clear_color);
+    return SrMeshPipeline_draw(_gm_p, _gm_ctx, &params);
+}
+
+# The scenes.
+fn gm_scenes() {
+    var ctx = _gm_ctx;
+    var img: u8[2048];
+    var v: u8[1536];                              # 8 quads of 4 vertices
+    var ix: u8[192];                              # 8 quads of 6 indices
+    var blue: u8[16];
+    SrColor_new(0, 0, 0x3F800000, 0x3F800000, &blue);
+
+    test_group("cyrius: class G, counter-clockwise drawn, clockwise culled, every pixel");
+    gpu_error_clear();
+    _gm_nq = 0;
+    gm_quad(&v, &ix, 0, 4, 4, 12, 12, 4, 1, 0);   # CCW: drawn
+    gm_quad(&v, &ix, 1, 20, 4, 28, 12, 4, 1, 1);  # CW: culled
+    var m1 = SrMesh_new(ctx, &v, 8, &ix, 12);
+    assert(m1 != 0 && load64(m1 + 16) == 12, "a mesh of 8 vertices and 12 indices");
+    assert_eq(gm_draw(m1, &blue), 0, "draw, cleared to blue");
+    gm_fill(&img, 512, 0xFFFF0000);
+    gm_model(&img, _GM_W, _GM_H);
+    assert_eq(gm_image_is(_gm_rt, &img), 1, "the front quad black, the back quad culled");
+    assert_eq(gm_depth_ok(_gm_depth), 1, "depth 1 where nothing drew, below it where the quad did");
+    assert(gm_clean() == 1, "no error");
+
+    test_group("cyrius: class G, depth Less and written, an alpha-0 quad hiding the one behind it");
+    _gm_nq = 0;
+    gm_quad(&v, &ix, 0, 4, 2, 16, 10, 2, 0, 0);   # z 1/4, alpha 0, first
+    gm_quad(&v, &ix, 1, 8, 6, 24, 14, 6, 1, 0);   # z 3/4, opaque, behind it where they overlap
+    gm_quad(&v, &ix, 2, 20, 0, 30, 4, 6, 1, 0);   # z 3/4, opaque, alone
+    var m2 = SrMesh_new(ctx, &v, 12, &ix, 18);
+    assert_eq(gm_draw(m2, &blue), 0, "draw");
+    gm_fill(&img, 512, 0xFFFF0000);
+    gm_model(&img, _GM_W, _GM_H);
+    assert_eq(gm_image_is(_gm_rt, &img), 1, "black only where the opaque quads are nearest");
+    assert_eq(gm_depth_ok(_gm_depth), 1, "the alpha-0 quad wrote depth too");
+    assert(gm_clean() == 1, "no error");
+
+    test_group("cyrius: class G, a draw that keeps the target, then draw_into_pass");
+    _gm_nq = 0;
+    gm_quad(&v, &ix, 0, 0, 12, 6, 16, 4, 1, 0);
+    var m3 = SrMesh_new(ctx, &v, 4, &ix, 6);
+    assert_eq(gm_draw(m3, 0), 0, "draw, the colour kept");
+    gm_model(&img, _GM_W, _GM_H);
+    assert_eq(gm_image_is(_gm_rt, &img), 1, "the new quad over the previous image");
+    _gm_nq = 0;
+    gm_quad(&v, &ix, 0, 26, 8, 32, 16, 4, 1, 0);
+    var m4 = SrMesh_new(ctx, &v, 4, &ix, 6);
+    var pd = gpu_pass_desc_new();
+    gpu_pass_desc_color(pd, _gm_rt, GPU_LOAD_LOAD, 0);
+    gpu_pass_desc_depth(pd, load64(_gm_depth), GPU_LOAD_CLEAR, 0x3FF0000000000000);
+    var pass = gpu_render_pass_begin_desc(ctx, pd);
+    assert(pass != 0, "the caller's pass, depth cleared to 1");
+    assert_eq(SrMeshPipeline_draw_into_pass(_gm_p, ctx, pass, m4, _gm_mat, _gm_shadow, _gm_ibl), 0, "draw_into_pass");
+    assert_eq(gpu_render_pass_end(ctx, pass), 0, "the caller ends it");
+    gm_model(&img, _GM_W, _GM_H);
+    assert_eq(gm_image_is(_gm_rt, &img), 1, "and its quad over that");
+    assert(gm_clean() == 1, "no error");
+
+    test_group("cyrius: class G, update_camera moves the mesh by exact pixels; update_material's alpha 0 hides it");
+    var cam: u8[192];
+    SrCameraUniforms_default(&cam);
+    var model: u8[64];
+    _sr_copy_words(&model, SR_IDENTITY_MAT4, 64);
+    store32(&model + 48, gm_q(6, _GM_W));          # x by 2·3/32: 3 pixels right
+    store32(&model + 52, gm_q(0 - 4, _GM_H));      # y by −2·2/16: 2 pixels down
+    SrCameraUniforms_set_model(&cam, &model);
+    assert_eq(SrMeshPipeline_update_camera(_gm_p, ctx, &cam), 0, "update_camera");
+    _gm_nq = 0;
+    gm_quad(&v, &ix, 0, 4, 4, 12, 12, 4, 1, 0);
+    _gm_nq = 0;
+    gm_quad(&v, &ix, 1, 7, 6, 15, 14, 4, 1, 0);   # the model: the same quad, moved
+    assert_eq(gm_draw(m1, &blue), 0, "draw the first mesh again");
+    gm_fill(&img, 512, 0xFFFF0000);
+    gm_model(&img, _GM_W, _GM_H);
+    assert_eq(gm_image_is(_gm_rt, &img), 1, "3 right, 2 down");
+    SrCameraUniforms_default(&cam);
+    assert_eq(SrMeshPipeline_update_camera(_gm_p, ctx, &cam), 0, "the default camera back");
+    var mat: u8[32];
+    SrMaterialUniforms_default(&mat);
+    store32(&mat + 12, 0);                        # base_color_factor alpha 0
+    assert_eq(SrMeshPipeline_update_material(_gm_p, ctx, &mat), 0, "update_material");
+    assert_eq(gm_draw(m1, &blue), 0, "draw");
+    gm_fill(&img, 512, 0xFFFF0000);
+    assert_eq(gm_image_is(_gm_rt, &img), 1, "nothing shows: blue throughout");
+    SrMaterialUniforms_default(&mat);
+    assert_eq(SrMeshPipeline_update_material(_gm_p, ctx, &mat), 0, "the default material back");
+    var lights: u8[544];
+    assert_eq(SrMeshPipeline_update_lights(_gm_p, ctx, SrLightArrayUniforms_default(&lights)), 0, "update_lights");
+    var sp: u8[80];
+    SrShadowPassUniforms_default(&sp);
+    assert_eq(SrMeshPipeline_update_shadow_pass(_gm_p, ctx, &sp), 0, "update_shadow_pass");
+    assert(gm_clean() == 1, "no error");
+
+    test_group("cyrius: an empty mesh draws only the clear");
+    var m0 = SrMesh_new(ctx, &v, 0, &ix, 0);
+    assert(m0 != 0 && load64(m0) == 0 && load64(m0 + 8) == 0, "no buffers");
+    var red: u8[16];
+    SrColor_new(0x3F800000, 0, 0, 0x3F800000, &red);
+    assert_eq(gm_draw(m0, &red), 0, "draw");
+    gm_fill(&img, 512, 0xFF0000FF);
+    assert_eq(gm_image_is(_gm_rt, &img), 1, "red throughout");
+    _gm_nq = 0;
+    assert_eq(gm_depth_ok(_gm_depth), 1, "depth 1 throughout");
+    assert(gm_clean() == 1, "no error");
+    SrMesh_drop(ctx, m0);
+    SrMesh_drop(ctx, m1);
+    SrMesh_drop(ctx, m2);
+    SrMesh_drop(ctx, m3);
+    SrMesh_drop(ctx, m4);
+    return 0;
+}
+
+# The launcher's entry: the context from its pre-init, the pipeline and its groups, then every check. Exit code:
+# failed assertions, or 77 without an adapter.
+fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
+    wgpu_ffi_init_table(fn_table_ptr);
+    if (preinit_ptr == 0) {
+        println("gpu_mesh: no adapter");
+        return 77;
+    }
+    var rt, ctx = gpu_context_from_preinit(preinit_ptr);
+    if (ctx == 0) {
+        println("gpu_mesh: no context");
+        return 77;
+    }
+    _gm_ctx = ctx;
+
+    test_group("cyrius: MeshPipeline::new and its layouts; the shadow and IBL groups built with mabda");
+    gpu_error_clear();
+    var pt, p = SrMeshPipeline_new(ctx, MABDA_TEXFMT_RGBA8);
+    assert(is_ok(pt) == 1, "a pipeline");
+    if (is_ok(pt) != 1) {
+        println(gpu_last_error_message());
+        return assert_summary();
+    }
+    _gm_p = p;
+    var mt, ml = SrMeshPipeline_material_bind_group_layout(p);
+    var st, sl = SrMeshPipeline_shadow_bind_group_layout(p);
+    var it, il = SrMeshPipeline_ibl_bind_group_layout(p);
+    assert(is_ok(mt) == 1 && is_ok(st) == 1 && is_ok(it) == 1, "three layouts");
+    _gm_rt = gpu_render_target_create(ctx, _GM_W, _GM_H, MABDA_TEXFMT_RGBA8, 1);
+    _gm_depth = SrDepthBuffer_new(ctx, _GM_W, _GM_H);
+    var wpx: u8[4];
+    store32(&wpx, 0xFFFFFFFF);
+    var wt, white = SrTexture_from_rgba_linear(ctx, &wpx, 4, 1, 1, sr_create_default_sampler(ctx));
+    _gm_mat = SrTexture_bind_group(white, ctx, ml);
+    var keep: u8[48];
+    _gm_shadow = gm_shadow_group(sl, &keep);
+    _gm_ibl = gm_ibl_group(il, &keep + 16);
+    assert(_gm_rt != 0 && _gm_depth != 0 && _gm_mat != 0 && _gm_shadow != 0 && _gm_ibl != 0,
+      "a target, a depth buffer, the material, shadow and IBL groups");
+    assert(gm_clean() == 1, "no error");
+    if (_gm_shadow != 0 && _gm_ibl != 0) { gm_scenes(); }
+
+    SrMeshPipeline_drop(ctx, p);
+    gpu_context_release(ctx);
+    return assert_summary();
+}

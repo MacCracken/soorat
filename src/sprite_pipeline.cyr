@@ -64,10 +64,45 @@ const _SR_SB_VERTS = 32;
 const _SR_SB_IDX = 40;
 const _SR_SB_COUNT = 48;
 
-# The usages of the vertex, index and uniform buffers: Rust's, plus COPY_DST for the upload (`gpu_buffer_write`).
+# The usages of the vertex and index buffers: Rust's, plus COPY_DST for the upload (`gpu_buffer_write`).
 const _SR_SP_VERTEX_USAGE = GPU_BUFFER_USAGE_VERTEX | GPU_BUFFER_USAGE_COPY_DST;
 const _SR_SP_INDEX_USAGE = GPU_BUFFER_USAGE_INDEX | GPU_BUFFER_USAGE_COPY_DST;
-const _SR_SP_UNIFORM_USAGE = GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST;
+
+# ── Shared by the sprite, line and mesh pipelines ─────────────────────────────────────
+
+# A uniform buffer of n bytes (UNIFORM | COPY_DST, Rust's `create_uniform_buffer` plus the updates' copy) holding the
+# n bytes at data: the buffer, or 0 when mabda refuses it or the write (nothing left to release).
+fn _sr_uniform_buffer(ctx, data, n): i64 {
+    var ub = gpu_buffer_create(ctx, n, GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST);
+    if (ub == 0) { return 0; }
+    if (gpu_buffer_write(ctx, ub, 0, data, n) != 0) {
+        gpu_buffer_release(ctx, ub);
+        return 0;
+    }
+    return ub;
+}
+
+# Begins a render pass from the reusable descriptor pd (reset first): the colour attachment view, cleared to the
+# SrColor clear_color first or kept when it is 0; and, unless depth is 0, the depth attachment depth (a mabda depth
+# target), cleared to clear_depth (an f64) when depth_clear is 1, else kept. Both are stored. The pass, or 0.
+fn _sr_pass_begin(pd, ctx, view, clear_color, depth, depth_clear, clear_depth: f64): i64 {
+    gpu_pass_desc_reset(pd);
+    var c64: u8[32];
+    var rc = 0;
+    if (clear_color != 0) {
+        SrColor_to_wgpu(clear_color, &c64);
+        rc = gpu_pass_desc_color(pd, view, GPU_LOAD_CLEAR, &c64);
+    } else {
+        rc = gpu_pass_desc_color(pd, view, GPU_LOAD_LOAD, 0);
+    }
+    if (rc == 0 && depth != 0) {
+        var op = GPU_LOAD_LOAD;
+        if (depth_clear == 1) { op = GPU_LOAD_CLEAR; }
+        rc = gpu_pass_desc_depth(pd, depth, op, clear_depth);
+    }
+    if (rc != 0) { return 0; }
+    return gpu_render_pass_begin_desc(ctx, pd);
+}
 
 # f32 bits of 2.0 and −2.0, the projection's numerators.
 var _SR_SP_F2 = 0x40000000;
@@ -157,10 +192,9 @@ fn _sr_spp_build(ctx, p, m, fmt): i64 {
 
 # Creates the projection's uniform buffer of p, holding the identity, and its group-0 bind group: 1, or 0.
 fn _sr_spp_uniform(ctx, p): i64 {
-    var ub = gpu_buffer_create(ctx, 64, _SR_SP_UNIFORM_USAGE);
+    var ub = _sr_uniform_buffer(ctx, SR_IDENTITY_MAT4, 64);
     store64(p + _SR_SPP_UBUF, ub);
     if (ub == 0) { return 0; }
-    if (gpu_buffer_write(ctx, ub, 0, SR_IDENTITY_MAT4, 64) != 0) { return 0; }
     var g = gpu_bind_group_new(load64(p + _SR_SPP_ULAYOUT));
     if (g == 0) { return 0; }
     gpu_bg_buffer(g, 0, ub, 0, 0);
@@ -217,20 +251,10 @@ fn SrSpritePipeline_update_projection(p, ctx, width, height): i64 {
     return 1;
 }
 
-# Begins p's pass on view: cleared to the SrColor clear_color first, or kept when it is 0. The pass, or 0.
+# Begins p's pass on view (no depth): cleared to the SrColor clear_color first, or kept when it is 0. The pass, or 0.
 fn _sr_sprite_begin(p, ctx, view, clear_color): i64 {
-    var pd = load64(p + _SR_SPP_PASS);
-    gpu_pass_desc_reset(pd);
-    var c64: u8[32];
-    var rc = 0;
-    if (clear_color != 0) {
-        SrColor_to_wgpu(clear_color, &c64);
-        rc = gpu_pass_desc_color(pd, view, GPU_LOAD_CLEAR, &c64);
-    } else {
-        rc = gpu_pass_desc_color(pd, view, GPU_LOAD_LOAD, 0);
-    }
-    if (rc != 0) { return 0; }
-    return gpu_render_pass_begin_desc(ctx, pd);
+    var zero: f64 = 0.0;
+    return _sr_pass_begin(load64(p + _SR_SPP_PASS), ctx, view, clear_color, 0, 0, zero);
 }
 
 # Binds p's pipeline, its projection (group 0) and the vertex and index buffers vb and ib (u16) in pass: 0, or 1 when

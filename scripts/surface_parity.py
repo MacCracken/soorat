@@ -125,6 +125,9 @@ SPLITS = {
     "gltf_loader": {"Model": "M6", "load_model": "M6"},
     # pbr_material: the constructors and the LUT bytes are M4; create_brdf_lut_texture uploads them (M6).
     "pbr_material": {"create_brdf_lut_texture": "M6"},
+    # mesh_pipeline: create_shadow_bind_group binds a shadow::ShadowMap, which is M7's (GPU depth maps), so it arrives
+    # with it; the rest of the pipeline is M6.
+    "mesh_pipeline": {"MeshPipeline::create_shadow_bind_group": "M7"},
 }
 # Every `#[repr(C)]` struct and its fields: §3.1's M1 row ("the 15 `#[repr(C)]` types", src/layout.cyr, probe P1).
 # Its methods and trait impls stay with its module.

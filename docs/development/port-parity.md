@@ -3218,3 +3218,59 @@ fast path is now inline, with a factor-offset table built at load.
 **Ledgers.** Rust tests 338 → 352 (mesh_pipeline.rs's other 14: `rust_test_ledger.py` maps it to
 tests/mesh_pipeline.tcyr and tests/mesh_uniforms.tcyr). Surface 572 → 576 ported. The corpus is 28,391 rows in 30
 modules.
+
+### 7.9 Part b, third bite (b): Mesh and MeshPipeline on the device (2026-12-03)
+
+**What.** `src/mesh_pipeline.cyr` gains `SrMesh` (`new`, `drop`), `SrMeshDrawParams` and `SrMeshPipeline` (`new`, the
+material, shadow and IBL layouts, `update_camera`, `update_lights`, `update_shadow_pass`, `update_material`, `draw`,
+`draw_into_pass`, `drop`), in both GPU profiles (ADR 0002 #72). Rust's `pbr.wgsl` is in `shaders/`, verbatim, embedded
+as `SR_WGSL_PBR` (12,124 bytes; every compile carries it in the string pool). `gen_layout.py` now checks pbr.wgsl's
+uniform structs and VertexInput against soorat's copy. The pipeline is Rust's:
+- four groups: camera, lights, material and shadow-pass uniforms; the material texture; the shadow map; the IBL cubes
+  and LUT;
+- mabda's 3D vertex preset and u32 indices;
+- back faces culled, counter-clockwise front;
+- alpha blending, depth Less with writes, the depth cleared to 1 by each draw.
+
+`create_shadow_bind_group` binds M7's `ShadowMap`, so it moves to M7 (SPLITS). Until then a caller builds the group
+against `shadow_bind_group_layout`, as the test does.
+
+**The refactor** (the third pipeline). Two steps were common to the sprite, line and mesh pipelines and are now shared
+helpers in `src/sprite_pipeline.cyr`, first in the profile:
+- `_sr_uniform_buffer`, a uniform buffer holding its initial bytes;
+- `_sr_pass_begin`, a pass whose colour target is cleared or kept, with an optional depth attachment cleared or kept.
+
+Their construction and freeing differ per pipeline and stay apart. The sprite and line GPU programs pass unchanged (76,
+28).
+
+**Class G, analytic.** pbr.wgsl's colour is `ambient_ibl + direct`. With the default light array (no lights) and
+black IBL (zero-initialized 1 × 1 cubes, a black LUT), every term is a finite value times an exact 0. So the colour is
+exactly (0, 0, 0) and the alpha is `base_color.a`. tests/gpu_mesh.cyr compares every pixel with `gm_model`. It builds
+the shadow group from a 1 × 1 depth target and a LessEqual comparison sampler, and the IBL group by hand. The scenes:
+- a counter-clockwise quad (in NDC, y up) drawn and a clockwise one culled;
+- depth Less with writes: an alpha-0 quad at z ¼ hides an opaque one behind it at ¾, which is drawn where it is
+  nearest;
+- a draw that keeps the colour target;
+- `draw_into_pass` in the caller's pass;
+- `update_camera` with a model translated by exact pixels (3 right, 2 down);
+- `update_material` at alpha 0 hiding the mesh;
+- an empty mesh, which draws only the clear;
+- the depth buffer read back: exactly 1 wherever nothing was drawn, below 1 where something was. A drawn depth is an
+  interpolated value, not pinned bit for bit, so it is checked as below 1, not exactly.
+
+**Tests.** tests/mesh_pipeline.tcyr (21 assertions with `depth_buffer_format`): the structs (SrMesh 24 bytes,
+SrMeshPipeline 88, SrMeshDrawParams 56), the embedded shader, the index count's u32 clamp, an empty mesh with no
+buffers, a refusal without a context, a missing layout's Err. tests/gpu_mesh.cyr: 36 assertions on the Radeon. **16
+mutations each fail it** (failed assertions in brackets):
+- culling: none (3) or front (7);
+- depth: writes off (5), compare Always (3) or Greater (7), not cleared by the draw (7);
+- blending off (4);
+- indices: u16 (7), 6 short (4), half the index bytes uploaded (18);
+- the camera's (1) or the material's (1) update skipped;
+- the shadow sampler as a filtering one (pipeline refused);
+- the IBL group unbound (18);
+- in the shared helpers: no initial uniform bytes (7), depth loaded instead of cleared (7).
+
+**Ledgers.** Surface 576 → 602 ported (the mesh pipeline, Mesh, MeshDrawParams and lib.rs's re-exports);
+`create_shadow_bind_group` pending at M7. Rust tests unchanged at 352: Rust's mesh smoke test needs M7's shadow and
+environment maps. No bench: a mesh draw's CPU work is two buffer uploads.

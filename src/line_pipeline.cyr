@@ -33,9 +33,8 @@ const _SR_LP_UBUF = 16;
 const _SR_LP_UBG = 24;
 const _SR_LP_PASS = 32;
 
-# The usages of the vertex and uniform buffers: Rust's, plus COPY_DST for the upload (`gpu_buffer_write`).
+# The usage of the vertex buffer: Rust's, plus COPY_DST for the upload (`gpu_buffer_write`).
 const _SR_LP_VERTEX_USAGE = GPU_BUFFER_USAGE_VERTEX | GPU_BUFFER_USAGE_COPY_DST;
-const _SR_LP_UNIFORM_USAGE = GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST;
 
 # LineVertex's vertex buffer layout: mabda's GPU_VERTEX_LAYOUT_LINE preset (stride 28, per vertex: position float32x3
 # at offset 0, location 0; colour float32x4 at 12, location 1), which `gpu_pipeline_desc_vertex_preset` applies.
@@ -84,10 +83,9 @@ fn _sr_lp_build(ctx, p, m, fmt): i64 {
 
 # Creates the view-projection's uniform buffer of p, holding the identity, and its group-0 bind group: 1, or 0.
 fn _sr_lp_uniform(ctx, p): i64 {
-    var ub = gpu_buffer_create(ctx, 64, _SR_LP_UNIFORM_USAGE);
+    var ub = _sr_uniform_buffer(ctx, SR_IDENTITY_MAT4, 64);
     store64(p + _SR_LP_UBUF, ub);
     if (ub == 0) { return 0; }
-    if (gpu_buffer_write(ctx, ub, 0, SR_IDENTITY_MAT4, 64) != 0) { return 0; }
     var g = gpu_bind_group_new(load64(p + _SR_LP_LAYOUT));
     if (g == 0) { return 0; }
     gpu_bg_buffer(g, 0, ub, 0, 0);
@@ -162,14 +160,8 @@ fn SrLinePipeline_draw(p, ctx, color_view, depth, batch): i64 {
     if (n == 0) { return 0; }
     var vb = _sr_lp_upload(ctx, batch, n);
     if (vb == 0) { return SR_ERR_OTHER; }
-    var pd = load64(p + _SR_LP_PASS);
-    gpu_pass_desc_reset(pd);
-    var pass = 0;
-    if (gpu_pass_desc_color(pd, color_view, GPU_LOAD_LOAD, 0) == 0) {
-        if (gpu_pass_desc_depth(pd, load64(depth), GPU_LOAD_LOAD, 0) == 0) {
-            pass = gpu_render_pass_begin_desc(ctx, pd);
-        }
-    }
+    var zero: f64 = 0.0;
+    var pass = _sr_pass_begin(load64(p + _SR_LP_PASS), ctx, color_view, 0, load64(depth), 0, zero);
     if (pass == 0) {
         gpu_buffer_release(ctx, vb);
         return SR_ERR_OTHER;

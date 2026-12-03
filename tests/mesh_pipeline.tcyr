@@ -1,6 +1,7 @@
-# mesh_pipeline.tcyr — the ported tests of Rust 1.2.0's src/mesh_pipeline.rs (M6 part b): so far `depth_buffer_format`,
-# with DepthBuffer (src/mesh_pipeline.cyr); the mesh pipeline's tests follow it. tests/gpu_line.cyr creates, resizes
-# and reads depth buffers on a device.
+# mesh_pipeline.tcyr — the ported test of Rust 1.2.0's src/mesh_pipeline.rs that needs the GPU half (M6 part b),
+# `depth_buffer_format` (the other 14 are tests/mesh_uniforms.tcyr's), and soorat's own checks that need no device:
+# the side clamp, the structs, the embedded shader, the index count's clamp, an empty mesh. tests/gpu_line.cyr creates,
+# resizes and reads depth buffers on a device, and tests/gpu_mesh.cyr draws meshes.
 
 include "tests/lib.cyr"
 include "src/compute.cyr"
@@ -25,6 +26,27 @@ fn main() {
     assert_eq(sizeof(SrDepthBuffer), 8, "SrDepthBuffer: its target");
     assert_eq(SrDepthBuffer_new(0, 4, 4), 0, "no context: 0, its record freed");
     assert_eq(SrDepthBuffer_drop(0, 0), 0, "dropping 0 is a no-op");
+
+    test_group("cyrius: Mesh and MeshPipeline without a device");
+    assert_eq(sizeof(SrMesh), 24, "SrMesh: two buffers and the count");
+    assert_eq(sizeof(SrMeshPipeline), 88, "SrMeshPipeline: eleven words");
+    assert_eq(sizeof(SrMeshDrawParams), 56, "SrMeshDrawParams: seven words");
+    assert_eq(SR_WGSL_PBR_len(), 12124, "pbr.wgsl: 12,124 bytes");
+    assert_eq(memeq(SR_WGSL_PBR(), "// PBR mesh shader", 18), 1, "its first line");
+    assert_eq(_sr_mesh_index_count(36), 36, "an index count kept");
+    assert_eq(_sr_mesh_index_count(0xFFFFFFFF), 0xFFFFFFFF, "u32::MAX kept");
+    assert_eq(_sr_mesh_index_count(0x100000000), 0xFFFFFFFF, "past u32::MAX: clamped, as Rust's");
+    var v: u8[48];
+    var ix: u8[12];
+    var m0 = SrMesh_new(0, &v, 0, &ix, 0);
+    assert(m0 != 0 && load64(m0) == 0 && load64(m0 + 8) == 0 && load64(m0 + 16) == 0, "an empty mesh: no buffers");
+    SrMesh_drop(0, m0);
+    assert_eq(SrMesh_new(0, &v, 1, &ix, 3), 0, "no context: refused, nothing kept");
+    var z: u8[88];
+    memset(&z, 0, 88);
+    var t1, v1 = SrMeshPipeline_material_bind_group_layout(&z);
+    assert(is_err_result(t1) == 1 && v1 == SR_ERR_PIPELINE, "no layout: Err(Pipeline)");
+    assert_eq(SrMeshPipeline_drop(0, 0), 0, "dropping 0 is a no-op");
     return assert_summary();
 }
 
