@@ -31,10 +31,18 @@ jobs:
             CYRIUS_VERSION="$CYRIUS_VERSION" sh
           echo "$HOME/.cyrius/bin" >> "$GITHUB_PATH"
 
-      - name: Resolve dependencies (every feature: the repository tests them all)
+      - name: "Resolve dependencies (every feature: the repository tests them all)"
         # The optional features' tests (tests/color_optics.tcyr, tests/parity_features.tcyr) include prakash and
         # impetus, optional dependencies, so the default resolve would leave them uncompilable (ranga's CI does the same).
         run: cyrius deps --locked --features optics,physics-debug,acoustics,thermo,fluids,gpu,ranga,screenshot,drm
+
+      - name: mabda's Wayland client bundle at the pinned tag (the window test and the example include it)
+        # scripts/gpu_test.sh takes it with `git show` from mabda's checkout; here it comes from the clone cyrius deps
+        # made of the same tag (the maintainer's M9 decision: never a [deps.mabda] module). Lint opens includes.
+        run: |
+          TAG=$(sed -n '/^\[deps.mabda\]/,/^$/s/^tag = "\(.*\)"/\1/p' cyrius.cyml)
+          mkdir -p build/gpu
+          cp "$HOME/.cyrius/deps/mabda/$TAG/dist/mabda-wlclient.cyr" build/gpu/
 
       - name: Build
         run: cyrius build
