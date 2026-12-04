@@ -93,10 +93,10 @@ FILES = {
     "src/ssao.rs": ("M8", ["tests/ssao.tcyr"]),
     "src/gpu_particles.rs": ("M8", ["tests/gpu_particles.tcyr"]),
     "src/screenshot.rs": ("M8", ["tests/screenshot.tcyr", "tests/screenshot_selah.tcyr"]),
-    "src/window.rs": ("M9", ["tests/surface.tcyr"]),
+    "src/window.rs": ("M9", ["tests/window_config.tcyr"]),
     "src/drm.rs": ("M9", ["tests/drm.tcyr"]),
     "src/egui_bridge.rs": ("—", []),
-    "tests/integration.rs": ("M2", ["tests/integration.tcyr", "tests/texture.tcyr"]),   # texture_cache_workflow: gpu
+    "tests/integration.rs": ("M2", ["tests/integration.tcyr", "tests/texture.tcyr", "tests/window_config.tcyr"]),   # texture_cache_workflow: gpu
     "tests/gpu_smoke.rs": ("M6", ["tests/gpu_sprite.cyr", "tests/gpu_pbr.cyr", "tests/gpu_post.cyr",
                                   "tests/gpu_particles.cyr"]),   # GPU programs (scripts/gpu_test.sh)
     "tests/oracle.rs": ("—", []),

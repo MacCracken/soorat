@@ -742,7 +742,22 @@ fn _par_geom(fp, fl): i64 {
 
 # ── json (src/json.cyr) ──────────────────────────────────────────────────────────────
 
+# A WindowConfig the window and json hooks read into (48 bytes).
+var _par_wc: u8[48];
+
 fn _par_json(fp, fl): i64 {
+    if (_par_eq(fp, fl, "WindowConfig::from_json") == 1) {
+        var wd = _par_in_cstr(0);
+        if (wd == 0) { return 0 - 1; }
+        var wt, wv = SrWindowConfig_from_json(wd, strlen(wd), &_par_wc);
+        if (is_err_result(wt) == 1) {
+            _par_got_err(wv);
+            return 1;
+        }
+        _par_got_wc(&_par_wc);
+        fl_free(load64(&_par_wc + 16));
+        return 1;
+    }
     if (_par_eq(fp, fl, "UvRect::from_json") == 1) {
         var ud = _par_in_cstr(0);
         if (ud == 0) { return 0 - 1; }
@@ -1393,6 +1408,48 @@ fn _par_mesh(fp, fl): i64 {
     return 0;
 }
 
+# ── window (src/window_config.cyr) ──────────────────────────────────────────────────────────
+
+# The got list of a WindowConfig: v:5, width, height, the title (an `s:` token), vsync and resizable.
+fn _par_got_wc(c) {
+    var w: *SrWindowConfig = _sr_as_wc(c);
+    _par_got_seq(5);
+    _par_got_i(w.width);
+    _par_got_i(w.height);
+    _par_got_text(w.title, w.title_len);
+    _par_got_i(w.vsync);
+    _par_got_i(w.resizable);
+}
+
+fn _par_window(fp, fl): i64 {
+    if (_par_eq(fp, fl, "WindowConfig::default") == 1) {
+        _par_got_wc(SrWindowConfig_default(&_par_wc));
+        return 1;
+    }
+    if (_par_eq(fp, fl, "WindowConfig::new") == 1) {
+        var t = _par_in_cstr(0);
+        if (t == 0) { return 0 - 1; }
+        _par_got_wc(SrWindowConfig_new(t, strlen(t), _par_in(1), _par_in(2), &_par_wc));
+        return 1;
+    }
+    if (_par_eq(fp, fl, "WindowConfig::aspect_ratio") == 1) {
+        SrWindowConfig_new("", 0, _par_in(0), _par_in(1), &_par_wc);
+        _par_got_g(SrWindowConfig_aspect_ratio(&_par_wc));
+        return 1;
+    }
+    if (_par_eq(fp, fl, "WindowConfig::present_mode") == 1) {
+        var c: *SrWindowConfig = _sr_as_wc(SrWindowConfig_default(&_par_wc));
+        c.vsync = _par_in(0);
+        if (SrWindowConfig_present_mode(&_par_wc) == SR_PRESENT_MODE_AUTO_VSYNC) {
+            _par_got_e("PresentMode.AutoVsync");
+        } else {
+            _par_got_e("PresentMode.AutoNoVsync");
+        }
+        return 1;
+    }
+    return 0;
+}
+
 # ── post (src/post_uniforms.cyr) ──────────────────────────────────────────────────────
 
 fn _par_post(fp, fl): i64 {
@@ -1720,6 +1777,7 @@ fn _par_dispatch(mp, ml, fp, fl): i64 {
     if (_par_eq(mp, ml, "pbr_material") == 1) { return _par_pbr(fp, fl); }
     if (_par_eq(mp, ml, "mesh") == 1) { return _par_mesh(fp, fl); }
     if (_par_eq(mp, ml, "post") == 1) { return _par_post(fp, fl); }
+    if (_par_eq(mp, ml, "window") == 1) { return _par_window(fp, fl); }
     if (_par_eq(mp, ml, "render_graph") == 1) { return _par_rg(fp, fl); }
     if (_par_eq(mp, ml, "acoustic") == 1) { return _par_acoustic(fp, fl); }
     if (_par_eq(mp, ml, "thermo") == 1) { return _par_thermo(fp, fl); }

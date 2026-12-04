@@ -27,10 +27,11 @@ We are porting **away from Rust to Cyrius**.
   0 is complete** (2026-12-03). M8 is complete too (2026-12-03). The maintainer's last commit is
   `8838478` ("m8 d"). Uncommitted: part e (probes P33 and P35, `src/screenshot_selah.cyr`, its tests, the profile and
   docs), and the L33 and L34 notes in the sigil and cyrius repositories.
-  - **Every golden row expects the correct value** (ADR 0003): 28,471 rows in 31 modules (`mesh` joined at M6, `post` at M8), all class A, compared bit
+  - **Every golden row expects the correct value** (ADR 0003): 28,551 rows in 32 modules (`mesh` joined at M6, `post` at M8, `window` at M9), all class A, compared bit
     for bit. 26,975 sit on the inputs the deleted Rust generator chose, and 1,496 were emitted for edges and
-    near-ties (1,274 at Part 0's close, `mesh`'s 142 and four NaN-sign rows at M6, `post`'s 76 at M8). Each header names its reference: `validate.py`, or `gen_layout.py` for `layout`. No side table is left.
-  - **The port passes every row but 23 pending:** 16 `_bayan_` rows (`json` 4, ADR 0002 #19; `gltf` 12, L23) and 7
+    near-ties (1,274 at Part 0's close, `mesh`'s 142 and four NaN-sign rows at M6, `post`'s 76 at M8, `window`'s 55
+    and 25 `WindowConfig` documents at M9). Each header names its reference: `validate.py`, or `gen_layout.py` for `layout`. No side table is left.
+  - **The port passes every row but 25 pending:** 18 `_bayan_` rows (`json` 6, ADR 0002 #19, #84; `gltf` 12, L23) and 7
     `_prakash` rows (L26, L27) wait on their dependencies under their own names (`MAX_PARTICLES` replays since M8).
   - Rust 1.2.0's defects are ADR 0002 #32–#62; port-parity §6.10–§6.26 give each module's numbers. Probe P2 found
     Rust's f32 matrix math correctly rounded on only 37–78 % of its outputs.
@@ -671,10 +672,25 @@ d, the screenshot core; e, the `screenshot` profile.
 - **Closed 2026-12-03** (port-parity §9.6). On three targets, M8's seven CPU files are identical. All 35 Rust benches
   are twinned: `screenshot/encode_png_256`, 9.02 ms against Rust's 461.65 µs (L9's data point, L35). **M8 is
   complete.**
-- **Next: M9, integration** (plan §3.1):
-  - `window.rs`: surface glue only (D5); 3 functions not carried;
-  - `drm.rs`: the reduced drm subset on agnodrm (D8, L10), behind `drm`.
-  - M9 holds the last 34 surface items and Rust's last 15 tests.
+
+## M9: integration (in progress)
+
+**Decided at M9's start** (the maintainer, 2026-12-03; ADR 0003 #7):
+- **sRGB stores:** within 0.6 of the exact byte (Direct3D 11.3's FLOAT → SRGB bound). This decides the presented frame,
+  `examples/basic.rs`'s sprite grid, which is also the `sprite_grid` scene.
+- **The window:** mabda's MB5 Wayland client, shipped as a support bundle (L36, filed in mabda). Until it ships, the
+  surface glue is checked against fake backend slots. No compositor runs in the tty session: a presenting test runs
+  by hand from Hyprland.
+- **drm:** only in a `[lib.drm]` profile over agnodrm 1.8.1, after a binary-cost probe; checked against sysfs.
+- **Bites:** a, WindowConfig; b, drm; c, the surface glue; d, the e2e frame and the example (after L36).
+
+- **Part a: done 2026-12-03** (port-parity §10.1, ADR 0002 #84).
+  - New: `src/window_config.cyr` (core) and WindowConfig's serde in `src/json.cyr`.
+  - Golden: the `window` module (55 rows) and 25 `json` rows, 2 of them `_bayan_`.
+  - Tests: tests/window_config.tcyr holds window.rs's 8 and `window_config_integration`.
+- **Next: part b, drm.** Probe agnodrm 1.8.1's cost (P36, P35's method), then `[deps.agnodrm]` behind `drm` and a
+  `[lib.drm]` profile with `src/drm.cyr`: DriverVersion, CardInfo, `list_cards`, `driver_version` and
+  `supports_prime`, checked against `/dev/dri` and `/sys/class/drm`. drm.rs's 6 portable tests.
 
 ## The maintainer's standing rules
 

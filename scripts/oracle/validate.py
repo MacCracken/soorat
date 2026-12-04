@@ -1286,6 +1286,83 @@ def check_post():
                            post_reference, post_extra())
 
 
+# ── window: WindowConfig (M9 part a) ─────────────────────────────────────────────────────────────────────────────
+
+def _wc_tokens(w, h, title, vsync, resizable):
+    return f"v:5 i:{w} i:{h} {s_token(title)} i:{vsync} i:{resizable}"
+
+
+def window_reference(fn, ins, outs):
+    """The correct outputs of one `window` row: the defaults and `new` as declared (the title's bytes copied); the
+    aspect ratio the exact quotient of the two u32 sides rounded once to f32 (ADR 0003, as BloomUniforms' texel size),
+    1.0 for a zero height; the present mode AutoVsync for vsync, else AutoNoVsync."""
+    t = [] if ins == "-" else ins.split(" ")
+    if fn == "WindowConfig::default":
+        return _wc_tokens(1280, 720, b"Soorat", 1, 1)
+    if fn == "WindowConfig::new":
+        return _wc_tokens(int(t[1][2:]) & 0xFFFFFFFF, int(t[2][2:]) & 0xFFFFFFFF, s_bytes(t[0]), 1, 1)
+    if fn == "WindowConfig::aspect_ratio":
+        w, h = int(t[0][2:]) & 0xFFFFFFFF, int(t[1][2:]) & 0xFFFFFFFF
+        return _gt(1.0 if h == 0 else _rn32_q(_Q(w, h)))
+    if fn == "WindowConfig::present_mode":
+        return "e:PresentMode.AutoVsync" if int(t[0][2:]) != 0 else "e:PresentMode.AutoNoVsync"
+    raise ValueError(f"window: {fn}: no reference")
+
+
+def _rust_aspect(w, h):
+    """Rust 1.2.0's `width as f32 / height as f32`: each side rounded to f32, then the quotient rounded."""
+    return 1.0 if h == 0 else _rn32_q(_Q(int_to_f32(w)) / _Q(int_to_f32(h)))
+
+
+def window_extra():
+    """The `window` rows (all emitted: the module is new at M9): the defaults; `new` over Rust's tests' titles and sizes,
+    an empty title, escapes and non-ASCII bytes, the u32 edges; the aspect ratio on Rust's tests' sizes, zero sides,
+    sides past 2^24 (where Rust's cast rounds a side first, and a seeded search finds quotients it gets wrong) and a
+    seeded spread; the present mode both ways."""
+    rows = [("WindowConfig::default", "-", "v:5", f"{EMITTED}the defaults: 1280 × 720, \"Soorat\", vsync, resizable")]
+    for title, w, h, what in ((b"My Game", 1920, 1080, "Rust's window_config_new"),
+                              (b"Test Window", 800, 600, "Rust's window_config_integration"),
+                              (b"Square", 100, 100, "Rust's aspect_ratio's square"), (b"Zero", 100, 0, "a zero height"),
+                              (b"", 0, 0, "an empty title, zero sides"),
+                              (b"a\"b\\c\x09\xc3\xa9\xf0\x9f\x98\x80", 4294967295, 4294967295,
+                               "a quote, a backslash, a tab, \u00e9 and an emoji; u32::MAX sides")):
+        rows.append(("WindowConfig::new", f"{s_token(title)} i:{w} i:{h}", "v:5", f"{EMITTED}{what}"))
+
+    def aspect(w, h, what):
+        rows.append(("WindowConfig::aspect_ratio", f"i:{w} i:{h}", "g:", f"{EMITTED}{what}"))
+    aspect(1280, 720, "Rust's aspect_ratio: 16/9 rounded once")
+    aspect(100, 100, "a square: 1")
+    aspect(100, 0, "Rust's aspect_ratio_zero_height: 1.0")
+    aspect(0, 0, "both zero: 1.0 (the height is checked)")
+    aspect(0, 100, "a zero width: +0")
+    aspect(800, 600, "Rust's window_config_integration: 4/3")
+    aspect(1920, 1080, "1080p: 16/9")
+    aspect(4294967295, 1, "u32::MAX / 1: 2^32 rounded once")
+    aspect(1, 4294967295, "1 / u32::MAX")
+    aspect(4294967295, 4294967294, "u32::MAX / (u32::MAX − 1)")
+    rng = random.Random(0x5E9)
+    found = 0
+    while found < 6:
+        w, h = rng.randrange(1 << 24, 1 << 32), rng.randrange(1, 1 << 32)
+        if _rust_aspect(w, h) != _rn32_q(_Q(w, h)):
+            aspect(w, h, "past 2^24: Rust's cast rounds a side first, an ulp off; the exact quotient rounded once")
+            found += 1
+    for _ in range(30):
+        aspect(rng.randrange(0, 1 << 32), rng.randrange(1, 1 << 32), "seeded sides")
+    for v, what in ((1, "vsync: AutoVsync"), (0, "no vsync: AutoNoVsync")):
+        rows.append(("WindowConfig::present_mode", f"i:{v}", "e:", f"{EMITTED}{what}"))
+    return rows
+
+
+def check_window():
+    """Re-derives every `window` row (rederive_module) from window_reference; returns the failure count."""
+    if not os.path.exists(os.path.join(GOLDEN, "window.tsv")):
+        return 0
+    return rederive_module("window", "WindowConfig's defaults and new as declared; the aspect ratio the exact quotient "
+                           "of the u32 sides rounded once to f32, 1.0 for a zero height; the present mode from vsync: "
+                           "scripts/oracle/validate.py's window_reference", window_reference, window_extra())
+
+
 # ── tables: f16 (Python's IEEE half) and sRGB (powf correctly rounded, ADR 0002 #16) ──
 
 def f16_to_f32_ref(h):
@@ -2018,6 +2095,23 @@ def serde_sprite(doc):
     return head + color + uv, [tex, z]
 
 
+def serde_window(doc):
+    """What serde_json::from_slice::<WindowConfig>(doc) gives: (width, height, title's UTF-8 bytes, vsync, resizable),
+    or None. width and height are u32 integers; the title a string, refused when it holds a lone surrogate (serde_json
+    refuses one; Python's parser keeps it); vsync, fullscreen and resizable booleans, every field required (an object
+    by name, unknown keys ignored, a duplicated field refused; or an array of exactly the six). `fullscreen` isn't
+    carried, so its value isn't an output."""
+    f = _serde_fields(_serde_tree(doc), ("width", "height", "title", "vsync", "fullscreen", "resizable"))
+    if f is None:
+        return None
+    w, h = _serde_int(f[0], 0, 2 ** 32 - 1), _serde_int(f[1], 0, 2 ** 32 - 1)
+    title = f[2] if isinstance(f[2], str) and not any(0xD800 <= ord(c) <= 0xDFFF for c in f[2]) else None
+    flags = f[3:6]
+    if w is None or h is None or title is None or not all(isinstance(b, bool) for b in flags):
+        return None
+    return w, h, title.encode("utf-8"), int(flags[0]), int(flags[2])
+
+
 def json_extra():
     """Emitted `json` rows (ADR 0003): the number reading. A float decimal just above the f32 midpoint 1 + 2^-24 whose
     binary64 is that midpoint, so the f32 is even (1), where rounding the decimal once would give 1 + 2^-23; an integer,
@@ -2028,7 +2122,56 @@ def json_extra():
          f"{EMITTED}a float 8e-25 above the f32 midpoint 1 + 2^-24: its binary64 is the midpoint, narrowed to even, 1"),
         ("Color::from_json", s_token(b'{"r":%d,"g":0,"b":0,"a":1}' % big), "v:4",
          f"{EMITTED}the integer 2^60 + 2^36 + 1, read exactly and rounded once: up, 2^60 + 2^37"),
-    ]
+    ] + window_json_rows()
+
+
+def window_json_rows():
+    """Emitted `json` rows for WindowConfig (M9 part a): serde's derive on the six fields, the u32 and bool types, the
+    title's escapes and UTF-8, and the bayan reading that waits on bayan (`_bayan_`)."""
+    out = []
+
+    def doc(d, what, fn="WindowConfig::from_json"):
+        out.append((fn, s_token(d), "v:5", f"{EMITTED}{what}"))
+    doc(b'{"width":800,"height":600,"title":"Test","vsync":true,"fullscreen":false,"resizable":true}',
+        "Rust's window_config_serde document")
+    doc(b'{"width":1280,"height":720,"title":"Soorat","vsync":true,"fullscreen":false,"resizable":true}', "the defaults")
+    doc(b'{"resizable":false,"extra":[1,{"a":null}],"vsync":false,"title":"x","fullscreen":false,"height":2,"width":3}',
+        "fields in any order, an unknown field ignored")
+    doc(b'[800,600,"T",false,true,false]', "the array form; fullscreen true read and dropped")
+    doc(b'{"width":800,"height":600,"title":"T","vsync":true,"fullscreen":true,"resizable":true}',
+        "fullscreen true: read and dropped (not carried)")
+    doc(b'{"width":800,"height":600,"title":"T","vsync":true,"resizable":true}', "fullscreen missing: refused")
+    doc(b'{"width":800,"height":600,"vsync":true,"fullscreen":false,"resizable":true}', "title missing: refused")
+    doc(b'{"width":4294967295,"height":0,"title":"","vsync":false,"fullscreen":false,"resizable":false}',
+        "u32::MAX and 0, an empty title")
+    doc(b'{"width":4294967296,"height":1,"title":"","vsync":false,"fullscreen":false,"resizable":false}',
+        "2^32: past u32, refused")
+    doc(b'{"width":-1,"height":1,"title":"","vsync":false,"fullscreen":false,"resizable":false}', "-1: refused")
+    doc(b'{"width":800.0,"height":1,"title":"","vsync":false,"fullscreen":false,"resizable":false}',
+        "800.0: a float, refused for a u32")
+    doc(b'{"width":"800","height":1,"title":"","vsync":false,"fullscreen":false,"resizable":false}', "a string width")
+    doc(b'{"width":1,"height":1,"title":"","vsync":1,"fullscreen":false,"resizable":false}', "vsync 1: not a boolean")
+    doc(b'{"width":1,"height":1,"title":"","vsync":true,"fullscreen":null,"resizable":false}', "fullscreen null")
+    doc(b'{"width":1,"height":1,"title":5,"vsync":true,"fullscreen":false,"resizable":false}', "a numeric title")
+    doc(b'{"width":1,"width":2,"height":1,"title":"","vsync":true,"fullscreen":false,"resizable":false}',
+        "a duplicated field: refused")
+    doc(b'[1,2,"a",true,false]', "an array of five: refused")
+    doc(b'{"width":1,"height":2,"title":"t","vsync":true,"fullscreen":false,"resizable":true} x', "trailing text")
+    doc(b'{"width":1,"height":2,"title":"a\\"b\\\\c\\n\\t\\u0001\\u00e9\\ud83d\\ude00\\/","vsync":true,'
+        b'"fullscreen":false,"resizable":true}', "escapes: quote, backslash, \\n, \\t, \\u0001, \\u00e9, a pair, \\/")
+    doc(b'{"width":1,"height":2,"title":"\xc3\xa9\xf0\x9f\x98\x80","vsync":true,"fullscreen":false,"resizable":true}',
+        "raw UTF-8: \\u00e9 and an emoji")
+    doc(b'{"width":1,"height":2,"title":"\\ud800","vsync":true,"fullscreen":false,"resizable":true}',
+        "a lone high surrogate: refused")
+    doc(b'{"width":1,"height":2,"title":"\\udc00x","vsync":true,"fullscreen":false,"resizable":true}',
+        "a lone low surrogate: refused")
+    doc(b'{"width":1,"height":2,"title":"a\xffb","vsync":true,"fullscreen":false,"resizable":true}',
+        "a byte that is no UTF-8 in the title: refused")
+    doc(b'{"width":1,"height":2,"title":"a\x01b","vsync":true,"fullscreen":false,"resizable":true}',
+        "a raw control byte in the title: serde_json refuses it, bayan reads it (L23)", "WindowConfig::from_json_bayan_control")
+    doc(b'{"width":-0,"height":2,"title":"","vsync":true,"fullscreen":false,"resizable":true}',
+        "-0: serde_json reads -0.0, a float, refused; bayan reads 0 (L23)", "WindowConfig::from_json_bayan_neg_zero")
+    return out
 
 
 def json_reference(fn, ins, outs):
@@ -2039,7 +2182,16 @@ def json_reference(fn, ins, outs):
     nearest the decimal (RFC 8259 §6's interoperable reading; Python's float() rounds once), then narrowed, refused when
     that f64 is infinite."""
     base = fn.split("_bayan")[0]
-    doc = re.sub(r"%([0-9A-F]{2})", lambda m: chr(int(m.group(1), 16)), ins[2:]).encode("latin-1").decode("utf-8")
+    raw = re.sub(r"%([0-9A-F]{2})", lambda m: chr(int(m.group(1), 16)), ins[2:]).encode("latin-1")
+    try:
+        doc = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return "E:Deserialize"   # serde_json refuses a document that isn't UTF-8
+    if base == "WindowConfig::from_json":
+        got = serde_window(doc)
+        if got is None:
+            return "E:Deserialize"
+        return _wc_tokens(*got)
     if base == "Sprite::from_json":
         got = serde_sprite(doc)
         if got is None:
@@ -9624,6 +9776,7 @@ def main():
     failures += check_lod()
     failures += check_mesh()
     failures += check_post()
+    failures += check_window()
     failures += check_color_optics()
     failures += check_json()
     failures += check_text()

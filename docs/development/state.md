@@ -45,6 +45,7 @@ Decisions: [ADR 0001](../adr/0001-cyrius-port-with-rust-oracle.md),
 | M6: the GPU core | ✅ 2026-12-03: **M6 complete**. mabda 4.5.0 optional behind `gpu` (ADR 0002 #63; probe P12, port-parity §1.25); class G's reference decided (ADR 0003 #7). Part a: compute, texture, chitra in `gpu`, the GPU harness, the `ranga` profile, `material`, all on mabda's @public API (§7.1–§7.5). Part b: the sprite, line and mesh pipelines, `shaders/` embedded, class G's analytic and lit scenes (§7.6–§7.10; #68–#72). The rest: errors, mabda's own types, capabilities, terrain, and the combined profiles `[lib.gpu-optics]` and `[lib.gpu-gltf]` with the BRDF LUT and the model (§7.11; #73–#75). Closed on three targets, with a NaN's sign fixed in `face_mip_chain` (§7.12; #48) |
 | M7: shadows, IBL, PBR | ✅ 2026-12-03: **M7 complete**. Class G decided (ADR 0003 #7's M7 extension; skinning is the shader and its compile test); part a, shadow's GPU half (port-parity §8.1; ADR 0002 #76); part b, environment's GPU half (§8.2; #77); part c, the shadowed and IBL scenes, Rust's smoke tests, the skinned shader (§8.3; #78); closed on three targets (§8.4) |
 | M8: post, particles, screenshots | ✅ 2026-12-03: **M8 complete**. Class G and the screenshot profile decided (ADR 0003 #7); part a, hdr and postprocess (port-parity §9.1; ADR 0002 #79); part b, ssao (§9.2; #80; L30 filed); part c, gpu_particles (§9.3; #81); part d, the screenshot core (§9.4; #82; L31 filed); part e, the `screenshot` profile (§9.5; #83): probe P33 found selah 1.0.1's bundle over the static-data advisory (L32, L33 filed), selah 1.0.2's core bundle fits (P35, §1.30), `src/screenshot_selah.cyr`, Rust's 3 tests; closed on three targets, every Rust bench twinned (§9.6) |
+| M9: integration | ☐ in progress: the sRGB bound, mabda's Wayland client (L36 filed) and the drm profile decided (ADR 0003 #7's M9 decisions); part a, WindowConfig (port-parity §10.1; ADR 0002 #84) |
 | M9–M10 | ☐ |
 
 **M1.** 13,793 golden rows over nine modules pass:
@@ -199,7 +200,7 @@ so the cross-target builds use `--locked`.
   `src/crmath_ext.cyr` are vendored (`scripts/vendor_crmath.py`). `src/main.cyr` is still the scaffold's smoke program.
 - **Port machinery (M0):**
   - `scripts/oracle/`: `validate.py` (the correctness reference, ADR 0003), `gen_layout.py` and `gen_tables.py`. The
-    Rust generator that first recorded the corpus is deleted. `tests/golden/` holds 31 modules and 28,471 rows (`mesh` joined at M6, `post` at M8),
+    Rust generator that first recorded the corpus is deleted. `tests/golden/` holds 32 modules and 28,551 rows (`mesh` joined at M6, `post` at M8, `window` at M9),
     every one class A against the correct value and every header naming its reference, no side table, and the glTF
     fixtures in `tests/golden/gltf/`. Re-derived from correctness: `constants` (18, from its declarations), `math`
     (1,436 rows), `color` (3,439, 42 of them emitted), `lights` (1,077, 11 emitted), `tables` (5,259, 44 emitted),
@@ -220,10 +221,10 @@ so the cross-target builds use `--locked`.
 
 - **Rust 1.2.0:** not built or run (ADR 0003). Its 502 tests are the functionality the Rust-test ledger tracks.
 - **Cyrius:**
-  - `cyrius test` and `cyrius test --bounds` pass with zero warnings: 47 test files, holding the 380 ported Rust
+  - `cyrius test` and `cyrius test --bounds` pass with zero warnings: 54 test files, holding the 424 ported Rust
     tests, the port's own unit tests, the smoke test, and the five parity replays (core, features, acoustics, thermo,
-    fluids). All 28,471 rows are class A against the correct value: 28,448 pass bit for bit, and 23 are pending (16
-    bayan rows and 7 prakash rows) (2026-12-03, M8 part c);
+    fluids). All 28,551 rows are class A against the correct value: 28,526 pass bit for bit, and 25 are pending (18
+    bayan rows and 7 prakash rows) (2026-12-03, M9 part a);
   - `sh scripts/gpu_test.sh` (the dev box): twelve GPU programs pass on the Radeon, on mabda's public API, with 404
     assertions: texture 37, ranga 8, material 12, sprite 76, line 28, mesh 42, lit 58, optics 12, model 20, shadow 55,
     environment 38, pbr 18. Every upload is read back, class G's analytic scenes are compared bit for bit, its lit,

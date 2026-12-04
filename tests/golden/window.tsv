@@ -1,0 +1,60 @@
+# soorat golden corpus, format 1: window
+# expected: the correct value (ADR 0003): WindowConfig's defaults and new as declared; the aspect ratio the exact quotient of the u32 sides rounded once to f32, 1.0 for a zero height; the present mode from vsync: scripts/oracle/validate.py's window_reference
+# regenerate: python3 -I -B scripts/oracle/validate.py . --write (never patch a row)
+# columns: fn<TAB>class<TAB>inputs<TAB>outputs<TAB>note (tokens: scripts/oracle/README.md)
+# rows: 55
+WindowConfig::default	A	-	v:5 i:1280 i:720 s:Soorat i:1 i:1	ADR 0003: the defaults: 1280 × 720, "Soorat", vsync, resizable
+WindowConfig::new	A	s:My%20Game i:1920 i:1080	v:5 i:1920 i:1080 s:My%20Game i:1 i:1	ADR 0003: Rust's window_config_new
+WindowConfig::new	A	s:Test%20Window i:800 i:600	v:5 i:800 i:600 s:Test%20Window i:1 i:1	ADR 0003: Rust's window_config_integration
+WindowConfig::new	A	s:Square i:100 i:100	v:5 i:100 i:100 s:Square i:1 i:1	ADR 0003: Rust's aspect_ratio's square
+WindowConfig::new	A	s:Zero i:100 i:0	v:5 i:100 i:0 s:Zero i:1 i:1	ADR 0003: a zero height
+WindowConfig::new	A	s: i:0 i:0	v:5 i:0 i:0 s: i:1 i:1	ADR 0003: an empty title, zero sides
+WindowConfig::new	A	s:a"b\c%09%C3%A9%F0%9F%98%80 i:4294967295 i:4294967295	v:5 i:4294967295 i:4294967295 s:a"b\c%09%C3%A9%F0%9F%98%80 i:1 i:1	ADR 0003: a quote, a backslash, a tab, é and an emoji; u32::MAX sides
+WindowConfig::aspect_ratio	A	i:1280 i:720	g:3fe38e39	ADR 0003: Rust's aspect_ratio: 16/9 rounded once
+WindowConfig::aspect_ratio	A	i:100 i:100	g:3f800000	ADR 0003: a square: 1
+WindowConfig::aspect_ratio	A	i:100 i:0	g:3f800000	ADR 0003: Rust's aspect_ratio_zero_height: 1.0
+WindowConfig::aspect_ratio	A	i:0 i:0	g:3f800000	ADR 0003: both zero: 1.0 (the height is checked)
+WindowConfig::aspect_ratio	A	i:0 i:100	g:00000000	ADR 0003: a zero width: +0
+WindowConfig::aspect_ratio	A	i:800 i:600	g:3faaaaab	ADR 0003: Rust's window_config_integration: 4/3
+WindowConfig::aspect_ratio	A	i:1920 i:1080	g:3fe38e39	ADR 0003: 1080p: 16/9
+WindowConfig::aspect_ratio	A	i:4294967295 i:1	g:4f800000	ADR 0003: u32::MAX / 1: 2^32 rounded once
+WindowConfig::aspect_ratio	A	i:1 i:4294967295	g:2f800000	ADR 0003: 1 / u32::MAX
+WindowConfig::aspect_ratio	A	i:4294967295 i:4294967294	g:3f800000	ADR 0003: u32::MAX / (u32::MAX − 1)
+WindowConfig::aspect_ratio	A	i:2360458091 i:3082779100	g:3f44045e	ADR 0003: past 2^24: Rust's cast rounds a side first, an ulp off; the exact quotient rounded once
+WindowConfig::aspect_ratio	A	i:1451626232 i:748834095	g:3ff82144	ADR 0003: past 2^24: Rust's cast rounds a side first, an ulp off; the exact quotient rounded once
+WindowConfig::aspect_ratio	A	i:3503269268 i:2703275369	g:3fa5e133	ADR 0003: past 2^24: Rust's cast rounds a side first, an ulp off; the exact quotient rounded once
+WindowConfig::aspect_ratio	A	i:2336524771 i:314348521	g:40edda69	ADR 0003: past 2^24: Rust's cast rounds a side first, an ulp off; the exact quotient rounded once
+WindowConfig::aspect_ratio	A	i:2682777693 i:146215035	g:4192c90b	ADR 0003: past 2^24: Rust's cast rounds a side first, an ulp off; the exact quotient rounded once
+WindowConfig::aspect_ratio	A	i:1182906802 i:986639857	g:3f99765d	ADR 0003: past 2^24: Rust's cast rounds a side first, an ulp off; the exact quotient rounded once
+WindowConfig::aspect_ratio	A	i:2031130324 i:1833803262	g:3f8dc603	ADR 0003: seeded sides
+WindowConfig::aspect_ratio	A	i:2313033261 i:2287266061	g:3f817126	ADR 0003: seeded sides
+WindowConfig::aspect_ratio	A	i:1869610178 i:3477331715	g:3f09a3dc	ADR 0003: seeded sides
+WindowConfig::aspect_ratio	A	i:2725421199 i:779536837	g:405fc1d6	ADR 0003: seeded sides
+WindowConfig::aspect_ratio	A	i:1593282130 i:613058705	g:4026547b	ADR 0003: seeded sides
+WindowConfig::aspect_ratio	A	i:3533338075 i:335347432	g:412894e4	ADR 0003: seeded sides
+WindowConfig::aspect_ratio	A	i:2082234674 i:3251410960	g:3f23f1e2	ADR 0003: seeded sides
+WindowConfig::aspect_ratio	A	i:1918876338 i:4063257791	g:3ef1cad8	ADR 0003: seeded sides
+WindowConfig::aspect_ratio	A	i:678109185 i:132361677	g:40a3f0e0	ADR 0003: seeded sides
+WindowConfig::aspect_ratio	A	i:1719288576 i:3462563697	g:3efe3a02	ADR 0003: seeded sides
+WindowConfig::aspect_ratio	A	i:392012796 i:3181309118	g:3dfc5cba	ADR 0003: seeded sides
+WindowConfig::aspect_ratio	A	i:3446414152 i:2180420189	g:3fca51bb	ADR 0003: seeded sides
+WindowConfig::aspect_ratio	A	i:3316527180 i:3776682568	g:3f60cf05	ADR 0003: seeded sides
+WindowConfig::aspect_ratio	A	i:2587004378 i:3604780097	g:3f37b887	ADR 0003: seeded sides
+WindowConfig::aspect_ratio	A	i:3445339507 i:363336532	g:4117b854	ADR 0003: seeded sides
+WindowConfig::aspect_ratio	A	i:893498774 i:1025704919	g:3f5f00df	ADR 0003: seeded sides
+WindowConfig::aspect_ratio	A	i:82434029 i:1747242353	g:3d413f4c	ADR 0003: seeded sides
+WindowConfig::aspect_ratio	A	i:3078191330 i:1524757137	g:40013425	ADR 0003: seeded sides
+WindowConfig::aspect_ratio	A	i:3652446447 i:1151601385	g:404afbe3	ADR 0003: seeded sides
+WindowConfig::aspect_ratio	A	i:1146057554 i:3799532247	g:3e9a6f68	ADR 0003: seeded sides
+WindowConfig::aspect_ratio	A	i:2421514651 i:4196286532	g:3f13ba4a	ADR 0003: seeded sides
+WindowConfig::aspect_ratio	A	i:2178115584 i:3612206178	g:3f1a5d65	ADR 0003: seeded sides
+WindowConfig::aspect_ratio	A	i:1741779935 i:3531068266	g:3efc8e41	ADR 0003: seeded sides
+WindowConfig::aspect_ratio	A	i:1937785426 i:3739878541	g:3f04a4e8	ADR 0003: seeded sides
+WindowConfig::aspect_ratio	A	i:3358093306 i:3186287359	g:3f86e6dd	ADR 0003: seeded sides
+WindowConfig::aspect_ratio	A	i:2595586303 i:2970967383	g:3f5fa78a	ADR 0003: seeded sides
+WindowConfig::aspect_ratio	A	i:4078917449 i:3565426848	g:3f926f3a	ADR 0003: seeded sides
+WindowConfig::aspect_ratio	A	i:658884802 i:2628531461	g:3e80575c	ADR 0003: seeded sides
+WindowConfig::aspect_ratio	A	i:1606344600 i:3313788916	g:3ef83093	ADR 0003: seeded sides
+WindowConfig::aspect_ratio	A	i:181807779 i:632640460	g:3e932362	ADR 0003: seeded sides
+WindowConfig::present_mode	A	i:1	e:PresentMode.AutoVsync	ADR 0003: vsync: AutoVsync
+WindowConfig::present_mode	A	i:0	e:PresentMode.AutoNoVsync	ADR 0003: no vsync: AutoNoVsync

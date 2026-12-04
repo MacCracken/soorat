@@ -3991,3 +3991,58 @@ tests/screenshot.bcyr (Rust's input: byte i = (i·31) mod 251).
 **Still waiting:** Rust's `sprite_grid` scene waits for a bound on sRGB conversion.
 
 Next is M9.
+
+## 10. M9: integration (in progress)
+
+M9 began on 2026-12-03. Its surface is 34 items in two modules: window's WindowConfig and Window surface glue (19, D5),
+and drm's reduced subset (13, D8; its connector and render-node queries deferred until L10), with the lib.rs
+re-exports `Window` and `WindowConfig`. Its Rust tests are 15: window.rs's 8, drm.rs's 6 portable ones, and
+integration.rs's `window_config_integration`.
+
+**The maintainer's decisions** (ADR 0003 #7, decided at M9):
+- **sRGB stores: within 0.6 of the exact byte.** That is Direct3D 11.3's FLOAT → SRGB bound; WebGPU and Vulkan state
+  none. It is the one new assumption, and it decides the presented frame: Rust's `examples/basic.rs` sprite grid, the
+  `sprite_grid` scene deferred since M6.
+- **The window comes from mabda.** The end-to-end test and the ported example open their Wayland window with mabda's
+  MB5 client, shipped as a support bundle. That request is L36, filed in mabda. Until it ships, the surface glue is
+  checked against mabda's backend slots installed as fakes. No compositor runs in a tty, so a presenting test runs by
+  hand from the Hyprland session, as mabda's `make test-surface-wayland-e2e` does.
+- **drm only in a `[lib.drm]` profile** over agnodrm 1.8.1, after a binary-cost probe. Rust's fallbacks without the
+  feature are not carried. The kernel's sysfs is the independent source to check against.
+
+**Bites:** a, WindowConfig; b, drm; c, the surface glue; d, the end-to-end frame and the example (after L36).
+
+### 10.1 Part a: WindowConfig (2026-12-03)
+
+**The port** (ADR 0002 #84): `src/window_config.cyr` (core) holds SrWindowConfig, its defaults, `new`, `aspect_ratio`,
+`present_mode` and `SrWindowConfig_eq`. Its serde_json form is in `src/json.cyr` (the `serde` profile).
+- **`fullscreen`** is not carried (D5). The writer always writes it false; the reader requires a boolean there, as
+  serde does, and drops it.
+- **The title** is the caller's bytes, not copied. A read title is a new freelist copy.
+- **`aspect_ratio`** is the exact width/height rounded once, as BloomUniforms' texel size is (#79).
+
+**The oracle.**
+- **The new `window` golden module** (55 rows, `validate.py`'s `window_reference`): the defaults, `new` with escapes,
+  non-ASCII bytes and the u32 edges, 46 aspect ratios and both present modes.
+- **25 `WindowConfig` documents in `json`** (`serde_window`: serde's derive over Python's RFC 8259 parser):
+  - field order, unknown fields, the array form and missing fields;
+  - u32 edges, floats, strings and `-1` where a u32 belongs;
+  - booleans, `null` and numbers where a boolean belongs;
+  - escapes, surrogate pairs and lone surrogates;
+  - a byte that is no UTF-8.
+- **Two of them wait on bayan (L23):** a raw control byte in the title and the integer `-0`, both of which serde_json
+  refuses and bayan reads.
+- **The writer** is checked byte for byte against serde_json's escaping rules in tests/window_config.tcyr: `"` and
+  `\`, `\b \f \n \r \t`, `\u00xx` for the other control bytes, DEL and é as themselves, and U+FFFD for a byte that is
+  no UTF-8.
+
+**Rust 1.2.0 is wrong past 2^24.** Its `width as f32 / height as f32` rounds each side first, and on 6 rows a seeded
+search finds it is an ulp off the correct quotient. Its own tests stay within their 0.01 tolerance.
+
+**Rust's tests:** tests/window_config.tcyr holds window.rs's 8 and integration.rs's `window_config_integration` (30
+assertions). `window_config_fullscreen_resizable` checks the resizable half; fullscreen is the application's.
+
+**The ledgers:**
+- **Surface:** 745 ported, 23 pending (window's Window 9, drm 13, lib.rs's `Window`).
+- **Rust tests:** 424 ported, 6 pending (drm's).
+- **Corpus:** 28,551 rows in 32 modules, 25 pending (18 bayan, 7 prakash).

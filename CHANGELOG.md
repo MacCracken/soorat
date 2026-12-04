@@ -873,6 +873,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
       sankoch issue). All 35 Rust benches are twinned. The owed extras `texture/cache_lookup_1000` and
       `mesh/set_model_1000` are recorded.
     - **M8 is complete:** all 35 Rust tests are ported.
+  - **M9 begins** (port-parity §10). The maintainer decided:
+    - **sRGB stores** are checked within 0.6 of the exact byte (Direct3D 11.3's FLOAT → SRGB bound). This decides the
+      presented frame and the `sprite_grid` scene.
+    - **The end-to-end test and the example** take their Wayland window from mabda's MB5 client, as a support bundle
+      (**L36**, filed in mabda).
+    - **drm** comes only in a `[lib.drm]` profile (ADR 0003 #7).
+  - **M9 part a: WindowConfig** (port-parity §10.1; ADR 0002 #84).
+    - **`src/window_config.cyr`** (new, core): SrWindowConfig and its defaults, `new`, `aspect_ratio`, `present_mode`
+      and `SrWindowConfig_eq`. `fullscreen` isn't carried (D5).
+    - **Its serde_json form** is in `src/json.cyr`: serde_json's escapes, and serde's derive on reading.
+    - **Golden module `window`** (new, 55 rows). The aspect ratio is the exact quotient rounded once; Rust rounds each
+      side first and is an ulp off on 6 rows past 2^24.
+    - **25 `WindowConfig` documents in `json`**, two waiting on bayan.
+    - **Tests:** tests/window_config.tcyr holds window.rs's 8 tests and `window_config_integration` (30 assertions).
 
 ### Fixed (M6)
 - **`face_mip_chain`'s NaN sign depended on the CPU** (ADR 0002 #48). An f16 level whose taps include a NaN, or both

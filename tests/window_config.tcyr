@@ -1,0 +1,159 @@
+# window_config.tcyr — Rust 1.2.0's WindowConfig tests (src/window.rs's 8 and tests/integration.rs's
+# window_config_integration; M9 part a), and soorat's own checks of src/window_config.cyr and its serde_json form in
+# src/json.cyr. The `window` and `json` golden modules (tests/parity.tcyr) hold the values: every aspect ratio and every
+# WindowConfig document's reading, derived by scripts/oracle/validate.py.
+#
+# **The writer's oracle** is serde_json's escaping, as its source states it:
+# - `"` and `\` take a backslash;
+# - backspace, form feed, newline, carriage return and tab are written \b \f \n \r \t;
+# - every other byte below 0x20 is written \u00xx in lowercase hex;
+# - everything else is written as itself.
+# A Rust String is always UTF-8; a title that isn't is written with U+FFFD for each bad byte.
+
+include "tests/lib.cyr"
+include "src/json.cyr"
+
+# A WindowConfig as a typed pointer.
+fn wc(p): *SrWindowConfig {
+    return p;
+}
+
+# 1 when the built text equals the n bytes of want.
+fn wc_text_is(sb, want, n): i64 {
+    var s = str_builder_build(sb);
+    return str_len(s) == n && memeq(str_data(s), want, n) == 1;
+}
+
+# 1 when the built text equals the C strings a, b and c joined.
+fn wc_text_is3(sb, a, b, c): i64 {
+    var w = str_builder_new();
+    str_builder_add_cstr(w, a);
+    str_builder_add_cstr(w, b);
+    str_builder_add_cstr(w, c);
+    var s = str_builder_build(w);
+    return wc_text_is(sb, str_data(s), str_len(s));
+}
+
+# 1 when cfg writes as JSON and reads back equal (SrWindowConfig_eq), the copy's title freed.
+fn wc_round_trips(cfg): i64 {
+    var sb = str_builder_new();
+    if (SrWindowConfig_to_json(cfg, sb) != 0) { return 0; }
+    var s = str_builder_build(sb);
+    var back: u8[48];
+    var t, v = SrWindowConfig_from_json(str_data(s), str_len(s), &back);
+    if (is_ok(t) != 1) { return 0; }
+    var same = SrWindowConfig_eq(cfg, &back);
+    fl_free(wc(&back).title);
+    return same;
+}
+
+# Runs Rust's WindowConfig tests and soorat's own.
+fn main() {
+    alloc_init();
+    var cfg: u8[48];
+    var other: u8[48];
+
+    test_group("window_config_default");
+    SrWindowConfig_default(&cfg);
+    assert_eq(wc(&cfg).width, 1280, "width 1280");
+    assert_eq(wc(&cfg).height, 720, "height 720");
+    assert(wc(&cfg).title_len == 6 && memeq(wc(&cfg).title, "Soorat", 6) == 1, "titled Soorat");
+    assert_eq(wc(&cfg).vsync, 1, "vsync");
+    assert_eq(wc(&cfg).resizable, 1, "resizable; `fullscreen` isn't carried (D5)");
+
+    test_group("window_config_new");
+    SrWindowConfig_new("My Game", 7, 1920, 1080, &cfg);
+    assert(wc(&cfg).title_len == 7 && memeq(wc(&cfg).title, "My Game", 7) == 1, "title My Game");
+    assert_eq(wc(&cfg).width, 1920, "width 1920");
+
+    test_group("aspect_ratio");
+    SrWindowConfig_default(&cfg);
+    assert_eq(SrWindowConfig_aspect_ratio(&cfg), 0x3FE38E39, "16/9 rounded once (Rust: within 0.01)");
+    SrWindowConfig_new("Square", 6, 100, 100, &cfg);
+    assert_eq(SrWindowConfig_aspect_ratio(&cfg), 0x3F800000, "a square: 1 (Rust: within f32::EPSILON)");
+
+    test_group("present_mode");
+    SrWindowConfig_default(&cfg);
+    assert_eq(SrWindowConfig_present_mode(&cfg), SR_PRESENT_MODE_AUTO_VSYNC, "AutoVsync");
+    wc(&cfg).vsync = 0;
+    assert_eq(SrWindowConfig_present_mode(&cfg), SR_PRESENT_MODE_AUTO_NO_VSYNC, "AutoNoVsync");
+
+    test_group("window_config_serde");
+    SrWindowConfig_new("Test", 4, 800, 600, &cfg);
+    assert_eq(wc_round_trips(&cfg), 1, "to_string then from_str: equal");
+
+    test_group("aspect_ratio_zero_height");
+    SrWindowConfig_new("Zero", 4, 100, 0, &cfg);
+    assert_eq(SrWindowConfig_aspect_ratio(&cfg), 0x3F800000, "1.0");
+
+    test_group("window_config_fullscreen_resizable");
+    SrWindowConfig_default(&cfg);
+    assert_eq(wc(&cfg).resizable, 1, "resizable by default");
+    wc(&cfg).resizable = 0;
+    assert_eq(wc(&cfg).resizable, 0, "set false; `fullscreen` isn't carried (D5): the application sets it");
+
+    test_group("window_config_clone_eq");
+    SrWindowConfig_new("Test", 4, 800, 600, &cfg);
+    memcpy(&other, &cfg, 48);
+    assert_eq(SrWindowConfig_eq(&cfg, &other), 1, "a copy is equal");
+
+    test_group("window_config_integration");
+    SrWindowConfig_new("Test Window", 11, 800, 600, &cfg);
+    assert_eq(SrWindowConfig_aspect_ratio(&cfg), 0x3FAAAAAB, "4/3 rounded once (Rust: within 0.01)");
+    assert_eq(SrWindowConfig_present_mode(&cfg), SR_PRESENT_MODE_AUTO_VSYNC, "AutoVsync");
+
+    test_group("cyrius: the writer is serde_json's");
+    SrWindowConfig_new("Test", 4, 800, 600, &cfg);
+    var sb = str_builder_new();
+    assert_eq(SrWindowConfig_to_json(&cfg, sb), 0, "written");
+    assert_eq(wc_text_is3(sb, "{\"width\":800,\"height\":600,\"title\":\"Test\",",
+        "\"vsync\":true,\"fullscreen\":false,", "\"resizable\":true}"), 1, "Rust's document, byte for byte");
+    var esc: u8[16];
+    memcpy(&esc, "a\"b\\c", 5);
+    store8(&esc + 5, 8);
+    store8(&esc + 6, 12);
+    store8(&esc + 7, 10);
+    store8(&esc + 8, 13);
+    store8(&esc + 9, 9);
+    store8(&esc + 10, 1);
+    store8(&esc + 11, 31);
+    store8(&esc + 12, 127);
+    memcpy(&esc + 13, "\xC3\xA9", 2);
+    SrWindowConfig_new(&esc, 15, 1, 2, &cfg);
+    wc(&cfg).vsync = 0;
+    wc(&cfg).resizable = 0;
+    sb = str_builder_new();
+    assert_eq(SrWindowConfig_to_json(&cfg, sb), 0, "escapes written");
+    assert_eq(wc_text_is3(sb, "{\"width\":1,\"height\":2,\"title\":",
+        "\"a\\\"b\\\\c\\b\\f\\n\\r\\t\\u0001\\u001f\x7F\xC3\xA9\",",
+        "\"vsync\":false,\"fullscreen\":false,\"resizable\":false}"), 1,
+      "quote, backslash, \\b \\f \\n \\r \\t, \\u0001, \\u001f, DEL and é");
+    assert_eq(wc_round_trips(&cfg), 1, "and it reads back equal");
+    store8(&esc, 0xFF);
+    SrWindowConfig_new(&esc, 2, 1, 2, &cfg);
+    sb = str_builder_new();
+    assert_eq(SrWindowConfig_to_json(&cfg, sb), 0, "a title that isn't UTF-8 written");
+    assert_eq(wc_text_is3(sb, "{\"width\":1,\"height\":2,\"title\":\"\xEF\xBF\xBD\\\"\",",
+        "\"vsync\":true,\"fullscreen\":false,", "\"resizable\":true}"), 1, "its bad byte as U+FFFD");
+    SrWindowConfig_new("", 0, 4294967295, 0, &cfg);
+    assert_eq(wc_round_trips(&cfg), 1, "u32::MAX and 0, an empty title");
+
+    test_group("cyrius: the reader");
+    SrWindowConfig_new("kept", 4, 7, 8, &cfg);
+    var bad = "{\"width\":1,\"height\":2,\"title\":\"t\",\"vsync\":true,\"resizable\":true}";
+    var b0, b1 = SrWindowConfig_from_json(bad, strlen(bad), &cfg);
+    assert(is_ok(b0) == 0 && b1 == SR_ERR_DESERIALIZE, "fullscreen missing: Err(Deserialize)");
+    assert(wc(&cfg).width == 7 && wc(&cfg).title_len == 4 && memeq(wc(&cfg).title, "kept", 4) == 1,
+      "out untouched on a refusal");
+    var arr = "[3,4,\"arr\",false,true,false]";
+    var a0, a1 = SrWindowConfig_from_json(arr, strlen(arr), &cfg);
+    assert(is_ok(a0) == 1 && wc(&cfg).width == 3 && wc(&cfg).height == 4 && wc(&cfg).vsync == 0, "the array form");
+    assert(is_ok(a0) == 1 && wc(&cfg).resizable == 0 && memeq(wc(&cfg).title, "arr", 4) == 1,
+      "its title a NUL-terminated copy");
+    fl_free(wc(&cfg).title);
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

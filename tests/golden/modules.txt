@@ -21,6 +21,7 @@ env
 pbr_material
 mesh
 post
+window
 pbr_optics
 render_graph
 acoustic

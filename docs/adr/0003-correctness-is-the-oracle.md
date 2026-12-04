@@ -111,6 +111,17 @@ may contain Rust. `rust-old/` stays until the port is finished.
          the pixels exactly; BMP's layout is fixed by the format. JPEG has no single correct output: by the dependency
          rule (#2), its bytes must equal the vendored selah encoder's for the same pixels, form a valid JPEG and decode
          to the right size. Not chosen: a decode-error bound from the quantization tables.
+     - **Decided at M9** (the maintainer, 2026-12-03):
+       - **sRGB stores:** WebGPU and Vulkan give no numeric bound for the linear → sRGB encode on store. One more
+         assumption is stated with the tests: each stored byte lies within 0.6 of 255 × sRGB(x), computed exactly. That
+         is the bound Direct3D 11.3 publishes for FLOAT → SRGB, measured on the integer side. It decides the presented
+         frame: the ported example's sprite grid, which is the `sprite_grid` scene waiting since M6. Its colours reach
+         the store unchanged: a constant per sprite (the interpolation assumption) times a white texel (x·1 = x). Not
+         chosen: either neighbour (within 1, the unorm rule); avoiding sRGB with a linear surface format.
+       - **The window:** the end-to-end test and the example open their Wayland window with mabda's client, shipped
+         by mabda as a test and example support bundle (L36). Until it ships, the surface glue is checked against
+         mabda's backend slots installed as fakes, as mabda's own tests do. Not chosen: the shared window library (L15);
+         a test-only client in soorat; no window at all.
      - **Skinning** (the maintainer, 2026-12-03): Rust 1.2.0 has no skinned pipeline, only `pbr_skinned.wgsl` and a test
        that compiles it. The port carries the shader and the compile test; the plan's skinned scene has no
        functionality behind it and is dropped. Not chosen: a new skinned pipeline.

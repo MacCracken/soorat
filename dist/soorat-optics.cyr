@@ -15461,6 +15461,99 @@ fn sr_particles_to_instances(particles, n, out): i64 {
     return m;
 }
 
+# --- window_config.cyr ---
+
+# window_config.cyr — Rust 1.2.0's src/window.rs, its `WindowConfig` (M9 part a): the settings of the window an
+# application opens for soorat.
+#
+# soorat 2.0 owns no window (D5). The application opens it and hands soorat a mabda context and a surface, so
+# WindowConfig is data the application reads: its size, title and resizability are window properties the application
+# applies. `present_mode` is what soorat's surface glue (src/surface.cyr, M9 part c) asks mabda for. `fullscreen` is not
+# carried (§3.2, D5): fullscreen is a window property the application sets.
+#
+# **SrWindowConfig** (48 bytes) holds:
+# - width and height, each a u32 in a word;
+# - title and title_len: the caller's bytes, not copied (a pointer and a length);
+# - vsync and resizable, each 0 or 1.
+#
+# Rust's derived Clone is a copy of the 48 bytes, and its derived PartialEq is SrWindowConfig_eq. Its serde is
+# src/json.cyr's (the `serde` profile), and its Debug isn't carried (ADR 0002 #84).
+
+# wgpu's PresentMode::AutoVsync and ::AutoNoVsync, with mabda's numbers (GPU_PRESENT_AUTO_VSYNC and _AUTO_NO_VSYNC;
+# src/surface.cyr checks they agree): FifoRelaxed when the surface has it, else Fifo; Immediate, else Mailbox, else
+# Fifo.
+const SR_PRESENT_MODE_AUTO_VSYNC = 16;
+const SR_PRESENT_MODE_AUTO_NO_VSYNC = 17;
+
+struct SrWindowConfig { width; height; title; title_len; vsync; resizable; }
+
+# An SrWindowConfig as a typed pointer.
+#must_use
+fn _sr_as_wc(p): *SrWindowConfig {
+    return p;
+}
+
+# The default window settings into out (an SrWindowConfig): 1280 × 720, titled "Soorat", vsync on, resizable. Returns
+# out. Mirrors `impl Default for WindowConfig`.
+fn SrWindowConfig_default(out): i64 {
+    var c: *SrWindowConfig = _sr_as_wc(out);
+    c.width = 1280;
+    c.height = 720;
+    c.title = "Soorat";
+    c.title_len = 6;
+    c.vsync = 1;
+    c.resizable = 1;
+    return out;
+}
+
+# The default settings with title (title_len bytes at title, not copied), width and height (u32) into out. Returns out.
+# Mirrors `WindowConfig::new`.
+fn SrWindowConfig_new(title, title_len, width, height, out): i64 {
+    SrWindowConfig_default(out);
+    var c: *SrWindowConfig = _sr_as_wc(out);
+    c.title = title;
+    c.title_len = title_len;
+    c.width = width & 0xFFFFFFFF;
+    c.height = height & 0xFFFFFFFF;
+    return out;
+}
+
+# The aspect ratio width / height as f32 bits: the exact quotient of the two u32s rounded once (ADR 0003, as
+# BloomUniforms' texel size), or 1.0 when the height is 0. Rust's `width as f32 / height as f32` rounds each side to f32
+# first: past 2^24 it can be an ulp off (ADR 0002 #84). Mirrors `WindowConfig::aspect_ratio`.
+#must_use
+fn SrWindowConfig_aspect_ratio(cfg): i64 {
+    var c: *SrWindowConfig = _sr_as_wc(cfg);
+    var h = c.height & 0xFFFFFFFF;
+    if (h == 0) { return 0x3F800000; }
+    var num: u8[8];
+    var w: f64 = f64_from(c.width & 0xFFFFFFFF);
+    store64(&num, w);
+    var d: f64 = f64_from(h);
+    var zero: f64 = 0.0;
+    return _sr_rq32(&num, 1, d, zero);
+}
+
+# The present mode the vsync setting asks for: SR_PRESENT_MODE_AUTO_VSYNC when vsync is on, else
+# SR_PRESENT_MODE_AUTO_NO_VSYNC. Mirrors `WindowConfig::present_mode`.
+#must_use
+fn SrWindowConfig_present_mode(cfg): i64 {
+    var c: *SrWindowConfig = _sr_as_wc(cfg);
+    if (c.vsync != 0) { return SR_PRESENT_MODE_AUTO_VSYNC; }
+    return SR_PRESENT_MODE_AUTO_NO_VSYNC;
+}
+
+# 1 when the settings a and b are equal (Rust's derived PartialEq: every field, the titles compared as bytes), else 0.
+#must_use
+fn SrWindowConfig_eq(a, b): i64 {
+    var x: *SrWindowConfig = _sr_as_wc(a);
+    var y: *SrWindowConfig = _sr_as_wc(b);
+    if (x.width != y.width || x.height != y.height || x.title_len != y.title_len) { return 0; }
+    if ((x.vsync != 0) != (y.vsync != 0) || (x.resizable != 0) != (y.resizable != 0)) { return 0; }
+    if (x.title_len == 0) { return 1; }
+    return memeq(x.title, y.title, x.title_len);
+}
+
 # --- render_graph.cyr ---
 
 # render_graph.cyr — Rust 1.2.0's src/render_graph.rs (M4 part c): named render passes with dependencies, ordered for

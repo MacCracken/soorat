@@ -256,3 +256,149 @@ fn SrSprite_from_json(buf, len, out): Result {
     _sr_sprite_copy(out, &w);
     return Ok(out);
 }
+
+# ── WindowConfig (M9 part a) ────────────────────────────────────────────────────────
+
+# Appends the n bytes at p as a JSON string, as serde_json escapes one: `"` and `\` with a backslash; backspace, form
+# feed, newline, carriage return and tab as \b \f \n \r \t; every other byte below 0x20 as \u00xx (lowercase hex);
+# everything else as itself. A byte that begins no well-formed UTF-8 sequence (a Rust String has none) is written as
+# U+FFFD. 0, or -1 when the builder can't grow.
+#must_use
+fn _sr_jw_str(sb, p, n): i64 {
+    var rc = _sr_jw(sb, "\"");
+    var one: u8[8];
+    var i = 0;
+    while (i < n) {
+        var cp = 0;
+        var k = _sr_utf8_next(p, n, i, &cp);
+        if (cp == 0xFFFD && k == 1) {
+            rc = rc | _sr_jw(sb, "\xEF\xBF\xBD");
+        } elif (cp == 34) {
+            rc = rc | _sr_jw(sb, "\\\"");
+        } elif (cp == 92) {
+            rc = rc | _sr_jw(sb, "\\\\");
+        } elif (cp == 8) {
+            rc = rc | _sr_jw(sb, "\\b");
+        } elif (cp == 12) {
+            rc = rc | _sr_jw(sb, "\\f");
+        } elif (cp == 10) {
+            rc = rc | _sr_jw(sb, "\\n");
+        } elif (cp == 13) {
+            rc = rc | _sr_jw(sb, "\\r");
+        } elif (cp == 9) {
+            rc = rc | _sr_jw(sb, "\\t");
+        } elif (cp < 32) {
+            rc = rc | _sr_jw(sb, "\\u00");
+            store8(&one, load8("0123456789abcdef" + (cp >> 4)));
+            store8(&one + 1, load8("0123456789abcdef" + (cp & 15)));
+            store8(&one + 2, 0);
+            rc = rc | _sr_jw(sb, &one);
+        } else {
+            memcpy(&one, p + i, k);
+            store8(&one + k, 0);
+            rc = rc | _sr_jw(sb, &one);
+        }
+        i = i + k;
+    }
+    rc = rc | _sr_jw(sb, "\"");
+    return rc;
+}
+
+# Appends `true` or `false` for v (nonzero or 0): 0, or -1 when the builder can't grow.
+#must_use
+fn _sr_jw_bool(sb, v): i64 {
+    if (v != 0) { return _sr_jw(sb, "true"); }
+    return _sr_jw(sb, "false");
+}
+
+# Appends cfg (an SrWindowConfig) as serde_json writes a `WindowConfig`, fields in Rust's order: width, height, title,
+# vsync, fullscreen (always false: not carried, §3.2, D5), resizable. 0, or -1 when the builder can't grow.
+#must_use
+fn SrWindowConfig_to_json(cfg, sb): i64 {
+    var c: *SrWindowConfig = _sr_as_wc(cfg);
+    var rc = _sr_jw(sb, "{\"width\":");
+    rc = rc | _sr_jw_int(sb, c.width & 0xFFFFFFFF);
+    rc = rc | _sr_jw(sb, ",\"height\":");
+    rc = rc | _sr_jw_int(sb, c.height & 0xFFFFFFFF);
+    rc = rc | _sr_jw(sb, ",\"title\":");
+    rc = rc | _sr_jw_str(sb, c.title, c.title_len);
+    rc = rc | _sr_jw(sb, ",\"vsync\":");
+    rc = rc | _sr_jw_bool(sb, c.vsync);
+    rc = rc | _sr_jw(sb, ",\"fullscreen\":false,\"resizable\":");
+    rc = rc | _sr_jw_bool(sb, c.resizable);
+    rc = rc | _sr_jw(sb, "}");
+    return rc;
+}
+
+# A JSON integer in u32's range into the word at out: 1, or 0 (a float, a negative, past u32::MAX: serde refuses each).
+fn _sr_jr_u32(v, out): i64 {
+    if (v == 0 || bayan_json_v_tag(v) != JTAG_INT) { return 0; }
+    var n = bayan_json_v_int(v);
+    if (n < 0 || n > 4294967295) { return 0; }
+    store64(out, n);
+    return 1;
+}
+
+# A JSON true or false into the word at out (1 or 0): 1, or 0 for anything else.
+fn _sr_jr_bool(v, out): i64 {
+    if (v == 0 || bayan_json_v_tag(v) != JTAG_BOOL) { return 0; }
+    store64(out, bayan_json_v_bool(v));
+    return 1;
+}
+
+# A JSON string that is UTF-8 throughout (a Rust String: serde_json refuses one that isn't) into the words at out: its
+# decoded bytes' address (on the decode arena) and length. 1, or 0 for anything else.
+fn _sr_jr_str(v, out): i64 {
+    if (v == 0 || bayan_json_v_tag(v) != JTAG_STR) { return 0; }
+    var s = bayan_json_v_str(v);
+    var p = str_data(s);
+    var n = str_len(s);
+    var i = 0;
+    while (i < n) {
+        var cp = 0;
+        var k = _sr_utf8_next(p, n, i, &cp);
+        if (cp == 0xFFFD && k == 1) { return 0; }
+        i = i + k;
+    }
+    store64(out, p);
+    store64(out + 8, n);
+    return 1;
+}
+
+# Reads a `WindowConfig` document (an object by field name, unknown fields ignored, every field required; or an array
+# of its 6 fields) into out: Ok(out), or Err(SR_ERR_DESERIALIZE) with out untouched. `fullscreen` must be a boolean, as
+# serde requires, and its value isn't carried (§3.2, D5). The title is a new freelist copy (NUL-terminated as well):
+# free it with fl_free. A raw control byte inside the title's string is read as bayan reads it (L23, its issue
+# 2026-11-11-json-strings-accept-raw-control-bytes-and-invalid-utf8.md), where serde_json refuses it.
+#must_use
+fn SrWindowConfig_from_json(buf, len, out): Result {
+    var v = _sr_jr_parse(buf, len);
+    var f = _sr_jr_form(v, 6);
+    if (f == 0) { return Err(SR_ERR_DESERIALIZE); }
+    var w: u8[8];
+    var h: u8[8];
+    var t: u8[16];
+    var vs: u8[8];
+    var fs: u8[8];
+    var rs: u8[8];
+    var ok = _sr_jr_u32(_sr_jr_at(v, f, 0, "width"), &w);
+    ok = ok & _sr_jr_u32(_sr_jr_at(v, f, 1, "height"), &h);
+    ok = ok & _sr_jr_str(_sr_jr_at(v, f, 2, "title"), &t);
+    ok = ok & _sr_jr_bool(_sr_jr_at(v, f, 3, "vsync"), &vs);
+    ok = ok & _sr_jr_bool(_sr_jr_at(v, f, 4, "fullscreen"), &fs);
+    ok = ok & _sr_jr_bool(_sr_jr_at(v, f, 5, "resizable"), &rs);
+    if (ok == 0) { return Err(SR_ERR_DESERIALIZE); }
+    var n = load64(&t + 8);
+    var copy = fl_alloc(n + 1);
+    if (copy == 0) { return Err(SR_ERR_DESERIALIZE); }
+    memcpy(copy, load64(&t), n);
+    store8(copy + n, 0);
+    var c: *SrWindowConfig = _sr_as_wc(out);
+    c.width = load64(&w);
+    c.height = load64(&h);
+    c.title = copy;
+    c.title_len = n;
+    c.vsync = load64(&vs);
+    c.resizable = load64(&rs);
+    return Ok(out);
+}
