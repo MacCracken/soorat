@@ -703,11 +703,17 @@ d, the screenshot core; e, the `screenshot` profile.
     target_tier.tcyr pattern; `fk_reset` is the template). Every M9 surface item is ported.
   - Filed in mabda: L39 (the surface lives on the context: one window per context; a surface that fails to configure
     can't be released) and L40 (no alpha-mode accessor or choice; formats without an id, `RGB10A2Unorm`).
-- **Next: part d, the end-to-end frame and the example, after L36 ships.** `tests/gpu_surface_e2e.cyr` opens a window
-  with mabda's client bundle, configures it through `SrWindow_new_with_gpu`, draws, reads the frame back (mabda adds
-  COPY_SRC) and presents; `examples/basic.rs`'s sprite grid follows, checked under the 0.6 sRGB bound. It runs by hand
-  from the Hyprland session, as no compositor runs in the tty. The `sprite_grid` scene itself renders offscreen and
-  needs no window: whether it goes ahead of L36 is the maintainer's call.
+- **mabda 4.5.1: done 2026-12-03** (port-parity §10.4). The maintainer had mabda ship L36, L39 and L40 as a patch
+  release (tag `4.5.1`, `90f4ad3`; 20 of 20 from Hyprland). `[deps.mabda]` is 4.5.1. `SrWindow` makes a surface of
+  its own (`gpu_surface_wayland_new`), configures the first listed alpha mode, and releases the surface on every
+  failure; tests/surface.tcyr has 80 assertions. The client bundle is `dist/mabda-wlclient.cyr` in mabda (`wlc_connect`,
+  `wlc_window_new`, `wlc_window_surface`, `wlc_window_size`, `wlc_pump`, `wlc_window_destroy`, `wlc_disconnect`).
+- **Next: part d, the end-to-end frame and the example.** `tests/gpu_surface_e2e.cyr` opens a window with mabda's
+  client bundle, configures it through `SrWindow_new_with_gpu`, draws, reads the frame back (mabda adds COPY_SRC) and
+  presents; `examples/basic.rs`'s sprite grid follows, checked under the 0.6 sRGB bound. It runs by hand from the
+  Hyprland session, as no compositor runs in the tty (without one the client returns 0: SKIP). The bundle has to reach
+  soorat's tests without being prepended to every gpu compile: decide how before writing it. The `sprite_grid` scene
+  itself renders offscreen and needs no window.
 
 ## The maintainer's standing rules
 

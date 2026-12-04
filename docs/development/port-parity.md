@@ -4182,3 +4182,49 @@ failing fake left the record empty; the fake now writes the record first, as mab
 - **Surface:** 768 ported, none pending: every M9 item.
 - **Upstream:** L39 and L40 filed in mabda.
 
+### 10.4 mabda 4.5.1: the three requests shipped, the surface glue moved onto them (2026-12-03)
+
+**The patch release.** At the maintainer's request mabda shipped L36, L39 and L40 as 4.5.1 (tag `4.5.1`, `90f4ad3`),
+each additive, the launcher unchanged:
+- **L39:** `gpu_surface_wayland_new` makes a surface record that owns its WGPUSurface, any number per context;
+  `gpu_surface_capabilities_of` and `gpu_surface_configure_of` work on it, and `gpu_surface_release` frees it,
+  configured or not.
+- **L40:** `GPU_ALPHA_*`, the alpha-mode accessors and `configure_of`'s alpha mode; `MABDA_TEXFMT_RGB10A2`.
+- **L36:** `dist/mabda-wlclient.cyr` (`[lib.wlclient]`), the e2e program's client with window records.
+
+mabda's checks: 8,772 CPU assertions; `make test-gpu` 112 checks; 18 of 18 mutations of the new code fail a suite.
+The maintainer ran `make test-surface-wayland-e2e` from Hyprland on the dev box: 20 of 20
+(`mabda/build/logs/surface_wayland_e2e-20261203-214105.log`). It showed:
+- two window surfaces beside the context's surface on one context;
+- the surface's alpha modes, Opaque then Premultiplied;
+- RGB10A2 listed and a frame in it read back exactly;
+- one format still without an id, RGBA16Unorm.
+
+**The dependency.** `[deps.mabda]` moves to 4.5.1. The bundle grows by 272 lines (13 KB of source). `cyrius deps`
+kept 4.5.0's commit pin beside 4.5.1's ("fail-closed"); the stale line was removed, and `--locked` then resolves
+exactly. The lock changes only in mabda's pin and `lib/mabda.cyr`'s hash.
+
+**The port** (ADR 0002 #86). `SrWindow_new_with_gpu` makes the window's own surface, reads its capabilities and
+configures it with Rust's choice. That choice now includes **the first alpha mode the surface lists**, stored in
+`SrSurfaceConfig.alpha_mode` as Rust's `surface_config.alpha_mode`. The surface is released on every failure after it
+is made. The early size check is gone: it only kept a refused size from stranding a surface on the context, and mabda
+now refuses the size itself, as wgpu does in Rust. Any number of windows share a context, as Rust's documentation
+describes. Still different from Rust:
+- **a refused resize keeps the surface's size;**
+- **a format mabda has no id for is skipped:** now only RGBA16Unorm, which Rust would take only when it is listed
+  first with no sRGB format. The dev box's surface lists BGRA8 sRGB first.
+
+**The test** (tests/surface.tcyr, 80 assertions) installs its fakes in the three window-surface slots and leaves the
+context-surface slots empty, so a stray call to them fails. The fake lists Premultiplied before Opaque, so taking the
+first listed mode is told apart from taking Opaque or Auto. It adds:
+- two windows on one context;
+- RGB10A2 taken when it is listed first with no sRGB format (L40's close condition);
+- each failure after the surface is made releasing it exactly once.
+
+**Mutation:** 18 of 19 mutants fail it. The survivor drops the "no supported alpha modes" check, and is equivalent:
+an empty list's first mode reads as −1, which mabda's `configure_of` refuses before the backend is asked. The check
+stays, as Rust's rule stated rather than relied on.
+
+**The ledgers:** L36, L39 and L40 shipped; the upstream ledger has 10 stand-ins and 16 markers. Surface: 768 ported,
+none pending.
+

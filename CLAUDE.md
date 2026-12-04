@@ -64,7 +64,7 @@ layout rules) through an independent model.
 - **Optional dependencies are profiles** (M1): the code is a file outside `[lib]`, bundled by `[lib.<feature>]`
   (`optics`: prakash; `serde` and `gltf`: bayan, whose tables cost every including binary ~372 KB; `physics-debug`:
   impetus; `acoustics`: goonj and hisab, ~329 KB; `thermo`: ushma, hisab and the bayan ushma reads JSON with, ~712 KB;
-  `fluids`: pravash with its bayan and thread leaves, ~457 KB; `gpu`: mabda 4.5.0, ~600 KB with DCE, and chitra 1.4.1,
+  `fluids`: pravash with its bayan and thread leaves, ~457 KB; `gpu`: mabda 4.5.1, ~600 KB with DCE, and chitra 1.4.1,
   ~192 KB, ADR 0002 #63; `ranga`: ranga 2.4.0, ~10 KB, over `gpu`, which can't share a compile with `acoustics` or
   `thermo` until L18, ADR 0002 #66; `gpu-optics` and `gpu-gltf`: `gpu` plus the `optics` or `gltf` modules and a
   bridge file, for the functions that need two features, `create_brdf_lut_texture` and `load_model`, ADR 0002 #75;

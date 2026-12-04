@@ -45,7 +45,7 @@ Decisions: [ADR 0001](../adr/0001-cyrius-port-with-rust-oracle.md),
 | M6: the GPU core | ✅ 2026-12-03: **M6 complete**. mabda 4.5.0 optional behind `gpu` (ADR 0002 #63; probe P12, port-parity §1.25); class G's reference decided (ADR 0003 #7). Part a: compute, texture, chitra in `gpu`, the GPU harness, the `ranga` profile, `material`, all on mabda's @public API (§7.1–§7.5). Part b: the sprite, line and mesh pipelines, `shaders/` embedded, class G's analytic and lit scenes (§7.6–§7.10; #68–#72). The rest: errors, mabda's own types, capabilities, terrain, and the combined profiles `[lib.gpu-optics]` and `[lib.gpu-gltf]` with the BRDF LUT and the model (§7.11; #73–#75). Closed on three targets, with a NaN's sign fixed in `face_mip_chain` (§7.12; #48) |
 | M7: shadows, IBL, PBR | ✅ 2026-12-03: **M7 complete**. Class G decided (ADR 0003 #7's M7 extension; skinning is the shader and its compile test); part a, shadow's GPU half (port-parity §8.1; ADR 0002 #76); part b, environment's GPU half (§8.2; #77); part c, the shadowed and IBL scenes, Rust's smoke tests, the skinned shader (§8.3; #78); closed on three targets (§8.4) |
 | M8: post, particles, screenshots | ✅ 2026-12-03: **M8 complete**. Class G and the screenshot profile decided (ADR 0003 #7); part a, hdr and postprocess (port-parity §9.1; ADR 0002 #79); part b, ssao (§9.2; #80; L30 filed); part c, gpu_particles (§9.3; #81); part d, the screenshot core (§9.4; #82; L31 filed); part e, the `screenshot` profile (§9.5; #83): probe P33 found selah 1.0.1's bundle over the static-data advisory (L32, L33 filed), selah 1.0.2's core bundle fits (P35, §1.30), `src/screenshot_selah.cyr`, Rust's 3 tests; closed on three targets, every Rust bench twinned (§9.6) |
-| M9: integration | ☐ in progress: the sRGB bound, mabda's Wayland client (L36 filed) and the drm profile decided (ADR 0003 #7's M9 decisions); part a, WindowConfig (port-parity §10.1; ADR 0002 #84); part b, drm (§10.2; #85; probe P36; L37, L38 filed); part c, the surface glue (§10.3; #86; L39, L40 filed): every M9 item ported |
+| M9: integration | ☐ in progress: the sRGB bound, mabda's Wayland client (L36 filed) and the drm profile decided (ADR 0003 #7's M9 decisions); part a, WindowConfig (port-parity §10.1; ADR 0002 #84); part b, drm (§10.2; #85; probe P36; L37, L38 filed); part c, the surface glue (§10.3; #86; L39, L40 filed), then on mabda 4.5.1, which shipped L36, L39 and L40 (§10.4): every M9 item ported |
 | M9–M10 | ☐ |
 
 **M1.** 13,793 golden rows over nine modules pass:
@@ -241,7 +241,7 @@ so the cross-target builds use `--locked`.
   - Rust tests: 502, 430 ported, 32 n/a, 40 deferred (`em_render`'s 37 among them, D7), none pending
     (`docs/development/rust-test-ledger.md`);
   - benches: all 35 Rust benches twinned, plus the extras (`docs/benchmarks-rust-v-cyrius.md`);
-  - upstream: 36 rows (40 ids), 12 with a stand-in marked `UPSTREAM(Ln)` (`scripts/upstream_ledger.py`).
+  - upstream: 36 rows (40 ids), 10 with a stand-in marked `UPSTREAM(Ln)` (`scripts/upstream_ledger.py`).
 
 ## Dependencies
 
@@ -250,7 +250,7 @@ Declared in `cyrius.cyml` today: the stdlib (`string`, `fmt`, `alloc`, `vec`, `s
 prakash 2.15.2 (optional, `optics`), impetus 2.0.0 (optional, `physics-debug`), goonj 2.3.2 (optional, `acoustics`)
 and ushma 2.0.0 (optional, `thermo`), both with hisab 3.5.0 (goonj declared first, D9), and pravash 2.0.1
 (optional, `fluids`). The `serde` and `gltf` bundles need
-bayan, which their consumers add to their own stdlib leaves. mabda 4.5.0 and chitra 1.4.1 (optional, `gpu`, since M6) are the `[lib.gpu]` profile's dependencies, which its sources include (mabda after `mmap`, `dynlib` and `sakshi`; ADR 0002 #63), and ranga 2.4.0 (optional, `ranga`) the `[lib.ranga]` profile's (#66). Each bundle's sidecar (`dist/*.deps`) names the stdlib leaves it needs. Each milestone adds its own; the full list and its order
+bayan, which their consumers add to their own stdlib leaves. mabda 4.5.1 and chitra 1.4.1 (optional, `gpu`, since M6; mabda 4.5.1 since M9) are the `[lib.gpu]` profile's dependencies, which its sources include (mabda after `mmap`, `dynlib` and `sakshi`; ADR 0002 #63), and ranga 2.4.0 (optional, `ranga`) the `[lib.ranga]` profile's (#66). Each bundle's sidecar (`dist/*.deps`) names the stdlib leaves it needs. Each milestone adds its own; the full list and its order
 are in the plan's §4 step 3.
 
 **Open upstream requests** (ledger, plan §10):
@@ -264,8 +264,8 @@ are in the plan's §4 step 3.
 - prakash: allocation-free `Rgb` results (L21);
 - ganita: an fmod (L22); bayan: glTF verdicts that differ from serde_json's (L23);
 - soorat's numbers added to the open ganita and cyrius issues (L1, L13);
-- mabda: device limits (L28), single-channel render targets (L30), texture size and format accessors (L31), the
-  Wayland client as a support bundle (L36), a surface per window (L39), alpha modes and unnamed surface formats (L40);
+- mabda: device limits (L28), single-channel render targets (L30), texture size and format accessors (L31); L36,
+  L39 and L40 shipped in mabda 4.5.1;
 - agnodrm: queries that leak onto the bump heap (L37), a core bundle that compiles only on Linux and AGNOS (L38);
 - sigil (L33), cyrius (L34) and sankoch (L35): data points from the screenshot profile; selah's L32 shipped in 1.0.2.
 
@@ -277,9 +277,9 @@ kiran (rendering), salai (editor viewport), joshua (visualization): all still Ru
 ## Next
 
 **M9 (integration) has parts a–c done (2026-12-03):** WindowConfig in the core, drm in `[lib.drm]` over agnodrm, and the
-surface glue (`src/surface.cyr`) on mabda's Wayland surfaces, checked against fake backend slots. Every public item and
-every Rust test through M9 is ported or accounted for. **Part d**, the end-to-end frame and the ported `basic.rs`
-example, waits on mabda's Wayland client bundle (L36) and runs by hand from the Hyprland session. Rust's `sprite_grid`
+surface glue (`src/surface.cyr`) on mabda 4.5.1's window surfaces, checked against fake backend slots. Every public
+item and every Rust test through M9 is ported or accounted for. **Part d**, the end-to-end frame and the ported
+`basic.rs` example, takes mabda's Wayland client bundle (shipped in 4.5.1) and runs by hand from the Hyprland session. Rust's `sprite_grid`
 scene, decided by the 0.6 sRGB bound, renders offscreen and needs no window. Then **M10**, the 2.0.0 release. **The next
 agent starts from [handoff.md](handoff.md).** The `ranga` and `screenshot` profiles cannot be combined with
 `acoustics` or `thermo` until L18 lands, and `acoustics` with `fluids` warns on `logging_init` until L20 does.

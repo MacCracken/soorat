@@ -51,9 +51,6 @@ STANDINS = {
     "L30": ("M8", "SSAO's occlusion rendered into Rgba8 or Rgba16Float: src/ssao.cyr"),
     "L31": ("M8", "capture_render_target takes the target's size from its caller: src/screenshot.cyr"),
     "L38": ("M9", "agnodrm included on Linux only, Rust's non-Linux answers elsewhere: src/drm.cyr"),
-    "L39": ("M9", "one window per GpuContext, the size checked before mabda's surface is made: src/surface.cyr"),
-    "L40": ("M9", "the alpha-mode count read at the capabilities record's +128, formats mabda can't name skipped: "
-                  "src/surface.cyr"),
 }
 # Row -> why no marker is due.
 NO_STANDIN = {
@@ -79,8 +76,10 @@ NO_STANDIN = {
     "L33": "none: since selah 1.0.2's core bundle (L32), no soorat compile includes sigil",
     "L34": "none: AGNOS is not among soorat's targets yet; distlib's advisory names the three undefined names",
     "L35": "none: the PNG encode bench is measured, not gated (port plan §0.1); a data point on selah's sankoch issue",
-    "L36": "none: the surface glue is checked against fake backend slots meanwhile; the e2e test and the example wait",
+    "L36": "none: shipped in mabda 4.5.1 (dist/mabda-wlclient.cyr); M9 part d takes it",
     "L37": "none: src/drm.cyr copies each result into its caller's allocator; agnodrm's own allocations stay on the heap",
+    "L39": "none: shipped in mabda 4.5.1; src/surface.cyr makes a surface of its own per window",
+    "L40": "none: shipped in mabda 4.5.1; src/surface.cyr configures the first listed alpha mode",
 }
 
 

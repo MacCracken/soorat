@@ -20064,43 +20064,36 @@ fn sr_save_to_file(encoded, len, path): i64 {
 
 # --- surface.cyr ---
 
-# surface.cyr — Rust 1.2.0's src/window.rs, its surface glue (M9 part c): `Window` on mabda 4.5.0's Wayland surfaces
-# (MB5). WindowConfig is the core's (src/window_config.cyr).
+# surface.cyr — Rust 1.2.0's src/window.rs, its surface glue (M9 part c): `Window` on mabda 4.5.1's Wayland window
+# surfaces (MB5; a surface of its own per window since 4.5.1). WindowConfig is the core's (src/window_config.cyr).
 #
 # **OPTIONAL**: the GPU profiles (`[lib.gpu]` and the four over it), after src/compute.cyr, which includes mabda.
 #
 # **The application owns the window** (D5). It connects to the compositor, makes the wl_surface and passes its
 # wl_display and wl_surface with the surface's size in pixels, where Rust takes a winit window and reads its inner size.
 # Rust's `Window::new` (a window and a GpuContext of its own), `winit_window`, `request_redraw` and `run` are not
-# carried. The context stays the application's: SrWindow_drop releases the surface, not the context.
+# carried. The context stays the application's: SrWindow_drop releases the surface, not the context. As in Rust, any
+# number of windows share one context, each with its own surface (mabda's `gpu_surface_wayland_new`).
 #
 # **Presenting** is mabda's. SrWindow_current_texture's frame is a mabda texture object (a pass's colour attachment or a
 # resolve target), presented with `gpu_surface_present(w.gpu, w.surface)` where Rust calls `SurfaceTexture::present`.
 #
-# **mabda's configuration** matches Rust's: RENDER_ATTACHMENT (COPY_SRC added when the surface allows it, so a frame
-# reads back), no view formats, wgpu-native's default frame latency of 2 (Rust's `desired_maximum_frame_latency: 2`),
-# and the AUTO present modes resolved as wgpu resolves them. mabda's surfaces run on its wgpu backend; its native
-# backends have no Wayland surfaces, so there SrWindow_new_with_gpu is Err(SR_ERR_SURFACE_CONFIG).
-#
-# **Two mabda gaps** (ADR 0002 #86):
-# - L39: the surface belongs to the context. There is one window per GpuContext, where Rust shares a context across
-#   windows. A surface that fails to configure stays on the context, since mabda releases only a configured
-#   surface; the size is checked before the surface is made, so only a refusal after it leaves one.
-# - L40: the configuration's choices. mabda configures wgpu's Auto alpha mode, where Rust takes the first one the
-#   surface lists (the two agree when the surface offers Opaque, which wgpu's Vulkan backend lists first). mabda has
-#   no accessor for the alpha modes, so soorat reads their count from the capabilities record's documented layout to
-#   keep Rust's "no supported alpha modes". A surface format mabda has no id for can't be configured, so it is
-#   skipped.
-# UPSTREAM(L39): mabda:docs/development/issues/2026-12-03-a-wayland-surface-per-window.md
-# UPSTREAM(L40): mabda:docs/development/issues/2026-12-03-surface-alpha-modes-and-unnamed-formats.md
+# **The configuration is Rust's:** the first sRGB format the surface lists, else its first; its first alpha mode; the
+# present mode by vsync. mabda adds RENDER_ATTACHMENT (and COPY_SRC when the surface allows it, so a frame reads back),
+# no view formats, wgpu-native's default frame latency of 2 (Rust's `desired_maximum_frame_latency: 2`), and resolves
+# the AUTO present modes as wgpu does. A format mabda has no id for (RGBA16Unorm, since 4.5.1 named RGB10A2) can't be
+# configured, so it is skipped (ADR 0002 #86). mabda's window surfaces run on its wgpu backend; its native backends
+# have none, so there SrWindow_new_with_gpu is Err(SR_ERR_SURFACE_CONFIG).
 
-# A window surface's configuration: its format (a MABDA_TEXFMT_* id), its size in pixels, and the present mode asked for
-# (SR_PRESENT_MODE_*, which mabda resolves against the surface). Mirrors the fields soorat sets of
-# `wgpu::SurfaceConfiguration`; its usage, view formats, frame latency and alpha mode are mabda's (above).
-struct SrSurfaceConfig { format; width; height; present_mode; }
+# A window surface's configuration: its format (a MABDA_TEXFMT_* id), its size in pixels, the present mode asked for
+# (SR_PRESENT_MODE_*, which mabda resolves against the surface) and the alpha mode (mabda's GPU_ALPHA_*, WebGPU's
+# numbers). Mirrors the fields soorat sets of `wgpu::SurfaceConfiguration`; its usage, view formats and frame latency
+# are mabda's (above).
+struct SrSurfaceConfig { format; width; height; present_mode; alpha_mode; }
 
-# A window's GPU side: the application's mabda context (gpu), the configured surface (a mabda surface record) and its
-# configuration (an *SrSurfaceConfig, in the same allocation). Mirrors `Window` less its winit window (D5).
+# A window's GPU side: the application's mabda context (gpu), the window's own configured surface (a mabda surface
+# record) and its configuration (an *SrSurfaceConfig, in the same allocation). Mirrors `Window` less its winit window
+# (D5).
 struct SrWindow { gpu; surface; surface_config; }
 
 # An SrWindow as a typed pointer.
@@ -20116,8 +20109,8 @@ fn _sr_as_scfg(p): *SrSurfaceConfig {
 }
 
 # The format Rust picks from the capabilities record caps: the first sRGB format the surface lists, else its first,
-# among the formats mabda has an id for (L40). gpu_surface_caps_format is −1 for the others, which is no sRGB id and
-# leaves `first` for a later format. −1 when there is none.
+# among the formats mabda has an id for. gpu_surface_caps_format is −1 for the others, which is no sRGB id and leaves
+# `first` for a later format. −1 when there is none.
 #must_use
 fn _sr_surface_format(caps): i64 {
     var n = gpu_surface_caps_format_count(caps);
@@ -20132,53 +20125,54 @@ fn _sr_surface_format(caps): i64 {
     return first;
 }
 
-# How many alpha modes the capabilities record caps lists: its count at +128, by GPU_SURFACE_CAPS_SIZE's documented
-# layout, as gpu_surface_caps_format_count reads its count at +16. mabda has no accessor for it (L40).
-#must_use
-fn _sr_surface_alpha_count(caps): i64 {
-    var n = load64(caps + 128);
-    if (n < 0) { return 0; }
-    return n;
-}
-
-# A window on the application's Wayland surface, on the mabda context ctx. mabda's surface is made from wl_display and
-# wl_surface (D5) and configured at width × height pixels, the surface's size as Rust's winit inner size (a zero side
-# is 1, as Rust's `max(1)`). The format is Rust's preference (_sr_surface_format) and the present mode cfg's (an
-# *SrWindowConfig). Ok(an SrWindow, freed with SrWindow_drop), or Err(SR_ERR_SURFACE_CONFIG) when:
-# - a side is negative or past mabda's 8192 (checked before the surface is made);
-# - mabda makes no surface (the context has one already, L39; a backend without Wayland surfaces);
-# - the capabilities can't be read, or list no format mabda has an id for, or no alpha mode;
-# - mabda refuses the configuration, or memory runs out.
-# mabda's error channel (gpu_last_error) has the reason. Mirrors `Window::new_with_gpu`.
-fn SrWindow_new_with_gpu(ctx, wl_display, wl_surface, width, height, cfg): Result {
-    if (width < 0 || height < 0) { return Err(SR_ERR_SURFACE_CONFIG); }
+# Configures the window surface s at width × height (a zero side is 1, as Rust's `max(1)`) in Rust's choice from its
+# capabilities: _sr_surface_format, the first alpha mode it lists, and cfg's present mode. The configuration is
+# stored into out (an SrSurfaceConfig). 1, or 0 when the capabilities can't be read, list no format mabda has an id
+# for or no alpha mode (Rust's "no supported surface formats" and "no supported alpha modes"), or mabda refuses the
+# configuration (a negative side, one past 8192).
+fn _sr_window_configure(ctx, s, width, height, cfg, out): i64 {
     if (width == 0) { width = 1; }
     if (height == 0) { height = 1; }
-    if (width > MABDA_MAX_TEXTURE_DIM_2D || height > MABDA_MAX_TEXTURE_DIM_2D) { return Err(SR_ERR_SURFACE_CONFIG); }
-    if (gpu_surface_create_wayland(ctx, wl_display, wl_surface) != 0) { return Err(SR_ERR_SURFACE_CONFIG); }
     var caps: u8[168];
     memset(&caps, 0, GPU_SURFACE_CAPS_SIZE);
-    if (gpu_surface_capabilities(ctx, &caps) != 0) { return Err(SR_ERR_SURFACE_CONFIG); }
+    if (gpu_surface_capabilities_of(ctx, s, &caps) != 0) { return 0; }
     var fmt = _sr_surface_format(&caps);
-    if (fmt < 0) { return Err(SR_ERR_SURFACE_CONFIG); }
-    if (_sr_surface_alpha_count(&caps) == 0) { return Err(SR_ERR_SURFACE_CONFIG); }
+    if (fmt < 0) { return 0; }
+    if (gpu_surface_caps_alpha_mode_count(&caps) == 0) { return 0; }
+    var alpha = gpu_surface_caps_alpha_mode(&caps, 0);
     var mode = SrWindowConfig_present_mode(cfg);
-    var s = gpu_surface_configure(ctx, width, height, fmt, mode);
-    if (s == 0) { return Err(SR_ERR_SURFACE_CONFIG); }
-    var p = fl_alloc(sizeof(SrWindow) + sizeof(SrSurfaceConfig));
-    if (p == 0) {
-        gpu_surface_release(ctx, s);
-        return Err(SR_ERR_SURFACE_CONFIG);
-    }
-    var w: *SrWindow = _sr_as_win(p);
-    var c: *SrSurfaceConfig = _sr_as_scfg(p + sizeof(SrWindow));
+    if (gpu_surface_configure_of(ctx, s, width, height, fmt, mode, alpha) != 0) { return 0; }
+    var c: *SrSurfaceConfig = _sr_as_scfg(out);
     c.format = fmt;
     c.width = width;
     c.height = height;
     c.present_mode = mode;
+    c.alpha_mode = alpha;
+    return 1;
+}
+
+# A window on the application's Wayland surface, on the mabda context ctx: a surface of its own made from wl_display
+# and wl_surface (D5), configured at width × height pixels, the surface's size as Rust's winit inner size (a zero side
+# is 1), as _sr_window_configure says, with cfg an *SrWindowConfig. Ok(an SrWindow, freed with SrWindow_drop), or
+# Err(SR_ERR_SURFACE_CONFIG) when mabda makes no surface (a backend without window surfaces), the capabilities can't be
+# read or list no format mabda has an id for or no alpha mode, mabda refuses the configuration, or memory runs out. The
+# surface is released on each failure; mabda's error channel (gpu_last_error) has the reason. Mirrors
+# `Window::new_with_gpu`.
+fn SrWindow_new_with_gpu(ctx, wl_display, wl_surface, width, height, cfg): Result {
+    var s = gpu_surface_wayland_new(ctx, wl_display, wl_surface);
+    if (s == 0) { return Err(SR_ERR_SURFACE_CONFIG); }
+    var p = fl_alloc(sizeof(SrWindow) + sizeof(SrSurfaceConfig));
+    var ok = 0;
+    if (p != 0) { ok = _sr_window_configure(ctx, s, width, height, cfg, p + sizeof(SrWindow)); }
+    if (ok == 0) {
+        gpu_surface_release(ctx, s);
+        if (p != 0) { fl_free(p); }
+        return Err(SR_ERR_SURFACE_CONFIG);
+    }
+    var w: *SrWindow = _sr_as_win(p);
     w.gpu = ctx;
     w.surface = s;
-    w.surface_config = c;
+    w.surface_config = p + sizeof(SrWindow);
     _sr_info("soorat::window: window surface configured");
     return Ok(p);
 }
@@ -20228,7 +20222,7 @@ fn SrWindow_size(w): (i64, i64) {
     return (c.width, c.height);
 }
 
-# Releases w's surface (mabda's, with any unpresented frame) and frees w; 0 is ignored. The context stays the
+# Releases w's surface (its own, with any unpresented frame) and frees w; 0 is ignored. The context stays the
 # application's. Mirrors dropping a `Window`, less its GpuContext (D5).
 fn SrWindow_drop(w) {
     if (w == 0) { return 0; }

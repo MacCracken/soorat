@@ -112,7 +112,7 @@ optional = true
 # include lib/mmap.cyr, lib/dynlib.cyr and lib/sakshi.cyr, then lib/mabda.cyr, in the order mabda's README gives.
 [deps.mabda]
 git = "https://github.com/MacCracken/mabda.git"
-tag = "4.5.0"
+tag = "4.5.1"
 modules = ["dist/mabda.cyr"]
 optional = true
 

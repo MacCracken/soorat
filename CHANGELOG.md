@@ -906,6 +906,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     - **`_sr_info`** (src/log.cyr): Rust's one INFO event, "window surface configured".
     - **Tests:** tests/surface.tcyr (70 assertions) runs mabda's public surface calls against fake backend slots:
       Rust's rules applied by hand to each case. 18 of 19 mutations fail it. Every public item of M9 is ported.
+  - **mabda 4.5.1** (port-parity §10.4; ADR 0002 #86). At the maintainer's request mabda shipped L36, L39 and L40 as
+    a patch release, checked on hardware from Hyprland (20 of 20).
+    - **`[deps.mabda]` 4.5.0 → 4.5.1.**
+    - **`SrWindow` makes a surface of its own** (`gpu_surface_wayland_new`): any number of windows per context, as
+      Rust. It configures the first alpha mode the surface lists, as Rust (`SrSurfaceConfig.alpha_mode`, new), and
+      releases the surface on every failure. The L39 and L40 workarounds are gone.
+    - **Still different from Rust:** a refused resize keeps the size, and a format mabda has no id for (now only
+      RGBA16Unorm) is skipped.
+    - **Tests:** tests/surface.tcyr, 80 assertions (two windows on one context, RGB10A2, every failure releasing).
+      18 of 19 mutations fail it; the survivor is equivalent.
 
 ### Fixed (M6)
 - **`face_mip_chain`'s NaN sign depended on the CPU** (ADR 0002 #48). An f16 level whose taps include a NaN, or both

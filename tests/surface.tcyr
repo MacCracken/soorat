@@ -1,46 +1,55 @@
-# surface.tcyr — soorat's checks of src/surface.cyr (M9 part c): Rust 1.2.0's `Window` on mabda's Wayland surfaces.
-# Rust has no test of `Window` (it needs a window); window.rs's eight tests are tests/window_config.tcyr's.
+# surface.tcyr — soorat's checks of src/surface.cyr (M9 part c, on mabda 4.5.1): Rust 1.2.0's `Window` on mabda's
+# Wayland window surfaces. Rust has no test of `Window` (it needs a window); window.rs's eight tests are
+# tests/window_config.tcyr's.
 #
-# No compositor runs here, so mabda's surface slots are fakes on a context of the test's own (mabda's
+# No compositor runs here, so mabda's window-surface slots are fakes on a context of the test's own (mabda's
 # tests/tcyr/target_tier.tcyr pattern; the maintainer's M9 plan). mabda's public calls run as they are, with their own
 # checks, and reach the fakes where its wgpu backend would call wgpu. A fake surface's capabilities are the test's, in
-# the record's documented layout, and each fake records what it was asked. The create fake refuses a second surface on
-# a context, as mabda 4.5.0's wgpu backend does (L39).
+# the record's documented layout; each fake records what it was asked, and the window-surface fake hands out a
+# distinct record each time. The context-surface slots (gpu_surface_create_wayland's) are left empty: a window uses
+# none of them.
 #
 # The expected values are Rust's rules applied by hand to each case: the first sRGB format the surface lists, else its
-# first; a zero side configured as 1; AutoVsync or AutoNoVsync by vsync; a zero-size resize skipped; each failure
-# Rust's error kind. Where the port differs (a format mabda can't name, a refused resize keeping the size), the case
-# says so (ADR 0002 #86). The end-to-end frame on a real Wayland surface is part d's (L36).
+# first; the first alpha mode it lists (the fake lists Premultiplied before Opaque, so a port that took Opaque or Auto
+# would show); a zero side configured as 1; AutoVsync or AutoNoVsync by vsync; a zero-size resize skipped; each failure
+# Rust's error kind, and the surface released after it. Where the port differs (a format mabda can't name, a refused
+# resize keeping the size), the case says so (ADR 0002 #86). The end-to-end frame on a real Wayland surface is part d's.
 
 include "tests/lib.cyr"
 include "src/compute.cyr"
 include "src/surface.cyr"
 include "tests/support.cyr"
 
-# webgpu.h v29: RGB10A2Unorm, a format Wayland surfaces list that mabda 4.5.0 has no id for.
+# webgpu.h v29: RGBA16Unorm, a format a Wayland surface lists that mabda 4.5.1 has no id for, and RGB10A2Unorm, which
+# 4.5.1 named.
+const FK_WGPU_RGBA16_UNORM = 0x24;
 const FK_WGPU_RGB10A2_UNORM = 0x1E;
 
 # The fake context and backend, and the records the fakes hand out.
 var _fk_ctx: u8[208];
-var _fk_be: u8[632];
-var _fk_rec: u8[88];
+var _fk_be: u8[656];
+var _fk_recs: u8[256];
 var _fk_frame: u8[64];
 var _fk_fmts: u8[32];
+var _fk_alphas: u8[16];
 
 # What the fakes were asked, and the test's knobs.
-var _fk_create_n = 0;
+var _fk_new_n = 0;
+var _fk_new_refuse = 0;
 var _fk_display = 0;
 var _fk_surface = 0;
-var _fk_create_rc = 0;
 var _fk_caps_rc = 0;
+var _fk_caps_s = 0;
 var _fk_nfmt = 0;
 var _fk_nalpha = 0;
 var _fk_cfg_n = 0;
+var _fk_cfg_s = 0;
 var _fk_cfg_w = 0;
 var _fk_cfg_h = 0;
 var _fk_cfg_fmt = 0;
 var _fk_cfg_mode = 0;
-var _fk_cfg_refuse = 0;
+var _fk_cfg_alpha = 0;
+var _fk_cfg_rc = 0;
 var _fk_acq_n = 0;
 var _fk_acq_s = 0;
 var _fk_acq_err = 0;
@@ -52,21 +61,21 @@ var _fk_rs_rc = 0;
 var _fk_rel_n = 0;
 var _fk_rel_s = 0;
 
-# BACKEND_SLOT_SURFACE_CREATE_WAYLAND: records the handles; refuses when told to, or when the context has a surface.
-fn _fk_create(ctx, d, s): i64 {
-    _fk_create_n = _fk_create_n + 1;
+# BACKEND_SLOT_SURFACE_WAYLAND_NEW: records the handles; a distinct record each call (up to 8), or 0 when told to.
+fn _fk_wnew(ctx, d, s): i64 {
     _fk_display = d;
     _fk_surface = s;
-    if (_fk_create_rc != 0) { return _fk_create_rc; }
-    if (gpu_ctx_wgpu_surface_handle(ctx) != 0) { return GPU_ERR_SURFACE_CONFIG; }
-    gpu_ctx_set_wgpu_surface_handle(ctx, 0x5F);
-    return 0;
+    if (_fk_new_refuse == 1) { return 0; }
+    var r = &_fk_recs + (_fk_new_n % 8) * 32;
+    _fk_new_n = _fk_new_n + 1;
+    return r;
 }
 
-# BACKEND_SLOT_SURFACE_CAPABILITIES: the test's formats (WGPUTextureFormat values), FIFO, and _fk_nalpha alpha modes
-# (Opaque), at GPU_SURFACE_CAPS_SIZE's documented offsets; then _fk_caps_rc. A refusal comes after the record is
-# written, as mabda's wgpu path checks wgpu's status after the launcher fills it.
-fn _fk_caps(ctx, c): i64 {
+# BACKEND_SLOT_SURFACE_CAPABILITIES_OF: the test's formats (WGPUTextureFormat values), FIFO, and _fk_nalpha alpha
+# modes from _fk_alphas, at GPU_SURFACE_CAPS_SIZE's documented offsets; then _fk_caps_rc. A refusal comes after the
+# record is written, as mabda's wgpu path checks wgpu's status after the launcher fills it.
+fn _fk_caps_of(ctx, s, c): i64 {
+    _fk_caps_s = s;
     store64(c + 8, 0x11);
     store64(c + 16, _fk_nfmt);
     var i = 0;
@@ -77,19 +86,21 @@ fn _fk_caps(ctx, c): i64 {
     store64(c + 88, 1);
     store32(c + 96, GPU_PRESENT_FIFO);
     store64(c + 128, _fk_nalpha);
-    store32(c + 136, 1);
+    store32(c + 136, load32(&_fk_alphas));
+    store32(c + 140, load32(&_fk_alphas + 4));
     return _fk_caps_rc;
 }
 
-# BACKEND_SLOT_SURFACE_CONFIGURE_EX: records the configuration; the surface record, or 0 when told to refuse.
-fn _fk_configure(ctx, w, h, fmt, mode): i64 {
+# BACKEND_SLOT_SURFACE_CONFIGURE_OF: records the configuration; _fk_cfg_rc.
+fn _fk_cfg_of(ctx, s, w, h, fmt, mode, alpha): i64 {
     _fk_cfg_n = _fk_cfg_n + 1;
+    _fk_cfg_s = s;
     _fk_cfg_w = w;
     _fk_cfg_h = h;
     _fk_cfg_fmt = fmt;
     _fk_cfg_mode = mode;
-    if (_fk_cfg_refuse == 1) { return 0; }
-    return &_fk_rec;
+    _fk_cfg_alpha = alpha;
+    return _fk_cfg_rc;
 }
 
 # BACKEND_SLOT_SURFACE_ACQUIRE_TARGET: the frame, or 0 with _fk_acq_err on mabda's error channel.
@@ -128,29 +139,40 @@ fn fk_fmts(n, a, b, c) {
     return 0;
 }
 
-# A fresh context on the fake backend, every record and knob cleared; the surface lists BGRA8 and BGRA8 sRGB and one
-# alpha mode.
+# The surface's alpha modes: n of a, b (GPU_ALPHA_*).
+fn fk_alphas(n, a, b) {
+    store32(&_fk_alphas, a);
+    store32(&_fk_alphas + 4, b);
+    _fk_nalpha = n;
+    return 0;
+}
+
+# A fresh context on the fake backend, every record and knob cleared; the surface lists BGRA8 and BGRA8 sRGB, and the
+# alpha modes Premultiplied then Opaque.
 fn fk_reset() {
     memset(&_fk_ctx, 0, GPU_CONTEXT_SIZE);
     memset(&_fk_be, 0, BACKEND_SIZE);
-    backend_set_slot(&_fk_be, BACKEND_SLOT_SURFACE_CREATE_WAYLAND, &_fk_create);
-    backend_set_slot(&_fk_be, BACKEND_SLOT_SURFACE_CAPABILITIES, &_fk_caps);
-    backend_set_slot(&_fk_be, BACKEND_SLOT_SURFACE_CONFIGURE_EX, &_fk_configure);
+    backend_set_slot(&_fk_be, BACKEND_SLOT_SURFACE_WAYLAND_NEW, &_fk_wnew);
+    backend_set_slot(&_fk_be, BACKEND_SLOT_SURFACE_CAPABILITIES_OF, &_fk_caps_of);
+    backend_set_slot(&_fk_be, BACKEND_SLOT_SURFACE_CONFIGURE_OF, &_fk_cfg_of);
     backend_set_slot(&_fk_be, BACKEND_SLOT_SURFACE_ACQUIRE_TARGET, &_fk_acquire);
     backend_set_slot(&_fk_be, BACKEND_SLOT_SURFACE_RESIZE, &_fk_resize);
     backend_set_slot(&_fk_be, BACKEND_SLOT_SURFACE_RELEASE, &_fk_release);
     store64(&_fk_ctx + 32, &_fk_be);
-    _fk_create_n = 0;
+    _fk_new_n = 0;
+    _fk_new_refuse = 0;
     _fk_display = 0;
     _fk_surface = 0;
-    _fk_create_rc = 0;
     _fk_caps_rc = 0;
+    _fk_caps_s = 0;
     _fk_cfg_n = 0;
+    _fk_cfg_s = 0;
     _fk_cfg_w = 0;
     _fk_cfg_h = 0;
     _fk_cfg_fmt = 0;
     _fk_cfg_mode = 0;
-    _fk_cfg_refuse = 0;
+    _fk_cfg_alpha = 0;
+    _fk_cfg_rc = 0;
     _fk_acq_n = 0;
     _fk_acq_s = 0;
     _fk_acq_err = 0;
@@ -162,19 +184,19 @@ fn fk_reset() {
     _fk_rel_n = 0;
     _fk_rel_s = 0;
     fk_fmts(2, mabda_texfmt_to_wgpu(MABDA_TEXFMT_BGRA8), mabda_texfmt_to_wgpu(MABDA_TEXFMT_BGRA8_SRGB), 0);
-    _fk_nalpha = 1;
+    fk_alphas(2, GPU_ALPHA_PREMULTIPLIED, GPU_ALPHA_OPAQUE);
     gpu_error_clear();
     return 0;
 }
 
 # The format a new window on a fresh fake surface listing n formats a, b, c configures: the format, or −1 when
-# new_with_gpu is Err(SurfaceConfig) without configuring. The window is dropped.
+# new_with_gpu is Err(SurfaceConfig) without configuring and with the surface released. The window is dropped.
 fn fk_pick(n, a, b, c, cfg): i64 {
     fk_reset();
     fk_fmts(n, a, b, c);
     var t, v = SrWindow_new_with_gpu(&_fk_ctx, 0xD15, 0x5E7, 64, 32, cfg);
     if (is_ok(t) == 0) {
-        if (v == SR_ERR_SURFACE_CONFIG && _fk_cfg_n == 0) { return 0 - 1; }
+        if (v == SR_ERR_SURFACE_CONFIG && _fk_cfg_n == 0 && _fk_rel_n == 1) { return 0 - 1; }
         return 0 - 2;
     }
     var f = SrWindow_format(v);
@@ -194,11 +216,13 @@ fn fk_sized(w, h, cw, ch, cfg): i64 {
     return _fk_cfg_w == cw && _fk_cfg_h == ch && sw == cw && sh == ch;
 }
 
-# 1 when new_with_gpu at w × h is Err(SurfaceConfig) before the surface is made.
-fn fk_refused_early(w, h, cfg): i64 {
+# 1 when new_with_gpu at w × h is Err(SurfaceConfig): mabda refuses the size before the backend configures, and the
+# surface it made is released once.
+fn fk_refused_size(w, h, cfg): i64 {
     fk_reset();
     var t, v = SrWindow_new_with_gpu(&_fk_ctx, 0xD15, 0x5E7, w, h, cfg);
-    return is_ok(t) == 0 && v == SR_ERR_SURFACE_CONFIG && _fk_create_n == 0;
+    if (is_ok(t) == 1) { return 0; }
+    return v == SR_ERR_SURFACE_CONFIG && _fk_cfg_n == 0 && _fk_rel_n == 1 && _fk_rel_s == &_fk_recs;
 }
 
 # 1 when current_texture on w is Err(SurfaceTexture) with code on mabda's error channel, mabda asked once.
@@ -209,6 +233,11 @@ fn fk_no_frame(w, code): i64 {
     var t, v = SrWindow_current_texture(w);
     _fk_acq_err = 0;
     return is_ok(t) == 0 && v == SR_ERR_SURFACE_TEXTURE && gpu_last_error() == code && _fk_acq_n == 1;
+}
+
+# 1 when the last new_with_gpu was Err(SurfaceConfig) and released the surface it made, once.
+fn fk_failed_released(t, v): i64 {
+    return is_ok(t) == 0 && v == SR_ERR_SURFACE_CONFIG && _fk_rel_n == 1 && _fk_rel_s == &_fk_recs;
 }
 
 # Runs soorat's checks of the surface glue.
@@ -222,72 +251,87 @@ fn main() {
     var rgba_s = mabda_texfmt_to_wgpu(MABDA_TEXFMT_RGBA8_SRGB);
     var rgba16f = mabda_texfmt_to_wgpu(MABDA_TEXFMT_RGBA16F);
 
-    test_group("cyrius: mabda's layouts the test and the port rely on");
+    test_group("cyrius: mabda's layouts the test relies on");
     assert_eq(GPU_CONTEXT_SIZE, 208, "a context is 208 bytes (_fk_ctx)");
-    assert_eq(BACKEND_SIZE, 632, "a backend is 632 bytes (_fk_be)");
+    assert_eq(BACKEND_SIZE, 656, "a backend is 656 bytes (_fk_be; mabda 4.5.1)");
     assert_eq(GPU_SURFACE_CAPS_SIZE, 168, "the capabilities record is 168 bytes (new_with_gpu's)");
     assert_eq(SR_PRESENT_MODE_AUTO_VSYNC, GPU_PRESENT_AUTO_VSYNC, "AutoVsync is mabda's GPU_PRESENT_AUTO_VSYNC");
     assert_eq(SR_PRESENT_MODE_AUTO_NO_VSYNC, GPU_PRESENT_AUTO_NO_VSYNC, "AutoNoVsync is GPU_PRESENT_AUTO_NO_VSYNC");
     var caps: u8[168];
     memset(&caps, 0, 168);
     fk_reset();
-    fk_fmts(1, FK_WGPU_RGB10A2_UNORM, 0, 0);
-    _fk_caps(0, &caps);
-    assert_eq(gpu_surface_caps_format_count(&caps), 1, "the fake's format count, read by mabda");
-    assert_eq(gpu_surface_caps_format(&caps, 0), 0 - 1, "RGB10A2Unorm has no mabda id");
-    assert_eq(_sr_surface_alpha_count(&caps), 1, "the alpha mode count at +128");
+    fk_fmts(2, FK_WGPU_RGBA16_UNORM, FK_WGPU_RGB10A2_UNORM, 0);
+    _fk_caps_of(0, 0, &caps);
+    assert_eq(gpu_surface_caps_format(&caps, 0), 0 - 1, "RGBA16Unorm has no mabda id");
+    assert_eq(gpu_surface_caps_format(&caps, 1), MABDA_TEXFMT_RGB10A2, "RGB10A2Unorm is named since 4.5.1");
+    assert_eq(gpu_surface_caps_alpha_mode_count(&caps), 2, "the fake's alpha modes, read by mabda");
+    assert_eq(gpu_surface_caps_alpha_mode(&caps, 0), GPU_ALPHA_PREMULTIPLIED, "Premultiplied listed first");
 
     test_group("cyrius: new_with_gpu configures Rust's choice");
     fk_reset();
     var t0, w0 = SrWindow_new_with_gpu(&_fk_ctx, 0xD15, 0x5E7, 800, 600, &cfg);
     assert(is_ok(t0) == 1, "Ok");
-    assert(_fk_create_n == 1 && _fk_display == 0xD15 && _fk_surface == 0x5E7,
-      "the surface made once, from the application's wl_display and wl_surface");
-    assert(_fk_cfg_n == 1 && _fk_cfg_w == 800 && _fk_cfg_h == 600, "configured once at 800 x 600");
+    assert(_fk_new_n == 1 && _fk_display == 0xD15 && _fk_surface == 0x5E7,
+      "a surface of its own made once, from the application's wl_display and wl_surface");
+    assert_eq(_fk_caps_s, &_fk_recs, "the capabilities of that surface");
+    assert(_fk_cfg_n == 1 && _fk_cfg_s == &_fk_recs, "that surface configured once");
+    assert(_fk_cfg_w == 800 && _fk_cfg_h == 600, "at 800 x 600");
     assert_eq(_fk_cfg_fmt, MABDA_TEXFMT_BGRA8_SRGB, "BGRA8 then BGRA8 sRGB: the sRGB one");
     assert_eq(_fk_cfg_mode, GPU_PRESENT_AUTO_VSYNC, "vsync: AutoVsync, for mabda to resolve");
+    assert_eq(_fk_cfg_alpha, GPU_ALPHA_PREMULTIPLIED,
+      "the first alpha mode listed, Premultiplied (not Opaque, not Auto)");
     var win: *SrWindow = _sr_as_win(w0);
-    assert(win.gpu == &_fk_ctx && win.surface == &_fk_rec, "gpu: the context; surface: mabda's record");
+    assert(win.gpu == &_fk_ctx && win.surface == &_fk_recs, "gpu: the context; surface: its own record");
     var sc: *SrSurfaceConfig = _sr_as_scfg(win.surface_config);
     assert(sc.format == MABDA_TEXFMT_BGRA8_SRGB && sc.present_mode == SR_PRESENT_MODE_AUTO_VSYNC,
       "surface_config: the format and the present mode asked for");
+    assert_eq(sc.alpha_mode, GPU_ALPHA_PREMULTIPLIED, "surface_config: the alpha mode");
     assert_eq(SrWindow_format(w0), MABDA_TEXFMT_BGRA8_SRGB, "format()");
     var sw0, sh0 = SrWindow_size(w0);
     assert(sw0 == 800 && sh0 == 600, "size(): (800, 600)");
+    assert_eq(_fk_rel_n, 0, "nothing released");
 
-    test_group("cyrius: one surface a context (mabda 4.5.0, L39)");
-    var t1, v1 = SrWindow_new_with_gpu(&_fk_ctx, 0xD16, 0x5E8, 64, 64, &cfg);
-    assert(is_ok(t1) == 0 && v1 == SR_ERR_SURFACE_CONFIG, "a second window on the context: Err(SurfaceConfig)");
-    assert_eq(_fk_cfg_n, 1, "and nothing configured");
+    test_group("cyrius: windows share a context, each with its own surface");
+    var t1, w1 = SrWindow_new_with_gpu(&_fk_ctx, 0xD16, 0x5E8, 320, 240, &cfg);
+    assert(is_ok(t1) == 1, "a second window on the same context: Ok");
+    var win1: *SrWindow = _sr_as_win(w1);
+    assert(win1.gpu == &_fk_ctx && win1.surface == &_fk_recs + 32, "the same context, a surface of its own");
+    assert(_fk_new_n == 2 && _fk_surface == 0x5E8, "made from its own wl_surface");
+    assert(_fk_cfg_s == &_fk_recs + 32 && _fk_cfg_w == 320, "configured on its own surface");
+    var sw1, sh1 = SrWindow_size(w1);
+    assert(sw1 == 320 && sh1 == 240, "its own size");
+    SrWindow_drop(w1);
+    assert(_fk_rel_n == 1 && _fk_rel_s == &_fk_recs + 32, "dropping it releases only its surface");
+    _fk_rel_n = 0;
 
     test_group("cyrius: resize");
     assert_eq(SrWindow_resize(w0, 0, 480), SR_ERR_NONE, "a zero width: skipped");
     assert_eq(SrWindow_resize(w0, 640, 0), SR_ERR_NONE, "a zero height: skipped");
     assert_eq(_fk_rs_n, 0, "mabda not asked");
-    var sw1, sh1 = SrWindow_size(w0);
-    assert(sw1 == 800 && sh1 == 600, "the size unchanged");
-    assert_eq(SrWindow_resize(w0, 1024, 768), SR_ERR_NONE, "1024 x 768: done");
-    assert(_fk_rs_n == 1 && _fk_rs_s == &_fk_rec && _fk_rs_w == 1024 && _fk_rs_h == 768,
-      "mabda resized the window's surface once");
     var sw2, sh2 = SrWindow_size(w0);
-    assert(sw2 == 1024 && sh2 == 768, "size(): (1024, 768)");
+    assert(sw2 == 800 && sh2 == 600, "the size unchanged");
+    assert_eq(SrWindow_resize(w0, 1024, 768), SR_ERR_NONE, "1024 x 768: done");
+    assert(_fk_rs_n == 1 && _fk_rs_s == &_fk_recs && _fk_rs_w == 1024 && _fk_rs_h == 768,
+      "mabda resized the window's surface once");
+    var sw3, sh3 = SrWindow_size(w0);
+    assert(sw3 == 1024 && sh3 == 768, "size(): (1024, 768)");
     assert_eq(SrWindow_format(w0), MABDA_TEXFMT_BGRA8_SRGB, "the format unchanged");
     _fk_rs_rc = GPU_ERR_SURFACE_CONFIG;
     assert_eq(SrWindow_resize(w0, 320, 200), SR_ERR_SURFACE_CONFIG, "the backend refuses: Err(SurfaceConfig)");
     _fk_rs_rc = 0;
-    var sw3, sh3 = SrWindow_size(w0);
-    assert(sw3 == 1024 && sh3 == 768, "and the size is the surface's, not the refused one (Rust stores it)");
+    var sw4, sh4 = SrWindow_size(w0);
+    assert(sw4 == 1024 && sh4 == 768, "and the size is the surface's, not the refused one (Rust stores it)");
     _fk_rs_n = 0;
     assert_eq(SrWindow_resize(w0, 8193, 768), SR_ERR_SURFACE_CONFIG, "a width past 8192: mabda refuses");
     assert_eq(SrWindow_resize(w0, 0 - 4, 768), SR_ERR_SURFACE_CONFIG, "a negative width: mabda refuses");
     assert_eq(_fk_rs_n, 0, "before the backend is asked");
-    var sw4, sh4 = SrWindow_size(w0);
-    assert(sw4 == 1024 && sh4 == 768, "the size unchanged");
+    var sw5, sh5 = SrWindow_size(w0);
+    assert(sw5 == 1024 && sh5 == 768, "the size unchanged");
 
     test_group("cyrius: current_texture");
     var t2, f2 = SrWindow_current_texture(w0);
     assert(is_ok(t2) == 1 && f2 == &_fk_frame, "Ok(mabda's frame)");
-    assert(_fk_acq_n == 1 && _fk_acq_s == &_fk_rec, "acquired from the window's surface");
+    assert(_fk_acq_n == 1 && _fk_acq_s == &_fk_recs, "acquired from the window's surface");
     assert(fk_no_frame(w0, GPU_ERR_SURFACE_TIMEOUT) == 1,
       "timeout: Err(SurfaceTexture), the reason on mabda's channel");
     assert(fk_no_frame(w0, GPU_ERR_SURFACE_OUTDATED) == 1, "outdated: Err(SurfaceTexture), the reason kept");
@@ -295,12 +339,8 @@ fn main() {
 
     test_group("cyrius: drop releases the surface, not the context");
     SrWindow_drop(w0);
-    assert(_fk_rel_n == 1 && _fk_rel_s == &_fk_rec, "mabda released the window's surface once");
-    assert_eq(gpu_ctx_wgpu_surface_handle(&_fk_ctx), 0, "the context has no surface left");
+    assert(_fk_rel_n == 1 && _fk_rel_s == &_fk_recs, "mabda released the window's surface once");
     assert_eq(gpu_ctx_backend(&_fk_ctx), &_fk_be, "the context itself kept");
-    var t3, w3 = SrWindow_new_with_gpu(&_fk_ctx, 0xD16, 0x5E8, 64, 64, &cfg);
-    assert(is_ok(t3) == 1 && _fk_display == 0xD16, "a new window on the context after the drop");
-    SrWindow_drop(w3);
     assert_eq(SrWindow_drop(0), 0, "dropping 0 is a no-op");
 
     test_group("cyrius: the format: the first sRGB, else the first");
@@ -309,12 +349,14 @@ fn main() {
     assert_eq(fk_pick(3, rgba16f, rgba_s, bgra_s, &cfg), MABDA_TEXFMT_RGBA8_SRGB, "the first sRGB, not the first");
     assert_eq(fk_pick(2, rgba, bgra, 0, &cfg), MABDA_TEXFMT_RGBA8, "no sRGB: the first");
     assert_eq(fk_pick(1, rgba16f, 0, 0, &cfg), MABDA_TEXFMT_RGBA16F, "one format: it");
-    assert_eq(fk_pick(2, FK_WGPU_RGB10A2_UNORM, bgra, 0, &cfg), MABDA_TEXFMT_BGRA8,
-      "a format mabda can't name is skipped (L40; Rust would take it)");
-    assert_eq(fk_pick(2, FK_WGPU_RGB10A2_UNORM, bgra_s, 0, &cfg), MABDA_TEXFMT_BGRA8_SRGB,
+    assert_eq(fk_pick(2, FK_WGPU_RGB10A2_UNORM, bgra, 0, &cfg), MABDA_TEXFMT_RGB10A2,
+      "RGB10A2 first, no sRGB: RGB10A2, as Rust (mabda 4.5.1 names it)");
+    assert_eq(fk_pick(2, FK_WGPU_RGBA16_UNORM, bgra, 0, &cfg), MABDA_TEXFMT_BGRA8,
+      "a format mabda can't name is skipped (RGBA16Unorm; Rust would take it)");
+    assert_eq(fk_pick(2, FK_WGPU_RGBA16_UNORM, bgra_s, 0, &cfg), MABDA_TEXFMT_BGRA8_SRGB,
       "and the sRGB one wins over it as in Rust");
-    assert_eq(fk_pick(0, 0, 0, 0, &cfg), 0 - 1, "no formats: Err(SurfaceConfig), nothing configured");
-    assert_eq(fk_pick(1, FK_WGPU_RGB10A2_UNORM, 0, 0, &cfg), 0 - 1, "none mabda can name: Err(SurfaceConfig)");
+    assert_eq(fk_pick(0, 0, 0, 0, &cfg), 0 - 1, "no formats: Err(SurfaceConfig), nothing configured, released");
+    assert_eq(fk_pick(1, FK_WGPU_RGBA16_UNORM, 0, 0, &cfg), 0 - 1, "none mabda can name: the same");
 
     test_group("cyrius: the size: a zero side is 1, as Rust's max(1)");
     assert(fk_sized(0, 0, 1, 1, &cfg) == 1, "0 x 0 configures 1 x 1");
@@ -322,10 +364,10 @@ fn main() {
     assert(fk_sized(800, 0, 800, 1, &cfg) == 1, "800 x 0 configures 800 x 1");
     assert(fk_sized(1, 1, 1, 1, &cfg) == 1, "1 x 1");
     assert(fk_sized(8192, 8192, 8192, 8192, &cfg) == 1, "8192 x 8192, the device's limit");
-    assert(fk_refused_early(8193, 600, &cfg) == 1, "8193 wide: Err(SurfaceConfig) before the surface is made");
-    assert(fk_refused_early(800, 8193, &cfg) == 1, "8193 high: the same");
-    assert(fk_refused_early(0 - 1, 600, &cfg) == 1, "a negative width, no u32: the same");
-    assert(fk_refused_early(800, 0 - 1, &cfg) == 1, "a negative height: the same");
+    assert(fk_refused_size(8193, 600, &cfg) == 1, "8193 wide: Err(SurfaceConfig), the surface released");
+    assert(fk_refused_size(800, 8193, &cfg) == 1, "8193 high: the same");
+    assert(fk_refused_size(0 - 1, 600, &cfg) == 1, "a negative width, no u32: the same");
+    assert(fk_refused_size(800, 0 - 1, &cfg) == 1, "a negative height: the same");
 
     test_group("cyrius: the present mode follows vsync");
     var nv: u8[48];
@@ -340,30 +382,31 @@ fn main() {
     assert_eq(sc4.present_mode, SR_PRESENT_MODE_AUTO_NO_VSYNC, "surface_config's present mode");
     SrWindow_drop(w4);
 
-    test_group("cyrius: each failure is Err(SurfaceConfig)");
+    test_group("cyrius: each failure is Err(SurfaceConfig), the surface released");
     fk_reset();
-    _fk_create_rc = GPU_ERR_SURFACE_CONFIG;
+    _fk_new_refuse = 1;
     var t5, v5 = SrWindow_new_with_gpu(&_fk_ctx, 0xD15, 0x5E7, 64, 32, &cfg);
     assert(is_ok(t5) == 0 && v5 == SR_ERR_SURFACE_CONFIG && _fk_cfg_n == 0, "no surface made");
+    assert_eq(_fk_rel_n, 0, "and nothing to release");
     fk_reset();
     var t6, v6 = SrWindow_new_with_gpu(&_fk_ctx, 0, 0x5E7, 64, 32, &cfg);
-    assert(is_ok(t6) == 0 && v6 == SR_ERR_SURFACE_CONFIG && _fk_create_n == 0, "a null wl_display: mabda refuses");
+    assert(is_ok(t6) == 0 && v6 == SR_ERR_SURFACE_CONFIG && _fk_new_n == 0, "a null wl_display: mabda refuses");
     fk_reset();
     _fk_caps_rc = GPU_ERR_SURFACE_CONFIG;
     var t7, v7 = SrWindow_new_with_gpu(&_fk_ctx, 0xD15, 0x5E7, 64, 32, &cfg);
-    assert(is_ok(t7) == 0 && v7 == SR_ERR_SURFACE_CONFIG && _fk_cfg_n == 0, "the capabilities refused, though written");
+    assert(fk_failed_released(t7, v7) == 1 && _fk_cfg_n == 0, "the capabilities refused, though written");
     fk_reset();
     _fk_nalpha = 0;
     var t8, v8 = SrWindow_new_with_gpu(&_fk_ctx, 0xD15, 0x5E7, 64, 32, &cfg);
-    assert(is_ok(t8) == 0 && v8 == SR_ERR_SURFACE_CONFIG && _fk_cfg_n == 0, "no alpha mode (Rust's check)");
+    assert(fk_failed_released(t8, v8) == 1 && _fk_cfg_n == 0, "no alpha mode (Rust's check)");
     fk_reset();
-    _fk_cfg_refuse = 1;
+    _fk_cfg_rc = GPU_ERR_SURFACE_CONFIG;
     var t9, v9 = SrWindow_new_with_gpu(&_fk_ctx, 0xD15, 0x5E7, 64, 32, &cfg);
-    assert(is_ok(t9) == 0 && v9 == SR_ERR_SURFACE_CONFIG && _fk_cfg_n == 1, "the configuration refused");
+    assert(fk_failed_released(t9, v9) == 1 && _fk_cfg_n == 1, "the configuration refused");
     fk_reset();
     memset(&_fk_be, 0, BACKEND_SIZE);
     var t10, v10 = SrWindow_new_with_gpu(&_fk_ctx, 0xD15, 0x5E7, 64, 32, &cfg);
-    assert(is_ok(t10) == 0 && v10 == SR_ERR_SURFACE_CONFIG, "a backend without Wayland surfaces");
+    assert(is_ok(t10) == 0 && v10 == SR_ERR_SURFACE_CONFIG, "a backend without window surfaces");
     assert_eq(gpu_last_error(), GPU_ERR_NOT_IMPLEMENTED, "mabda's reason kept");   #skip-lint
     gpu_error_clear();
     return assert_summary();
