@@ -1,0 +1,99 @@
+# gpu_grid.cyr — Rust 1.2.0's examples/basic.rs sprite grid offscreen, on a real device (scripts/gpu_test.sh grid; M9
+# part d), on mabda's @public API.
+#
+# **Class G, the M9 decision (ADR 0003 #7):** each byte an sRGB store writes lies within 0.6 of 255 × sRGB(x), computed
+# exactly. The grid is drawn as the example draws it (tests/grid_scene.cyr: the same sprites, colours and z-sort; the
+# white pixel texture; a CORNFLOWER_BLUE clear) into a 1280 × 720 target, the example's window size, in RGBA8 sRGB and
+# in BGRA8 sRGB (the surface format the dev box's compositor lists first). Every pixel is read back and checked against
+# the bytes scripts/oracle/gen_grid.py derives (tests/grid_cases.cyr): its owner's three channels each within their
+# range, alpha 255. Coverage is M6's rule (sprites on whole pixels); the colours reach the store unchanged within the
+# interpolation assumption (the script's docstring). The colours themselves are class A: soorat's equal the script's
+# bit for bit. The same grid presented to a window is tests/gpu_window.cyr's.
+
+include "tests/lib.cyr"
+include "src/compute.cyr"
+include "src/texture.cyr"
+include "src/sprite_pipeline.cyr"
+include "tests/grid_cases.cyr"
+include "tests/grid_scene.cyr"
+
+var _gg_ctx = 0;
+
+# Prints the C string s and a newline (println prints an i64 argument as a number).
+fn gg_puts(s) {
+    print(s, strlen(s));
+    println("");
+    return 0;
+}
+
+# 1 when mabda's error channel is clear, else 0 (its message printed); then clears it.
+fn gg_clean(): i64 {
+    if (gpu_last_error() == GPU_ERR_NONE) { return 1; }
+    print("    mabda: ", 11);
+    gg_puts(gpu_last_error_message());
+    gpu_error_clear();
+    return 0;
+}
+
+# The grid drawn into a 1280 × 720 target of fmt (an sRGB format; bgra 1 for BGRA8 sRGB) and checked pixel by pixel.
+fn gg_grid(fmt, bgra) {
+    var ctx = _gg_ctx;
+    gpu_error_clear();
+    var w = 1280;
+    var h = 720;
+    var rt = gpu_render_target_create(ctx, w, h, fmt, 1);
+    var pt, p = SrSpritePipeline_new(ctx, fmt);
+    assert(rt != 0 && is_ok(pt) == 1, "a 1280 x 720 target and a sprite pipeline in its format");
+    if (rt == 0 || is_ok(pt) != 1) { return 0; }
+    assert_eq(SrSpritePipeline_update_projection(p, ctx, _sr_i64_to_f32(w), _sr_i64_to_f32(h)), 1,
+      "projection 1280 x 720");
+    var wt, white = SrTexture_white_pixel(ctx);
+    var lt, layout = SrSpritePipeline_texture_bind_group_layout(p);
+    assert(is_ok(wt) == 1 && is_ok(lt) == 1, "the white pixel and the texture layout");
+    var bg = SrTexture_bind_group(white, ctx, layout);
+    var b = SrSpriteBatch_with_capacity(25);
+    grid_batch(b);
+    assert_eq(SrSpriteBatch_len(b), 25, "25 sprites");
+    var s: u8[24];
+    assert_eq(SrSpritePipeline_draw(p, ctx, rt, b, bg, SR_COLOR_CORNFLOWER_BLUE, &s), 0,
+      "drawn, cleared to CORNFLOWER_BLUE");
+    var n = w * h * 4;
+    var px = fl_alloc(n);
+    assert(px != 0, "a readback buffer");
+    if (px != 0) {
+        memset(px, 0x55, n);
+        assert_eq(gpu_render_target_read(ctx, rt, px, n), 0, "read back");
+        assert_eq(grid_bad_pixels(px, w, h, bgra), 0, "class G: all 921,600 pixels within their bytes (the 0.6 bound)");
+        fl_free(px);
+    }
+    assert(gg_clean() == 1, "no error");
+    SrSpriteBatch_drop(b);
+    gpu_bind_group_release(ctx, bg);
+    SrTexture_drop(ctx, white);
+    SrSpritePipeline_drop(ctx, p);
+    gpu_render_target_release(ctx, rt);
+    return 0;
+}
+
+# Runs the grid's checks.
+fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
+    wgpu_ffi_init_table(fn_table_ptr);
+    if (preinit_ptr == 0) {
+        println("gpu_grid: no adapter");
+        return 77;
+    }
+    var rt, ctx = gpu_context_from_preinit(preinit_ptr);
+    if (ctx == 0) {
+        println("gpu_grid: no context");
+        return 77;
+    }
+    _gg_ctx = ctx;
+    test_group("cyrius: the example's colours are the script's (class A)");
+    assert_eq(grid_colours_match(), 1, "25 lerps and CORNFLOWER_BLUE equal gen_grid.py's bit for bit");
+    test_group("cyrius: basic.rs's grid into an RGBA8 sRGB target");
+    gg_grid(MABDA_TEXFMT_RGBA8_SRGB, 0);
+    test_group("cyrius: basic.rs's grid into a BGRA8 sRGB target (the surface's format)");
+    gg_grid(MABDA_TEXFMT_BGRA8_SRGB, 1);
+    gpu_context_release(ctx);
+    return assert_summary();
+}

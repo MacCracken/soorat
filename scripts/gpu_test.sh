@@ -14,7 +14,18 @@
 # The launcher is the pinned tag's (`git show`), so the program and the launcher always agree with lib/mabda.cyr.
 # A program that finds no adapter exits 77; that counts as a failure here, because this gate runs on the dev box.
 #
+# mabda's Wayland client bundle (4.5.1, L36) comes from the same tag, to build/gpu/mabda-wlclient.cyr, which the window
+# programs include. It is never a [deps.mabda] module: `cyrius build --features gpu` would prepend it to every gpu
+# compile (the maintainer's M9 decision). A window program with no compositor to run against (a tty) prints SKIP and
+# exits 0; run it from a Wayland session (Hyprland on the dev box) for the real thing.
+#
+# `--example NAME ...` builds examples/NAME.cyr instead, the ported Rust examples (rust-old/examples/), the same way
+# but without the [embed] module (an example includes the shipped bundle, dist/soorat-gpu.cyr, which carries the
+# shaders), and runs each attached to the terminal with no timeout: an example runs until its window is closed. Its
+# output is logged to build/logs/example-NAME-<UTC timestamp>.log too.
+#
 # Usage, from anywhere:  sh scripts/gpu_test.sh [name ...]      (default: every tests/gpu_*.cyr)
+#                        sh scripts/gpu_test.sh --example NAME ...
 # Needs: cyrius 6.7.18 (cycc), gcc, objcopy, git, python3, and mabda's checkout beside this one ($MABDA, default
 # ../mabda) with its static wgpu-native in deps/wgpu-native (mabda's deps/fetch-wgpu.sh). Logs:
 # build/logs/gpu-<name>-<UTC timestamp>.log, written before the result is printed.
@@ -32,6 +43,7 @@ TS=$(date -u +%Y%m%dT%H%M%SZ)
 [ -n "$TAG" ] || { echo "gpu_test.sh: no [deps.mabda] tag in cyrius.cyml" >&2; exit 2; }
 [ -f "$WGPU/lib/libwgpu_native.a" ] || { echo "gpu_test.sh: no $WGPU/lib/libwgpu_native.a (run mabda's deps/fetch-wgpu.sh)" >&2; exit 2; }
 git -C "$MABDA" show "$TAG:deps/wgpu_main.c" > "$OUT/wgpu_main.c"
+git -C "$MABDA" show "$TAG:dist/mabda-wlclient.cyr" > "$OUT/mabda-wlclient.cyr"
 gcc -c "$OUT/wgpu_main.c" -I"$MABDA/deps" -I"$WGPU/include" -Wall -Wextra -Werror -o "$OUT/wgpu_main.o"
 
 # The stdlib leaves of [deps] and [test], in order, then thread_local.
@@ -59,16 +71,27 @@ open(sys.argv[1], "w", encoding="ascii").write("".join(out))
 PY
 LOCALIZE="-L memcpy -L memset -L memchr -L strlen -L strchr -L strstr -L memeq -L atoi -L print_num -L println"
 
+example=0
+if [ "${1:-}" = "--example" ]; then
+    example=1
+    shift
+    [ $# -gt 0 ] || { echo "gpu_test.sh: --example needs a name (examples/NAME.cyr)" >&2; exit 2; }
+fi
 names=${*:-$(for f in tests/gpu_*.cyr; do basename "$f" .cyr | sed 's/^gpu_//'; done)}
 failed=0
 for n in $names; do
-    src="tests/gpu_$n.cyr"
+    if [ "$example" -eq 1 ]; then
+        src="examples/$n.cyr"
+        log="$LOGS/example-$n-$TS.log"
+    else
+        src="tests/gpu_$n.cyr"
+        log="$LOGS/gpu-$n-$TS.log"
+    fi
     [ -f "$src" ] || { echo "gpu_test.sh: no $src" >&2; exit 2; }
-    log="$LOGS/gpu-$n-$TS.log"
     {
         echo "object;"
         for l in $LEAVES; do echo "include \"lib/$l.cyr\""; done
-        echo "include \"$OUT/embeds.cyr\""
+        [ "$example" -eq 1 ] || echo "include \"$OUT/embeds.cyr\""
         echo "include \"$src\""
     } > "$OUT/$n.unit.cyr"
     if ! cycc < "$OUT/$n.unit.cyr" > "$OUT/$n.o" 2> "$OUT/$n.cycc.log"; then
@@ -80,11 +103,19 @@ for n in $names; do
     # shellcheck disable=SC2086
     objcopy $LOCALIZE "$OUT/$n.o"
     gcc "$OUT/wgpu_main.o" "$OUT/$n.o" "$WGPU/lib/libwgpu_native.a" -lpthread -ldl -lm -o "$OUT/$n"
+    if [ "$example" -eq 1 ]; then
+        set +e
+        { "./$OUT/$n" 2>&1; echo $? > "$OUT/$n.rc"; } | tee "$log"
+        rc=$(cat "$OUT/$n.rc")
+        set -e
+        if [ "$rc" -eq 0 ]; then echo "=== example $n: ok ($log)"; else echo "=== example $n: FAILED, exit $rc ($log)"; failed=$((failed + 1)); fi
+        continue
+    fi
     set +e
     timeout 300 "./$OUT/$n" > "$log" 2>&1
     rc=$?
     set -e
-    grep -E '^=== |passed|FAIL' "$log" | sed 's/^/    /'
+    grep -E '^=== |passed|FAIL|SKIP' "$log" | sed 's/^/    /'
     if [ "$rc" -eq 0 ]; then
         echo "=== gpu $n: ok ($log)"
     else

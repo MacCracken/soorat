@@ -115,9 +115,15 @@ may contain Rust. `rust-old/` stays until the port is finished.
        - **sRGB stores:** WebGPU and Vulkan give no numeric bound for the linear → sRGB encode on store. One more
          assumption is stated with the tests: each stored byte lies within 0.6 of 255 × sRGB(x), computed exactly. That
          is the bound Direct3D 11.3 publishes for FLOAT → SRGB, measured on the integer side. It decides the presented
-         frame: the ported example's sprite grid, which is the `sprite_grid` scene waiting since M6. Its colours reach
-         the store unchanged: a constant per sprite (the interpolation assumption) times a white texel (x·1 = x). Not
-         chosen: either neighbour (within 1, the unorm rule); avoiding sRGB with a linear surface format.
+         frame: the ported example's sprite grid (Rust's `examples/basic.rs`). Its colours reach the store unchanged: a
+         constant per sprite (the interpolation assumption) times a white texel (x·1 = x), opaque. Not chosen: either
+         neighbour (within 1, the unorm rule); avoiding sRGB with a linear surface format.
+       - **Corrected at M9 part d** (the maintainer, 2026-12-03): the text above first called the example's grid "the
+         `sprite_grid` scene waiting since M6". They differ. The corpus's `sprite_grid` (`scenes.json`) has an sRGB atlas
+         with grey and coloured texels, translucent tints and a rotated sprite, so it also needs bounds for sRGB decoding
+         on sampling and for the blend arithmetic, which are not decided. Part d checks the example's grid
+         (`scripts/oracle/gen_grid.py`), offscreen and presented; the corpus scene stays pending until those two are
+         decided.
        - **The window:** the end-to-end test and the example open their Wayland window with mabda's client, shipped
          by mabda as a test and example support bundle (L36). Until it ships, the surface glue is checked against
          mabda's backend slots installed as fakes, as mabda's own tests do. Not chosen: the shared window library (L15);

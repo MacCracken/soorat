@@ -1,0 +1,122 @@
+# grid_scene.cyr — Rust 1.2.0's examples/basic.rs sprite grid for the GPU tests (M9 part d): the batch built with the
+# example's own calls, and every pixel of an image checked against the bytes scripts/oracle/gen_grid.py derives
+# (tests/grid_cases.cyr, which the including program includes first). Included by tests/gpu_grid.cyr (offscreen) and
+# tests/gpu_window.cyr (the presented frame); examples/basic.cyr builds the same grid.
+
+# basic.rs's 25 sprites into the batch b, sorted by z as the example sorts them: for row and col 0–4, a 64 × 64 sprite
+# at (100 + 80·col, 100 + 80·row) tinted Color::RED.lerp(Color::BLUE, (row·5 + col) as f32 / 24.0), z-order row.
+fn grid_batch(b) {
+    var s: u8[68];
+    var c: u8[16];
+    var row = 0;
+    while (row < 5) {
+        var col = 0;
+        while (col < 5) {
+            var t = _sr_f32_div(_sr_i64_to_f32(row * 5 + col), _sr_i64_to_f32(24));
+            SrColor_lerp(SR_COLOR_RED, SR_COLOR_BLUE, t, &c);
+            SrSprite_new(_sr_i64_to_f32(100 + col * 80), _sr_i64_to_f32(100 + row * 80), _sr_i64_to_f32(64),
+              _sr_i64_to_f32(64), &s);
+            SrSprite_with_color(&s, &c);
+            SrSprite_with_z_order(&s, row);
+            SrSpriteBatch_push(b, &s);
+            col = col + 1;
+        }
+        row = row + 1;
+    }
+    SrSpriteBatch_sort_by_z(b);
+    return b;
+}
+
+# 1 when the sprite colours grid_batch builds, and SR_COLOR_CORNFLOWER_BLUE, equal grid_colour's bit for bit (class A).
+fn grid_colours_match(): i64 {
+    var c: u8[16];
+    var want: u8[32];
+    var k = 0;
+    while (k < 25) {
+        var t = _sr_f32_div(_sr_i64_to_f32(k), _sr_i64_to_f32(24));
+        SrColor_lerp(SR_COLOR_RED, SR_COLOR_BLUE, t, &c);
+        grid_colour(k, &want);
+        var ch = 0;
+        while (ch < 4) {
+            if (load32(&c + ch * 4) != load64(&want + ch * 8)) { return 0; }
+            ch = ch + 1;
+        }
+        k = k + 1;
+    }
+    grid_colour(25, &want);
+    var ch2 = 0;
+    while (ch2 < 4) {
+        if (load32(SR_COLOR_CORNFLOWER_BLUE + ch2 * 4) != load64(&want + ch2 * 8)) { return 0; }
+        ch2 = ch2 + 1;
+    }
+    return 1;
+}
+
+# The sprite (k = row·5 + col) whose rectangle holds the centre of pixel (x, y), or 25 for the clear. Sprites sit on
+# whole pixels, so the centre (x + ½, y + ½) is inside exactly when 100 + 80·col ≤ x < 164 + 80·col (and so for y).
+fn grid_owner(x, y): i64 {
+    if (x < 100 || y < 100) { return 25; }
+    var cx = (x - 100) / 80;
+    var cy = (y - 100) / 80;
+    if (cx > 4 || cy > 4) { return 25; }
+    if ((x - 100) % 80 >= 64 || (y - 100) % 80 >= 64) { return 25; }
+    return cy * 5 + cx;
+}
+
+# The number of pixels of the w × h image at px (4 bytes each, rows w·4 bytes apart; B, G, R, A when bgra is 1, else
+# R, G, B, A) whose channels lie outside the bytes grid_range allows their owner, or whose alpha isn't 255. The first
+# three are printed.
+fn grid_bad_pixels(px, w, h, bgra): i64 {
+    var rng: u8[1248];
+    var k = 0;
+    while (k < 26) {
+        grid_range(k, &rng + k * 48);
+        k = k + 1;
+    }
+    var ri = 0;
+    var bi = 2;
+    if (bgra == 1) {
+        ri = 2;
+        bi = 0;
+    }
+    var bad = 0;
+    var y = 0;
+    while (y < h) {
+        var x = 0;
+        while (x < w) {
+            var p = px + (y * w + x) * 4;
+            var r = &rng + grid_owner(x, y) * 48;
+            var v0 = load8(p + ri);
+            var v1 = load8(p + 1);
+            var v2 = load8(p + bi);
+            var ok = 1;
+            if (v0 < load64(r) || v0 > load64(r + 8)) { ok = 0; }
+            if (v1 < load64(r + 16) || v1 > load64(r + 24)) { ok = 0; }
+            if (v2 < load64(r + 32) || v2 > load64(r + 40)) { ok = 0; }
+            if (load8(p + 3) != 255) { ok = 0; }
+            if (ok == 0) {
+                if (bad < 3) {
+                    print("    pixel (", 11);
+                    print_num(x);
+                    print(", ", 2);
+                    print_num(y);
+                    print("): r g b a ", 11);
+                    print_num(v0);
+                    print(" ", 1);
+                    print_num(v1);
+                    print(" ", 1);
+                    print_num(v2);
+                    print(" ", 1);
+                    print_num(load8(p + 3));
+                    print(", owner ", 8);
+                    print_num(grid_owner(x, y));
+                    println("");
+                }
+                bad = bad + 1;
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return bad;
+}

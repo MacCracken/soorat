@@ -1,0 +1,128 @@
+# basic.cyr — Rust 1.2.0's examples/basic.rs, ported (M9 part d): open a window and render coloured sprites.
+#
+# Run it from a Wayland session (Hyprland on the dev box):  sh scripts/gpu_test.sh --example basic
+# It runs until the window is closed. With no compositor to run against (a tty) it says so and exits 0.
+#
+# The application owns the window (D5). Rust's `run` opened a winit window and drove the event loop; here the program
+# opens its window with mabda's Wayland client (the `dist/mabda-wlclient.cyr` support bundle, mabda 4.5.1), hands
+# soorat the wl_display and wl_surface, and runs the loop itself: a frame, then the client's event pump, until the
+# compositor asks the window to close. A new configure size is a resize, as winit's Resized event was.
+#
+# A consumer includes its vendored bundles, lib/soorat-gpu.cyr and lib/mabda-wlclient.cyr. In this repository they are
+# dist/soorat-gpu.cyr (`cyrius distlib --all`) and build/gpu/mabda-wlclient.cyr (scripts/gpu_test.sh takes it from
+# [deps.mabda]'s tag). The program links with mabda's wgpu launcher, which calls mabda_main.
+
+include "dist/soorat-gpu.cyr"
+include "build/gpu/mabda-wlclient.cyr"
+
+# Prints the C string s and a newline.
+fn say(s) {
+    print(s, strlen(s));
+    println("");
+    return 0;
+}
+
+# The example's frame: the projection for the window's size, the 5 × 5 grid of sprites tinted from red to blue, drawn
+# over a CORNFLOWER_BLUE clear and presented. A frame the surface doesn't give is skipped, as Rust's `return true`.
+fn frame(ctx, win, pipeline, bind_group) {
+    var w, h = SrWindow_size(win);
+    SrSpritePipeline_update_projection(pipeline, ctx, _sr_i64_to_f32(w), _sr_i64_to_f32(h));
+    # Build a grid of colored sprites
+    var batch = SrSpriteBatch_with_capacity(25);
+    var sprite: u8[68];
+    var color: u8[16];
+    var row = 0;
+    while (row < 5) {
+        var col = 0;
+        while (col < 5) {
+            var t = _sr_f32_div(_sr_i64_to_f32(row * 5 + col), _sr_i64_to_f32(24));
+            SrColor_lerp(SR_COLOR_RED, SR_COLOR_BLUE, t, &color);
+            SrSprite_new(_sr_i64_to_f32(100 + col * 80), _sr_i64_to_f32(100 + row * 80), _sr_i64_to_f32(64),
+              _sr_i64_to_f32(64), &sprite);
+            SrSprite_with_color(&sprite, &color);
+            SrSprite_with_z_order(&sprite, row);
+            SrSpriteBatch_push(batch, &sprite);
+            col = col + 1;
+        }
+        row = row + 1;
+    }
+    SrSpriteBatch_sort_by_z(batch);
+    var tt, output = SrWindow_current_texture(win);
+    if (is_ok(tt) == 1) {
+        var stats: u8[24];
+        SrSpritePipeline_draw(pipeline, ctx, output, batch, bind_group, SR_COLOR_CORNFLOWER_BLUE, &stats);
+        var surface: *SrWindow = _sr_as_win(win);
+        gpu_surface_present(ctx, surface.surface);
+    }
+    SrSpriteBatch_drop(batch);
+    return 0;
+}
+
+# Opens the window and renders until it is closed: 0, or 1 when the device, the window or the pipeline can't be made.
+fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
+    wgpu_ffi_init_table(fn_table_ptr);
+    if (preinit_ptr == 0) {
+        say("basic: no GPU adapter");
+        return 1;
+    }
+    var gt, ctx = gpu_context_from_preinit(preinit_ptr);
+    if (ctx == 0) {
+        say("basic: no GPU context");
+        return 1;
+    }
+    var title = "Soorat — Sprite Demo";
+    var config: u8[48];
+    SrWindowConfig_new(title, strlen(title), 1280, 720, &config);
+    var c = wlc_connect();
+    if (c == 0) {
+        say(wlc_reason());
+        say("basic: nothing to show the window on; run it from a Wayland session");
+        return 0;
+    }
+    if (c < 0) {
+        say(wlc_reason());
+        return 1;
+    }
+    var cfg: *SrWindowConfig = _sr_as_wc(&config);
+    var wl = wlc_window_new(title, cfg.width, cfg.height);
+    if (wl == 0) {
+        say(wlc_reason());
+        return 1;
+    }
+    var w = 0;
+    var h = 0;
+    wlc_window_size(wl, &w, &h);
+    var wt, win = SrWindow_new_with_gpu(ctx, wlc_display(), wlc_window_surface(wl), w, h, &config);
+    if (is_ok(wt) == 0) {
+        say("basic: Failed to configure the window surface");
+        return 1;
+    }
+    # Lazy init on first frame, in Rust; here before it.
+    var pt, pipeline = SrSpritePipeline_new(ctx, SrWindow_format(win));
+    if (is_ok(pt) == 0) {
+        say("basic: Failed to create sprite pipeline");
+        return 1;
+    }
+    var xt, white = SrTexture_white_pixel(ctx);
+    var lt, layout = SrSpritePipeline_texture_bind_group_layout(pipeline);
+    if (is_ok(xt) == 0 || is_ok(lt) == 0) {
+        say("basic: Failed to create white pixel texture");
+        return 1;
+    }
+    var bind_group = SrTexture_bind_group(white, ctx, layout);
+    while (wlc_window_closed(wl) == 0) {
+        wlc_window_size(wl, &w, &h);
+        var sw, sh = SrWindow_size(win);
+        if (w != sw || h != sh) { SrWindow_resize(win, w, h); }
+        frame(ctx, win, pipeline, bind_group);
+        wlc_pump();
+    }
+    gpu_bind_group_release(ctx, bind_group);
+    SrTexture_drop(ctx, white);
+    SrSpritePipeline_drop(ctx, pipeline);
+    SrWindow_drop(win);
+    wlc_window_destroy(wl);
+    wlc_disconnect();
+    gpu_context_release(ctx);
+    return 0;
+}

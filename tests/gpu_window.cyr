@@ -1,0 +1,260 @@
+# gpu_window.cyr — the end-to-end frame (M9 part d): SrWindow (src/surface.cyr) on a real Wayland window, presenting
+# Rust 1.2.0's examples/basic.rs sprite grid, read back before each check (scripts/gpu_test.sh window).
+#
+# The window is the application's (D5): mabda's Wayland client bundle (4.5.1, L36), build/gpu/mabda-wlclient.cyr,
+# which scripts/gpu_test.sh takes from [deps.mabda]'s tag. With no compositor to run against (a tty) the program prints
+# SKIP and exits 0; the real run is from a Wayland session (Hyprland on the dev box).
+#
+# **What it checks.** SrWindow_new_with_gpu on the window: the format and alpha mode Rust's rules give, checked against
+# the test's own reading of the surface's capabilities. Then the presented frame, the M9 decision's (ADR 0003 #7):
+# basic.rs's grid drawn into the window's frame with the example's calls (tests/grid_scene.cyr), read back (mabda
+# configures COPY_SRC when the surface allows it) and checked pixel by pixel against scripts/oracle/gen_grid.py's bytes
+# (each byte within 0.6 of 255 × sRGB(x)), then presented: 60 frames, the first and last checked. A resize to half
+# size and a frame there, checked; a zero-size resize skipped. A second window on the same context with a surface of
+# its own (mabda 4.5.1, L39), its frame checked. Each window dropped, the context kept.
+
+include "tests/lib.cyr"
+include "src/compute.cyr"
+include "src/texture.cyr"
+include "src/sprite_pipeline.cyr"
+include "src/surface.cyr"
+include "build/gpu/mabda-wlclient.cyr"
+include "tests/grid_cases.cyr"
+include "tests/grid_scene.cyr"
+
+var _gw_ctx = 0;
+
+# Prints the C string s and a newline (println prints an i64 argument as a number).
+fn gw_puts(s) {
+    print(s, strlen(s));
+    println("");
+    return 0;
+}
+
+# 1 when mabda's error channel is clear, else 0 (its message printed); then clears it.
+fn gw_clean(): i64 {
+    if (gpu_last_error() == GPU_ERR_NONE) { return 1; }
+    print("    mabda: ", 11);
+    gw_puts(gpu_last_error_message());
+    gpu_error_clear();
+    return 0;
+}
+
+# The format Rust's rule picks from the capabilities caps, the test's own reading: the first listed sRGB format, else
+# the first listed, among those mabda names; −1 when none.
+fn gw_rust_format(caps): i64 {
+    var n = gpu_surface_caps_format_count(caps);
+    var i = 0;
+    while (i < n) {
+        if (mabda_texfmt_is_srgb(gpu_surface_caps_format(caps, i)) == 1) { return gpu_surface_caps_format(caps, i); }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < n) {
+        if (gpu_surface_caps_format(caps, i) >= 0) { return gpu_surface_caps_format(caps, i); }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+# 1 when fmt is an sRGB format the grid's bytes are derived for (RGBA8 or BGRA8 sRGB); its byte order at bgra_out.
+fn gw_srgb_order(fmt, bgra_out): i64 {
+    store64(bgra_out, 0);
+    if (fmt == MABDA_TEXFMT_RGBA8_SRGB) { return 1; }
+    if (fmt == MABDA_TEXFMT_BGRA8_SRGB) {
+        store64(bgra_out, 1);
+        return 1;
+    }
+    return 0;
+}
+
+# One frame of basic.rs's grid on the window win (w × h): the projection, the frame, the grid drawn with a
+# CORNFLOWER_BLUE clear; with check 1 the frame read back and checked against gen_grid.py's bytes before it is
+# presented. 1 when every step succeeds (and the check holds), else 0.
+fn gw_frame(win, p, bg, b, w, h, check): i64 {
+    var ctx = _gw_ctx;
+    if (SrSpritePipeline_update_projection(p, ctx, _sr_i64_to_f32(w), _sr_i64_to_f32(h)) != 1) { return 0; }
+    var ft, frame = SrWindow_current_texture(win);
+    if (is_ok(ft) == 0) { return 0; }
+    var ft2, frame2 = SrWindow_current_texture(win);
+    if (is_ok(ft2) == 0 || frame2 != frame) { return 0; }
+    var s: u8[24];
+    if (SrSpritePipeline_draw(p, ctx, frame, b, bg, SR_COLOR_CORNFLOWER_BLUE, &s) != 0) { return 0; }
+    var ok = 1;
+    if (check == 1) {
+        var bgra = 0;
+        if (gw_srgb_order(SrWindow_format(win), &bgra) == 0) {
+            println("    INFO: not an RGBA8 / BGRA8 sRGB surface: the grid's bytes are not checked");
+        } else {
+            var n = w * h * 4;
+            var px = fl_alloc(n);
+            if (px == 0) { return 0; }
+            memset(px, 0x55, n);
+            if (gpu_texture_read(ctx, frame, px, n) != 0) {
+                println("    INFO: the surface does not allow COPY_SRC: the frame is not read back");
+                gpu_error_clear();
+            } else {
+                if (grid_bad_pixels(px, w, h, bgra) != 0) { ok = 0; }
+            }
+            fl_free(px);
+        }
+    }
+    if (gpu_surface_present(ctx, load64(win + 8)) != 0) { return 0; }
+    wlc_pump();
+    return ok;
+}
+
+# Prints "    <label>w x h" for the window size.
+fn gw_size_line(label, w, h) {
+    print(label, strlen(label));
+    print_num(w);
+    print(" x ", 3);
+    print_num(h);
+    println("");
+    return 0;
+}
+
+# The window checks, the client connected.
+fn gw_windows() {
+    var ctx = _gw_ctx;
+    test_group("cyrius: SrWindow_new_with_gpu on a Wayland window");
+    var wa = wlc_window_new("soorat M9: basic.rs's grid", 1280, 720);
+    assert(wa != 0, "a window (mabda's client bundle)");
+    if (wa == 0) {
+        gw_puts(wlc_reason());
+        return 0;
+    }
+    var w = 0;
+    var h = 0;
+    wlc_window_size(wa, &w, &h);
+    gw_size_line("    window size: ", w, h);
+    var cfg: u8[48];
+    SrWindowConfig_new("soorat M9", 9, w, h, &cfg);
+    var t, win = SrWindow_new_with_gpu(ctx, wlc_display(), wlc_window_surface(wa), w, h, &cfg);
+    assert(is_ok(t) == 1, "Ok");
+    if (is_ok(t) == 0) {
+        gw_puts(gpu_last_error_message());
+        wlc_window_destroy(wa);
+        return 0;
+    }
+    var caps = gpu_surface_caps_new();
+    assert_eq(gpu_surface_capabilities_of(ctx, load64(win + 8), caps), 0, "the surface's capabilities, read again");
+    assert_eq(SrWindow_format(win), gw_rust_format(caps), "the format: the first sRGB listed, else the first");
+    var sc: *SrSurfaceConfig = _sr_as_scfg(load64(win + 16));
+    assert_eq(sc.alpha_mode, gpu_surface_caps_alpha_mode(caps, 0), "the alpha mode: the first listed");
+    assert_eq(sc.present_mode, SR_PRESENT_MODE_AUTO_VSYNC, "the present mode: AutoVsync (vsync on)");
+    var sw, sh = SrWindow_size(win);
+    assert(sw == w && sh == h, "size(): the window's");
+    print("    format id ", 14);
+    print_num(SrWindow_format(win));
+    print(", alpha mode ", 13);
+    print_num(sc.alpha_mode);
+    println("");
+
+    test_group("cyrius: the presented frame: basic.rs's grid, read back (the M9 decision)");
+    var pt, p = SrSpritePipeline_new(ctx, SrWindow_format(win));
+    var wt, white = SrTexture_white_pixel(ctx);
+    var lt, layout = SrSpritePipeline_texture_bind_group_layout(p);
+    assert(is_ok(pt) == 1 && is_ok(wt) == 1 && is_ok(lt) == 1,
+      "a sprite pipeline in the window's format, the white pixel");
+    if (is_ok(pt) == 0 || is_ok(wt) == 0 || is_ok(lt) == 0) { return 0; }
+    var bg = SrTexture_bind_group(white, ctx, layout);
+    var b = SrSpriteBatch_with_capacity(25);
+    grid_batch(b);
+    assert_eq(gw_frame(win, p, bg, b, w, h, 1), 1, "frame 1: every pixel within its bytes, then presented");
+    var good = 0;
+    var i = 0;
+    while (i < 58) {
+        good = good + gw_frame(win, p, bg, b, w, h, 0);
+        i = i + 1;
+    }
+    assert_eq(good, 58, "frames 2-59 presented");
+    assert_eq(gw_frame(win, p, bg, b, w, h, 1), 1, "frame 60: every pixel within its bytes, then presented");
+    assert(gw_clean() == 1, "no error");
+
+    test_group("cyrius: resize");
+    var w2 = w / 2;
+    var h2 = h / 2;
+    assert_eq(SrWindow_resize(win, w2, h2), SR_ERR_NONE, "to half size");
+    var rw, rh = SrWindow_size(win);
+    assert(rw == w2 && rh == h2, "size(): the new size");
+    gw_size_line("    resized to: ", w2, h2);
+    assert_eq(gw_frame(win, p, bg, b, w2, h2, 1), 1, "a frame at the new size, checked, then presented");
+    assert_eq(SrWindow_resize(win, 0, h2), SR_ERR_NONE, "a zero width: skipped");
+    var zw, zh = SrWindow_size(win);
+    assert(zw == w2 && zh == h2, "the size unchanged");
+    assert(gw_clean() == 1, "no error");
+
+    test_group("cyrius: a second window on the same context (mabda 4.5.1)");
+    var wb = wlc_window_new("soorat M9: a second window", 640, 480);
+    assert(wb != 0, "a second window");
+    if (wb != 0) {
+        var bw = 0;
+        var bh = 0;
+        wlc_window_size(wb, &bw, &bh);
+        var cfg2: u8[48];
+        SrWindowConfig_new("soorat M9 b", 11, bw, bh, &cfg2);
+        var t2, win2 = SrWindow_new_with_gpu(ctx, wlc_display(), wlc_window_surface(wb), bw, bh, &cfg2);
+        assert(is_ok(t2) == 1, "Ok, on the context the first window uses");
+        if (is_ok(t2) == 1) {
+            assert(load64(win2 + 8) != load64(win + 8), "a surface of its own");
+            var p2 = p;
+            if (SrWindow_format(win2) != SrWindow_format(win)) {
+                var pt2, pp = SrSpritePipeline_new(ctx, SrWindow_format(win2));
+                p2 = pp;
+            }
+            var bg2 = SrTexture_bind_group(white, ctx, layout);
+            assert_eq(gw_frame(win2, p2, bg2, b, bw, bh, 1), 1, "its frame: every pixel within its bytes, presented");
+            assert_eq(gw_frame(win, p, bg, b, w2, h2, 1), 1, "and the first window's next frame too");
+            SrWindow_drop(win2);
+            gpu_bind_group_release(ctx, bg2);
+        }
+        wlc_window_destroy(wb);
+    }
+    assert(gw_clean() == 1, "no error");
+
+    test_group("cyrius: drop");
+    SrWindow_drop(win);
+    wlc_window_destroy(wa);
+    wlc_pump();
+    assert(gw_clean() == 1, "the window and its surface released, no error");
+    SrSpriteBatch_drop(b);
+    gpu_bind_group_release(ctx, bg);
+    SrTexture_drop(ctx, white);
+    SrSpritePipeline_drop(ctx, p);
+    return 0;
+}
+
+# Runs the window checks, or SKIP without a compositor.
+fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
+    wgpu_ffi_init_table(fn_table_ptr);
+    if (preinit_ptr == 0) {
+        println("gpu_window: no adapter");
+        return 77;
+    }
+    var rt, ctx = gpu_context_from_preinit(preinit_ptr);
+    if (ctx == 0) {
+        println("gpu_window: no context");
+        return 77;
+    }
+    _gw_ctx = ctx;
+    test_group("cyrius: the example's colours are the script's (class A)");
+    assert_eq(grid_colours_match(), 1, "25 lerps and CORNFLOWER_BLUE equal gen_grid.py's bit for bit");
+    var r = wlc_connect();
+    if (r == 0) {
+        print("SKIP: gpu_window: ", 18);
+        gw_puts(wlc_reason());
+        gpu_context_release(ctx);
+        return assert_summary();
+    }
+    assert(r == 1, "connected to the compositor");
+    if (r != 1) {
+        gw_puts(wlc_reason());
+        gpu_context_release(ctx);
+        return assert_summary();
+    }
+    gw_windows();
+    wlc_disconnect();
+    gpu_context_release(ctx);
+    return assert_summary();
+}

@@ -24,7 +24,7 @@ We are porting **away from Rust to Cyrius**.
 
 - **Rust 1.2.0** (tag `1.2.0`) is frozen in `rust-old/` as the functionality reference.
 - **The Cyrius port (2.0.0) has M0–M8 ported: the CPU track, the GPU core, shadows with image-based lighting, and
-  post-processing, particles and screenshots. Part 0 is complete** (2026-12-03). M9 has parts a–c done. The
+  post-processing, particles and screenshots. Part 0 is complete** (2026-12-03). M9 is complete too. The
   maintainer's last commit is `b004d85` ("m9 ptb"). Uncommitted: part c (`src/surface.cyr`, tests/surface.tcyr,
   `_sr_info`, the five GPU profiles' module lists, the docs) and the L39 and L40 issue files in mabda.
   - **Every golden row expects the correct value** (ADR 0003): 28,551 rows in 32 modules (`mesh` joined at M6, `post` at M8, `window` at M9), all class A, compared bit
@@ -673,11 +673,11 @@ d, the screenshot core; e, the `screenshot` profile.
   are twinned: `screenshot/encode_png_256`, 9.02 ms against Rust's 461.65 µs (L9's data point, L35). **M8 is
   complete.**
 
-## M9: integration (in progress)
+## M9: integration (done 2026-12-03)
 
 **Decided at M9's start** (the maintainer, 2026-12-03; ADR 0003 #7):
 - **sRGB stores:** within 0.6 of the exact byte (Direct3D 11.3's FLOAT → SRGB bound). This decides the presented frame,
-  `examples/basic.rs`'s sprite grid, which is also the `sprite_grid` scene.
+  `examples/basic.rs`'s sprite grid (not the corpus `sprite_grid` scene, which also needs decode and blend bounds: pending, corrected at part d).
 - **The window:** mabda's MB5 Wayland client, shipped as a support bundle (L36, filed in mabda). Until it ships, the
   surface glue is checked against fake backend slots. No compositor runs in the tty session: a presenting test runs
   by hand from Hyprland.
@@ -708,12 +708,24 @@ d, the screenshot core; e, the `screenshot` profile.
   its own (`gpu_surface_wayland_new`), configures the first listed alpha mode, and releases the surface on every
   failure; tests/surface.tcyr has 80 assertions. The client bundle is `dist/mabda-wlclient.cyr` in mabda (`wlc_connect`,
   `wlc_window_new`, `wlc_window_surface`, `wlc_window_size`, `wlc_pump`, `wlc_window_destroy`, `wlc_disconnect`).
-- **Next: part d, the end-to-end frame and the example.** `tests/gpu_surface_e2e.cyr` opens a window with mabda's
-  client bundle, configures it through `SrWindow_new_with_gpu`, draws, reads the frame back (mabda adds COPY_SRC) and
-  presents; `examples/basic.rs`'s sprite grid follows, checked under the 0.6 sRGB bound. It runs by hand from the
-  Hyprland session, as no compositor runs in the tty (without one the client returns 0: SKIP). The bundle has to reach
-  soorat's tests without being prepended to every gpu compile: decide how before writing it. The `sprite_grid` scene
-  itself renders offscreen and needs no window.
+- **Part d: built 2026-12-03** (port-parity §10.5; ADR 0002 #87; ADR 0003 #7 corrected).
+  - Decided: the presented frame is `basic.rs`'s grid. The corpus `sprite_grid` stays pending: it needs bounds for
+    sRGB decoding on sampling and for the blend arithmetic, which are the maintainer's to decide. The client bundle
+    comes from the pinned tag in `scripts/gpu_test.sh`.
+  - `scripts/oracle/gen_grid.py` → `tests/grid_cases.cyr`; `tests/grid_scene.cyr` (the grid with the example's calls,
+    and the pixel check); `tests/gpu_grid.cyr` (offscreen, 19); `tests/gpu_window.cyr` (SrWindow on a Wayland window:
+    the presented grid read back, a resize, a second window; SKIP without a compositor); `examples/basic.cyr`
+    (`sh scripts/gpu_test.sh --example basic`).
+  - From Hyprland (the maintainer): the window test 27 of 27, the example ran until closed (port-parity §10.5).
+- **M9's close: done 2026-12-03** (port-parity §10.6): the gate; the device suite (18 programs, 559 assertions); M9's
+  four CPU test files identical on x86_64, aarch64 and PE.
+- **Next: M10, the 2.0.0 release** (plan §14): the Rust-test ledger, the full surface diff,
+  `docs/benchmarks-rust-v-cyrius.md`, the README, `docs/guides/migration-2.0.md` led by D5, the CHANGELOG's Breaking
+  section, doc examples compiled and run, VERSION 2.0.0; the full corpus on three targets and class G on the dev box.
+  Open decisions to put to the maintainer: the corpus `sprite_grid`'s two bounds; whether to fix the 12 older GPU
+  programs' `println(gpu_last_error_message())`.
+  - Noticed: 12 older GPU programs print a mabda error with `println(gpu_last_error_message())`, which prints the
+    pointer as a number. The new programs print C strings with `print(s, strlen(s))`.
 
 ## The maintainer's standing rules
 

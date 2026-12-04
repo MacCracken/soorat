@@ -4020,7 +4020,7 @@ tests/screenshot.bcyr (Rust's input: byte i = (i·31) mod 251).
 
 Next is M9.
 
-## 10. M9: integration (in progress)
+## 10. M9: integration (done 2026-12-03)
 
 M9 began on 2026-12-03. Its surface is 34 items in two modules: window's WindowConfig and Window surface glue (19, D5),
 and drm's reduced subset (13, D8; its connector and render-node queries deferred until L10), with the lib.rs
@@ -4029,8 +4029,7 @@ integration.rs's `window_config_integration`.
 
 **The maintainer's decisions** (ADR 0003 #7, decided at M9):
 - **sRGB stores: within 0.6 of the exact byte.** That is Direct3D 11.3's FLOAT → SRGB bound; WebGPU and Vulkan state
-  none. It is the one new assumption, and it decides the presented frame: Rust's `examples/basic.rs` sprite grid, the
-  `sprite_grid` scene deferred since M6.
+  none. It is the one new assumption, and it decides the presented frame: Rust's `examples/basic.rs` sprite grid (not the corpus `sprite_grid` scene, which also needs decode and blend bounds: pending, corrected at part d).
 - **The window comes from mabda.** The end-to-end test and the ported example open their Wayland window with mabda's
   MB5 client, shipped as a support bundle. That request is L36, filed in mabda. Until it ships, the surface glue is
   checked against mabda's backend slots installed as fakes. No compositor runs in a tty, so a presenting test runs by
@@ -4227,4 +4226,92 @@ stays, as Rust's rule stated rather than relied on.
 
 **The ledgers:** L36, L39 and L40 shipped; the upstream ledger has 10 stand-ins and 16 markers. Surface: 768 ported,
 none pending.
+
+### 10.5 Part d: the end-to-end frame and the example (2026-12-03)
+
+**Decided at part d's start** (the maintainer; ADR 0003 #7's correction):
+- **The scene is the example's grid.** ADR 0003's M9 text had called `basic.rs`'s grid the corpus's `sprite_grid`.
+  They differ: the corpus scene has an sRGB atlas with grey and coloured texels, translucent tints and a rotated sprite,
+  so it also needs bounds for sRGB decoding on sampling and for the blend arithmetic, which are not decided. It stays
+  pending. The example's grid (opaque constant tints on a white texel) needs only the 0.6 store bound.
+- **The client bundle comes from the pinned tag.** `scripts/gpu_test.sh` takes `dist/mabda-wlclient.cyr` with `git
+  show` at `[deps.mabda]`'s tag, as it takes mabda's launcher, so `cyrius build --features gpu` never prepends it.
+
+**The oracle**, `scripts/oracle/gen_grid.py` (stdlib only; in CI and the gate with `--check`), writes
+`tests/grid_cases.cyr`. It derives from the definitions:
+- **The colours** (class A): t_k = k/24 rounded once to f32; r = f32(1 − t), g = 0, b = t, a = 1. The clear is
+  (0.392, 0.584, 0.929) rounded once to f32.
+- **The bytes** each channel may hold: the white texel samples as exactly 1 (M6's rule), and a constant colour
+  interpolates within 2^-20. A source alpha within 2^-20 of 1 moves a blend by at most 2^-20 more, so a channel reaches
+  the store within 2^-19 of x. The store is within 0.6 of 255 × sRGB(v), computed in 80-digit decimal. Most channels
+  allow one byte, a few two; the clear is (168, 201, 247). Alpha is 255.
+- **Self-checks:** no bound within 10^-30 of an integer, and each exact byte inside its range.
+
+**Offscreen** (`tests/gpu_grid.cyr`, 19 assertions on the Radeon): soorat's 25 colours and CORNFLOWER_BLUE equal the
+script's bit for bit. The grid drawn at the example's 1280 × 720 into RGBA8 sRGB and BGRA8 sRGB targets has every one
+of the 921,600 pixels within its bytes. Negative controls: the BGRA bytes read as RGBA, or a white clear, each fail it
+(819,200 and 917,504 pixels off).
+
+**The window** (`tests/gpu_window.cyr`; `sh scripts/gpu_test.sh window` from a Wayland session). It runs through
+mabda's client bundle and `SrWindow`:
+- the format and alpha mode, checked against the test's own reading of the surface's capabilities;
+- the grid drawn into the window's frame with the example's calls (tests/grid_scene.cyr), read back and checked pixel
+  by pixel, then presented: 60 frames, the first and last checked;
+- a resize to half size and a checked frame there, and a zero-size resize skipped;
+- a second window on the same context, its frame checked.
+
+Without a compositor it prints SKIP and exits 0, which is what the gate sees in the tty.
+
+**The example** (`examples/basic.cyr`, ADR 0002 #87) is a consumer program on the shipped bundle
+(`dist/soorat-gpu.cyr`), built and run by `sh scripts/gpu_test.sh --example basic`. It opens its window with the
+client bundle and runs its own loop until the window is closed; a new configure size is a resize. `doc_examples.py`
+builds its examples with `cyrius build` and compares their output with Rust's, which a program needing the launcher and
+a compositor can't do, so the example is fmt- and lint-checked in CI and run by hand.
+
+**The device suite on mabda 4.5.1:** all 18 programs pass, 559 assertions (M8's 539, the grid's 19, the window's 1 in
+a tty).
+
+**From Hyprland** (the maintainer, 2026-12-03):
+- **`sh scripts/gpu_test.sh window`: 27 passed, 0 failed** (`build/logs/gpu-window-20261204T071736Z.log`). Hyprland
+  tiled the window at 1260 × 1400. The surface came up BGRA8 sRGB (id 14) with alpha mode Opaque, Rust's choices. The
+  presented grid's frames 1 and 60 were read back with every pixel within its bytes, as was a frame at half size
+  (630 × 700) and a second window's on the same context.
+- **`sh scripts/gpu_test.sh --example basic`:** the grid on cornflower blue until the window was closed, then exit 0
+  (`build/logs/example-basic-20261204T071802Z.log`).
+
+### 10.6 M9's close (2026-12-03)
+
+**The gate** is clean (`build/logs/gate-m9close-*.log`):
+- 56 test files with zero warnings, and every parity row;
+- fmt and lint 0 (examples/ included), audit 0, vet 0;
+- 14 bundles, and every script, `gen_grid.py --check` among them.
+
+**The device:** `sh scripts/gpu_test.sh` passes all eighteen GPU programs on the Radeon, 559 assertions: M8's sixteen,
+grid 19, and window 1 in the tty, where it skips. From Hyprland the window test passed 27 of 27 and the example ran
+until closed (§10.5).
+
+**Three targets.** M9 changed the CPU core (`src/window_config.cyr`, `src/log.cyr`'s `_sr_info`, the `window` golden
+module and the `json` rows), the `drm` profile and the GPU profiles' `src/surface.cyr`. Its four CPU test files ran on
+x86_64 ELF, aarch64 (qemu) and x86_64 PE (wine): tests/window_config.tcyr (30), drm.tcyr (16; PE built without the
+`drm` feature, so it takes the non-Linux path), surface.tcyr (80) and parity.tcyr (25,226 rows, 18 pending).
+- Each file's output was compared: group headers, summaries, and the parity harness's 190 per-function lines. Every
+  line is identical on the three targets, apart from a toolchain notice that `cyrius test` prints and the PE logs
+  don't carry.
+
+**The bench.** M9 has no Rust benches. All 35 Rust benches have twins (M8).
+
+**M9 is complete:**
+- **Surface:** window and drm hold 45 items. `window`: 24, of which 19 are ported and 5 are not carried (D5: `Window::new`,
+  `winit_window`, `request_redraw`, `run`, `WindowConfig.fullscreen`). `drm`: 21, of which 13 are ported and 8 are
+  deferred to L10 (connectors and render nodes).
+- **Rust tests:** window.rs's 8, drm.rs's 6 (its 3 connector and render-node tests deferred to L10), and
+  integration.rs's `window_config_integration`.
+- **Overall:** 768 of 912 surface items ported, 119 n/a, 25 deferred; 430 of 502 Rust tests ported, 32 n/a, 40
+  deferred. Nothing is pending.
+- **Upstream:** mabda 4.5.1 shipped L36, L39 and L40 during M9. L37 and L38 (agnodrm) and L10 stay open.
+
+**Still waiting:** the corpus `sprite_grid` scene, which needs bounds for sRGB decoding on sampling and for the blend
+arithmetic (the maintainer's to decide). The example's grid, which the M9 decision covers, is checked (§10.5).
+
+Next is M10, the 2.0.0 release.
 

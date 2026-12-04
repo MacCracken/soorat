@@ -45,8 +45,8 @@ Decisions: [ADR 0001](../adr/0001-cyrius-port-with-rust-oracle.md),
 | M6: the GPU core | ✅ 2026-12-03: **M6 complete**. mabda 4.5.0 optional behind `gpu` (ADR 0002 #63; probe P12, port-parity §1.25); class G's reference decided (ADR 0003 #7). Part a: compute, texture, chitra in `gpu`, the GPU harness, the `ranga` profile, `material`, all on mabda's @public API (§7.1–§7.5). Part b: the sprite, line and mesh pipelines, `shaders/` embedded, class G's analytic and lit scenes (§7.6–§7.10; #68–#72). The rest: errors, mabda's own types, capabilities, terrain, and the combined profiles `[lib.gpu-optics]` and `[lib.gpu-gltf]` with the BRDF LUT and the model (§7.11; #73–#75). Closed on three targets, with a NaN's sign fixed in `face_mip_chain` (§7.12; #48) |
 | M7: shadows, IBL, PBR | ✅ 2026-12-03: **M7 complete**. Class G decided (ADR 0003 #7's M7 extension; skinning is the shader and its compile test); part a, shadow's GPU half (port-parity §8.1; ADR 0002 #76); part b, environment's GPU half (§8.2; #77); part c, the shadowed and IBL scenes, Rust's smoke tests, the skinned shader (§8.3; #78); closed on three targets (§8.4) |
 | M8: post, particles, screenshots | ✅ 2026-12-03: **M8 complete**. Class G and the screenshot profile decided (ADR 0003 #7); part a, hdr and postprocess (port-parity §9.1; ADR 0002 #79); part b, ssao (§9.2; #80; L30 filed); part c, gpu_particles (§9.3; #81); part d, the screenshot core (§9.4; #82; L31 filed); part e, the `screenshot` profile (§9.5; #83): probe P33 found selah 1.0.1's bundle over the static-data advisory (L32, L33 filed), selah 1.0.2's core bundle fits (P35, §1.30), `src/screenshot_selah.cyr`, Rust's 3 tests; closed on three targets, every Rust bench twinned (§9.6) |
-| M9: integration | ☐ in progress: the sRGB bound, mabda's Wayland client (L36 filed) and the drm profile decided (ADR 0003 #7's M9 decisions); part a, WindowConfig (port-parity §10.1; ADR 0002 #84); part b, drm (§10.2; #85; probe P36; L37, L38 filed); part c, the surface glue (§10.3; #86; L39, L40 filed), then on mabda 4.5.1, which shipped L36, L39 and L40 (§10.4): every M9 item ported |
-| M9–M10 | ☐ |
+| M9: integration | ✅ 2026-12-03: **M9 complete**. The sRGB bound, mabda's Wayland client and the drm profile decided (ADR 0003 #7); part a, WindowConfig (port-parity §10.1; ADR 0002 #84); part b, drm (§10.2; #85; P36; L37, L38 filed); part c, the surface glue (§10.3; #86), then on mabda 4.5.1, which shipped L36, L39 and L40 (§10.4); part d, the end-to-end frame and the example (§10.5; #87; the example's grid checked offscreen and presented, 27 / 27 from Hyprland; ADR 0003 #7 corrected: the corpus `sprite_grid` pending); closed on three targets (§10.6) |
+| M10 | ☐ |
 
 **M1.** 13,793 golden rows over nine modules pass:
 - the 1,436 `math` rows hold the correct value since ADR 0003 (Part 0b, 2026-11-18), all bit-identical; Rust 1.2.0
@@ -276,11 +276,11 @@ kiran (rendering), salai (editor viewport), joshua (visualization): all still Ru
 
 ## Next
 
-**M9 (integration) has parts a–c done (2026-12-03):** WindowConfig in the core, drm in `[lib.drm]` over agnodrm, and the
-surface glue (`src/surface.cyr`) on mabda 4.5.1's window surfaces, checked against fake backend slots. Every public
-item and every Rust test through M9 is ported or accounted for. **Part d**, the end-to-end frame and the ported
-`basic.rs` example, takes mabda's Wayland client bundle (shipped in 4.5.1) and runs by hand from the Hyprland session. Rust's `sprite_grid`
-scene, decided by the 0.6 sRGB bound, renders offscreen and needs no window. Then **M10**, the 2.0.0 release. **The next
+**M9 (integration) is complete (2026-12-03):** WindowConfig in the core, drm in `[lib.drm]` over agnodrm, the surface
+glue on mabda 4.5.1's window surfaces, and the end-to-end frame: Rust's `basic.rs` grid checked offscreen and presented
+to a Wayland window, and the example ported. Every public item and every Rust test through M9 is ported or accounted
+for; nothing is pending. The corpus `sprite_grid` scene waits on two undecided bounds (sRGB decode, blend arithmetic).
+Next is **M10**, the 2.0.0 release (plan §14). **The next
 agent starts from [handoff.md](handoff.md).** The `ranga` and `screenshot` profiles cannot be combined with
 `acoustics` or `thermo` until L18 lands, and `acoustics` with `fluids` warns on `logging_init` until L20 does.
 

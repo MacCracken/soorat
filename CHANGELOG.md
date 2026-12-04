@@ -875,7 +875,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     - **M8 is complete:** all 35 Rust tests are ported.
   - **M9 begins** (port-parity §10). The maintainer decided:
     - **sRGB stores** are checked within 0.6 of the exact byte (Direct3D 11.3's FLOAT → SRGB bound). This decides the
-      presented frame and the `sprite_grid` scene.
+      presented frame, `examples/basic.rs`'s grid (not the corpus `sprite_grid` scene, which also needs decode and blend bounds: pending, corrected at part d).
     - **The end-to-end test and the example** take their Wayland window from mabda's MB5 client, as a support bundle
       (**L36**, filed in mabda).
     - **drm** comes only in a `[lib.drm]` profile (ADR 0003 #7).
@@ -916,6 +916,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
       RGBA16Unorm) is skipped.
     - **Tests:** tests/surface.tcyr, 80 assertions (two windows on one context, RGB10A2, every failure releasing).
       18 of 19 mutations fail it; the survivor is equivalent.
+  - **M9 part d: the end-to-end frame and the example** (port-parity §10.5; ADR 0002 #87; ADR 0003 #7 corrected).
+    - **Decided:** the presented frame is `basic.rs`'s grid. The corpus's `sprite_grid` scene, which ADR 0003 had
+      wrongly equated with it, stays pending: it needs sRGB-decode and blend bounds. mabda's client bundle comes from
+      the pinned tag (`scripts/gpu_test.sh`), never a `[deps.mabda]` module.
+    - **`scripts/oracle/gen_grid.py`** (new): the grid's colours and each channel's sRGB bytes, derived. Written to
+      `tests/grid_cases.cyr`, and checked in CI.
+    - **`tests/gpu_grid.cyr`** (new, 19): the grid offscreen at 1280 × 720 in RGBA8 and BGRA8 sRGB, every pixel within
+      its bytes.
+    - **`tests/gpu_window.cyr`** (new): `SrWindow` on a real Wayland window, the grid presented and read back, a
+      resize, a second window on the context. It skips without a compositor.
+    - **`examples/basic.cyr`** (new): Rust's `basic.rs` ported, on the shipped bundle and mabda's client.
+    - **`scripts/gpu_test.sh`:** `--example NAME` builds and runs `examples/NAME.cyr`; the client bundle from the tag.
+    - **The device suite on mabda 4.5.1:** 18 programs, 559 assertions.
+    - **From Hyprland:** the window test passed 27 of 27 (BGRA8 sRGB, Opaque, the presented grid within its bytes at
+      1260 × 1400 and at half size, a second window); the example ran until its window was closed, exit 0.
+  - **M9's close** (port-parity §10.6): the gate is clean; the device suite passes 18 programs, 559 assertions; M9's
+    four CPU test files give identical output on x86_64, aarch64 and PE.
+    - **M9 is complete:** every public item and every Rust test through M9 is ported or accounted for (768 items
+      ported, 430 tests). The corpus `sprite_grid` scene stays pending on two undecided bounds.
 
 ### Fixed (M6)
 - **`face_mip_chain`'s NaN sign depended on the CPU** (ADR 0002 #48). An f16 level whose taps include a NaN, or both
