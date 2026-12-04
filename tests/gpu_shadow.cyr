@@ -30,7 +30,8 @@ var _gs_mp = 0;
 fn gs_clean(): i64 {
     if (gpu_last_error() == GPU_ERR_NONE) { return 1; }
     print("    mabda: ", 11);
-    println(gpu_last_error_message());
+    print(gpu_last_error_message(), strlen(gpu_last_error_message()));
+    println("");
     gpu_error_clear();
     return 0;
 }
@@ -209,6 +210,15 @@ fn gs_uniforms(p, s, tx): i64 {
     return SrShadowPipeline_update_uniforms(p, _gs_ctx, &u);
 }
 
+# Writes per-draw slot `slot`'s uniforms (ADR 0002 #7): light_view_proj the identity, model a translation by tx/8 in x
+# (tx an integer). Its return code.
+fn gs_uniforms_at(p, slot, tx): i64 {
+    var u: u8[128];
+    SrShadowUniforms_default(&u);
+    store32(&u + 64 + 48, gs_q(tx, 8));
+    return SrShadowPipeline_update_uniforms_at(p, _gs_ctx, slot, &u);
+}
+
 # Renders the count meshes at ms into map m: its return code.
 fn gs_render(p, m, ms, count): i64 {
     return SrShadowPipeline_render(p, _gs_ctx, m, ms, count);
@@ -279,6 +289,25 @@ fn gs_pass_scenes(p) {
     gs_record(7, 6, 11, 10, 4, 4);                # x: ½·([−½, ½] + ¼) = [−⅛, ⅜]; y: [−¼, ¼]
     assert(gs_map_ok(load64(m), 16) == 1, "texels [7, 11) × [6, 10), not [8, 12): the model applies first");
     assert_eq(gs_uniforms(p, 2, 0), 0, "back to the identities");
+    assert(gs_clean() == 1, "no error");
+
+    test_group("cyrius: class G, render_slots (ADR 0002 #7): one quad twice in one pass, each slot its own model");
+    _gs_nq = 0;
+    assert_eq(gs_uniforms_at(p, 0, 0 - 4), 0, "slot 0: x moved by -1/2, 4 texels left");
+    assert_eq(gs_uniforms_at(p, 1, 4), 0, "slot 1: x moved by +1/2, 4 texels right");
+    store64(&ms, q1);
+    store64(&ms + 8, q1);
+    assert_eq(SrShadowPipeline_render_slots(p, ctx, m, &ms, 2), 0, "render_slots: mesh 0 at slot 0, mesh 1 at slot 1");
+    gs_record(0, 4, 8, 12, 4, 4);
+    gs_record(8, 4, 16, 12, 4, 4);
+    assert(gs_map_ok(load64(m), 16) == 1, "texels [0, 8) and [8, 16) across rows [4, 12): each mesh its own model");
+    _gs_nq = 0;
+    assert_eq(gs_render(p, m, &ms, 2), 0, "Rust's render: every mesh at slot 0's one model");
+    gs_record(0, 4, 8, 12, 4, 4);
+    assert(gs_map_ok(load64(m), 16) == 1, "both meshes on texels [0, 8) only");
+    assert_eq(SrShadowPipeline_render_slots(p, ctx, m, &ms, SR_DRAW_SLOTS + 1), SR_ERR_OTHER, "65 meshes refused");
+    assert_eq(SrShadowPipeline_update_uniforms_at(p, ctx, SR_DRAW_SLOTS, &ms), SR_ERR_OTHER, "slot 64 refused");
+    assert_eq(gs_uniforms(p, 2, 0), 0, "slot 0 back to the identities");
     assert(gs_clean() == 1, "no error");
 
     test_group("cyrius: an empty mesh records nothing");
@@ -431,7 +460,7 @@ fn gs_bind_group_scene() {
     store32(&clear + 4, 0x3F800000);
     store32(&clear + 8, 0x3F800000);
     store32(&clear + 12, 0x3F800000);
-    var params: u8[56];
+    var params: u8[64];
     store64(&params, rt);
     store64(&params + 8, depth);
     store64(&params + 16, q);
@@ -439,6 +468,7 @@ fn gs_bind_group_scene() {
     store64(&params + 32, bg);
     store64(&params + 40, ibl);
     store64(&params + 48, &clear);
+    store64(&params + 56, 0);
     assert_eq(SrMeshPipeline_draw(p, ctx, &params), 0, "draw");
     var got: u8[1024];
     memset(&got, 0x55, 1024);
@@ -490,7 +520,8 @@ fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
     assert(is_ok(mpt) == 1, "a mesh pipeline");
     assert(gs_clean() == 1, "no error");
     if (is_ok(pt) != 1 || is_ok(mpt) != 1) {
-        println(gpu_last_error_message());
+        print(gpu_last_error_message(), strlen(gpu_last_error_message()));
+        println("");
         return assert_summary();
     }
     _gs_mp = mp;

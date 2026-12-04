@@ -6,7 +6,7 @@
 > milestone (plan §3.1; done = ✅ in the plan's §14). The golden corpus checks every ported function on its
 > grid besides; this ledger is about the oracle's own assertions.
 
-**502 Rust tests** (460 unit, 12 integration, 9 GPU smoke, 18 oracle-hook, 2 shader-validation, 1 doc): 430 ported, 32 not applicable, 40 deferred, 0 pending, 0 unaccounted. Milestones done: M0, M1, M2, M3, M4, M5, M6, M7, M8, M9.
+**502 Rust tests** (460 unit, 12 integration, 9 GPU smoke, 18 oracle-hook, 2 shader-validation, 1 doc): 430 ported, 32 not applicable, 40 deferred, 0 pending, 0 unaccounted. Milestones done: M0, M1, M2, M3, M4, M5, M6, M7, M8, M9, M10.
 
 | Rust file | Kind | Milestone | Cyrius tests | Rust tests | Ported | N/A | Deferred | Pending |
 |---|---|---|---|---:|---:|---:|---:|---:|

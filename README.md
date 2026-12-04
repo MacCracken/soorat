@@ -2,109 +2,127 @@
 
 > **Soorat** (Arabic/Urdu: صورت — form, image, appearance) — GPU rendering engine for AGNOS
 
-wgpu-based rendering engine designed for the [Kiran](https://github.com/MacCracken/kiran) game engine. Provides 2D sprites, 3D PBR meshes, shadows, skeletal animation, debug wireframes, post-processing, terrain, text, UI, and fluid rendering.
+A rendering engine written in [Cyrius](https://github.com/MacCracken/cyrius), drawing through
+[mabda](https://github.com/MacCracken/mabda)'s GPU layer, for the [Kiran](https://github.com/MacCracken/kiran) game
+engine, the salai editor and the joshua visualizer. 2D sprites, 3D PBR meshes, shadows, image-based lighting, skeletal
+animation, debug wireframes, post-processing, terrain, text, UI, particles and scientific visualisation.
+
+**2.0.0 is the Cyrius port** of the Rust crate (1.2.0, the last Rust release, kept in `rust-old/`). The WGSL shaders
+are 1.2.0's; the API is a Cyrius library's, and the application now owns the window and the GPU context. Coming from
+1.2: [the migration guide](docs/guides/migration-2.0.md).
 
 ## Features
 
-- **2D Sprites** — rotation, atlas UV regions, batched multi-texture draw, persistent GPU buffers, u16/u32 index paths
-- **3D PBR** — Cook-Torrance/GGX/Fresnel-Schlick (ported from [prakash](https://github.com/MacCracken/prakash)), multi-light loop (8 lights), metallic-roughness materials, inverse-transpose normals
-- **Skinned Meshes** — `SkinnedVertex3D` with 4 joint weights, vertex skinning shader, tangent-space normal mapping
-- **Shadows** — directional PCF 3x3, cascaded shadow maps (1–4 cascades), shadow atlas, point light cube shadows
-- **Lighting** — directional, point (range attenuation), and spot (cone falloff) lights
-- **Animation** — skeleton/joint hierarchy (any joint order), glTF skin loading, LINEAR/STEP/CUBICSPLINE samplers, quaternion slerp
-- **Debug** — wireframe lines, boxes, circles, spheres, capsules, grids, physics collider shapes
-- **Post-Processing** — HDR framebuffer (Rgba16Float), Reinhard + ACES tone mapping, bloom (threshold + Gaussian blur), SSAO
-- **Terrain** — heightmap mesh generation with computed normals
-- **Text** — bitmap font glyph atlas with text batching
-- **UI** — screen-space panels, labels, and HUD overlays
-- **Fluids** — SPH particle quads with velocity/density/pressure color mapping, shallow water surface meshes (via [pravash](https://github.com/MacCracken/pravash))
-- **Scientific visualization** — acoustic ray paths/pressure maps/room modes/directivity balloons (goonj), EM field heatmaps/field lines/radiation patterns/vector arrows (bijli), thermal grids/profiles/cycle diagrams/heat flux (ushma); NaN-safe, input-size-bounded, shared heatmap/height-field builders
-- **glTF** — model + animation loading with zero-copy buffer borrowing; malformed primitives (bad indices, non-triangle modes) are skipped, not trusted
-- **Multi-window** — shared GPU context across windows
-- **LOD** — distance-based mesh and terrain resolution selection
-- **Instancing** — per-instance transforms + color, auto-growing GPU buffer
-- **Compute** — general-purpose compute shader pipeline with storage buffer helpers
-- **Profiling** — CPU frame timing (EMA + FPS), GPU timestamp queries, per-pass timing
-- **Capabilities** — GPU feature/limit reporting, WebGPU compatibility validation
+- **2D sprites**: rotation, atlas UV regions, batched multi-texture draws, persistent GPU buffers, u16/u32 indices
+- **3D PBR**: Cook-Torrance (GGX, Smith, Fresnel-Schlick), up to 8 directional, point and spot lights,
+  metallic-roughness materials; several meshes in one pass, each with its own model (2.0)
+- **Shadows**: directional PCF 3 × 3, cascaded shadow maps (1–4), a shadow atlas
+- **Image-based lighting**: cube environment maps with a CPU mip chain, the BRDF LUT (with `optics`)
+- **Animation**: skeletons in any joint order, glTF skins, LINEAR / STEP / CUBICSPLINE samplers (the cubic Hermite
+  spline), quaternion slerp
+- **Post-processing**: HDR (Rgba16Float), Reinhard and ACES tone mapping, bloom, SSAO
+- **Particles**: GPU compute simulation, drawn as instanced sprites
+- **Debug**: lines, boxes, circles, spheres, capsules, grids, physics collider wireframes
+- **Terrain**, **text** (bitmap glyph atlas, UTF-8), **UI** panels and labels, **LOD** selection
+- **Scientific visualisation**: acoustic ray paths, pressure maps, room modes and directivity (goonj); thermal grids,
+  profiles and cycles (ushma); SPH particles and shallow water (pravash)
+- **glTF 2.0**: models and animations, assets checked against the specification and refused when invalid
+- **Screenshots**: PNG, BMP and JPEG encoding; capture, annotation, redaction and the clipboard (selah)
+- **Windows**: a Wayland surface per window, any number sharing one GPU context
+- **DRM**: card list, driver version and PRIME support (Linux)
+- **Correct to the last bit**: maths and colour conversions are computed exactly and rounded once, checked against a
+  28,551-row corpus derived from the mathematics and the specifications, not from 1.2.0's outputs
 
-## Architecture
+## Getting soorat
 
-```
-src/
-├── Core:        color, vertex, error, gpu, window, profiler, capabilities, math_util
-├── 2D:          pipeline (sprites), sprite, texture, text, ui
-├── 3D:          mesh_pipeline (PBR), shadow, animation, terrain, fluid_render
-├── Debug:       debug_draw (lines, shapes, grid)
-├── Post:        postprocess, hdr (bloom pipeline), ssao
-├── Loading:     gltf_loader, texture
-├── Lights:      lights (directional/point/spot)
-├── Materials:   material, pbr_material
-├── Rendering:   instancing, lod, compute
-├── Shaders:     sprite.wgsl, pbr.wgsl, pbr_skinned.wgsl, shadow.wgsl,
-│                line.wgsl, postprocess.wgsl, bloom.wgsl, ssao.wgsl
-└── Targets:     render_target
+soorat ships as bundles: the core, which needs no GPU, and profiles that add an optional dependency each. A consumer
+names the one it wants in its `cyrius.cyml` and runs `cyrius deps`:
+
+```toml
+[deps.soorat]
+git = "https://github.com/MacCracken/soorat.git"
+tag = "2.0.0"
+modules = ["dist/soorat.cyr"]          # or dist/soorat-gpu.cyr, dist/soorat-optics.cyr, …
 ```
 
-## Quick Start
+A profile that includes another library expects the consumer to vendor that library too, at the version soorat pins:
 
-```rust
-use soorat::{WindowConfig, Color, Sprite, SpriteBatch};
-use soorat::window::run;
+| Bundle | Adds | Also vendor |
+|---|---|---|
+| `soorat.cyr` | the CPU half | — |
+| `soorat-optics.cyr` | colour from temperature and wavelength | prakash 2.15.2 |
+| `soorat-serde.cyr` | JSON for `Color` and `WindowConfig` | the stdlib's bayan |
+| `soorat-gltf.cyr` | the glTF 2.0 loaders | the stdlib's bayan |
+| `soorat-physics-debug.cyr` | collider wireframes | impetus 2.0.0 |
+| `soorat-acoustics.cyr`, `-thermo.cyr`, `-fluids.cyr` | the visualisations | goonj 2.3.2 / ushma 2.0.0 (both with hisab 3.5.0) / pravash 2.0.1 |
+| `soorat-gpu.cyr` | the GPU half and `SrWindow` | mabda 4.5.1, chitra 1.4.1 |
+| `soorat-ranga.cyr`, `-gpu-optics.cyr`, `-gpu-gltf.cyr`, `-screenshot.cyr` | the GPU half with ranga, optics, glTF or selah | as above, plus ranga 2.4.0 / prakash / bayan / selah 1.0.2 |
+| `soorat-drm.cyr` | drm queries (Linux) | agnodrm 1.8.1 |
 
-fn main() {
-    let config = WindowConfig::new("My Game", 1280, 720);
-    run(config, |_window| {}, move |window| {
-        // render sprites, meshes, etc.
-        true
-    }).unwrap();
+`ranga` and `screenshot` can't share a compile with `acoustics` or `thermo` yet. Each bundle's sidecar
+(`dist/*.deps`) names the stdlib leaves it needs.
+
+## Quick start
+
+The CPU half, as a whole program (`cyrius build` it with the core bundle vendored):
+
+```cyrius
+include "lib/soorat.cyr"
+
+# Three 64 × 64 sprites tinted from red to blue, turned into vertices and indices. f32 values are passed as their bits.
+fn main(): i64 {
+    alloc_init();
+    var a = arena_allocator_growable(4096);
+    var batch = SrSpriteBatch_new();
+    var sprite: u8[68];
+    var tint: u8[16];
+    var ts: u8[24];
+    store64(&ts, 0);
+    store64(&ts + 8, 0x3F000000);
+    store64(&ts + 16, 0x3F800000);
+    var xs: u8[24];
+    store64(&xs, 0x41200000);
+    store64(&xs + 8, 0x42B40000);
+    store64(&xs + 16, 0x432A0000);
+    var i = 0;
+    while (i < 3) {
+        SrColor_lerp(SR_COLOR_RED, SR_COLOR_BLUE, load64(&ts + i * 8), &tint);
+        SrSprite_new(load64(&xs + i * 8), 0x41200000, 0x42800000, 0x42800000, &sprite);
+        SrSprite_with_color(&sprite, &tint);
+        SrSpriteBatch_push(batch, &sprite);
+        i = i + 1;
+    }
+    var quads: u8[32];
+    sr_batch_to_vertices(batch, a, &quads);
+    if (load64(&quads + 8) != 12) { return 1; }
+    SrSpriteBatch_drop(batch);
+    return 0;
 }
 ```
 
-## Optional Features
+The GPU half needs mabda's wgpu launcher and, to present, a window the application owns:
+[`examples/basic.cyr`](examples/basic.cyr) is Rust's `basic.rs` ported, a sprite grid in a Wayland window. Build and
+run it from a Wayland session with `sh scripts/gpu_test.sh --example basic`.
 
-| Feature | Crate | Provides |
-|---|---|---|
-| `optics` | [prakash](https://github.com/MacCracken/prakash) | Spectral color, PBR math, BRDF LUT |
-| `ranga` | [ranga](https://github.com/MacCracken/ranga) | PixelBuffer texture loading |
-| `physics-debug` | [impetus](https://github.com/MacCracken/impetus) | Collider shape wireframes |
-| `fluids` | [pravash](https://github.com/MacCracken/pravash) | SPH particle + shallow water rendering |
-| `acoustics` | [goonj](https://github.com/MacCracken/goonj), hisab | Ray paths, pressure maps, room modes, directivity, decay curves |
-| `em` | [bijli](https://github.com/MacCracken/bijli) | FDTD heatmaps, field lines, charges, radiation patterns, vector fields |
-| `thermo` | [ushma](https://github.com/MacCracken/ushma) | Thermal grids, profiles, cycle diagrams, networks, heat flux |
-| `screenshot` | [selah](https://github.com/MacCracken/selah) | Capture, annotate, redact, clipboard |
-| `full` | all above | Everything except `drm` |
-| `drm` | agnosys (git, Linux) | DRM device/connector queries |
-
-## Building
-
-soorat is being ported to Cyrius (2.0.0). The repository root is the Cyrius project. The Rust 1.2.0 crate,
-the final Rust release, is frozen in `rust-old/` as the port's functionality reference; the oracle is correctness
-(ADR 0003), so no Rust runs in the port's tests. See
-`docs/development/soorat-port-plan.md` and `docs/development/state.md`.
+## Building and testing
 
 ```sh
-# The Cyrius port (Cyrius 6.7.18)
-cyrius deps
+cyrius deps --features optics,physics-debug,acoustics,thermo,fluids,gpu,ranga,screenshot,drm
 cyrius build
-cyrius test
-
-# The frozen Rust 1.2.0 (Rust 1.100), for its own users; never part of the port's tests
-cd rust-old
-cargo test                      # includes naga validation of every WGSL shader
-cargo test --all-features       # GPU smoke tests run when an adapter is available
+cyrius test --bounds                     # 56 test files, the 28,551-row corpus replay among them
+cyrius distlib --all                     # dist/soorat.cyr and the profiles
+sh scripts/gpu_test.sh                   # the GPU programs, on a device (mabda's checkout beside this one)
 ```
 
-Rust users: depend on soorat **1.2.0** from crates.io or git, until 2.0.0 ships.
-
-## Dependency Notes
-
-- **mabda 1.0** is the final Rust release of the GPU foundation crate and pins
-  **wgpu to 29.x**; wgpu 30 is blocked until that changes.
-- See [docs/development/dependency-watch.md](docs/development/dependency-watch.md).
+[docs/guides/getting-started.md](docs/guides/getting-started.md) has more. The port's record: the plan
+(`docs/development/soorat-port-plan.md`), the measurements (`docs/development/port-parity.md`) and the decisions
+(`docs/adr/`). `rust-old/` is the frozen Rust 1.2.0 crate, the functionality the port follows; nothing in the tests
+runs Rust.
 
 ## Stats
 
-501 tests (all features, 18 of them oracle-hook tests), 35 benchmarks, 44 modules plus the hidden `oracle`, 9 WGSL shaders.
+768 of 1.2.0's 912 public items ported (the rest not carried or deferred, each with its reason); 430 of its 502 tests
+ported; all 35 of its benchmarks twinned; 66 modules; 9 WGSL shaders; 18 GPU test programs.
 
 ## License
 

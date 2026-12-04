@@ -719,11 +719,6 @@ d, the screenshot core; e, the `screenshot` profile.
   - From Hyprland (the maintainer): the window test 27 of 27, the example ran until closed (port-parity §10.5).
 - **M9's close: done 2026-12-03** (port-parity §10.6): the gate; the device suite (18 programs, 559 assertions); M9's
   four CPU test files identical on x86_64, aarch64 and PE.
-- **Next: M10, the 2.0.0 release** (plan §14): the Rust-test ledger, the full surface diff,
-  `docs/benchmarks-rust-v-cyrius.md`, the README, `docs/guides/migration-2.0.md` led by D5, the CHANGELOG's Breaking
-  section, doc examples compiled and run, VERSION 2.0.0; the full corpus on three targets and class G on the dev box.
-  Open decisions to put to the maintainer: the corpus `sprite_grid`'s two bounds; whether to fix the 12 older GPU
-  programs' `println(gpu_last_error_message())`.
   - Noticed: 12 older GPU programs print a mabda error with `println(gpu_last_error_message())`, which prints the
     pointer as a number. The new programs print C strings with `print(s, strlen(s))`.
 
@@ -823,3 +818,19 @@ All of these are rows in plan §10:
   (L16, 2.1.0).
 - **soorat's numbers on open cyrius issues:** `memcpy` word copies (L13), and `cyrius port`'s doc clobbering (L14).
 - **A new project:** a shared Wayland window and input library (L15).
+
+## M10: the 2.0.0 release (done 2026-12-04)
+
+**Decided** (the maintainer, 2026-12-03; port-parity §11): the CHANGELOG summary with the log in
+`docs/development/port-log.md`; the corpus `sprite_grid` ships pending; CPU doc examples run, GPU usage via
+`examples/basic.cyr`; the GPU programs' error helpers fixed; ADR 0002 #7 and #8 built before the release.
+
+- **Done:** the error helpers; #8 (`SrMeshDrawParams.load_depth`) and #7 (per-draw slots in the mesh and shadow
+  pipelines), each class G on the Radeon with its mutations; every test file on three targets; the README, the
+  migration guide, getting-started, the overview, SECURITY.md; the CHANGELOG's `[2.0.0]` and the port log; VERSION
+  2.0.0 and the bundles.
+- **The release checks: done 2026-12-04** (port-parity §11.4): the bench recorded; the gate clean; 18 GPU programs, 591
+  assertions; the mesh and shadow files identical on three targets. The plan's M10 is ✅. **The maintainer tags 2.0.0.**
+- **After 2.0.0** (plan §13): `rust-old/` leaves only on the maintainer's word. The corpus `sprite_grid`'s two bounds
+  are the maintainer's to decide.
+

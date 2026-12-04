@@ -8,7 +8,7 @@
   functionality reference
 - **License**: GPL-3.0-only
 - **Toolchains**: Cyrius 6.7.18 (`cyrius.cyml`). No Rust toolchain: nothing builds or runs Rust
-- **Version**: SemVer 1.2.0 (`VERSION`; the Cyrius port ships as 2.0.0)
+- **Version**: SemVer 2.0.0 (`VERSION`), the Cyrius port; Rust 1.2.0 is frozen in `rust-old/`
 
 ## Consumers
 

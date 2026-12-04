@@ -1,5 +1,10 @@
 # Threat Model
 
+> **2.0.0.** Written for the Rust crate (1.2.0); the inputs and risks below still hold, the mechanisms changed. Cyrius
+> has no panics: a GPU call mabda refuses comes back as an error code (mabda records wgpu's validation errors rather
+> than aborting), glTF assets are checked against the specification and refused whole when invalid, and images decode
+> through chitra within a budget. `SECURITY.md` has 2.0's table.
+
 Soorat runs inside games, editors and visualization tools that load content
 they did not author. The relevant failure modes are crashes (panics, wgpu
 validation errors, which panic by default), unbounded allocation, and silent

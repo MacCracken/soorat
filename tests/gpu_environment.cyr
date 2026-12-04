@@ -27,7 +27,8 @@ var _ge_ctx = 0;
 fn ge_clean(): i64 {
     if (gpu_last_error() == GPU_ERR_NONE) { return 1; }
     print("    mabda: ", 11);
-    println(gpu_last_error_message());
+    print(gpu_last_error_message(), strlen(gpu_last_error_message()));
+    println("");
     gpu_error_clear();
     return 0;
 }
@@ -304,7 +305,7 @@ fn ge_bind_groups() {
     while (g < 2) {
         var ibl = g1;
         if (g == 1) { ibl = g2; }
-        var params: u8[56];
+        var params: u8[64];
         store64(&params, rt);
         store64(&params + 8, depth);
         store64(&params + 16, mesh);
@@ -312,6 +313,7 @@ fn ge_bind_groups() {
         store64(&params + 32, sbg);
         store64(&params + 40, load64(ibl));
         store64(&params + 48, &clear);
+        store64(&params + 56, 0);
         assert_eq(SrMeshPipeline_draw(p, ctx, &params), 0, "draw");
         var got: u8[1024];
         memset(&got, 0x55, 1024);

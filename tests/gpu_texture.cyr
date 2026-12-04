@@ -17,7 +17,8 @@ fn gt_clean(): i64 {
     var e = gpu_last_error();
     if (e == GPU_ERR_NONE) { return 1; }
     print("    mabda: ", 11);
-    println(gpu_last_error_message());
+    print(gpu_last_error_message(), strlen(gpu_last_error_message()));
+    println("");
     gpu_error_clear();
     return 0;
 }

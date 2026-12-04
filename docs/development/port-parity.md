@@ -4315,3 +4315,68 @@ arithmetic (the maintainer's to decide). The example's grid, which the M9 decisi
 
 Next is M10, the 2.0.0 release.
 
+## 11. M10: the 2.0.0 release (done 2026-12-04; the maintainer tags it)
+
+**Decided at M10's start** (the maintainer, 2026-12-03):
+- **The CHANGELOG:** `[2.0.0]` is a consumer-facing summary (Breaking, Added, Changed, Removed, Fixed, Verified, Known
+  gaps). The milestone log moves verbatim to `docs/development/port-log.md`.
+- **The corpus `sprite_grid`** ships pending, a known gap in the release notes.
+- **Doc examples:** the CPU examples run (`doc_examples.py`, now in CI's toolchain job); GPU usage points at
+  `examples/basic.cyr`.
+- **The GPU programs' error helpers** are fixed.
+- **ADR 0002 #7 and #8,** decided at M0 under D2 and found unbuilt at M10's start, are built before the release.
+
+### 11.1 The fixes and the two API additions
+
+- **Error helpers:** 16 `println(gpu_last_error_message())` calls in 13 GPU programs (`println` prints an i64 as a
+  number) now print the string. The device suite passes unchanged, 18 programs, 559 assertions.
+- **#8, `SrMeshDrawParams.load_depth`** (the record 64 bytes; ADR 0002 #8). 0 clears depth to 1, as Rust's draw always
+  does; 1 keeps it. Seven test records grew to 64 bytes with the field set to 0. tests/gpu_mesh.cyr gains two class G
+  scenes. With load_depth 1, an alpha-0 quad drawn first hides an opaque quad drawn behind it by a second draw. The
+  control, Rust's clear, lets the second quad cover it. 51 assertions; both mutations (always clear, always keep) fail
+  it.
+- **#7, per-draw slots** (ADR 0002 #7). The mesh pipeline's camera uniform and the shadow pipeline's uniform each
+  hold 64 slots, 256 bytes apart, bound with a dynamic offset; the shaders are unchanged, and slot 0 is what Rust's calls
+  use.
+  - New calls: `SrMeshPipeline_update_camera_at` and `_draw_into_pass_at`; `SrShadowPipeline_update_uniforms_at` and
+    `_render_slots`.
+  - Class G: tests/gpu_mesh.cyr draws one mesh twice in one pass at slots 1 and 2, each where its model puts it, then
+    a plain draw unmoved (64 assertions). tests/gpu_shadow.cyr renders one quad twice with render_slots against
+    Rust's render (65).
+  - 4 of 4 mutations fail them.
+
+### 11.2 Every test file on three targets
+
+All 56 test files ran on x86_64 ELF, aarch64 (qemu) and x86_64 PE (wine): each passes, and each file's group headers,
+summaries and parity lines (989 lines) are identical on the three. That run overlapped the #7 and #8 edits, so the files
+that compile the mesh or shadow pipeline ran again at the end (§11.4).
+
+### 11.3 The docs
+
+- **Rewritten for 2.0.0:** the README, `docs/guides/getting-started.md`, `docs/architecture/overview.md` and
+  SECURITY.md. The threat model gains a 2.0 note.
+- **New:** `docs/guides/migration-2.0.md`, led by D5.
+- **Doc examples:** `doc_examples.py` compiles and runs their four ```cyrius examples against the bundle. It ignores
+  the toolchain's `lib/` shadowing notice, as the gate does, and moves into CI's toolchain job.
+- **The CHANGELOG:** `[2.0.0]` is the summary; `docs/development/port-log.md` holds the log.
+- **The version:** `VERSION` is 2.0.0, and all 14 bundles carry it.
+
+### 11.4 The release checks (2026-12-04)
+
+- **The bench.** `taskset -c 10 cyrius bench` ran twice at a load of 5–6 on 16 cores (another session was busy), and
+  the second run is recorded (`a8891e2+wip`; `docs/benchmarks-rust-v-cyrius.md`, all 35 Rust benches beside their
+  twins). Against M8's run, one bench moved more than 10%: `render_graph/build_forward_with_effects`, 1,941 → 2,181 ns.
+  Three pinned reruns gave 2.06–2.08 µs. Neither the render graph nor its bench changed since M8's run, so the
+  difference is the machine's load. The bench is measured, not gated (plan §0.1).
+- **The gate** is clean: 56 test files with zero warnings and every parity row; fmt and lint 0 (examples/ included);
+  audit 0, vet 0; 14 bundles at 2.0.0; every script, with `gen_grid.py`, and `doc_examples.py` running its 4 examples.
+- **The device:** `sh scripts/gpu_test.sh` passes all eighteen GPU programs, 591 assertions: 559, plus mesh's 22 and
+  shadow's 10 for #7 and #8.
+- **Three targets, again:** the 11 test files that compile the mesh or shadow pipeline passed and gave identical output
+  (76 lines) on x86_64, aarch64 and PE, after #7 and #8. With §11.2, every test file is identical on the three.
+
+**M10 is complete, and 2.0.0 is ready to tag.** The surface is 768 of 912 ported, with 119 n/a and 25 deferred. The
+Rust tests are 430 of 502 ported, with 32 n/a and 40 deferred. All 35 benches have twins. The corpus is 28,551 rows,
+25 pending on their dependencies. The corpus `sprite_grid` scene is the known gap. Plan §13 says what follows 2.0.0:
+`rust-old/` leaves on the maintainer's word.
+

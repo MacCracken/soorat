@@ -30,7 +30,7 @@ fn main() {
     test_group("cyrius: Mesh and MeshPipeline without a device");
     assert_eq(sizeof(SrMesh), 24, "SrMesh: two buffers and the count");
     assert_eq(sizeof(SrMeshPipeline), 88, "SrMeshPipeline: eleven words");
-    assert_eq(sizeof(SrMeshDrawParams), 56, "SrMeshDrawParams: seven words");
+    assert_eq(sizeof(SrMeshDrawParams), 64, "SrMeshDrawParams: eight words (load_depth, ADR 0002 #8)");
     assert_eq(SR_WGSL_PBR_len(), 12124, "pbr.wgsl: 12,124 bytes");
     assert_eq(memeq(SR_WGSL_PBR(), "// PBR mesh shader", 18), 1, "its first line");
     assert_eq(_sr_mesh_index_count(36), 36, "an index count kept");

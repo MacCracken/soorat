@@ -49,6 +49,9 @@ jobs:
       - name: Bundles current (dist/soorat.cyr from [lib], and each [lib.<feature>] profile's)
         run: cyrius distlib --check
 
+      - name: Doc examples compiled and run against dist/soorat.cyr (the ```cyrius blocks in README.md and docs/)
+        run: python3 -I -B scripts/doc_examples.py . --check
+
       - name: Golden corpus re-derivation (no Rust needed)
         run: python3 -I -B scripts/oracle/validate.py .
 
@@ -87,7 +90,7 @@ jobs:
           done
 
   port-tooling:
-    name: Port tooling — surface, tests, benches, upstream ledger, doc examples
+    name: Port tooling — surface, tests, benches, upstream ledger
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -96,8 +99,5 @@ jobs:
       - run: python3 -I -B scripts/rust_test_ledger.py . --check
       - run: python3 -I -B scripts/bench_record.py . --check
       - run: python3 -I -B scripts/upstream_ledger.py . --check   # sibling repos aren't checked out on CI: filed paths report "unverified"
-      # Needs no toolchain while there are no ```cyrius examples; once there are, move it into the `cyrius`
-      # job after Build, preceded by `cyrius distlib`.
-      - run: python3 -I -B scripts/doc_examples.py . --check
       - run: python3 -I -B scripts/vendor_crmath.py . --check   # ../kimiya isn't checked out on CI: reports "unverified"
       - run: python3 -I -B scripts/vendor_selah_enc.py . --check   # ../selah isn't checked out on CI: reports "unverified"

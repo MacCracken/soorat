@@ -33,7 +33,8 @@ var _GL_H = 16;
 fn gl_clean(): i64 {
     if (gpu_last_error() == GPU_ERR_NONE) { return 1; }
     print("    mabda: ", 11);
-    println(gpu_last_error_message());
+    print(gpu_last_error_message(), strlen(gpu_last_error_message()));
+    println("");
     gpu_error_clear();
     return 0;
 }

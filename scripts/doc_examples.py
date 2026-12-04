@@ -70,7 +70,9 @@ def build_and_run(root, label, src, out_dir):
     b = subprocess.run(["cyrius", "build", str(cyr.relative_to(root)), str(exe.relative_to(root))],
                        cwd=root, capture_output=True, text=True)
     log = (b.stdout + b.stderr).split("\n")
-    warn = [ln.strip() for ln in log if "warning" in ln.lower()]
+    # The toolchain's note that ./lib/ (cyrius deps' vendored copies) shadows its pinned stdlib is this repository's
+    # deliberate setup, not the example's: the gate excludes it too.
+    warn = [ln.strip() for ln in log if "warning" in ln.lower() and "shadows version-pinned" not in ln]
     if b.returncode != 0 or warn:
         errs = [ln.strip() for ln in log if "error" in ln.lower()]
         detail = warn if b.returncode == 0 else (errs or [ln for ln in log if ln.strip()][-3:])

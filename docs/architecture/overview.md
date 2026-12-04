@@ -1,134 +1,69 @@
-# Soorat Architecture
+# Soorat architecture (2.0.0)
 
-> **Port note (2026-11-15).** This overview describes the Rust 1.2.0 crate, which is now the frozen oracle in
-> `rust-old/`, so the `src/…` paths below are under `rust-old/src/`. The Cyrius port's structure is in
-> `docs/development/soorat-port-plan.md` §3.
+soorat 2.0.0 is a Cyrius library: a core that needs no GPU, and profiles that each add one optional dependency, the GPU
+half among them. The Rust 1.2.0 crate it was ported from is frozen in `rust-old/`; its structure is in git history
+(this file before 2.0.0).
 
-## Overview
-
-Soorat is a wgpu-based GPU rendering engine for the Kiran game engine and AGNOS ecosystem. It provides 2D sprites, 3D PBR meshes with multi-light support, shadow mapping (single/cascaded/point), skeletal animation with vertex skinning, debug wireframes, post-processing (HDR/bloom/SSAO/tone mapping), terrain, text, UI, fluid rendering, and GPU profiling.
-
-## Module Structure
+## The layers
 
 ```
-src/
-├── lib.rs                — crate root, organized re-exports by category
-│
-├── Core
-│   ├── color.rs          — RGBA Color type (hex, lerp, wgpu/prakash conversion)
-│   ├── vertex.rs         — Vertex2D, Vertex3D, SkinnedVertex3D with wgpu layouts
-│   ├── error.rs          — RenderError enum (#[non_exhaustive])
-│   ├── gpu.rs            — GpuContext (wgpu instance/adapter/device/queue)
-│   ├── window.rs         — Window (winit + wgpu surface), WindowConfig, run(), multi-window
-│   ├── profiler.rs       — FrameProfiler (CPU timing), GpuTimestamps (GPU queries), PassTiming
-│   ├── capabilities.rs   — GpuCapabilities, WebGPU compliance checks
-│   ├── math_util.rs      — mul_mat4, normalize3, cross, look_at, perspective_90 (pub(crate))
-│   ├── viz.rs            — shared viz helpers (crate-private module): NaN-safe normalization, data-backed grid
-│   │                       checks, +Y heatmap quads, height-field meshes, outward lattice indices
-│   └── oracle.rs         — hidden `oracle` feature only: read-only hooks for the Cyrius port's golden-value
-│                           generator (not public API; see docs/development/soorat-port-plan.md, D1)
-│
-├── 2D
-│   ├── pipeline.rs       — SpritePipeline, SpriteBuffers, batch_to_vertices (u16/u32)
-│   ├── sprite.rs         — Sprite, SpriteBatch, UvRect
-│   ├── sprite.wgsl       — 2D sprite vertex + fragment shader
-│   ├── text.rs           — BitmapFont, TextBatch
-│   └── ui.rs             — UiPanel, UiLabel, UiBatch
-│
-├── 3D
-│   ├── mesh_pipeline.rs  — MeshPipeline (PBR), CameraUniforms, LightUniforms, Mesh, DepthBuffer
-│   ├── pbr.wgsl          — multi-light PBR (Cook-Torrance/GGX/Fresnel) + shadow sampling
-│   ├── pbr_skinned.wgsl  — PBR + vertex skinning + normal mapping
-│   ├── pbr_material.rs   — MaterialUniforms, BRDF LUT generation
-│   ├── material.rs       — Material (texture + color factor + bind group)
-│   ├── shadow.rs         — ShadowMap, ShadowPipeline, CascadedShadowMap, ShadowAtlas, PointShadowMap
-│   ├── shadow.wgsl       — depth-only shadow pass vertex shader
-│   ├── lights.rs         — GpuLight (directional/point/spot), LightArrayUniforms
-│   ├── animation.rs      — Skeleton, Joint, AnimationClip, JointUniforms, glTF animation loading
-│   ├── terrain.rs        — TerrainConfig, generate_terrain (heightmap → mesh)
-│   └── fluid_render.rs   — SPH particle quads, shallow water mesh, heat map (feature: fluids)
-│
-├── Debug
-│   ├── debug_draw.rs     — LinePipeline, LineBatch, LineVertex, collider wireframes
-│   └── line.wgsl         — debug line vertex + fragment shader
-│
-├── Post-Processing
-│   ├── postprocess.rs    — PostProcessPipeline, PostProcessUniforms, ToneMapMode
-│   ├── postprocess.wgsl  — tone mapping (Reinhard/ACES) + bloom composite
-│   ├── hdr.rs            — HdrFramebuffer (Rgba16Float), BloomUniforms
-│   ├── bloom.wgsl        — threshold extraction + separable Gaussian blur
-│   ├── ssao.rs           — SsaoUniforms
-│   └── ssao.wgsl         — screen-space ambient occlusion
-│
-├── Loading
-│   ├── gltf_loader.rs    — load_model, load_gltf_meshes (zero-copy GLB)
-│   └── texture.rs        — Texture, TextureCache, create_default_sampler
-│
-└── Render Targets
-    └── render_target.rs  — RenderTarget (offscreen framebuffer, read_pixels)
+the application ──── owns the window (Wayland) and the mabda GPU context, runs the frame loop
+      │
+      ├── soorat GPU half ([lib.gpu])        pipelines, textures, passes, SrWindow on the application's surface
+      │        │
+      │        └── mabda 4.5.1               the GPU layer: wgpu-native (and native AMD / NVIDIA) behind one API
+      │
+      └── soorat core ([lib])                CPU only: maths, colours, vertices, uniforms, batches, graphs
+               │
+               └── the Cyrius stdlib         alloc, freelist, ganita, sakshi, …
 ```
 
-## Consumers
+The core computes everything the GPU consumes, as bytes in WGSL's layouts: vertices, indices, uniform blocks, mip
+chains, the render graph's order. The GPU half uploads those bytes through mabda's public API (`gpu_*`, never its
+internal wgpu layer) and records the passes. The WGSL shaders in `shaders/` are 1.2.0's, embedded at build time
+(`[embed]`).
 
-- **kiran** — game engine, `SooratRenderer` implements kiran's `Renderer` trait
-- **salai** — game editor, uses soorat for 3D viewport rendering
+## The core (`dist/soorat.cyr`, 33 modules)
 
-## Dependencies
+| Area | Modules |
+|---|---|
+| Foundations | `error` (SR_ERR_* codes), `log` (sakshi events), `mathx`, `crmath` (correctly rounded sin, cos, acos), `crsum`, `crf32`, `math` (matrices, vectors), `tables` and `tables_data` (sRGB and f16 tables), `layout` (WGSL struct layouts, generated) |
+| Colour and 2D | `color`, `sprite`, `batch` (sprites to vertices), `text` (glyph atlas, UTF-8), `ui`, `debug_geom` (lines, boxes, spheres, grids), `viz` (heatmaps and height fields) |
+| 3D | `lights`, `lod`, `primitives`, `terrain`, `animation` (skeletons, glTF samplers, slerp), `shadow_math` (cascades, atlas, light matrices), `env_cpu` (cube mip chains), `pbr_material`, `mesh_uniforms`, `post_uniforms`, `particle_params` |
+| Frames | `window_config`, `render_graph` |
+| Science data | `acoustic`, `thermo`, `fluid` (the producers' inputs in soorat's types) |
 
-| Crate | Role | Required |
+## The profiles
+
+| Profile | Adds | Dependency |
 |---|---|---|
-| wgpu | GPU abstraction (Vulkan/Metal/DX12/WebGPU) | yes |
-| winit | Window management + event loop | yes |
-| mabda | GPU foundation (context, pipelines, buffers, textures) — 1.0, final Rust release | yes |
-| bytemuck | Zero-copy vertex type casting | yes |
-| image | PNG/JPEG texture loading | yes |
-| gltf | 3D model + animation loading | yes |
-| pollster | Async runtime for GPU init | yes |
-| serde | Serialization (Color, Sprite, WindowConfig) | yes |
-| thiserror | Error derive macros | yes |
-| tracing | Structured logging | yes |
-| prakash | Optics, PBR math, BRDF LUT | optional (`optics`) |
-| ranga | Pixel buffer texture loading | optional (`ranga`) |
-| impetus | Physics collider debug wireframes | optional (`physics-debug`) |
-| pravash | Fluid dynamics particle/surface rendering | optional (`fluids`) |
-| goonj + hisab | Acoustic visualization (hisab only for goonj's `Vec3`) | optional (`acoustics`) |
-| bijli | Electromagnetism visualization | optional (`em`) |
-| ushma | Thermodynamics visualization | optional (`thermo`) |
-| selah, uuid, chrono | Screenshot annotate/redact/clipboard | optional (`screenshot`) |
-| agnosys | DRM device info (git tag, Linux) | optional (`drm`) |
+| `optics` | `color_optics`, `pbr_optics` | prakash |
+| `acoustics` | `crmath_ext` (correctly rounded exp, log10), `acoustic_render` | goonj, hisab |
+| `thermo` | `thermo_render` | ushma, hisab |
+| `fluids` | `fluid_render` | pravash |
+| `serde` | `json` | bayan |
+| `gltf` | `gltf`, `gltf_check` (the glTF 2.0 validity rules) | bayan |
+| `physics-debug` | `debug_collider` | impetus |
+| `gpu` | `compute`, `gpu_error`, `capabilities`, `texture`, `material`, `sprite_pipeline`, `mesh_pipeline` (PBR, per-draw slots), `line_pipeline`, `shadow`, `environment` (IBL), `hdr`, `postprocess`, `ssao`, `gpu_particles`, `selah_enc` and `screenshot` (encoders), `surface` (SrWindow) | mabda, chitra |
+| `ranga` | the GPU half plus `texture_ranga` | ranga |
+| `gpu-optics` | the GPU half with `optics` plus `pbr_optics_gpu` (the BRDF LUT texture) | prakash |
+| `gpu-gltf` | the GPU half with `gltf` plus `gltf_model` (`load_model`) | bayan |
+| `screenshot` | the GPU half plus `screenshot_selah` (capture, annotate, redact, clipboard) | selah, ranga |
+| `drm` | the core plus `drm` | agnodrm |
 
-wgpu is pinned to 29.x by mabda 1.0. See `docs/development/dependency-watch.md`.
+`cyrius distlib --all` writes each as `dist/soorat-<profile>.cyr`, with a sidecar of the stdlib leaves it needs.
 
 ## Conventions
 
-- **Winding**: triangles are counter-clockwise around their normals (front
-  faces); pipelines use back-face culling. Every mesh generator is checked by
-  `viz::assert_winding_matches_normals` in tests.
-- **Matrices**: column-major `[f32; 16]`; normal matrices are uploaded as the
-  3 rows of the inverse-transpose (`dot(row, n)` in WGSL).
-- **Depth**: wgpu `[0, 1]`; the directional light view is a regular
-  (non-mirrored) view looking along the light direction.
-- **Untrusted input**: see `docs/development/threat-model.md`.
+- **Names:** `SrType` records, `SrType_method` and `sr_function` functions, `SR_` constants and `SR_ERR_` codes.
+- **f32** values travel as their bits; arithmetic is done exactly where it can be and rounded once (ADR 0003).
+- **Memory:** per-frame data goes in a caller's arena (`alloc_via(a, n)`); records soorat allocates are freed by their
+  `_drop` functions; the stdlib's global `alloc` is never used for frame data.
+- **Errors:** a value-form `Result` with an `SR_ERR_*` code; mabda's reason stays on its error channel.
 
-## Shader Pipeline
+## Where the details are
 
-1. **Shadow pass** (`shadow.wgsl`) — depth-only from light perspective (per cascade/face)
-2. **PBR pass** (`pbr.wgsl` / `pbr_skinned.wgsl`) — multi-light Cook-Torrance + PCF shadow sampling (`textureSampleCompareLevel`, per-fragment perspective divide) + split-sum IBL
-3. **Sprite pass** (`sprite.wgsl`) — 2D orthographic projection + texture sampling
-4. **Debug pass** (`line.wgsl`) — wireframe lines on top (depth read, no write)
-5. **SSAO pass** (`ssao.wgsl`) — depth-based ambient occlusion
-6. **Bloom pass** (`bloom.wgsl`) — threshold → horizontal blur → vertical blur
-7. **Post-process pass** (`postprocess.wgsl`) — tone mapping (Reinhard/ACES); the bloom-composite entry point exists but is not yet wired (roadmap)
-
-## Testing
-
-- Unit tests in every module; `tests/integration.rs` for cross-module CPU flows
-- `tests/shaders.rs` — naga parse + validate of every WGSL file (no GPU needed)
-- `tests/gpu_smoke.rs` — builds every pipeline and renders offscreen frames on a
-  real adapter (skips when none is available)
-- `tests/oracle.rs` (`--features oracle`) — each oracle hook agrees with the public
-  path it backs, and calling the hooks changes no public output
-
-## Stats
-
-501 tests (all features, 18 of them oracle-hook tests), 35 benchmarks, 44 modules plus the hidden `oracle`, 9 WGSL shaders.
+- The decisions: `docs/adr/0001`–`0003`; every API difference from 1.2.0 is a row of ADR 0002.
+- The port's plan and record: `docs/development/soorat-port-plan.md`, `port-parity.md`, `state.md`.
+- The correctness oracle: `scripts/oracle/` (the corpus's reference and the class G ranges) and `tests/golden/`.
+- Coming from 1.2: `docs/guides/migration-2.0.md`.

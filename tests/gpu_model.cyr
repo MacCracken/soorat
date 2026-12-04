@@ -41,7 +41,8 @@ fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
     var t, m = sr_load_model(ctx, _gmd_buf, n, a);
     assert(is_ok(t) == 1, "Ok");
     if (is_ok(t) != 1) {
-        println(sr_gltf_last_error());
+        print(sr_gltf_last_error(), strlen(sr_gltf_last_error()));
+        println("");
         return assert_summary();
     }
     assert(load64(m + 8) == 1 && load64(m + 24) == 1, "one mesh, one texture");

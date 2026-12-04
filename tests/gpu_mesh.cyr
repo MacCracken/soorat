@@ -28,7 +28,8 @@ var _GM_H = 16;
 fn gm_clean(): i64 {
     if (gpu_last_error() == GPU_ERR_NONE) { return 1; }
     print("    mabda: ", 11);
-    println(gpu_last_error_message());
+    print(gpu_last_error_message(), strlen(gpu_last_error_message()));
+    println("");
     gpu_error_clear();
     return 0;
 }
@@ -248,7 +249,7 @@ var _gm_ibl = 0;
 
 # Draws mesh m with draw's parameters (clear_color an SrColor or 0): its return code.
 fn gm_draw(m, clear_color): i64 {
-    var params: u8[56];
+    var params: u8[64];
     store64(&params, _gm_rt);
     store64(&params + 8, _gm_depth);
     store64(&params + 16, m);
@@ -256,6 +257,21 @@ fn gm_draw(m, clear_color): i64 {
     store64(&params + 32, _gm_shadow);
     store64(&params + 40, _gm_ibl);
     store64(&params + 48, clear_color);
+    store64(&params + 56, 0);
+    return SrMeshPipeline_draw(_gm_p, _gm_ctx, &params);
+}
+
+# Draws mesh m as gm_draw does, with load_depth (0 clears depth to 1 first, 1 keeps it; ADR 0002 #8): its return code.
+fn gm_draw_d(m, clear_color, load_depth): i64 {
+    var params: u8[64];
+    store64(&params, _gm_rt);
+    store64(&params + 8, _gm_depth);
+    store64(&params + 16, m);
+    store64(&params + 24, _gm_mat);
+    store64(&params + 32, _gm_shadow);
+    store64(&params + 40, _gm_ibl);
+    store64(&params + 48, clear_color);
+    store64(&params + 56, load_depth);
     return SrMeshPipeline_draw(_gm_p, _gm_ctx, &params);
 }
 
@@ -316,6 +332,34 @@ fn gm_scenes() {
     assert_eq(gm_image_is(_gm_rt, &img), 1, "and its quad over that");
     assert(gm_clean() == 1, "no error");
 
+    test_group("cyrius: class G, load_depth 1 (ADR 0002 #8): a second draw keeps the first draw's depth");
+    _gm_nq = 0;
+    gm_quad(&v, &ix, 0, 4, 2, 16, 10, 2, 0, 0);   # A: z 1/4, alpha 0 (writes depth, keeps the colour)
+    var ma = SrMesh_new(ctx, &v, 4, &ix, 6);
+    assert_eq(gm_draw_d(ma, &blue, 0), 0, "A drawn: the target cleared to blue, depth cleared to 1");
+    gm_quad(&v, &ix, 0, 8, 6, 24, 14, 6, 1, 0);   # B: z 3/4, opaque, behind A where they overlap
+    var mb = SrMesh_new(ctx, &v, 4, &ix, 6);
+    assert_eq(gm_draw_d(mb, 0, 1), 0, "B drawn by a second draw: the colour kept, load_depth 1");
+    gm_fill(&img, 512, 0xFFFF0000);
+    gm_model(&img, _GM_W, _GM_H);
+    assert_eq(gm_image_is(_gm_rt, &img), 1, "B black only outside A: A's depth survived into the second draw");
+    assert_eq(gm_depth_ok(_gm_depth), 1, "depth below 1 under A and B, 1 elsewhere");
+    assert(gm_clean() == 1, "no error");
+
+    test_group("cyrius: class G, load_depth 0 (Rust's draw): the second draw clears depth first");
+    _gm_nq = 0;
+    gm_quad(&v, &ix, 0, 4, 2, 16, 10, 2, 0, 0);   # A again
+    var ma2 = SrMesh_new(ctx, &v, 4, &ix, 6);
+    assert_eq(gm_draw_d(ma2, &blue, 0), 0, "A drawn: the target cleared to blue");
+    _gm_nq = 0;                                   # the next draw clears depth: the model forgets A (blue kept)
+    gm_quad(&v, &ix, 0, 8, 6, 24, 14, 6, 1, 0);   # B again
+    var mb2 = SrMesh_new(ctx, &v, 4, &ix, 6);
+    assert_eq(gm_draw_d(mb2, 0, 0), 0, "B drawn: the colour kept, load_depth 0");
+    gm_fill(&img, 512, 0xFFFF0000);
+    gm_model(&img, _GM_W, _GM_H);
+    assert_eq(gm_image_is(_gm_rt, &img), 1, "B black over all of its quad, A's depth gone");
+    assert(gm_clean() == 1, "no error");
+
     test_group("cyrius: class G, update_camera moves the mesh by exact pixels; update_material's alpha 0 hides it");
     var cam: u8[192];
     SrCameraUniforms_default(&cam);
@@ -349,6 +393,53 @@ fn gm_scenes() {
     var sp: u8[80];
     SrShadowPassUniforms_default(&sp);
     assert_eq(SrMeshPipeline_update_shadow_pass(_gm_p, ctx, &sp), 0, "update_shadow_pass");
+    assert(gm_clean() == 1, "no error");
+
+    test_group("cyrius: class G, per-draw models (ADR 0002 #7): one mesh twice in one pass, slots 1 and 2");
+    var cam1: u8[192];
+    var cam2: u8[192];
+    var mod1: u8[64];
+    var mod2: u8[64];
+    SrCameraUniforms_default(&cam1);
+    SrCameraUniforms_default(&cam2);
+    _sr_copy_words(&mod1, SR_IDENTITY_MAT4, 64);
+    _sr_copy_words(&mod2, SR_IDENTITY_MAT4, 64);
+    store32(&mod1 + 48, gm_q(6, _GM_W));           # 3 pixels right
+    store32(&mod1 + 52, gm_q(0 - 4, _GM_H));       # 2 pixels down
+    store32(&mod2 + 48, gm_q(32, _GM_W));          # 16 pixels right
+    store32(&mod2 + 52, gm_q(4, _GM_H));           # 2 pixels up
+    SrCameraUniforms_set_model(&cam1, &mod1);
+    SrCameraUniforms_set_model(&cam2, &mod2);
+    assert_eq(SrMeshPipeline_update_camera_at(_gm_p, ctx, 1, &cam1), 0, "slot 1's camera");
+    assert_eq(SrMeshPipeline_update_camera_at(_gm_p, ctx, 2, &cam2), 0, "slot 2's camera");
+    var pd2 = gpu_pass_desc_new();
+    var blue64: u8[32];
+    SrColor_to_wgpu(&blue, &blue64);
+    gpu_pass_desc_color(pd2, _gm_rt, GPU_LOAD_CLEAR, &blue64);
+    gpu_pass_desc_depth(pd2, load64(_gm_depth), GPU_LOAD_CLEAR, 0x3FF0000000000000);
+    var pass2 = gpu_render_pass_begin_desc(ctx, pd2);
+    assert(pass2 != 0, "one pass, cleared to blue, depth to 1");
+    assert_eq(SrMeshPipeline_draw_into_pass_at(_gm_p, ctx, pass2, 1, m1, _gm_mat, _gm_shadow, _gm_ibl), 0,
+      "the mesh at slot 1");
+    assert_eq(SrMeshPipeline_draw_into_pass_at(_gm_p, ctx, pass2, 2, m1, _gm_mat, _gm_shadow, _gm_ibl), 0,
+      "the same mesh at slot 2, in the same pass");
+    assert_eq(gpu_render_pass_end(ctx, pass2), 0, "the pass ended");
+    _gm_nq = 0;
+    gm_quad(&v, &ix, 0, 7, 6, 15, 14, 4, 1, 0);    # slot 1: 3 right, 2 down
+    gm_quad(&v, &ix, 1, 20, 2, 28, 10, 4, 1, 0);   # slot 2: 16 right, 2 up
+    gm_fill(&img, 512, 0xFFFF0000);
+    gm_model(&img, _GM_W, _GM_H);
+    assert_eq(gm_image_is(_gm_rt, &img), 1, "two quads, each where its own model puts it");
+    assert_eq(gm_draw(m1, &blue), 0, "draw: slot 0, update_camera's");
+    _gm_nq = 0;
+    gm_quad(&v, &ix, 0, 4, 4, 12, 12, 4, 1, 0);    # slot 0's default camera: the identity model
+    gm_fill(&img, 512, 0xFFFF0000);
+    gm_model(&img, _GM_W, _GM_H);
+    assert_eq(gm_image_is(_gm_rt, &img), 1, "the quad unmoved: slots 1 and 2 left slot 0 alone");
+    assert_eq(SrMeshPipeline_update_camera_at(_gm_p, ctx, SR_DRAW_SLOTS, &cam1), SR_ERR_OTHER, "slot 64 refused");
+    assert_eq(SrMeshPipeline_update_camera_at(_gm_p, ctx, 0 - 1, &cam1), SR_ERR_OTHER, "slot -1 refused");
+    assert_eq(SrMeshPipeline_draw_into_pass_at(_gm_p, ctx, 0, SR_DRAW_SLOTS, m1, _gm_mat, _gm_shadow, _gm_ibl),
+      SR_ERR_OTHER, "drawing at slot 64 refused");
     assert(gm_clean() == 1, "no error");
 
     test_group("cyrius: create_terrain_mesh uploads exactly the generated vertices and indices");
@@ -418,7 +509,8 @@ fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
     var pt, p = SrMeshPipeline_new(ctx, MABDA_TEXFMT_RGBA8);
     assert(is_ok(pt) == 1, "a pipeline");
     if (is_ok(pt) != 1) {
-        println(gpu_last_error_message());
+        print(gpu_last_error_message(), strlen(gpu_last_error_message()));
+        println("");
         return assert_summary();
     }
     _gm_p = p;

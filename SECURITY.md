@@ -2,24 +2,24 @@
 
 ## Scope
 
-Soorat is a wgpu-based rendering library: sprites, PBR meshes, shadows,
-skeletal animation, post-processing, and scientific visualization. It contains
-no `unsafe` code of its own. It parses untrusted data in a few places — glTF
-models, PNG/JPEG images, and simulation data handed over by sibling crates —
-and it drives the GPU, where invalid resource usage is a crash (wgpu's default
-error handler panics).
+Soorat 2.0 is a rendering library written in Cyrius: sprites, PBR meshes, shadows, image-based lighting, skeletal
+animation, post-processing and scientific visualisation, drawn through mabda's GPU layer. It parses untrusted data in a
+few places (glTF models and JSON, encoded images, simulation data handed over by sibling libraries) and drives the GPU
+through mabda, which reports a refused call as an error code rather than aborting the process.
 
 ## Attack Surface
 
 | Area | Risk | Mitigation |
 |------|------|------------|
-| glTF loading | Malformed buffers/indices, out-of-range vertex references | gltf validation; buffer-view ranges bounds-checked; primitives with out-of-range indices or non-triangle modes skipped |
-| Image decoding | Decompression bombs, oversized textures | `image` decoder allocation limits; dimensions checked against the device's `max_texture_dimension_2d` before upload |
-| Visualization data | Grid headers larger than their data, NaN/inf samples | Grids must be backed by their data (checked products); non-finite samples map to neutral colors; segment counts clamped |
-| GPU resource sizes | Zero-size textures/buffers, dispatch limits | Sizes clamped (≥1); particle capacity clamped to the dispatch limit; sprite draws clamped to u16 index range |
-| Screenshot / clipboard (opt-in) | File/clipboard I/O | Feature-gated (`screenshot`); caller supplies paths |
-| DRM queries (opt-in) | Kernel ioctls via agnosys | Feature-gated (`drm`), Linux only, read-only queries |
-| Dependencies | Supply-chain compromise | `cargo-deny` (all features) and `cargo-audit` in CI; see `docs/development/dependency-watch.md` |
+| glTF loading (opt-in) | Malformed documents, buffers, accessors and indices | Checked against the glTF 2.0 specification's validity rules (`src/gltf_check.cyr`); an invalid asset is refused whole, never partly loaded; every buffer-view and accessor range bounds-checked |
+| JSON (opt-in) | Malformed or hostile documents | bayan's parser with soorat's field checks; invalid UTF-8 and lone surrogates refused |
+| Image decoding | Decompression bombs, oversized textures | chitra decodes within a budget (at most 16,777,216 pixels) through a freeing allocator; dimensions checked against the device's 8192 before upload |
+| Visualisation data | Grid headers larger than their data, NaN and infinite samples | Grids must be backed by their data (checked products); non-finite samples map to neutral colours; segment counts clamped |
+| GPU resources | Zero-size textures or buffers, dispatch limits, refused calls | Sizes clamped or refused before mabda is called; mabda's refusals come back as `SR_ERR_*` codes with mabda's reason on its error channel |
+| Windows | The application's Wayland handles | soorat takes the `wl_display` and `wl_surface` the application owns and never dereferences them itself; mabda passes them to wgpu |
+| Screenshot / clipboard (opt-in) | File and clipboard I/O | The `screenshot` profile; the caller supplies paths |
+| DRM queries (opt-in) | Kernel ioctls | The `drm` profile, through agnodrm: read-only queries, Linux only; each device closed before the call returns |
+| Dependencies | Supply-chain compromise | Every dependency pinned by tag and commit in `cyrius.lock` (`cyrius deps --locked` in CI) and hashed per file; `cyrius audit` in CI |
 
 See `docs/development/threat-model.md` for details.
 
@@ -27,8 +27,8 @@ See `docs/development/threat-model.md` for details.
 
 | Version | Supported |
 |---------|-----------|
-| 1.x | Yes |
-| < 1.0 | No |
+| 2.0.x (Cyrius) | Yes |
+| 1.x (Rust) | No: frozen at 1.2.0; migrate with `docs/guides/migration-2.0.md` |
 
 ## Reporting
 

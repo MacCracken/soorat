@@ -1,27 +1,43 @@
 # Getting started with soorat
 
-## Build
+For using soorat in a program, start with the [README](../../README.md) (the bundles and a first program) and, coming
+from the Rust crate, [the migration guide](migration-2.0.md). This page is for working on soorat itself.
+
+## Build and test
 
 ```sh
-cyrius deps                              # resolve dependencies
-cyrius build src/main.cyr build/soorat    # compile
-cyrius test                              # run tests/*.tcyr
+cyrius deps --features optics,physics-debug,acoustics,thermo,fluids,gpu,ranga,screenshot,drm
+cyrius build                       # the smoke program, src/main.cyr
+cyrius test --bounds               # every tests/*.tcyr, with bounds checks; zero warnings expected
+cyrius distlib --all               # dist/soorat.cyr and every profile's bundle
+sh scripts/gpu_test.sh             # the GPU programs (tests/gpu_*.cyr) on a device
+sh scripts/gpu_test.sh --example basic   # the ported example, from a Wayland session
 ```
+
+The tests use every feature, so `cyrius deps` names them all. The GPU programs need mabda's checkout beside this one
+(`../mabda`, or `$MABDA`) with its static wgpu-native (mabda's `deps/fetch-wgpu.sh`).
 
 ## Layout
 
-- `src/main.cyr` — entry point. Top-level `var r = main(); sys_exit_group(r);`.
-  Use `sys_exit_group`, not `syscall(SYS_EXIT, r)` — the latter is exit(2) and ends
-  only the calling thread, so it hangs once the program spawns its first worker.
-- `tests/` — test suite (`.tcyr` files, auto-discovered by `cyrius test`).
-- `rust-old/` — original Rust source preserved for parity checks. Do not modify; it's the reference oracle.
+- `src/`: the library, one module per file; `cyrius.cyml`'s `[lib]` lists the core, and each `[lib.<profile>]` a
+  profile. A module that needs an optional dependency includes it itself and lives outside `[lib]`.
+- `shaders/`: the WGSL, 1.2.0's verbatim, embedded by `[embed]`.
+- `tests/`: `*.tcyr` (run by `cyrius test`), `*.bcyr` (benchmarks, `cyrius bench`), `gpu_*.cyr` (device programs),
+  `golden/` (the correctness corpus) and the generated class G ranges (`*_cases.cyr`).
+- `scripts/`: `oracle/` (the corpus's reference, `validate.py`, and the class G derivations), the ledgers
+  (`surface_parity.py`, `rust_test_ledger.py`, `bench_record.py`, `upstream_ledger.py`, `doc_examples.py`) and
+  `gpu_test.sh`.
+- `examples/`: Rust's examples, ported.
+- `rust-old/`: the frozen Rust 1.2.0 crate, the functionality soorat follows. Never edited, and never run by the tests.
 
-## Adding a feature
+## Adding or changing something
 
-1. Edit `src/main.cyr` (or add a new module and `include` it).
-2. Cross-check parity against `rust-old/`.
-3. Add a test case to `tests/soorat.tcyr`.
-4. Run `cyrius test`.
-5. Bump `VERSION` and add a CHANGELOG entry before tagging.
+1. Find the functionality in `rust-old/` (its behaviour and its tests), and the expected values in the mathematics or
+   the specification, not in Rust's outputs ([ADR 0003](../adr/0003-correctness-is-the-oracle.md)).
+2. Write it in `src/`, add it to the right `[lib]` list, and test it in `tests/`.
+3. A difference from 1.2.0's API gets a row in [ADR 0002](../adr/0002-port-api-divergences.md).
+4. Run the cleanliness check in `CLAUDE.md` (deps, build, distlib, test with bounds, fmt, lint, audit), and the GPU
+   programs when GPU code changed.
+5. Add a CHANGELOG entry. `VERSION` is the single version source (`scripts/version-bump.sh`).
 
 See [`../adr/template.md`](../adr/template.md) when a non-trivial design choice deserves an ADR.

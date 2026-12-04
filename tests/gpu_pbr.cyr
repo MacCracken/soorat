@@ -26,7 +26,8 @@ var _gp_ctx = 0;
 fn gp_clean(): i64 {
     if (gpu_last_error() == GPU_ERR_NONE) { return 1; }
     print("    mabda: ", 11);
-    println(gpu_last_error_message());
+    print(gpu_last_error_message(), strlen(gpu_last_error_message()));
+    println("");
     gpu_error_clear();
     return 0;
 }
@@ -131,7 +132,7 @@ fn gp_shadow_and_ibl() {
     var black: u8[16];
     memset(&black, 0, 12);
     store32(&black + 12, 0x3F800000);
-    var params: u8[56];
+    var params: u8[64];
     store64(&params, target);
     store64(&params + 8, depth);
     store64(&params + 16, mesh);
@@ -139,6 +140,7 @@ fn gp_shadow_and_ibl() {
     store64(&params + 32, shadow_bg);
     store64(&params + 40, load64(ibl));
     store64(&params + 48, &black);
+    store64(&params + 56, 0);
     assert_eq(SrMeshPipeline_draw(p, ctx, &params), 0, "draw");
 
     var px: u8[16384];
@@ -165,7 +167,8 @@ fn gp_skinned() {
     var m = gpu_shader_module_create(ctx, SR_WGSL_PBR_SKINNED(), SR_WGSL_PBR_SKINNED_len());
     assert(m != 0, "the module compiles");
     if (m == 0) {
-        println(gpu_last_error_message());
+        print(gpu_last_error_message(), strlen(gpu_last_error_message()));
+        println("");
         return 0;
     }
     var d = gpu_pipeline_desc_new(m, "vs_main");
