@@ -748,6 +748,34 @@ impetus it finds none either. Against hisab it finds only ranga's four colour fu
 bridge file `src/screenshot_selah.cyr`, which includes ranga and selah's core bundle. Its tests are their own files.
 L32 closes.
 
+### 1.31 P36: agnodrm 1.8.1 as the drm profile's dependency (`bundle/p36_agnodrm/`, M9 part b, 2026-12-03)
+
+**Question.** What does agnodrm, which drm.rs's reduced subset calls (D8), cost a soorat compile, and does it share
+names? **Method.** `scripts/probes/bundle/run.sh p36`, P35's:
+- a consumer of what `list_cards`, `driver_version` and `supports_prime` call, on soorat's own stdlib leaves: the
+  `/dev/dri` card list, then `drm_open`, the version, `DRM_CAP_PRIME` and `drm_close` for each card;
+- the static data against the same leaves without agnodrm, and soorat's core test compile alone and with it;
+- production binaries;
+- the name scans against mabda, `src/` and every other optional dependency.
+
+| | |
+|---|---|
+| `dist/agnodrm-core.cyr` | 69,214 B (agnodrm 1.8.1 `e01ed0c`): the enumeration, version and capability queries, not the full 291 KB bundle |
+| warnings under `--bounds` | 0; the box's one card (`/dev/dri/card1`, amdgpu) is listed, opened, queried and closed |
+| static data | 1,464 B (15,360 with, 13,896 without) |
+| soorat's core test compile | 47,192 B alone, 48,136 B with agnodrm |
+| production binary | 60,504 B with DCE against 49,064 without agnodrm (+11,440 B); 367,704 B without DCE |
+| heap per query round | **376 B, never freed**: 1000 rounds of list, open, version, PRIME and close grow `alloc_used()` by 376,000 B |
+
+**Names.** `names.py` finds one name agnodrm shares with mabda: `DRM_IOCTL_VERSION`, an enum member there and a var in
+mabda. Both are 0xC0406400, and a compile with both is clean, so a consumer of the gpu and drm bundles together is
+unaffected. It shares nothing with `src/` or with prakash, goonj, hisab, ushma, pravash, impetus, ranga, chitra,
+sankoch-zlib, selah-core or bayan. L19 (its helpers against sigil) can't arise: no drm compile includes sigil.
+
+**Outcome.** agnodrm's core bundle is the `drm` feature's dependency, and `[lib.drm]` is the core plus
+`src/drm.cyr`. The leak is filed as L37 in agnodrm: every query allocates from the bump heap. soorat copies each
+result into its caller's allocator.
+
 ### 1.5 P6, P7 and P8: the GPU path (`scripts/probes/gpu/`)
 
 **Setup.**
@@ -4046,3 +4074,53 @@ assertions). `window_config_fullscreen_resizable` checks the resizable half; ful
 - **Surface:** 745 ported, 23 pending (window's Window 9, drm 13, lib.rs's `Window`).
 - **Rust tests:** 424 ported, 6 pending (drm's).
 - **Corpus:** 28,551 rows in 32 modules, 25 pending (18 bayan, 7 prakash).
+
+### 10.2 Part b: drm (2026-12-03)
+
+**The dependency.** Probe P36 (§1.31) measures agnodrm 1.8.1's core bundle:
+- +1,464 B of static data, about 11 KB with DCE;
+- one name shared with mabda, `DRM_IOCTL_VERSION`, with the same value and a clean compile;
+- none shared with `src/` or the other dependencies.
+
+It also found each query round leaking 376 B a card onto the bump heap, filed as **L37**. `[deps.agnodrm]` takes the
+core bundle behind the new `drm` feature, and `[lib.drm]` is the core plus `src/drm.cyr`: the 14th bundle.
+
+**The port** (ADR 0002 #85). `src/drm.cyr` holds:
+- **Records:** SrDriverVersion and SrCardInfo, in the caller's allocator;
+- **Functions:** `sr_list_cards(a, out)`, `sr_driver_version(card_path, a, out)` and `sr_supports_prime(card_path)`.
+
+The connector and render-node queries stay with L10. agnodrm's core bundle doesn't compile for Windows: `O_CLOEXEC`,
+`sys_getdents64` and `sys_fstat` are Linux's, and `--features drm` prepends the bundle to every compile. This is filed
+as **L38**. Meanwhile `src/drm.cyr` includes it only on Linux and gives Rust's non-Linux answers elsewhere.
+
+**The oracle: the kernel, by routes independent of agnodrm.** tests/drm.tcyr (16 assertions) checks:
+- **the cards:** exactly `/sys/class/drm`'s `cardN` entries;
+- **the drivers:** a card this process can open read-write has a driver, named as the last component of its
+  `device/driver` link;
+- **the versions:** major, minor and patchlevel equal what `DRM_IOCTL_VERSION` returns when the test issues it from the
+  uapi header itself (0xC0406400; sysfs has no DRM version);
+- **PRIME:** `supports_prime` equals the test's own `DRM_IOCTL_GET_CAP(DRM_CAP_PRIME)` (0xC010640C), false when it
+  doesn't answer, and an amdgpu card that answers has it;
+- **agreement:** `driver_version` reports what `list_cards` did.
+
+On the dev box this reads `/dev/dri/card1`: amdgpu 3.64.0, "AMD GPU", date "0", PRIME.
+
+**Three targets:**
+- **x86_64:** 16 assertions.
+- **aarch64 under qemu:** 16. qemu-user passes `DRM_IOCTL_VERSION` through but not `GET_CAP`, so PRIME reads false
+  there on both routes. Hence the uapi comparison, not a driver rule alone.
+- **PE under wine:** 16, built without the `drm` feature: no cards, the fallback path.
+
+**Mutation:** 7 of 10 mutants fail the test. Three survive:
+- two are equivalent: an Err from `drm_open` leaves no descriptor, so the next query fails anyway;
+- one is unobservable: the i32 sign extension, since no kernel version is negative.
+
+The uapi version check was added when "minor read as major" survived the sysfs checks.
+
+**Rust's tests:** drm.rs's 6 portable tests are ported. Its 3 connector and render-node tests wait on L10. Every Rust
+test is now ported or accounted for: 430 ported, none pending.
+
+**The ledgers:**
+- **Surface:** 758 ported, 10 pending (Window's surface glue and lib.rs's `Window`).
+- **Upstream:** L37 and L38 filed.
+

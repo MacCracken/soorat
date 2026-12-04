@@ -1,0 +1,285 @@
+# drm.tcyr — Rust 1.2.0's six portable src/drm.rs tests (the `drm` profile, M9 part b; its three connector and
+# render-node tests wait on L10), and soorat's own checks against the kernel.
+#
+# **The oracle** is the kernel's sysfs, an independent route to the same facts. agnodrm reads `/dev/dri` and asks each
+# device by ioctl; sysfs states the same things in `/sys/class/drm`. So on a box with DRM:
+# - the cards listed are exactly sysfs's `cardN` entries (not its connectors, `cardN-DP-1` and the like);
+# - a card this process can open read-write has a driver, and its name is the last component of its `device/driver`
+#   link;
+# - its major, minor and patchlevel are what DRM_IOCTL_VERSION returns when the test issues it itself, from the
+#   kernel's uapi header (sysfs has no DRM version);
+# - driver_version reports exactly what list_cards did for the same card;
+# - supports_prime is what DRM_IOCTL_GET_CAP(DRM_CAP_PRIME) returns when the test issues it from the uapi (false when
+#   it doesn't answer, Rust's contract), and an amdgpu card that answers has PRIME: amdgpu implements import and
+#   export.
+# Without DRM (CI, wine), no card is listed and the per-card checks pass vacuously. The sysfs reading is Linux's only.
+
+include "tests/lib.cyr"
+include "src/drm.cyr"
+
+# Up to 64 sysfs card names, NUL-terminated, 32 bytes apart.
+var _drm_sys_names: u8[2048];
+
+# A card record as a typed pointer.
+fn card(p): *SrCardInfo {
+    return p;
+}
+
+# A driver version as a typed pointer.
+fn ver(p): *SrDriverVersion {
+    return p;
+}
+
+# 1 when the n bytes at p are `card` followed by at least one digit and only digits.
+fn drm_is_card_name(p, n): i64 {
+    if (n < 5 || memeq(p, "card", 4) != 1) { return 0; }
+    var i = 4;
+    while (i < n) {
+        var c = load8(p + i);
+        if (c < 48 || c > 57) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# The count of `cardN` entries in /sys/class/drm, their names stored in _drm_sys_names (0 off Linux, or without it).
+fn drm_sys_cards(): i64 {
+    var count = 0;
+    #ifdef CYRIUS_TARGET_LINUX
+    var fd = sys_open("/sys/class/drm", O_DIRECTORY | O_CLOEXEC, 0);
+    if (fd < 0) { return 0; }
+    var buf: u8[4096];
+    var nread = sys_getdents64(fd, &buf, 4096);
+    while (nread > 0) {
+        var pos = 0;
+        while (pos < nread) {
+            var reclen = load16(&buf + pos + 16);
+            if (reclen < 20) { break; }
+            var name = &buf + pos + 19;
+            var len = strlen(name);
+            if (drm_is_card_name(name, len) == 1 && count < 64 && len < 31) {
+                memcpy(&_drm_sys_names + count * 32, name, len + 1);
+                count = count + 1;
+            }
+            pos = pos + reclen;
+        }
+        nread = sys_getdents64(fd, &buf, 4096);
+    }
+    sys_close(fd);
+    #endif
+    return count;
+}
+
+# The driver sysfs names for the card named name (its `device/driver` link's last component) into out, NUL-terminated:
+# its length, or -1 (off Linux, or no such link).
+fn drm_sys_driver(name, out): i64 {
+    #ifdef CYRIUS_TARGET_LINUX
+    var path: u8[128];
+    var pre = "/sys/class/drm/";
+    memcpy(&path, pre, 15);
+    var nl = strlen(name);
+    memcpy(&path + 15, name, nl);
+    memcpy(&path + 15 + nl, "/device/driver", 15);
+    var link: u8[256];
+    var n = sys_readlink(&path, &link, 255);
+    if (n <= 0) { return 0 - 1; }
+    var s = n;
+    while (s > 0 && load8(&link + s - 1) != 47) { s = s - 1; }
+    memcpy(out, &link + s, n - s);
+    store8(out + n - s, 0);
+    return n - s;
+    #endif
+    return 0 - 1;
+}
+
+# 1 when the device at path opens read-write for this process (the kernel's own answer, not agnodrm's), else 0.
+fn drm_opens(path): i64 {
+    #ifdef CYRIUS_TARGET_LINUX
+    var fd = sys_open(path, O_RDWR | O_CLOEXEC, 0);
+    if (fd < 0) { return 0; }
+    sys_close(fd);
+    return 1;
+    #endif
+    return 0;
+}
+
+# The version numbers of the DRM device at path, read by the test itself from the kernel's uapi
+# (include/uapi/drm/drm.h): DRM_IOCTL_VERSION = _IOWR('d', 0x00, struct drm_version) = 0xC0406400 for the 64-byte
+# struct, whose first three fields are the int major, minor and patchlevel; with every length 0 the kernel copies no
+# string.
+# Stored at out (3 words, sign-extended): 1, or 0 when it doesn't open or answer (off Linux, 0).
+fn drm_uapi_version(path, out): i64 {
+    #ifdef CYRIUS_TARGET_LINUX
+    var fd = sys_open(path, O_RDWR | O_CLOEXEC, 0);
+    if (fd < 0) { return 0; }
+    var vs: u8[64];
+    memset(&vs, 0, 64);
+    var rc = sys_ioctl(fd, 0xC0406400, &vs);
+    sys_close(fd);
+    if (rc < 0) { return 0; }
+    var i = 0;
+    while (i < 3) {
+        store64(out + i * 8, ((load32(&vs + i * 4) & 0xFFFFFFFF) ^ 0x80000000) - 0x80000000);
+        i = i + 1;
+    }
+    return 1;
+    #endif
+    return 0;
+}
+
+# DRM_CAP_PRIME of the DRM device at path, read by the test itself from the kernel's uapi: DRM_IOCTL_GET_CAP =
+# _IOWR('d', 0x0c, struct drm_get_cap { u64 capability; u64 value; }) = 0xC010640C, DRM_CAP_PRIME = 0x5. The value
+# stored at out: 1 when the device opens and answers, else 0 (off Linux, 0; under qemu-user, whose ioctl table doesn't
+# pass GET_CAP through, 0).
+fn drm_uapi_prime(path, out): i64 {
+    #ifdef CYRIUS_TARGET_LINUX
+    var fd = sys_open(path, O_RDWR | O_CLOEXEC, 0);
+    if (fd < 0) { return 0; }
+    var gc: u8[16];
+    store64(&gc, 5);
+    store64(&gc + 8, 0);
+    var rc = sys_ioctl(fd, 0xC010640C, &gc);
+    sys_close(fd);
+    if (rc < 0) { return 0; }
+    store64(out, load64(&gc + 8));
+    return 1;
+    #endif
+    return 0;
+}
+
+# 1 when sysfs lists the card name (the last component of path), else 0.
+fn drm_in_sys(path, nsys): i64 {
+    var base = path + 9;
+    var bl = strlen(base);
+    var k = 0;
+    while (k < nsys) {
+        var sn = &_drm_sys_names + k * 32;
+        if (strlen(sn) == bl && memeq(sn, base, bl) == 1) { return 1; }
+        k = k + 1;
+    }
+    return 0;
+}
+
+# 1 when the versions a and b are equal field by field, strings compared as bytes.
+fn drm_same_version(a, b): i64 {
+    var x: *SrDriverVersion = ver(a);
+    var y: *SrDriverVersion = ver(b);
+    if (x.major != y.major || x.minor != y.minor || x.patchlevel != y.patchlevel) { return 0; }
+    if (x.name_len != y.name_len || x.date_len != y.date_len || x.description_len != y.description_len) { return 0; }
+    return memeq(x.name, y.name, x.name_len) && memeq(x.date, y.date, x.date_len) &&
+    memeq(x.description, y.description, x.description_len);
+}
+
+# Runs drm.rs's tests and soorat's own.
+fn main() {
+    alloc_init();
+    var a = arena_allocator_growable(1 << 12);
+    var cards = 0;
+
+    test_group("list_cards_returns_vec");
+    var n = sr_list_cards(a, &cards);
+    assert(n >= 0 && (n == 0) == (cards == 0), "a list (maybe empty: no GPU, CI, wine)");
+
+    test_group("driver_version_nonexistent_path");
+    var dv: u8[72];
+    var e0, e1 = sr_driver_version("/dev/dri/card999", a, &dv);
+    assert(is_ok(e0) == 0 && e1 == SR_ERR_DEVICE_REQUEST, "Err(DeviceRequest)");
+
+    test_group("supports_prime_nonexistent_path");
+    assert_eq(sr_supports_prime("/dev/dri/card999"), 0, "false");
+
+    test_group("card_info_debug");
+    var info: u8[24];
+    var v: u8[72];
+    var vp: *SrDriverVersion = ver(&v);
+    vp.major = 1;
+    vp.minor = 2;
+    vp.patchlevel = 3;
+    vp.name = "test";
+    vp.name_len = 4;
+    vp.date = "20260324";
+    vp.date_len = 8;
+    vp.description = "Test driver";
+    vp.description_len = 11;
+    card(&info).path = "/dev/dri/card0";
+    card(&info).path_len = 14;
+    card(&info).driver = &v;
+    assert(memeq(card(&info).path + 9, "card0", 5) == 1, "its path names card0 (Debug isn't carried: the fields)");
+    assert(memeq(ver(card(&info).driver).name, "test", 4) == 1, "its driver is test");
+
+    test_group("card_info_no_driver");
+    card(&info).driver = 0;
+    assert_eq(card(&info).driver, 0, "None");
+
+    test_group("driver_version_clone");
+    vp.major = 5;
+    vp.minor = 15;
+    vp.patchlevel = 0;
+    vp.name = "amdgpu";
+    vp.name_len = 6;
+    vp.date = "20260101";
+    vp.description = "AMD GPU driver";
+    vp.description_len = 14;
+    var copy: u8[72];
+    memcpy(&copy, &v, 72);
+    assert(ver(&copy).name_len == 6 && memeq(ver(&copy).name, "amdgpu", 6) == 1, "the name amdgpu");
+    assert_eq(ver(&copy).major, 5, "major 5");
+
+    test_group("cyrius: the cards are the kernel's (sysfs)");
+    var nsys = drm_sys_cards();
+    assert_eq(n, nsys, "as many as /sys/class/drm's cardN entries");
+    var k = 0;
+    var listed = 1;
+    var paths = 1;
+    while (k < n) {
+        var c: *SrCardInfo = card(cards + k * 24);
+        if (drm_in_sys(c.path, nsys) != 1) { listed = 0; }
+        if (c.path_len != strlen(c.path) || memeq(c.path, "/dev/dri/card", 13) != 1) { paths = 0; }
+        k = k + 1;
+    }
+    assert_eq(listed, 1, "each one in sysfs");
+    assert_eq(paths, 1, "each path /dev/dri/cardN, NUL-terminated, its length right");
+
+    test_group("cyrius: each driver is the kernel's, and driver_version agrees");
+    var named = 1;
+    var agrees = 1;
+    var prime = 1;
+    var numbers = 1;
+    var opened = 0;
+    k = 0;
+    while (k < n) {
+        var c2: *SrCardInfo = card(cards + k * 24);
+        if (drm_opens(c2.path) == 1 && c2.driver == 0) { named = 0; }
+        if (c2.driver != 0) {
+            opened = opened + 1;
+            var sysdrv: u8[64];
+            var sl = drm_sys_driver(c2.path + 9, &sysdrv);
+            var d: *SrDriverVersion = ver(c2.driver);
+            if (sl < 0 || d.name_len != sl || memeq(d.name, &sysdrv, sl) != 1) { named = 0; }
+            var uv: u8[24];
+            if (drm_uapi_version(c2.path, &uv) == 1) {
+                if (load64(&uv) != d.major || load64(&uv + 8) != d.minor || load64(&uv + 16) != d.patchlevel) {
+                    numbers = 0;
+                }
+            }
+            var again: u8[72];
+            var gt, gv = sr_driver_version(c2.path, a, &again);
+            if (is_ok(gt) != 1 || drm_same_version(&again, c2.driver) != 1) { agrees = 0; }
+            var pv = 0;
+            var answered = drm_uapi_prime(c2.path, &pv);
+            if (sr_supports_prime(c2.path) != (answered == 1 && pv != 0)) { prime = 0; }
+            if (answered == 1 && sl == 6 && memeq(&sysdrv, "amdgpu", 6) == 1 && pv == 0) { prime = 0; }
+        }
+        k = k + 1;
+    }
+    assert_eq(named, 1, "each card that opens has a driver, named as its sysfs device/driver link");
+    assert_eq(numbers, 1, "major, minor and patchlevel are the kernel's (DRM_IOCTL_VERSION from the uapi)");
+    assert_eq(agrees, 1, "driver_version reports what list_cards did");
+    assert_eq(prime, 1, "PRIME is the kernel's DRM_CAP_PRIME (false when it doesn't answer); amdgpu has it");
+    assert(opened <= n, "cards that opened: their drivers read");
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

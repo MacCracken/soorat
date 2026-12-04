@@ -50,6 +50,7 @@ STANDINS = {
     "L28": ("M6", "the device's max_texture_dimension_2d read as MABDA_MAX_TEXTURE_DIM_2D (8192): src/texture.cyr"),
     "L30": ("M8", "SSAO's occlusion rendered into Rgba8 or Rgba16Float: src/ssao.cyr"),
     "L31": ("M8", "capture_render_target takes the target's size from its caller: src/screenshot.cyr"),
+    "L38": ("M9", "agnodrm included on Linux only, Rust's non-Linux answers elsewhere: src/drm.cyr"),
 }
 # Row -> why no marker is due.
 NO_STANDIN = {
@@ -76,6 +77,7 @@ NO_STANDIN = {
     "L34": "none: AGNOS is not among soorat's targets yet; distlib's advisory names the three undefined names",
     "L35": "none: the PNG encode bench is measured, not gated (port plan §0.1); a data point on selah's sankoch issue",
     "L36": "none: the surface glue is checked against fake backend slots meanwhile; the e2e test and the example wait",
+    "L37": "none: src/drm.cyr copies each result into its caller's allocator; agnodrm's own allocations stay on the heap",
 }
 
 

@@ -1,3 +1,4 @@
+commit	e01ed0cfbb358570b47274595845daec1a01a456	agnodrm	https://github.com/MacCracken/agnodrm.git	1.8.1
 commit	0320010dc6310de318959e84a09c92b801149b18	chitra	https://github.com/MacCracken/chitra.git	1.4.1
 commit	575b34808baf3405852ed90dbd1f395f342f49c4	goonj	https://github.com/MacCracken/goonj.git	2.3.2
 commit	96c1d8d9972f52b5dfd87af1c2441ba6819f6fdd	hisab	https://github.com/MacCracken/hisab.git	3.5.0
@@ -9,6 +10,7 @@ commit	de54123e54c8de182bbdbdf166a47fb91bf7c45c	ranga	https://github.com/MacCrac
 commit	21470aee91ae8d02823f68dd84e226a53e16ac70	sankoch	https://github.com/MacCracken/sankoch.git	2.8.9
 commit	5609740497491e078b9ed0666ad648cb94644718	selah	https://github.com/MacCracken/selah.git	1.0.2
 commit	cdc91eeb61bfc9af3c444d59d5c2c824641366a1	ushma	https://github.com/MacCracken/ushma.git	2.0.0
+fb627dcb63f72924db700fbebb59a69c090601b63247eaf5ac62f99dcafecf63  lib/agnodrm-core.cyr
 346716377b00f36e58eb16cf7fe1dd62dd8fe577930d0d0429f822795b35817c  lib/alloc.cyr
 5afd5bb7cba4e49fee331f6a2838f4e01d9781defaf531403f6616f42ac7151b  lib/alloc_agnos.cyr
 57af1877c5082793ecfcfb2bf358c81cda79eaaae4feaa12eb7b963c4cbdf739  lib/alloc_cx.cyr
@@ -44,6 +46,9 @@ af05f6b5ad67b9379f0d8d747255c7763d0209e1e5b51fe16a872d184673af35  lib/log.cyr
 52d8879572df7a9ab0c5d1b97eb1f41799b06e684c01876d8023f04a4c63ee0d  lib/poison.cyr
 4452afb897d10f69e9b7e8c6e1df8c0ccf518741b9583cf914f1d44da3098cd1  lib/prakash.cyr
 23115dd2146a8f37a04a09c7bfa8c1ce0ff7c5a1c2c026ffe88336207ee86b33  lib/pravash.cyr
+ff8ec116ffc0e13ec3d6b7f217fbf6551b0f34853b847f87dfc81d5d97571305  lib/process.cyr
+a31332549bfbe0c2811879ab09d7a2bd40d38d05dfc561292f90d0b4b16528a5  lib/process_agnos.cyr
+5b27e5289d54657fb5bbc0634a34634419b19034cdbf9a04d41745fc13bb6ada  lib/process_win.cyr
 3d643b57cb58f83119213d8a706674943a9cb42842a63dcb6ea97401e17971a8  lib/random.cyr
 d67b7c516d454636b4f4676c72904e837306060baec7108fa9a73a0a27dfb2e2  lib/ranga.cyr
 8a438b754f1f8faeb7e75396588ef12cb09d90219f538a362e0d0f6155d39fee  lib/result.cyr

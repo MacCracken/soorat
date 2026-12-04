@@ -887,6 +887,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
       side first and is an ulp off on 6 rows past 2^24.
     - **25 `WindowConfig` documents in `json`**, two waiting on bayan.
     - **Tests:** tests/window_config.tcyr holds window.rs's 8 tests and `window_config_integration` (30 assertions).
+  - **M9 part b: drm** (port-parity §10.2; ADR 0002 #85).
+    - **Probe P36** (§1.31) measured agnodrm 1.8.1's core bundle at +1,464 B of static data and about 11 KB with DCE.
+    - **`src/drm.cyr`** (new; the `drm` feature and `[lib.drm]`, over the core) holds SrDriverVersion, SrCardInfo,
+      `sr_list_cards`, `sr_driver_version` and `sr_supports_prime`. Results go in the caller's allocator.
+    - **Filed in agnodrm:** **L37** (its queries leak 376 B a round onto the bump heap) and **L38** (its bundle doesn't
+      compile off Linux; soorat includes it on Linux only and gives Rust's non-Linux answers elsewhere).
+    - **Tests:** tests/drm.tcyr holds drm.rs's 6 tests (16 assertions). The kernel is the oracle: sysfs for the cards
+      and drivers, and the test's own uapi ioctls for the version and PRIME. It passes on x86_64, aarch64 and PE.
+    - **Mutation:** 7 of 10 mutations fail it. Every Rust test is now ported or accounted for.
 
 ### Fixed (M6)
 - **`face_mip_chain`'s NaN sign depended on the CPU** (ADR 0002 #48). An f16 level whose taps include a NaN, or both

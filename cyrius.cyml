@@ -47,7 +47,7 @@ stdlib = ["string", "fmt", "alloc", "vec", "str", "syscalls", "io", "args", "mat
 # file outside `[lib]`, bundled by its `[lib.<feature>]` profile (dist/soorat-<feature>.cyr) and including its
 # dependency itself; a consumer that wants it takes that bundle and declares the dependency (ranga's `spectral`).
 # The repository's tests use every feature, so CI resolves them all:
-# `cyrius deps --features optics,physics-debug,acoustics,thermo,fluids,gpu,ranga,screenshot`.
+# `cyrius deps --features optics,physics-debug,acoustics,thermo,fluids,gpu,ranga,screenshot,drm`.
 [features]
 default = []
 optics = ["prakash"]
@@ -60,6 +60,8 @@ gpu = ["mabda", "chitra"]
 # `--features gpu,screenshot`. selah brings ranga (its blend_row), so like `ranga` this profile can't share a compile
 # with `acoustics` or `thermo` until L18 lands.
 screenshot = ["selah"]
+# `drm` (M9 part b) is drm.rs's reduced subset (D8) over agnodrm's core bundle, a profile over the core: no GPU.
+drm = ["agnodrm"]
 # `ranga` is ranga's own implicit feature (an optional dependency names one, as Cargo's does), enabled with `gpu`:
 # `--features gpu,ranga`. An explicit `ranga = ["ranga", …]` would never activate it: cyrius 6.7.18 expands a feature's
 # members and reads the same name inside it as a cycle (L29).
@@ -143,6 +145,16 @@ optional = true
 git = "https://github.com/MacCracken/selah.git"
 tag = "1.0.2"
 modules = ["dist/selah-core.cyr"]
+optional = true
+
+# agnodrm 1.8.1 (`drm`): list_cards, driver_version and supports_prime (src/drm.cyr), drm.rs's reduced subset (D8;
+# its connector and render-node queries wait on L10). Its core bundle, the enumeration, version and capability queries.
+# Probe P36 (port-parity §1.31): +1,464 B of static data, about 11 KB with DCE, no name shared with src/ (one constant
+# with mabda, the same value). Its queries leak 376 B a round onto the bump heap (L37). Behind `drm` only (L19).
+[deps.agnodrm]
+git = "https://github.com/MacCracken/agnodrm.git"
+tag = "1.8.1"
+modules = ["dist/agnodrm-core.cyr"]
 optional = true
 
 [test]
@@ -785,4 +797,45 @@ modules = [
 embed = [
     "SR_WGSL_SPRITE", "SR_WGSL_LINE", "SR_WGSL_PBR", "SR_WGSL_SHADOW", "SR_WGSL_BLOOM", "SR_WGSL_POSTPROCESS", "SR_WGSL_SSAO",
     "SR_WGSL_GPU_PARTICLES",
+]
+
+# `drm` (M9 part b; D8, ADR 0002 #85, probe P36): the core plus drm.rs's reduced subset, src/drm.cyr, which includes
+# agnodrm 1.8.1's core bundle. No GPU. A consumer takes dist/soorat-drm.cyr and declares agnodrm (`modules =
+# ["dist/agnodrm-core.cyr"]`).
+[lib.drm]
+modules = [
+    "src/error.cyr",
+    "src/log.cyr",
+    "src/mathx.cyr",
+    "src/crmath.cyr",
+    "src/tables_data.cyr",
+    "src/tables.cyr",
+    "src/math.cyr",
+    "src/crsum.cyr",
+    "src/crf32.cyr",
+    "src/layout.cyr",
+    "src/color.cyr",
+    "src/lights.cyr",
+    "src/lod.cyr",
+    "src/sprite.cyr",
+    "src/batch.cyr",
+    "src/text.cyr",
+    "src/ui.cyr",
+    "src/debug_geom.cyr",
+    "src/viz.cyr",
+    "src/primitives.cyr",
+    "src/terrain.cyr",
+    "src/animation.cyr",
+    "src/shadow_math.cyr",
+    "src/env_cpu.cyr",
+    "src/pbr_material.cyr",
+    "src/mesh_uniforms.cyr",
+    "src/post_uniforms.cyr",
+    "src/particle_params.cyr",
+    "src/window_config.cyr",
+    "src/render_graph.cyr",
+    "src/acoustic.cyr",
+    "src/thermo.cyr",
+    "src/fluid.cyr",
+    "src/drm.cyr",
 ]

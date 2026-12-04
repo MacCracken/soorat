@@ -38,7 +38,7 @@ transcendentals) and rounded once to the output type; non-numeric behaviour foll
 layout rules) through an independent model.
 
 **Cyrius cleanliness check** (every work-loop step that says "cleanliness check"):
-- `cyrius deps --locked --features optics,physics-debug,acoustics,thermo,fluids,gpu,ranga,screenshot` (the tests use every feature),
+- `cyrius deps --locked --features optics,physics-debug,acoustics,thermo,fluids,gpu,ranga,screenshot,drm` (the tests use every feature),
   `cyrius build`, `cyrius distlib --check` (the core bundle and the `optics`, `serde` and `physics-debug` profiles);
 - `cyrius test --bounds`, with **zero warnings**: the f32 and f64 type diagnostics appear only there;
 - `cyrius fmt --check`, `cyrius lint`;
@@ -69,7 +69,8 @@ layout rules) through an independent model.
   `thermo` until L18, ADR 0002 #66; `gpu-optics` and `gpu-gltf`: `gpu` plus the `optics` or `gltf` modules and a
   bridge file, for the functions that need two features, `create_brdf_lut_texture` and `load_model`, ADR 0002 #75;
   `screenshot`: `gpu` plus selah 1.0.2's core bundle, `dist/selah-core.cyr`, and ranga, ~733 KB with DCE, probe P35,
-  ADR 0002 #83, which like `ranga` can't share a compile with `acoustics` or `thermo`).
+  ADR 0002 #83, which like `ranga` can't share a compile with `acoustics` or `thermo`; `drm`: the core plus agnodrm
+  1.8.1's core bundle, ~11 KB with DCE, probe P36, ADR 0002 #85, included on Linux only until L38).
   Each of `acoustics`, `thermo` and `fluids` has its own replay harness, since no two fit under the 128 KiB static-data
   advisory together. Measure a new stdlib leaf's binary cost before making it a
   production dependency.

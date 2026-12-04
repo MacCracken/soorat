@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# soorat probes P4, P5 and P11 (M0, plan §4 step 1), P12 (M6 step 2, handoff.md), P31 and P32 (M6), P33 and P35 (M8):
+# soorat probes P4, P5 and P11 (M0, plan §4 step 1), P12 (M6 step 2, handoff.md), P31 and P32 (M6), P33 and P35 (M8), P36 (M9):
 # every command, in order.
 # Logs go to out/. Needs cyrius 6.7.18, git, python3, and the sibling checkouts under ../../../../ (read only).
 #
 #   scripts/probes/bundle/run.sh            # everything (about 3 minutes on the dev box)
-#   scripts/probes/bundle/run.sh p4|p5|p11|p12|p31|p32|p33|p35  # one probe
+#   scripts/probes/bundle/run.sh p4|p5|p11|p12|p31|p32|p33|p35|p36  # one probe
 #
 # P4  one hisab:        p4_h350/ p4_h341/ p4_nopin/   (names.py p4 is the static cross-check)
 # P5  mabda on 6.7.18:  p5_fold/ p5_dep/
@@ -14,6 +14,7 @@
 # P32 ranga 2.4.0:      p32_ranga/
 # P33 selah 1.0.1:      p33_selah/
 # P35 selah 1.0.2 core: p35_selah_core/
+# P36 agnodrm 1.8.1:    p36_agnodrm/
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPOS=$(cd "$HERE/../../../.." && pwd)
@@ -454,6 +455,78 @@ p35() {
     cd "$HERE" || return 1
 }
 
+# P36 (M9 part b): agnodrm 1.8.1's core bundle, the drm profile's dependency; P35's method: static data on soorat's
+# leaves, soorat's core test compile with it (the drm profile is over the core), binaries, and the name scans.
+p36() {
+    echo "== P36: agnodrm 1.8.1's core bundle as the drm profile's dependency"
+    cd "$HERE/p36_agnodrm" || return 1
+    mkdir -p build
+    cyrius -v deps > "$OUT/p36_deps.log" 2>&1
+    wc -c lib/agnodrm-core.cyr | sed 's/^/  /'
+    for i in 1 2 3; do logrun "p36_run$i" cyrius -v test --bounds tests/p36_agnodrm.tcyr; done
+    grep -h 'binary:' "$OUT/p36_run1.log" | sed 's/^/  /'
+    gen() {
+        awk '
+          /^  stdlib: /            { print "include \"lib/" $2 ".cyr\""; next }
+          /^  stdlib \(test\): /   { print "include \"lib/" $3 ".cyr\""; next }
+          /^  agnodrm: [a-z_-]+\.cyr$/ { print "include \"lib/" $2 "\""; next }
+        ' "$1"
+    }
+    { gen "$OUT/p36_run1.log"; cat tests/p36_agnodrm.tcyr; echo 'var _pad: i64[16384];'; } > build/p36_pad.tcyr
+    { for l in string fmt alloc vec str syscalls io args math ganita tagged result freelist sakshi fnptr assert bench; do
+          echo "include \"lib/$l.cyr\""; done
+      echo 'var _pad: i64[16384];'; echo 'alloc_init();'; echo 'assert(1 == 1, "baseline");'; echo 'var r = assert_summary();'; } \
+        > build/p36_base.tcyr
+    logrun p36_static cyrius test --no-deps --bounds build/p36_pad.tcyr > /dev/null
+    logrun p36_static_base cyrius test --no-deps --bounds build/p36_base.tcyr > /dev/null
+    local s1 s0
+    s1=$(grep -o 'large static data ([0-9]*' "$OUT/p36_static.log" | grep -o '[0-9]*$')
+    s0=$(grep -o 'large static data ([0-9]*' "$OUT/p36_static_base.log" | grep -o '[0-9]*$')
+    echo "  static data: with agnodrm $((s1 - 131072)) B, soorat's leaves without $((s0 - 131072)) B: it adds $((s1 - s0)) B" \
+        | tee "$OUT/p36_static_data.log"
+    # soorat's core test compile (tests/lib.cyr, on the gate's leaves) alone and with agnodrm-core: what a [lib.drm]
+    # test compile holds. From the repository root, the bundle included by its relative path.
+    local root; root=$(cd "$HERE/../../.." && pwd)
+    local g gs=""
+    for g in none drm; do
+        { echo 'include "tests/lib.cyr"'
+          [ "$g" = drm ] && echo 'include "scripts/probes/bundle/p36_agnodrm/lib/agnodrm-core.cyr"'
+          echo 'var _pad: i64[16384];'
+          echo 'fn main() { alloc_init(); assert(1 == 1, "core"); return assert_summary(); }'
+          echo 'var r = main();'; } > "$root/build/p36_core_$g.tcyr"
+        (cd "$root" && logrun "p36_core_$g" cyrius test --bounds "build/p36_core_$g.tcyr" > /dev/null)
+        gs="$gs $g $(( $(grep -o 'large static data ([0-9]*' "$OUT/p36_core_$g.log" | grep -o '[0-9]*$') - 131072 )) B,"
+    done
+    echo "  soorat's core test compile:${gs%,} (the advisory: 131072 B)" | tee -a "$OUT/p36_static_data.log"
+    { gen "$OUT/p36_run1.log" | grep -v '"lib/assert.cyr"\|"lib/bench.cyr"'
+      echo 'var _P36_CARDS: i64[64];'
+      echo 'fn main(): i64 { alloc_init(); var t, n = drm_list_devices(&_P36_CARDS, 64); if (is_err_result(t) == 1) { return 0; }'
+      echo '    var k = 0; while (k < n) { var ot, fd = drm_open(load64(&_P36_CARDS + k * 8));'
+      echo '        if (is_err_result(ot) == 0) { var vt, v = drm_get_driver_version(fd); var ct, c = drm_get_capability(fd, DRM_CAP_PRIME); drm_close(fd); }'
+      echo '        k = k + 1; } return 0; }'
+      echo 'var r = main();'
+      echo 'sys_exit_group(r);'; } > build/p36_main.cyr
+    { for l in string fmt alloc vec str syscalls io args math ganita tagged result freelist sakshi fnptr; do
+          echo "include \"lib/$l.cyr\""; done
+      echo 'fn main(): i64 { alloc_init(); return 0; }'
+      echo 'var r = main();'
+      echo 'sys_exit_group(r);'; } > build/p36_main_base.cyr
+    for i in 1 2 3; do logrun "p36_build_dce_run$i" env CYRIUS_DCE=1 cyrius build --no-deps build/p36_main.cyr build/p36_dce; done
+    logrun p36_build_nodce env CYRIUS_DCE=0 cyrius build --no-deps build/p36_main.cyr build/p36_nodce
+    logrun p36_build_base_dce env CYRIUS_DCE=1 cyrius build --no-deps build/p36_main_base.cyr build/p36_base_dce
+    ls -l build/p36_nodce build/p36_dce build/p36_base_dce | awk '{print "  " $5 " B  " $9}'
+    ./build/p36_dce; echo "  run: exit $? (0 = every card listed, opened, queried and closed)"
+    # Names: agnodrm-core against mabda and soorat's src/, then against each other optional dependency's bundle.
+    python3 -I "$HERE/names.py" shared lib/agnodrm-core.cyr "$root/lib/mabda.cyr" "$root/src/"*.cyr > "$OUT/p36_names.log" 2>&1
+    echo "  names shared with mabda and soorat's src/: $(tail -1 "$OUT/p36_names.log")"
+    local d
+    for d in prakash goonj hisab ushma pravash impetus-3d ranga chitra sankoch-zlib selah-core bayan; do
+        python3 -I "$HERE/names.py" shared lib/agnodrm-core.cyr "$root/lib/$d.cyr" > "$OUT/p36_names_$d.log" 2>&1
+        echo "  names agnodrm-core shares with $d: $(tail -1 "$OUT/p36_names_$d.log")"
+    done
+    cd "$HERE" || return 1
+}
+
 case "${1:-all}" in
     p4) p4 ;;
     p5) p5 ;;
@@ -463,6 +536,7 @@ case "${1:-all}" in
     p32) p32 ;;
     p33) p33 ;;
     p35) p35 ;;
-    all) p4; p5; p11; p12; p31; p32; p33; p35 ;;
-    *) echo "usage: $0 [p4|p5|p11|p12|p31|p32|p33|p35|all]"; exit 2 ;;
+    p36) p36 ;;
+    all) p4; p5; p11; p12; p31; p32; p33; p35; p36 ;;
+    *) echo "usage: $0 [p4|p5|p11|p12|p31|p32|p33|p35|p36|all]"; exit 2 ;;
 esac

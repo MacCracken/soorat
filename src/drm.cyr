@@ -1,0 +1,156 @@
+# drm.cyr — Rust 1.2.0's src/drm.rs (M9 part b): kernel-level GPU details, through agnodrm 1.8.1.
+#
+# **OPTIONAL**: the `[lib.drm]` profile, which is the core plus this file (the maintainer's M9 decision). It includes
+# agnodrm's core bundle, which has the enumeration, version and capability queries. It needs no GPU. Rust's module
+# exists without its `drm` feature, returning an empty list, an Err and false. Those fallbacks aren't carried: a compile
+# without the profile has no drm calls (ADR 0002 #85).
+#
+# **Reduced** (D8, ADR 0002 #11): agnodrm 1.8.1 has no connector, mode or render-node query, so ConnectorSummary,
+# `list_connectors` and `list_render_nodes` wait on L10.
+# UPSTREAM(L10): agnodrm:docs/development/issues/2026-11-15-connector-mode-and-render-node-queries.md
+#
+# **Memory.** Every result is copied into the caller's allocator a (ADR 0002 #74): the records, their paths and
+# strings. agnodrm's own allocations, about 376 B a card a call, stay on the stdlib's bump heap (L37). Each device
+# opened here is closed before the call returns.
+#
+# **Card nodes.** As Rust's, the queries open `/dev/dri/card*` read-write. Opening a card node takes DRM master when no
+# process holds it, as a display server does; it is released on close.
+#
+# **Linux only.** agnodrm 1.8.1's core bundle doesn't compile for Windows: it uses O_CLOEXEC, sys_getdents64 and
+# sys_fstat, which that stdlib lacks (L38). So it is included on Linux, and elsewhere the three functions are Rust's
+# non-Linux path: no cards, Err(DeviceRequest), false.
+# UPSTREAM(L38): agnodrm:docs/development/issues/2026-12-03-core-bundle-does-not-compile-off-linux.md
+
+#ifdef CYRIUS_TARGET_LINUX
+include "lib/agnodrm-core.cyr"
+#endif
+
+# A DRM driver's version: major, minor and patchlevel (i32, sign-extended), then its name, date and description, each
+# a pointer to NUL-terminated bytes and a length (in the caller's allocator). Mirrors `DriverVersion`.
+struct SrDriverVersion { major; minor; patchlevel; name; name_len; date; date_len; description; description_len; }
+
+# A DRM card: its device path (e.g. `/dev/dri/card0`, NUL-terminated, with its length) and its driver's version, an
+# *SrDriverVersion, or 0 for Rust's None. Mirrors `CardInfo`.
+struct SrCardInfo { path; path_len; driver; }
+
+# DRM's primary nodes are minors 0–63, so a list of 64 holds every card.
+const _SR_DRM_MAX_CARDS = 64;
+
+# An SrDriverVersion as a typed pointer.
+#must_use
+fn _sr_as_dv(p): *SrDriverVersion {
+    return p;
+}
+
+# An SrCardInfo as a typed pointer.
+#must_use
+fn _sr_as_card(p): *SrCardInfo {
+    return p;
+}
+
+# The low 32 bits of x as a signed i32.
+#must_use
+fn _sr_drm_i32(x): i64 {
+    return ((x & 0xFFFFFFFF) ^ 0x80000000) - 0x80000000;
+}
+
+# A NUL-terminated copy of the C string s in the allocator a, its length stored at len_out: the copy, or 0 when the
+# allocator fails.
+fn _sr_drm_copy(a, s, len_out): i64 {
+    var n = 0;
+    if (s != 0) { n = strlen(s); }
+    var c = alloc_via(a, n + 1);
+    if (c == 0) { return 0; }
+    if (n > 0) { memcpy(c, s, n); }
+    store8(c + n, 0);
+    store64(len_out, n);
+    return c;
+}
+
+# The driver version of the open DRM device fd into out (an SrDriverVersion), its strings copied into a: 1, or 0 when
+# the version query or a copy fails.
+fn _sr_drm_version(fd, a, out): i64 {
+    #ifdef CYRIUS_TARGET_LINUX
+    var t, v = drm_get_driver_version(fd);
+    if (is_err_result(t) == 1) { return 0; }
+    var d: *SrDriverVersion = _sr_as_dv(out);
+    var n = 0;
+    d.name = _sr_drm_copy(a, drm_verinfo_name(v), &n);
+    d.name_len = n;
+    d.date = _sr_drm_copy(a, drm_verinfo_date(v), &n);
+    d.date_len = n;
+    d.description = _sr_drm_copy(a, drm_verinfo_desc(v), &n);
+    d.description_len = n;
+    if (d.name == 0 || d.date == 0 || d.description == 0) { return 0; }
+    d.major = _sr_drm_i32(drm_verinfo_major(v));
+    d.minor = _sr_drm_i32(drm_verinfo_minor(v));
+    d.patchlevel = _sr_drm_i32(drm_verinfo_patch(v));
+    return 1;
+    #endif
+    return 0;
+}
+
+# The DRM cards under `/dev/dri` (`card*`, in directory order), each with its driver's version when the card opens and
+# answers: the records (an array of SrCardInfo, 24 bytes each) are allocated from a and their address stored at out,
+# and the count returned. 0 cards, with out 0, when `/dev/dri` can't be read or a allocation fails. Mirrors
+# `list_cards`.
+fn sr_list_cards(a, out): i64 {
+    _sr_debug("soorat::drm: listing drm cards");
+    store64(out, 0);
+    #ifdef CYRIUS_TARGET_LINUX
+    var paths: i64[64];
+    var t, n = drm_list_devices(&paths, _SR_DRM_MAX_CARDS);
+    if (is_err_result(t) == 1 || n <= 0) { return 0; }
+    var cards = alloc_via(a, n * sizeof(SrCardInfo));
+    if (cards == 0) { return 0; }
+    var k = 0;
+    while (k < n) {
+        var c: *SrCardInfo = _sr_as_card(cards + k * sizeof(SrCardInfo));
+        var len = 0;
+        c.path = _sr_drm_copy(a, paths[k], &len);
+        if (c.path == 0) { return 0; }
+        c.path_len = len;
+        c.driver = 0;
+        var ot, fd = drm_open(paths[k]);
+        if (is_err_result(ot) == 0) {
+            var dv = alloc_via(a, sizeof(SrDriverVersion));
+            if (dv != 0 && _sr_drm_version(fd, a, dv) == 1) { c.driver = dv; }
+            drm_close(fd);
+        }
+        k = k + 1;
+    }
+    store64(out, cards);
+    return n;
+    #endif
+    return 0;
+}
+
+# The driver version of the DRM card at card_path (a NUL-terminated path) into out (an SrDriverVersion), its strings
+# allocated from a: Ok(out), or Err(SR_ERR_DEVICE_REQUEST) when the card doesn't open or doesn't answer (Rust's "DRM
+# open failed" and "DRM version query failed"; the message isn't carried, ADR 0002 #1). Mirrors `driver_version`.
+fn sr_driver_version(card_path, a, out): Result {
+    #ifdef CYRIUS_TARGET_LINUX
+    var ot, fd = drm_open(card_path);
+    if (is_err_result(ot) == 1) { return Err(SR_ERR_DEVICE_REQUEST); }
+    var ok = _sr_drm_version(fd, a, out);
+    drm_close(fd);
+    if (ok != 1) { return Err(SR_ERR_DEVICE_REQUEST); }
+    return Ok(out);
+    #endif
+    return Err(SR_ERR_DEVICE_REQUEST);
+}
+
+# 1 when the DRM card at card_path (a NUL-terminated path) supports PRIME buffer sharing (DRM_CAP_PRIME nonzero), else
+# 0: also when it doesn't open or the query fails. Mirrors `supports_prime`.
+#must_use
+fn sr_supports_prime(card_path): i64 {
+    #ifdef CYRIUS_TARGET_LINUX
+    var ot, fd = drm_open(card_path);
+    if (is_err_result(ot) == 1) { return 0; }
+    var ct, v = drm_get_capability(fd, DRM_CAP_PRIME);
+    drm_close(fd);
+    if (is_err_result(ct) == 1 || v == 0) { return 0; }
+    return 1;
+    #endif
+    return 0;
+}

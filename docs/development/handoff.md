@@ -688,9 +688,17 @@ d, the screenshot core; e, the `screenshot` profile.
   - New: `src/window_config.cyr` (core) and WindowConfig's serde in `src/json.cyr`.
   - Golden: the `window` module (55 rows) and 25 `json` rows, 2 of them `_bayan_`.
   - Tests: tests/window_config.tcyr holds window.rs's 8 and `window_config_integration`.
-- **Next: part b, drm.** Probe agnodrm 1.8.1's cost (P36, P35's method), then `[deps.agnodrm]` behind `drm` and a
-  `[lib.drm]` profile with `src/drm.cyr`: DriverVersion, CardInfo, `list_cards`, `driver_version` and
-  `supports_prime`, checked against `/dev/dri` and `/sys/class/drm`. drm.rs's 6 portable tests.
+- **Part b: done 2026-12-03** (port-parity §10.2, ADR 0002 #85).
+  - Probe P36 (§1.31) measured agnodrm 1.8.1's core bundle.
+  - New: `src/drm.cyr`, the `drm` feature and `[lib.drm]` (14 bundles).
+  - Tests: tests/drm.tcyr, checked against sysfs and the test's own uapi ioctls, on all three targets. Build it for PE
+    without `--features drm`.
+  - Filed: L37 (agnodrm's queries leak onto the bump heap) and L38 (its bundle doesn't compile off Linux; included on
+    Linux only meanwhile).
+- **Next: part c, the surface glue.** `src/surface.cyr` (gpu profile): SrWindow, `new_with_gpu`, `resize`,
+  `current_texture`, `format`, `size` on mabda's `gpu_surface_*`. It takes the application's wl_display and wl_surface
+  in place of a winit window (D5). It is checked against mabda's backend slots installed as fakes (mabda's
+  tests/tcyr/target_tier.tcyr pattern) until L36 ships the client.
 
 ## The maintainer's standing rules
 
@@ -717,7 +725,7 @@ Break none of them.
 ## How to verify (the gate)
 
 ```bash
-cyrius deps --locked --features optics,physics-debug,acoustics,thermo,fluids,gpu,ranga,screenshot
+cyrius deps --locked --features optics,physics-debug,acoustics,thermo,fluids,gpu,ranga,screenshot,drm
 cyrius build
 cyrius distlib --check                       # 13 bundles: the core and 12 profiles
 cyrius test --bounds                         # zero warnings, every file passed
