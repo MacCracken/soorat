@@ -896,6 +896,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     - **Tests:** tests/drm.tcyr holds drm.rs's 6 tests (16 assertions). The kernel is the oracle: sysfs for the cards
       and drivers, and the test's own uapi ioctls for the version and PRIME. It passes on x86_64, aarch64 and PE.
     - **Mutation:** 7 of 10 mutations fail it. Every Rust test is now ported or accounted for.
+  - **M9 part c: the surface glue** (port-parity §10.3; ADR 0002 #86).
+    - **`src/surface.cyr`** (new, the GPU profiles): SrWindow and SrSurfaceConfig, `SrWindow_new_with_gpu`, `_resize`,
+      `_current_texture`, `_format`, `_size` and `_drop`, on mabda's Wayland surfaces. The application passes its
+      wl_display and wl_surface and the surface's size (D5). The format is Rust's: the first sRGB, else the first.
+    - **Differs from Rust:** a refused resize keeps the surface's size, where Rust stores the refused one.
+    - **Filed in mabda:** **L39** (the surface lives on the context: one window per GpuContext, and a surface that
+      fails to configure can't be released) and **L40** (no alpha-mode accessor or choice; formats without a mabda id).
+    - **`_sr_info`** (src/log.cyr): Rust's one INFO event, "window surface configured".
+    - **Tests:** tests/surface.tcyr (70 assertions) runs mabda's public surface calls against fake backend slots:
+      Rust's rules applied by hand to each case. 18 of 19 mutations fail it. Every public item of M9 is ported.
 
 ### Fixed (M6)
 - **`face_mip_chain`'s NaN sign depended on the CPU** (ADR 0002 #48). An f16 level whose taps include a NaN, or both

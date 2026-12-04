@@ -129,6 +129,13 @@ fn _sr_debug(msg): i64 {
     return 0;
 }
 
+# Emits `msg` as a sakshi INFO event: sakshi's default level, so it reaches stderr until the consumer raises the level.
+# Rust 1.2.0 has one INFO event, the window surface's configuration.
+fn _sr_info(msg): i64 {
+    sakshi_info(msg, strlen(msg));
+    return 0;
+}
+
 # --- mathx.cyr ---
 
 # mathx.cyr — Rust's f32 std semantics on top of the Cyrius builtins (M1 part b).

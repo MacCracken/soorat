@@ -549,6 +549,7 @@ modules = [
     "src/gpu_particles.cyr",
     "src/selah_enc.cyr",
     "src/screenshot.cyr",
+    "src/surface.cyr",
 ]
 embed = [
     "SR_WGSL_SPRITE", "SR_WGSL_LINE", "SR_WGSL_PBR", "SR_WGSL_SHADOW", "SR_WGSL_BLOOM", "SR_WGSL_POSTPROCESS", "SR_WGSL_SSAO",
@@ -608,6 +609,7 @@ modules = [
     "src/gpu_particles.cyr",
     "src/selah_enc.cyr",
     "src/screenshot.cyr",
+    "src/surface.cyr",
 ]
 embed = [
     "SR_WGSL_SPRITE", "SR_WGSL_LINE", "SR_WGSL_PBR", "SR_WGSL_SHADOW", "SR_WGSL_BLOOM", "SR_WGSL_POSTPROCESS", "SR_WGSL_SSAO",
@@ -667,6 +669,7 @@ modules = [
     "src/gpu_particles.cyr",
     "src/selah_enc.cyr",
     "src/screenshot.cyr",
+    "src/surface.cyr",
     "src/color_optics.cyr",
     "src/pbr_optics.cyr",
     "src/pbr_optics_gpu.cyr",
@@ -729,6 +732,7 @@ modules = [
     "src/gpu_particles.cyr",
     "src/selah_enc.cyr",
     "src/screenshot.cyr",
+    "src/surface.cyr",
     "src/gltf.cyr",
     "src/gltf_check.cyr",
     "src/gltf_model.cyr",
@@ -792,6 +796,7 @@ modules = [
     "src/gpu_particles.cyr",
     "src/selah_enc.cyr",
     "src/screenshot.cyr",
+    "src/surface.cyr",
     "src/screenshot_selah.cyr",
 ]
 embed = [

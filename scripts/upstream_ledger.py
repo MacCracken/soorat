@@ -51,6 +51,9 @@ STANDINS = {
     "L30": ("M8", "SSAO's occlusion rendered into Rgba8 or Rgba16Float: src/ssao.cyr"),
     "L31": ("M8", "capture_render_target takes the target's size from its caller: src/screenshot.cyr"),
     "L38": ("M9", "agnodrm included on Linux only, Rust's non-Linux answers elsewhere: src/drm.cyr"),
+    "L39": ("M9", "one window per GpuContext, the size checked before mabda's surface is made: src/surface.cyr"),
+    "L40": ("M9", "the alpha-mode count read at the capabilities record's +128, formats mabda can't name skipped: "
+                  "src/surface.cyr"),
 }
 # Row -> why no marker is due.
 NO_STANDIN = {

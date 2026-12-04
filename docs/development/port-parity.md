@@ -4124,3 +4124,61 @@ test is now ported or accounted for: 430 ported, none pending.
 - **Surface:** 758 ported, 10 pending (Window's surface glue and lib.rs's `Window`).
 - **Upstream:** L37 and L38 filed.
 
+### 10.3 Part c: the surface glue (2026-12-03)
+
+**The port** (ADR 0002 #86). `src/surface.cyr`, in the five GPU profiles, is window.rs's `Window` on mabda 4.5.0's
+Wayland surfaces (MB5), through its @public API:
+- **Records:** SrWindow (gpu, surface, surface_config) and SrSurfaceConfig (format, width, height, present mode), one
+  freelist allocation;
+- **Functions:** `SrWindow_new_with_gpu(ctx, wl_display, wl_surface, width, height, cfg)`, `_resize`,
+  `_current_texture`, `_format`, `_size` and `_drop`.
+
+The application owns the window (D5): it passes its wl_display and wl_surface and the surface's size where Rust passes
+a winit window. Rust's rules are kept: the first sRGB format the surface lists, else its first; a zero side configured
+as 1; the present mode by vsync; a zero-size resize skipped; each failure Err(SurfaceConfig), and a missing frame
+Err(SurfaceTexture) with mabda's reason (timeout, outdated, lost) on its error channel. mabda's configuration matches
+Rust's in usage, view formats and frame latency (wgpu-native's default, 2).
+
+**Where it differs from Rust:**
+- **A refused resize keeps the surface's size.** Rust stores the new size before wgpu reports the refusal, so `size()`
+  would report a size the surface doesn't have.
+- **Sizes are checked before the surface is made:** a negative side (no u32) or one past mabda's 8192 is
+  Err(SurfaceConfig) with no surface left behind.
+- **Two mabda gaps, filed:**
+  - **L39:** the surface lives on the context. A second window on a context is refused, where Rust shares a context
+    across windows, and a surface whose capabilities or configuration is refused stays on the context.
+  - **L40:** the alpha mode is wgpu's Auto, where Rust takes the first one listed. The two agree when the surface
+    offers Opaque, which wgpu's Vulkan backend lists first. mabda has no accessor for the alpha modes, so soorat reads
+    their count at the capabilities record's documented +128 to keep Rust's "no supported alpha modes". A format mabda
+    has no id for (`RGB10A2Unorm`) is skipped, where Rust would take it first when no sRGB format is listed.
+
+**The oracle: Rust's rules applied by hand, against fake backend slots.** No compositor runs in the tty session, and
+mabda's Wayland client is L36's. tests/surface.tcyr (70 assertions) installs fakes in mabda's seven surface slots on a
+context of its own, as mabda's tests/tcyr/target_tier.tcyr does. mabda's public calls and their own checks run as
+they are. The fakes report the test's capabilities in the record's documented layout and record what they were asked.
+It checks:
+- **the handles:** the application's wl_display and wl_surface reach mabda unchanged, the surface made once;
+- **the format:** Rust's rule on 9 surface format lists, among them the first sRGB where it isn't first, no sRGB, an
+  unnamed format first, and none at all;
+- **the size:** 0 × 0, 0 × 600 and 800 × 0 configure 1 × 1, 1 × 600 and 800 × 1; 8192 is accepted; 8193 and negatives
+  are refused before mabda is asked;
+- **the present mode:** AutoVsync or AutoNoVsync (mabda's 16 and 17) by vsync;
+- **resize:** a zero side skipped with no mabda call; a refusal (the backend's, or mabda's for 8193 and a negative)
+  keeping the size;
+- **current_texture:** mabda's frame, and each of the three failures' reasons kept on the error channel;
+- **drop:** the surface released once, the context kept and usable for a new window;
+- **the failures:** no surface, a null wl_display, the capabilities refused after being written, no alpha mode, the
+  configuration refused, and a backend without Wayland surfaces.
+
+**Three targets:** 70 assertions each on x86_64, aarch64 under qemu, and PE under wine (built with `--features gpu`).
+
+**Mutation:** 18 of 19 mutants fail the test. The survivor releases nothing when memory runs out after the
+configuration, which the test can't reach. The first run let "the capabilities refusal ignored" survive, because the
+failing fake left the record empty; the fake now writes the record first, as mabda's wgpu path does.
+
+**Benchmarks:** none added. Rust has no window bench, and against fakes a bench would time the test's own slots.
+
+**The ledgers:**
+- **Surface:** 768 ported, none pending: every M9 item.
+- **Upstream:** L39 and L40 filed in mabda.
+

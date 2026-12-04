@@ -23,10 +23,10 @@ We are porting **away from Rust to Cyrius**.
 ## Where things stand
 
 - **Rust 1.2.0** (tag `1.2.0`) is frozen in `rust-old/` as the functionality reference.
-- **The Cyrius port (2.0.0) has M0–M7 ported: the CPU track, the GPU core, and shadows with image-based lighting. Part
-  0 is complete** (2026-12-03). M8 is complete too (2026-12-03). The maintainer's last commit is
-  `8838478` ("m8 d"). Uncommitted: part e (probes P33 and P35, `src/screenshot_selah.cyr`, its tests, the profile and
-  docs), and the L33 and L34 notes in the sigil and cyrius repositories.
+- **The Cyrius port (2.0.0) has M0–M8 ported: the CPU track, the GPU core, shadows with image-based lighting, and
+  post-processing, particles and screenshots. Part 0 is complete** (2026-12-03). M9 has parts a–c done. The
+  maintainer's last commit is `b004d85` ("m9 ptb"). Uncommitted: part c (`src/surface.cyr`, tests/surface.tcyr,
+  `_sr_info`, the five GPU profiles' module lists, the docs) and the L39 and L40 issue files in mabda.
   - **Every golden row expects the correct value** (ADR 0003): 28,551 rows in 32 modules (`mesh` joined at M6, `post` at M8, `window` at M9), all class A, compared bit
     for bit. 26,975 sit on the inputs the deleted Rust generator chose, and 1,496 were emitted for edges and
     near-ties (1,274 at Part 0's close, `mesh`'s 142 and four NaN-sign rows at M6, `post`'s 76 at M8, `window`'s 55
@@ -35,10 +35,10 @@ We are porting **away from Rust to Cyrius**.
     `_prakash` rows (L26, L27) wait on their dependencies under their own names (`MAX_PARTICLES` replays since M8).
   - Rust 1.2.0's defects are ADR 0002 #32–#62; port-parity §6.10–§6.26 give each module's numbers. Probe P2 found
     Rust's f32 matrix math correctly rounded on only 37–78 % of its outputs.
-  - The Rust-test ledger counts 502 tests: 380 ported, 32 n/a, 40 deferred and 50 pending (M8 35, M9 15). This is
-    functionality, and it stays.
-  - Surface: 656 of 912 public items ported (every M1–M7 item). Benches: 34 of 35 Rust benches twinned, plus 36 extras. The Rust
-    column is recorded data; no Rust runs.
+  - The Rust-test ledger counts 502 tests: 430 ported, 32 n/a, 40 deferred and none pending. This is functionality,
+    and it stays.
+  - Surface: 768 of 912 public items ported (every M1–M9 item), 119 n/a, 25 deferred. Benches: all 35 Rust benches
+    twinned, plus the extras. The Rust column is recorded data; no Rust runs.
 - **`em_render` follows in 2.1.0 (D7).** Its tests and items are `deferred` in both ledgers.
 - **mabda: 4.4.0 and 4.5.0 have shipped** (tag 4.5.0 is `506c2cf`; mabda's main is at `d90d61b` "handoff
   clearout"). On 2026-11-18 soorat's GPU probes passed against 4.5.0 (the logs are in
@@ -695,10 +695,19 @@ d, the screenshot core; e, the `screenshot` profile.
     without `--features drm`.
   - Filed: L37 (agnodrm's queries leak onto the bump heap) and L38 (its bundle doesn't compile off Linux; included on
     Linux only meanwhile).
-- **Next: part c, the surface glue.** `src/surface.cyr` (gpu profile): SrWindow, `new_with_gpu`, `resize`,
-  `current_texture`, `format`, `size` on mabda's `gpu_surface_*`. It takes the application's wl_display and wl_surface
-  in place of a winit window (D5). It is checked against mabda's backend slots installed as fakes (mabda's
-  tests/tcyr/target_tier.tcyr pattern) until L36 ships the client.
+- **Part c: done 2026-12-03** (port-parity §10.3, ADR 0002 #86).
+  - New: `src/surface.cyr` in the five GPU profiles: SrWindow and SrSurfaceConfig, `SrWindow_new_with_gpu(ctx,
+    wl_display, wl_surface, width, height, cfg)`, `_resize`, `_current_texture`, `_format`, `_size`, `_drop`, on
+    mabda's `gpu_surface_*`. Frames present through `gpu_surface_present(w.gpu, w.surface)`. `_sr_info` in src/log.cyr.
+  - Tests: tests/surface.tcyr (70 assertions) installs fakes in mabda's surface slots on a context of its own (the
+    target_tier.tcyr pattern; `fk_reset` is the template). Every M9 surface item is ported.
+  - Filed in mabda: L39 (the surface lives on the context: one window per context; a surface that fails to configure
+    can't be released) and L40 (no alpha-mode accessor or choice; formats without an id, `RGB10A2Unorm`).
+- **Next: part d, the end-to-end frame and the example, after L36 ships.** `tests/gpu_surface_e2e.cyr` opens a window
+  with mabda's client bundle, configures it through `SrWindow_new_with_gpu`, draws, reads the frame back (mabda adds
+  COPY_SRC) and presents; `examples/basic.rs`'s sprite grid follows, checked under the 0.6 sRGB bound. It runs by hand
+  from the Hyprland session, as no compositor runs in the tty. The `sprite_grid` scene itself renders offscreen and
+  needs no window: whether it goes ahead of L36 is the maintainer's call.
 
 ## The maintainer's standing rules
 
