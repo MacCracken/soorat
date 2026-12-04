@@ -104,7 +104,8 @@ layout rules) through an independent model.
 8. Run benchmarks again — prove the wins
 9. If audit heavy → return to step 5
 10. Documentation — update CHANGELOG, roadmap, docs
-11. Version check — VERSION, Cargo.toml, recipe all in sync
+11. Version check — `VERSION` is the single source (`sh scripts/version-bump.sh X.Y.Z`; `cyrius.cyml` reads it); the
+    CHANGELOG's heading and the README's install tag match it, and `cyrius distlib --check` passes
 12. Return to step 1
 
 ### Benchmarks
