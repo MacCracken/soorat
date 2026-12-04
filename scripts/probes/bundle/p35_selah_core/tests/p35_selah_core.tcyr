@@ -1,0 +1,44 @@
+# P35 "selah 1.0.2's core bundle as the screenshot profile's dependency" (M8 part e). A minimal consumer of what
+# soorat's annotate_capture, redact_capture and copy_to_clipboard call: a 1 x 1 PNG (P31's) annotated with no
+# annotations and redacted with no targets, each re-encoded as PNG, and the session type the clipboard reads. The
+# measurement is the compile's diagnostics under --bounds, the binary, and (run.sh p35) the static data the core bundle
+# adds.
+#   cyrius test --bounds tests/p35_selah_core.tcyr
+
+var _P35_PNG: u8[80];
+
+# The 70-byte 1 × 1 PNG of probe P31.
+fn p35_png(): i64 {
+    var b = &_P35_PNG;
+    var hex = "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c63f8cfc0f01f00050001ff89993d1d0000000049454e44ae426082";
+    var i = 0;
+    while (i < 70) {
+        var h = load8(hex + i * 2);
+        var l = load8(hex + i * 2 + 1);
+        var hv = h - 48;
+        if (h >= 97) { hv = h - 87; }
+        var lv = l - 48;
+        if (l >= 97) { lv = l - 87; }
+        store8(b + i, hv * 16 + lv);
+        i = i + 1;
+    }
+    return b;
+}
+
+fn p35_main(): i64 {
+    test_group("selah 1.0.2 core: annotate and redact a PNG, the session type");
+    var len = 0;
+    var t, out = selah_annotate_image(p35_png(), 70, vec_new(), SL_FMT_PNG, &len);
+    assert(is_ok(t) == 1 && len > 8 && load32(out) == 0x474E5089, "annotate: Ok(a PNG)");
+    var rl = 0;
+    var sugg = 0;
+    var rt, red = selah_redact_image(p35_png(), 70, 0, SL_FMT_PNG, &rl, &sugg);
+    assert(is_ok(rt) == 1 && rl > 8 && load32(red) == 0x474E5089 && vec_len(sugg) == 0, "redact: Ok(a PNG), nothing found");
+    var s = selah_detect_session_type();
+    assert(s == SL_SESSION_WAYLAND || s == SL_SESSION_X11, "the session type");
+    return 0;
+}
+
+alloc_init();
+p35_main();
+var r = assert_summary();

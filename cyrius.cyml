@@ -47,7 +47,7 @@ stdlib = ["string", "fmt", "alloc", "vec", "str", "syscalls", "io", "args", "mat
 # file outside `[lib]`, bundled by its `[lib.<feature>]` profile (dist/soorat-<feature>.cyr) and including its
 # dependency itself; a consumer that wants it takes that bundle and declares the dependency (ranga's `spectral`).
 # The repository's tests use every feature, so CI resolves them all:
-# `cyrius deps --features optics,physics-debug,acoustics,thermo,fluids,gpu,ranga`.
+# `cyrius deps --features optics,physics-debug,acoustics,thermo,fluids,gpu,ranga,screenshot`.
 [features]
 default = []
 optics = ["prakash"]
@@ -56,6 +56,10 @@ acoustics = ["goonj"]
 thermo = ["ushma"]
 fluids = ["pravash"]
 gpu = ["mabda", "chitra"]
+# `screenshot` (M8 part e) is the six selah-typed functions of Rust's `screenshot` feature, over `gpu`:
+# `--features gpu,screenshot`. selah brings ranga (its blend_row), so like `ranga` this profile can't share a compile
+# with `acoustics` or `thermo` until L18 lands.
+screenshot = ["selah"]
 # `ranga` is ranga's own implicit feature (an optional dependency names one, as Cargo's does), enabled with `gpu`:
 # `--features gpu,ranga`. An explicit `ranga = ["ranga", …]` would never activate it: cyrius 6.7.18 expands a feature's
 # members and reads the same name inside it as a cycle (L29).
@@ -127,6 +131,18 @@ optional = true
 git = "https://github.com/MacCracken/ranga.git"
 tag = "2.4.0"
 modules = ["dist/ranga.cyr"]
+optional = true
+
+# selah 1.0.2 (`screenshot`): to_selah_format, capture_screenshot, capture_screenshot_region, annotate_capture,
+# redact_capture and copy_to_clipboard (src/screenshot_selah.cyr), Rust's `screenshot` feature. Its core bundle,
+# without the HTTP and daimon clients: selah 1.0.1's full bundle put every including compile over the 128 KiB static-data
+# advisory (probe P33, L32), and 1.0.2 added dist/selah-core.cyr for soorat. Probe P35 (port-parity §1.30): +54,776 B of
+# static data, a gpu,ranga compile 116,728 B, about 733 KB with DCE, no name shared with mabda or src/. It brings chitra
+# 1.4.1 and ranga 2.4.0, soorat's own pins.
+[deps.selah]
+git = "https://github.com/MacCracken/selah.git"
+tag = "1.0.2"
+modules = ["dist/selah-core.cyr"]
 optional = true
 
 [test]
@@ -692,6 +708,66 @@ modules = [
     "src/gltf.cyr",
     "src/gltf_check.cyr",
     "src/gltf_model.cyr",
+]
+embed = [
+    "SR_WGSL_SPRITE", "SR_WGSL_LINE", "SR_WGSL_PBR", "SR_WGSL_SHADOW", "SR_WGSL_BLOOM", "SR_WGSL_POSTPROCESS", "SR_WGSL_SSAO",
+    "SR_WGSL_GPU_PARTICLES",
+]
+
+# `screenshot` (M8 part e; ADR 0003 #7's M8 decision, probes P33 and P35): the `gpu` profile plus the six selah-typed
+# functions, src/screenshot_selah.cyr, which includes ranga and selah 1.0.2's core bundle. A consumer takes
+# dist/soorat-screenshot.cyr and declares mabda and selah (`modules = ["dist/selah-core.cyr"]`).
+[lib.screenshot]
+modules = [
+    "src/error.cyr",
+    "src/log.cyr",
+    "src/mathx.cyr",
+    "src/crmath.cyr",
+    "src/tables_data.cyr",
+    "src/tables.cyr",
+    "src/math.cyr",
+    "src/crsum.cyr",
+    "src/crf32.cyr",
+    "src/layout.cyr",
+    "src/color.cyr",
+    "src/lights.cyr",
+    "src/lod.cyr",
+    "src/sprite.cyr",
+    "src/batch.cyr",
+    "src/text.cyr",
+    "src/ui.cyr",
+    "src/debug_geom.cyr",
+    "src/viz.cyr",
+    "src/primitives.cyr",
+    "src/terrain.cyr",
+    "src/animation.cyr",
+    "src/shadow_math.cyr",
+    "src/env_cpu.cyr",
+    "src/pbr_material.cyr",
+    "src/mesh_uniforms.cyr",
+    "src/post_uniforms.cyr",
+    "src/particle_params.cyr",
+    "src/render_graph.cyr",
+    "src/acoustic.cyr",
+    "src/thermo.cyr",
+    "src/fluid.cyr",
+    "src/compute.cyr",
+    "src/gpu_error.cyr",
+    "src/capabilities.cyr",
+    "src/texture.cyr",
+    "src/material.cyr",
+    "src/sprite_pipeline.cyr",
+    "src/mesh_pipeline.cyr",
+    "src/line_pipeline.cyr",
+    "src/shadow.cyr",
+    "src/environment.cyr",
+    "src/hdr.cyr",
+    "src/postprocess.cyr",
+    "src/ssao.cyr",
+    "src/gpu_particles.cyr",
+    "src/selah_enc.cyr",
+    "src/screenshot.cyr",
+    "src/screenshot_selah.cyr",
 ]
 embed = [
     "SR_WGSL_SPRITE", "SR_WGSL_LINE", "SR_WGSL_PBR", "SR_WGSL_SHADOW", "SR_WGSL_BLOOM", "SR_WGSL_POSTPROCESS", "SR_WGSL_SSAO",

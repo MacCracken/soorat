@@ -1,0 +1,166 @@
+# screenshot_selah.tcyr — Rust 1.2.0's three selah-typed src/screenshot.rs tests (the `screenshot` profile, M8 part e),
+# and soorat's own checks of the bridge (src/screenshot_selah.cyr) that need no device; tests/gpu_screenshot_selah.cyr
+# captures on one. Its own file: ranga, which selah brings, can't share a compile with hisab (L18).
+#
+# **The oracle.** The bridge hands soorat's encodings to selah and selah's results back, and what passes through must
+# survive exactly:
+# - an annotate with no annotations, and a redact that finds nothing, decode (chitra) back to the very pixels encoded;
+# - a redaction annotation fills its pixel bounds with opaque black (selah's SL_COLOR_BLACK, its pixel_bounds rule: the
+#   floor of the rect's min, the ceiling of its max), so an integer-edged rect turns exactly its columns black;
+# - the format mapping takes each SrScreenshotFormat to selah's of the same name;
+# - a screenshot record carries a version 4 id (RFC 9562 §5.4's version and variant bits), a time between the clock
+#   readings around it, and the source, size and format it was given.
+
+include "tests/lib.cyr"
+include "src/compute.cyr"
+include "src/texture.cyr"
+include "src/sprite_pipeline.cyr"
+include "src/mesh_pipeline.cyr"
+include "src/shadow.cyr"
+include "src/environment.cyr"
+include "src/hdr.cyr"
+include "src/postprocess.cyr"
+include "src/ssao.cyr"
+include "src/gpu_particles.cyr"
+include "src/selah_enc.cyr"
+include "src/screenshot.cyr"
+include "src/screenshot_selah.cyr"
+
+# Writes the w × h gradient (tests/screenshot.tcyr's formula 2, alpha varying) at out and returns its length.
+fn sss_pattern(w, h, out): i64 {
+    var n = w * h * 4;
+    var i = 0;
+    while (i < n) {
+        var x = (i / 4) % w;
+        var y = (i / 4) / w;
+        var c = i % 4;
+        store8(out + i, (x * 13 + y * 29 + c * 71 + (x * y) % 17) & 0xFF);
+        i = i + 1;
+    }
+    return n;
+}
+
+# 1 when the n encoded bytes at b decode (chitra) to a w × h image whose pixels are the len bytes at want.
+fn sss_decodes_to(b, n, w, h, want, len): i64 {
+    var err: u8[8];
+    var img = chitra_image_decode(b, n, &err);
+    if (img == 0 || chitra_image_width(img) != w || chitra_image_height(img) != h) { return 0; }
+    return memeq(chitra_image_pixels(img), want, len);
+}
+
+# A screenshot's id, read as bytes: 1 when byte 6's high nibble is 4 (the version) and byte 8's top bits are 10.
+fn sss_v4(s): i64 {
+    return (load8(s + 6) >> 4) == 4 && (load8(s + 8) >> 6) == 2;
+}
+
+# An SlScreenshot as a typed pointer.
+fn sss_shot(p): *SlScreenshot {
+    return p;
+}
+
+# Runs the ported tests and soorat's own.
+fn main() {
+    alloc_init();
+    var len = 0;
+
+    test_group("to_selah_format_mapping");
+    assert_eq(sr_to_selah_format(SR_SCREENSHOT_FORMAT_PNG), SL_FMT_PNG, "Png");
+    assert_eq(sr_to_selah_format(SR_SCREENSHOT_FORMAT_JPEG), SL_FMT_JPEG, "Jpeg");
+    assert_eq(sr_to_selah_format(SR_SCREENSHOT_FORMAT_BMP), SL_FMT_BMP, "Bmp");
+
+    test_group("annotate_capture_empty_annotations");
+    var zero: u8[16];
+    memset(&zero, 0, 16);
+    var et, png = sr_encode_pixels(2, 2, &zero, 16, SR_SCREENSHOT_FORMAT_PNG, &len);
+    var pn = len;
+    assert_eq(is_ok(et), 1, "a 2 × 2 PNG");
+    var an = 0;
+    var at, ann = sr_annotate_capture(png, pn, vec_new(), SR_SCREENSHOT_FORMAT_PNG, &an);
+    assert(is_ok(at) == 1 && an > 0, "not empty");
+
+    test_group("redact_capture_no_targets");
+    var rn = 0;
+    var sugg = 0;
+    var rt, red = sr_redact_capture(png, pn, 0, SR_SCREENSHOT_FORMAT_PNG, &rn, &sugg);
+    assert(is_ok(rt) == 1 && rn > 0, "not empty");
+    assert(is_ok(rt) == 1 && sugg != 0 && vec_len(sugg) == 0, "no suggestions: no text in a 2 × 2 black image");
+
+    test_group("cyrius: what passes through the bridge survives exactly");
+    assert_eq(sss_decodes_to(ann, an, 2, 2, &zero, 16), 1, "annotate, no annotations: the pixels back");
+    assert_eq(sss_decodes_to(red, rn, 2, 2, &zero, 16), 1, "redact, nothing found: the pixels back");
+    var px: u8[32];
+    var n = sss_pattern(4, 2, &px);
+    var gt, grad = sr_encode_pixels(4, 2, &px, n, SR_SCREENSHOT_FORMAT_PNG, &len);
+    var gn = len;
+    var t2, a2 = sr_annotate_capture(grad, gn, vec_new(), SR_SCREENSHOT_FORMAT_PNG, &an);
+    assert(is_ok(t2) == 1 && sss_decodes_to(a2, an, 4, 2, &px, n) == 1, "a 4 × 2 gradient with varying alpha, exactly");
+    var none = vec_new();
+    var t3, r3 = sr_redact_capture(grad, gn, none, SR_SCREENSHOT_FORMAT_PNG, &rn, &sugg);
+    assert(is_ok(t3) == 1 && vec_len(sugg) == 0 && sss_decodes_to(r3, rn, 4, 2, &px, n) == 1,
+      "redact keeping no target (an empty vec): the pixels back");
+
+    test_group("cyrius: a redaction annotation blackens exactly its pixel bounds");
+    var anns = vec_new();
+    var one = 1;
+    var two = 2;
+    var nought = 0;
+    var box = SlRect_new(_sr_i64_to_f32(one), _sr_i64_to_f32(nought), _sr_i64_to_f32(two), _sr_i64_to_f32(two));
+    vec_push(anns, SlAnnotation_new(SL_KIND_REDACTION, box, SL_COLOR_BLACK));
+    var want: u8[32];
+    memcpy(&want, &px, n);
+    var k = 0;
+    while (k < 8) {
+        var x = k % 4;
+        if (x == 1 || x == 2) { store32(&want + k * 4, 0xFF000000); }
+        k = k + 1;
+    }
+    var t4, a4 = sr_annotate_capture(grad, gn, anns, SR_SCREENSHOT_FORMAT_PNG, &an);
+    assert(is_ok(t4) == 1 && sss_decodes_to(a4, an, 4, 2, &want, n) == 1,
+      "columns 1 and 2 opaque black, columns 0 and 3 untouched");
+    var t5, a5 = sr_annotate_capture(grad, gn, anns, SR_SCREENSHOT_FORMAT_BMP, &an);
+    assert(is_ok(t5) == 1 && load16(a5) == 0x4D42 && sss_decodes_to(a5, an, 4, 2, &want, n) == 1,
+      "the same as BMP: the format reaches selah");
+    var t6, a6 = sr_annotate_capture(grad, gn, anns, SR_SCREENSHOT_FORMAT_JPEG, &an);
+    assert(is_ok(t6) == 1 && load16(a6) == 0xD8FF, "as JPEG");
+
+    test_group("cyrius: the refusals");
+    assert_eq(sr_to_selah_format(7), 0 - 1, "no SrScreenshotFormat: -1");
+    var u0, u1 = sr_annotate_capture(grad, gn, anns, 7, &an);
+    assert(is_ok(u0) == 0 && u1 == SR_ERR_SCREENSHOT && an == 0, "annotate: an unknown format");
+    var v0, v1 = sr_annotate_capture(grad, gn, 0, SR_SCREENSHOT_FORMAT_PNG, &an);
+    assert(is_ok(v0) == 0 && v1 == SR_ERR_SCREENSHOT, "annotate: no vec");
+    var w0, w1 = sr_redact_capture(grad, gn, 0, 7, &rn, &sugg);
+    assert(is_ok(w0) == 0 && w1 == SR_ERR_SCREENSHOT && rn == 0 && sugg == 0, "redact: an unknown format");
+    var junk = "not an image at all";
+    var j0, j1 = sr_annotate_capture(junk, 19, vec_new(), SR_SCREENSHOT_FORMAT_PNG, &an);
+    assert(is_ok(j0) == 0 && j1 == SR_ERR_SCREENSHOT && an == 0, "annotate: bytes that are no image");
+    var k0, k1 = sr_redact_capture(junk, 19, 0, SR_SCREENSHOT_FORMAT_PNG, &rn, &sugg);
+    assert(is_ok(k0) == 0 && k1 == SR_ERR_SCREENSHOT && rn == 0, "redact: bytes that are no image");
+
+    test_group("cyrius: a screenshot record (capture_screenshot's, without the device)");
+    var src: SlCaptureSource;
+    src.kind = SL_SOURCE_FULL_SCREEN;
+    src.region = SlRect_default();
+    src.window = 0;
+    var before = clock_epoch_ns();
+    var s1 = _sr_screenshot_new(grad, gn, 4, 2, src, SR_SCREENSHOT_FORMAT_JPEG);
+    var after = clock_epoch_ns();
+    var r1: *SlScreenshot = sss_shot(s1);
+    assert(s1 != 0 && r1.data == grad && r1.len == gn && r1.width == 4 && r1.height == 2, "its bytes and size");
+    assert(s1 != 0 && r1.format == SL_FMT_JPEG && r1.source.kind == SL_SOURCE_FULL_SCREEN, "its format and source");
+    var when = r1.secs * 1000000000 + r1.nanos;
+    assert(s1 != 0 && r1.nanos >= 0 && r1.nanos < 1000000000 && when >= before && when <= after, "taken now");
+    assert(s1 != 0 && sss_v4(s1) == 1, "a version 4 id");
+    var copy = fl_alloc(gn);
+    memcpy(copy, grad, gn);
+    var s2 = _sr_screenshot_new(copy, gn, 4, 2, src, SR_SCREENSHOT_FORMAT_PNG);
+    assert(s2 != 0 && sss_v4(s2) == 1 && memeq(s1, s2, 16) == 0, "another record, another id");
+    assert_eq(sr_screenshot_free(s1), 0, "freed");
+    assert_eq(sr_screenshot_free(s2), 0, "freed");
+    assert_eq(sr_screenshot_free(0), 0, "0 is no screenshot");
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# soorat probes P4, P5 and P11 (M0, plan §4 step 1) and P12 (M6 step 2, handoff.md): every command, in order.
+# soorat probes P4, P5 and P11 (M0, plan §4 step 1), P12 (M6 step 2, handoff.md), P31 and P32 (M6), P33 and P35 (M8):
+# every command, in order.
 # Logs go to out/. Needs cyrius 6.7.18, git, python3, and the sibling checkouts under ../../../../ (read only).
 #
 #   scripts/probes/bundle/run.sh            # everything (about 3 minutes on the dev box)
-#   scripts/probes/bundle/run.sh p4|p5|p11|p12|p31|p32  # one probe
+#   scripts/probes/bundle/run.sh p4|p5|p11|p12|p31|p32|p33|p35  # one probe
 #
 # P4  one hisab:        p4_h350/ p4_h341/ p4_nopin/   (names.py p4 is the static cross-check)
 # P5  mabda on 6.7.18:  p5_fold/ p5_dep/
@@ -11,6 +12,8 @@
 # P12 mabda 4.5.0:      p12_mabda450/
 # P31 chitra 1.4.1:     p31_chitra/
 # P32 ranga 2.4.0:      p32_ranga/
+# P33 selah 1.0.1:      p33_selah/
+# P35 selah 1.0.2 core: p35_selah_core/
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPOS=$(cd "$HERE/../../../.." && pwd)
@@ -279,6 +282,178 @@ p32() {
     cd "$HERE" || return 1
 }
 
+# P33 (M8 part e): selah 1.0.1, the screenshot profile's dependency, on soorat's own stdlib leaves; P32's method, the
+# baseline dropping selah and the dependencies and leaves it brings.
+p33() {
+    echo "== P33: selah 1.0.1 as the screenshot profile's dependency"
+    cd "$HERE/p33_selah" || return 1
+    mkdir -p build
+    cyrius -v deps > "$OUT/p33_deps.log" 2>&1
+    grep -E 'tag [0-9]' "$OUT/p33_deps.log" | sed 's/^/  /'
+    wc -c lib/selah.cyr lib/chitra.cyr lib/ranga.cyr lib/sankoch-zlib.cyr 2>/dev/null | sed 's/^/  /'
+    for i in 1 2 3; do logrun "p33_run$i" cyrius -v test --bounds tests/p33_selah.tcyr; done
+    grep -h 'binary:\|unreachable fns' "$OUT/p33_run1.log" | sed 's/^/  /'
+    gen() {
+        awk -v dep="$2" '
+          /^  stdlib: /            { print "include \"lib/" $2 ".cyr\""; next }
+          /^  stdlib \(test\): /   { print "include \"lib/" $3 ".cyr\""; next }
+          /^  (selah|chitra|sankoch|ranga): [a-z_-]+\.cyr$/ { if (dep == 1) print "include \"lib/" $2 "\""; next }
+        ' "$1"
+    }
+    { gen "$OUT/p33_run1.log" 1; cat tests/p33_selah.tcyr; echo 'var _pad: i64[16384];'; } > build/p33_pad.tcyr
+    { for l in string fmt alloc vec str syscalls io args math ganita tagged result freelist sakshi fnptr assert bench; do
+          echo "include \"lib/$l.cyr\""; done
+      echo 'var _pad: i64[16384];'; echo 'alloc_init();'; echo 'assert(1 == 1, "baseline");'; echo 'var r = assert_summary();'; } \
+        > build/p33_base.tcyr
+    logrun p33_static cyrius test --no-deps --bounds build/p33_pad.tcyr
+    logrun p33_static_base cyrius test --no-deps --bounds build/p33_base.tcyr
+    local s1 s0
+    s1=$(grep -o 'large static data ([0-9]*' "$OUT/p33_static.log" | grep -o '[0-9]*$')
+    s0=$(grep -o 'large static data ([0-9]*' "$OUT/p33_static_base.log" | grep -o '[0-9]*$')
+    echo "  static data: with selah $((s1 - 131072)) B, soorat's leaves without $((s0 - 131072)) B: selah adds $((s1 - s0)) B" \
+        | tee "$OUT/p33_static_data.log"
+    # Where it comes from: soorat's leaves plus one piece at a time, the same pad. sandhi is selah's HTTP client (daimon
+    # and hoosh) and brings tls and sigil; the rest of the bundle's closure is bayan, random, chrono, chitra, ranga and
+    # sankoch; selah's own modules are what is left. selah's core is the bundle cut at its module markers, less
+    # http.cyr, capture.cyr and daimon.cyr and its sandhi include (the bundle L32 asks for; capture.cyr holds no static
+    # data, its clipboard half none either), with the leaves its spawn and clipboard code use.
+    awk '/^include "lib\/sandhi\.cyr"$/ { print "include \"lib/process.cyr\""; print "include \"lib/thread.cyr\"";
+                                         print "include \"lib/hashmap.cyr\""; next }
+         /^# --- [a-z_]+\.cyr ---$/      { cut = ($3 == "http.cyr" || $3 == "capture.cyr" || $3 == "daimon.cyr") }
+         !cut' lib/selah.cyr > build/selah_core.cyr
+    piece() {
+        local n=$1 f s; shift
+        { for f in string fmt alloc vec str syscalls io args math ganita tagged result freelist sakshi fnptr assert bench; do
+              echo "include \"lib/$f.cyr\""; done
+          for f in "$@"; do echo "include \"$f\""; done
+          echo 'var _pad: i64[16384];'; echo 'alloc_init();'; echo 'assert(1 == 1, "piece");'; echo 'var r = assert_summary();'; } \
+            > "build/p33_piece_$n.tcyr"
+        logrun "p33_piece_$n" cyrius test --no-deps --bounds "build/p33_piece_$n.tcyr" > /dev/null
+        s=$(grep -o 'large static data ([0-9]*' "$OUT/p33_piece_$n.log" | grep -o '[0-9]*$')
+        echo "$((s - s0))"
+    }
+    local sigil tls sandhi bayan rest closure full core
+    sigil=$(piece sigil lib/sigil.cyr)
+    tls=$(piece tls lib/tls.cyr)
+    sandhi=$(piece sandhi lib/sandhi.cyr)
+    bayan=$(piece bayan lib/bayan.cyr)
+    rest=$(piece rest lib/bayan.cyr lib/random.cyr lib/chrono.cyr lib/chitra.cyr lib/ranga.cyr lib/sankoch-zlib.cyr)
+    closure=$(piece closure lib/sandhi.cyr lib/bayan.cyr lib/random.cyr lib/chrono.cyr lib/chitra.cyr lib/ranga.cyr \
+        lib/sankoch-zlib.cyr)
+    full=$(piece full lib/selah.cyr lib/chitra.cyr lib/ranga.cyr lib/sankoch-zlib.cyr)
+    core=$(piece core build/selah_core.cyr lib/chitra.cyr lib/ranga.cyr lib/sankoch-zlib.cyr)
+    { echo "  over soorat's leaves: sigil $sigil B, tls (with sigil) $tls B, sandhi (with tls, sigil) $sandhi B, bayan $bayan B"
+      echo "  selah's closure less sandhi $rest B, with sandhi $closure B; selah's own modules $((full - closure)) B"
+      echo "  the bundle $full B; selah's core (less http, capture, daimon and sandhi) $core B"; } \
+        | tee -a "$OUT/p33_static_data.log"
+    # soorat's gpu,ranga test compile (tests/screenshot.tcyr's includes, on the gate's leaves) alone, with the bundle,
+    # and with selah's core: what a [lib.screenshot] compile holds. From the repository root, the bundles included by
+    # their relative paths (their own includes resolve to ./lib or the pinned stdlib, as in any soorat compile).
+    local root; root=$(cd "$HERE/../../.." && pwd)
+    local g gs=""
+    for g in none full core; do
+        { sed -n '/^include/p' "$root/tests/screenshot.tcyr"
+          [ "$g" = full ] && echo 'include "scripts/probes/bundle/p33_selah/lib/selah.cyr"'
+          [ "$g" = core ] && echo 'include "scripts/probes/bundle/p33_selah/build/selah_core.cyr"'
+          echo 'var _pad: i64[16384];'
+          echo 'fn main() { alloc_init(); assert(1 == 1, "gpu"); return assert_summary(); }'
+          echo 'var r = main();'; } > "$root/build/p33_gpu_$g.tcyr"
+        (cd "$root" && logrun "p33_gpu_$g" cyrius test --bounds --features gpu,ranga "build/p33_gpu_$g.tcyr" > /dev/null)
+        gs="$gs $g $(( $(grep -o 'large static data ([0-9]*' "$OUT/p33_gpu_$g.log" | grep -o '[0-9]*$') - 131072 )) B,"
+    done
+    echo "  soorat's gpu,ranga compile:${gs%,} (the advisory: 131072 B)" | tee -a "$OUT/p33_static_data.log"
+    { gen "$OUT/p33_run1.log" 1 | grep -v '"lib/assert.cyr"\|"lib/bench.cyr"'
+      sed -n '/^var _P33_PNG/,/^}/p' tests/p33_selah.tcyr
+      echo 'fn main(): i64 { alloc_init(); var len = 0; var t, out = selah_annotate_image(p33_png(), 70, vec_new(), SL_FMT_PNG, &len);'
+      echo '    if (is_ok(t) != 1) { return 1; } if (load32(out) != 0x474E5089) { return 2; } return 0; }'
+      echo 'var r = main();'
+      echo 'sys_exit_group(r);'; } > build/p33_main.cyr
+    { for l in string fmt alloc vec str syscalls io args math ganita tagged result freelist sakshi fnptr; do
+          echo "include \"lib/$l.cyr\""; done
+      echo 'fn main(): i64 { alloc_init(); return 0; }'
+      echo 'var r = main();'
+      echo 'sys_exit_group(r);'; } > build/p33_main_base.cyr
+    for i in 1 2 3; do logrun "p33_build_dce_run$i" env CYRIUS_DCE=1 cyrius build --no-deps build/p33_main.cyr build/p33_dce; done
+    logrun p33_build_nodce env CYRIUS_DCE=0 cyrius build --no-deps build/p33_main.cyr build/p33_nodce
+    logrun p33_build_base_dce env CYRIUS_DCE=1 cyrius build --no-deps build/p33_main_base.cyr build/p33_base_dce
+    ls -l build/p33_nodce build/p33_dce build/p33_base_dce | awk '{print "  " $5 " B  " $9}'
+    ./build/p33_dce; echo "  run: exit $? (0 = an annotated PNG)"
+    python3 -I "$HERE/names.py" shared lib/selah.cyr "$root/lib/mabda.cyr" "$root/src/"*.cyr > "$OUT/p33_names.log" 2>&1
+    echo "  names shared with mabda and soorat's src/: $(grep -c . "$OUT/p33_names.log") line(s) (out/p33_names.log)"
+    cd "$HERE" || return 1
+}
+
+# P35 (M8 part e): selah 1.0.2's core bundle (dist/selah-core.cyr, the L32 fix), the screenshot profile's dependency;
+# P33's method: static data on soorat's leaves, soorat's gpu,ranga compile with it, binaries, and the name scans.
+p35() {
+    echo "== P35: selah 1.0.2's core bundle as the screenshot profile's dependency"
+    cd "$HERE/p35_selah_core" || return 1
+    mkdir -p build
+    cyrius -v deps > "$OUT/p35_deps.log" 2>&1
+    wc -c lib/selah-core.cyr lib/chitra.cyr lib/ranga.cyr lib/sankoch-zlib.cyr 2>/dev/null | sed 's/^/  /'
+    for i in 1 2 3; do logrun "p35_run$i" cyrius -v test --bounds tests/p35_selah_core.tcyr; done
+    grep -h 'binary:' "$OUT/p35_run1.log" | sed 's/^/  /'
+    gen() {
+        awk '
+          /^  stdlib: /            { print "include \"lib/" $2 ".cyr\""; next }
+          /^  stdlib \(test\): /   { print "include \"lib/" $3 ".cyr\""; next }
+          /^  (selah|chitra|sankoch|ranga): [a-z_-]+\.cyr$/ { print "include \"lib/" $2 "\""; next }
+        ' "$1"
+    }
+    { gen "$OUT/p35_run1.log"; cat tests/p35_selah_core.tcyr; echo 'var _pad: i64[16384];'; } > build/p35_pad.tcyr
+    { for l in string fmt alloc vec str syscalls io args math ganita tagged result freelist sakshi fnptr assert bench; do
+          echo "include \"lib/$l.cyr\""; done
+      echo 'var _pad: i64[16384];'; echo 'alloc_init();'; echo 'assert(1 == 1, "baseline");'; echo 'var r = assert_summary();'; } \
+        > build/p35_base.tcyr
+    logrun p35_static cyrius test --no-deps --bounds build/p35_pad.tcyr > /dev/null
+    logrun p35_static_base cyrius test --no-deps --bounds build/p35_base.tcyr > /dev/null
+    local s1 s0
+    s1=$(grep -o 'large static data ([0-9]*' "$OUT/p35_static.log" | grep -o '[0-9]*$')
+    s0=$(grep -o 'large static data ([0-9]*' "$OUT/p35_static_base.log" | grep -o '[0-9]*$')
+    echo "  static data: with the core bundle $((s1 - 131072)) B, soorat's leaves without $((s0 - 131072)) B: it adds $((s1 - s0)) B" \
+        | tee "$OUT/p35_static_data.log"
+    # soorat's gpu,ranga test compile (tests/screenshot.tcyr's includes) alone and with the core bundle: what a
+    # [lib.screenshot] compile holds. From the repository root, the bundle included by its relative path.
+    local root; root=$(cd "$HERE/../../.." && pwd)
+    local g gs=""
+    for g in none core; do
+        { sed -n '/^include/p' "$root/tests/screenshot.tcyr"
+          [ "$g" = core ] && echo 'include "scripts/probes/bundle/p35_selah_core/lib/selah-core.cyr"'
+          echo 'var _pad: i64[16384];'
+          echo 'fn main() { alloc_init(); assert(1 == 1, "gpu"); return assert_summary(); }'
+          echo 'var r = main();'; } > "$root/build/p35_gpu_$g.tcyr"
+        (cd "$root" && logrun "p35_gpu_$g" cyrius test --bounds --features gpu,ranga "build/p35_gpu_$g.tcyr" > /dev/null)
+        gs="$gs $g $(( $(grep -o 'large static data ([0-9]*' "$OUT/p35_gpu_$g.log" | grep -o '[0-9]*$') - 131072 )) B,"
+    done
+    echo "  soorat's gpu,ranga compile:${gs%,} (the advisory: 131072 B)" | tee -a "$OUT/p35_static_data.log"
+    { gen "$OUT/p35_run1.log" | grep -v '"lib/assert.cyr"\|"lib/bench.cyr"'
+      sed -n '/^var _P35_PNG/,/^}/p' tests/p35_selah_core.tcyr
+      echo 'fn main(): i64 { alloc_init(); var len = 0; var t, out = selah_annotate_image(p35_png(), 70, vec_new(), SL_FMT_PNG, &len);'
+      echo '    if (is_ok(t) != 1) { return 1; } if (load32(out) != 0x474E5089) { return 2; } return 0; }'
+      echo 'var r = main();'
+      echo 'sys_exit_group(r);'; } > build/p35_main.cyr
+    { for l in string fmt alloc vec str syscalls io args math ganita tagged result freelist sakshi fnptr; do
+          echo "include \"lib/$l.cyr\""; done
+      echo 'fn main(): i64 { alloc_init(); return 0; }'
+      echo 'var r = main();'
+      echo 'sys_exit_group(r);'; } > build/p35_main_base.cyr
+    for i in 1 2 3; do logrun "p35_build_dce_run$i" env CYRIUS_DCE=1 cyrius build --no-deps build/p35_main.cyr build/p35_dce; done
+    logrun p35_build_nodce env CYRIUS_DCE=0 cyrius build --no-deps build/p35_main.cyr build/p35_nodce
+    logrun p35_build_base_dce env CYRIUS_DCE=1 cyrius build --no-deps build/p35_main_base.cyr build/p35_base_dce
+    ls -l build/p35_nodce build/p35_dce build/p35_base_dce | awk '{print "  " $5 " B  " $9}'
+    ./build/p35_dce; echo "  run: exit $? (0 = an annotated PNG)"
+    # Names: the core bundle against mabda and soorat's src/, then against the other optional dependencies' bundles
+    # (which profiles it can share a compile with).
+    python3 -I "$HERE/names.py" shared lib/selah-core.cyr "$root/lib/mabda.cyr" "$root/src/"*.cyr > "$OUT/p35_names.log" 2>&1
+    echo "  names shared with mabda and soorat's src/: $(tail -1 "$OUT/p35_names.log")"
+    local d
+    for d in prakash goonj hisab ushma pravash impetus-3d; do
+        python3 -I "$HERE/names.py" shared lib/selah-core.cyr lib/ranga.cyr "$root/lib/$d.cyr" > "$OUT/p35_names_$d.log" 2>&1
+        echo "  names the core bundle or ranga shares with $d: $(tail -1 "$OUT/p35_names_$d.log")"
+    done
+    cd "$HERE" || return 1
+}
+
 case "${1:-all}" in
     p4) p4 ;;
     p5) p5 ;;
@@ -286,6 +461,8 @@ case "${1:-all}" in
     p12) p12 ;;
     p31) p31 ;;
     p32) p32 ;;
-    all) p4; p5; p11; p12; p31; p32 ;;
-    *) echo "usage: $0 [p4|p5|p11|p12|p31|p32|all]"; exit 2 ;;
+    p33) p33 ;;
+    p35) p35 ;;
+    all) p4; p5; p11; p12; p31; p32; p33; p35 ;;
+    *) echo "usage: $0 [p4|p5|p11|p12|p31|p32|p33|p35|all]"; exit 2 ;;
 esac

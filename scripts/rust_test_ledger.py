@@ -92,7 +92,7 @@ FILES = {
     "src/postprocess.rs": ("M8", ["tests/postprocess.tcyr"]),
     "src/ssao.rs": ("M8", ["tests/ssao.tcyr"]),
     "src/gpu_particles.rs": ("M8", ["tests/gpu_particles.tcyr"]),
-    "src/screenshot.rs": ("M8", ["tests/screenshot.tcyr"]),
+    "src/screenshot.rs": ("M8", ["tests/screenshot.tcyr", "tests/screenshot_selah.tcyr"]),
     "src/window.rs": ("M9", ["tests/surface.tcyr"]),
     "src/drm.rs": ("M9", ["tests/drm.tcyr"]),
     "src/egui_bridge.rs": ("—", []),

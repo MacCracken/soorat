@@ -838,6 +838,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     - **`scripts/oracle/check_screenshots.py`** (new; CI and the gate): stdlib PNG and BMP decoders and a JPEG structure
       check validate the 24 fixtures in `tests/golden/screenshot/`, which tests/screenshot.tcyr's encodings must equal
       (Rust's 7 core tests with them). tests/gpu_screenshot.cyr checks captures on the Radeon.
+  - **M8 part e: probe P33, selah as the screenshot profile's dependency** (port-parity §1.29;
+    `scripts/probes/bundle/run.sh p33`). selah 1.0.1's bundle adds 163,264 B of static data to a soorat compile, and on
+    soorat's own leaves the compile holds 177,256 B, so it alone exceeds the compiler's 128 KiB advisory. Of that,
+    113,376 B is `sandhi`, the HTTP client for selah's daimon and hoosh clients, which none of the six selah-typed
+    functions reaches.
+    - The gpu,ranga compile holds 82,344 B. With the bundle it holds 224,704 B. With the bundle less its HTTP and
+      daimon modules it holds 116,872 B, under the advisory.
+    - Filed **L32** in selah (a bundle without the HTTP client) and **L33** in sigil (six byte buffers declared as i64
+      slots: 89,600 B reserved for 11,200).
+    - The maintainer had selah fixed by a patch release. **selah 1.0.2** ships `dist/selah-core.cyr` without the
+      network clients, and **probe P35** (port-parity §1.30) measures it at +54,776 B of static data. A gpu,ranga
+      compile with it holds 116,728 B, under the advisory.
+  - **M8 part e: the `screenshot` profile** (port-parity §9.5; ADR 0002 #83).
+    - **`src/screenshot_selah.cyr`** (new; `[lib.screenshot]` = `gpu` plus it; the `screenshot` feature,
+      `[deps.selah]` 1.0.2's core bundle) holds `sr_to_selah_format`, `sr_capture_screenshot`,
+      `sr_capture_screenshot_region`, `sr_annotate_capture`, `sr_redact_capture`, `sr_copy_to_clipboard`, and
+      `sr_screenshot_free` for the SlScreenshot record a capture returns (a version 4 id per RFC 9562, the time,
+      the source).
+    - **Tests:** tests/screenshot_selah.tcyr (Rust's 3 tests, 28 assertions: what the bridge passes to selah survives
+      exactly; a redaction blackens exactly its pixel bounds). tests/gpu_screenshot_selah.cyr runs on the Radeon (19
+      assertions): captures and regions equal the encodings of their pixels, the region's Rect is exact, and bad
+      regions are refused.
+    - **Mutation:** 9 of 12 mutations fail a test, and the 3 survivors are equivalent.
+    - **Ledgers:** all 10 of screenshot.rs's Rust tests are ported, and only M9's 15 are pending. Surface: 734 ported,
+      34 pending. L32 is shipped. L34 is appended to selah's cyrius spawn issue: x86_64-agnos lacks three names selah's
+      spawn calls, and AGNOS is not among soorat's targets.
 
 ### Fixed (M6)
 - **`face_mip_chain`'s NaN sign depended on the CPU** (ADR 0002 #48). An f16 level whose taps include a NaN, or both

@@ -71,6 +71,9 @@ NO_STANDIN = {
     "L18": "none possible (a dependency's names): the `ranga` feature excludes `acoustics` and `thermo` until it lands",
     "L19": "a manifest arrangement (agnodrm only behind the `drm` feature, cyrius.cyml), not code",
     "L20": "none: a duplicate-definition warning, last definition wins",
+    "L32": "none: shipped in selah 1.0.2; the screenshot profile takes its core bundle (P35); no soorat code",
+    "L33": "none: since selah 1.0.2's core bundle (L32), no soorat compile includes sigil",
+    "L34": "none: AGNOS is not among soorat's targets yet; distlib's advisory names the three undefined names",
 }
 
 

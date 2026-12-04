@@ -24,8 +24,9 @@ We are porting **away from Rust to Cyrius**.
 
 - **Rust 1.2.0** (tag `1.2.0`) is frozen in `rust-old/` as the functionality reference.
 - **The Cyrius port (2.0.0) has M0–M7 ported: the CPU track, the GPU core, and shadows with image-based lighting. Part
-  0 is complete** (2026-12-03). The maintainer's last commit is `a37a1f0` ("b3c", class G's lit scenes). M6's rest and
-  close (port-parity §7.11–§7.12) and all of M7 (§8) are uncommitted.
+  0 is complete** (2026-12-03). M8 parts a–e are done too; its close is next. The maintainer's last commit is
+  `8838478` ("m8 d"). Uncommitted: part e (probes P33 and P35, `src/screenshot_selah.cyr`, its tests, the profile and
+  docs), and the L33 and L34 notes in the sigil and cyrius repositories.
   - **Every golden row expects the correct value** (ADR 0003): 28,471 rows in 31 modules (`mesh` joined at M6, `post` at M8), all class A, compared bit
     for bit. 26,975 sit on the inputs the deleted Rust generator chose, and 1,496 were emitted for edges and
     near-ties (1,274 at Part 0's close, `mesh`'s 142 and four NaN-sign rows at M6, `post`'s 76 at M8). Each header names its reference: `validate.py`, or `gen_layout.py` for `layout`. No side table is left.
@@ -657,10 +658,17 @@ d, the screenshot core; e, the `screenshot` profile.
   `scripts/vendor_selah_enc.py`, renamed `_sr_sl_`; probe P34), `scripts/oracle/check_screenshots.py` and the fixtures in
   `tests/golden/screenshot/` (after an encoder change: run tests/screenshot.tcyr, then `check_screenshots.py . --write`),
   tests/screenshot.tcyr, tests/gpu_screenshot.cyr; L31 (texture size accessors) filed in mabda.
-- **Next: part e, the `screenshot` profile.** Probe P33 first (selah 1.0.1 as a dependency: its size and static data,
-  name clashes; P31's method); then `[lib.screenshot]` = `gpu` + selah + a bridge file with `to_selah_format`,
-  `capture_screenshot`, `capture_screenshot_region`, `annotate_capture`, `redact_capture`, `copy_to_clipboard` and
-  Rust's 3 selah-typed tests. Then M8's close (three targets).
+- **Part e: done 2026-12-03** (port-parity §9.5, ADR 0002 #83).
+  - Probe P33 (§1.29) found selah 1.0.1's bundle over the static-data advisory in any compile. Its HTTP client is
+    113 KB of that.
+  - Filed: L32 in selah and L33 in sigil. The maintainer had selah fixed by a patch release.
+  - selah 1.0.2's `dist/selah-core.cyr` fits: probe P35, §1.30.
+  - New: `src/screenshot_selah.cyr`, the `screenshot` feature (`[deps.selah]` 1.0.2's core bundle) and
+    `[lib.screenshot]`.
+  - Tests: tests/screenshot_selah.tcyr (Rust's 3) and tests/gpu_screenshot_selah.cyr. Like ranga's, they are their own
+    files (L18).
+  - L34 appended to selah's cyrius spawn issue (x86_64-agnos).
+- **Next: M8's close.** Run the three targets for M8's CPU test files, mark the plan's M8 row ✅, then M9.
 
 ## The maintainer's standing rules
 
@@ -687,9 +695,9 @@ Break none of them.
 ## How to verify (the gate)
 
 ```bash
-cyrius deps --locked --features optics,physics-debug,acoustics,thermo,fluids,gpu,ranga
+cyrius deps --locked --features optics,physics-debug,acoustics,thermo,fluids,gpu,ranga,screenshot
 cyrius build
-cyrius distlib --check                       # 10 bundles: the core and 9 profiles
+cyrius distlib --check                       # 13 bundles: the core and 12 profiles
 cyrius test --bounds                         # zero warnings, every file passed
 cyrius fmt --check src/*.cyr tests/*.cyr tests/*.tcyr tests/*.bcyr
 cyrius audit                                 # directly, not through a pipe

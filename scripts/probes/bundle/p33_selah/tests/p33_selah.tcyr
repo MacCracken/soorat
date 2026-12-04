@@ -1,0 +1,37 @@
+# P33 "selah as the screenshot profile's dependency" (M8 part e). A minimal consumer of selah 1.0.1 as soorat's
+# annotate_capture uses it: a 1 × 1 PNG (P31's) annotated with no annotations and re-encoded as PNG. The measurement is
+# the compile's diagnostics under --bounds, the binary, and (run.sh p33) the static data selah adds.
+#   cyrius test --bounds tests/p33_selah.tcyr
+
+var _P33_PNG: u8[80];
+
+# The 70-byte 1 × 1 PNG of probe P31.
+fn p33_png(): i64 {
+    var b = &_P33_PNG;
+    var hex = "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c63f8cfc0f01f00050001ff89993d1d0000000049454e44ae426082";
+    var i = 0;
+    while (i < 70) {
+        var h = load8(hex + i * 2);
+        var l = load8(hex + i * 2 + 1);
+        var hv = h - 48;
+        if (h >= 97) { hv = h - 87; }
+        var lv = l - 48;
+        if (l >= 97) { lv = l - 87; }
+        store8(b + i, hv * 16 + lv);
+        i = i + 1;
+    }
+    return b;
+}
+
+fn p33_main(): i64 {
+    test_group("selah 1.0.1: annotate a PNG with no annotations");
+    var len = 0;
+    var t, out = selah_annotate_image(p33_png(), 70, vec_new(), SL_FMT_PNG, &len);
+    assert(is_ok(t) == 1 && len > 8, "Ok(a PNG)");
+    assert(is_ok(t) == 1 && load32(out) == 0x474E5089, "the PNG signature");
+    return 0;
+}
+
+alloc_init();
+p33_main();
+var r = assert_summary();

@@ -688,6 +688,66 @@ about 80 KB of the compiler's 128 KiB advisory. Their externals (sankoch's `zlib
 allocator) were already in the gpu profile for chitra. No name is shared: the copy is renamed `_sl_` → `_sr_sl_`.
 **Outcome:** kept in the gpu profile, as decided (the screenshot core is the gpu profile's).
 
+### 1.29 P33: selah 1.0.1 as the screenshot profile's dependency (`bundle/p33_selah/`, M8 part e, 2026-12-03)
+
+**Question.** What does selah, which the six selah-typed screenshot functions call (Rust's `screenshot` feature; the
+maintainer's M8 decision: a `[lib.screenshot]` profile over `gpu`, after this probe), cost a soorat compile? **Method.**
+`scripts/probes/bundle/run.sh p33`, P31's: a minimal consumer of `selah_annotate_image` (no annotations) on P31's
+70-byte PNG, on soorat's own stdlib leaves; the static data against the same leaves without selah, then one piece of
+its closure at a time; soorat's gpu,ranga test compile (tests/screenshot.tcyr's includes) alone, with the bundle, and
+with selah's core: the bundle cut at its module markers, less `http.cyr`, `capture.cyr` and `daimon.cyr` and its
+`sandhi` include. Production binaries with and without DCE.
+
+| | |
+|---|---|
+| `dist/selah.cyr` | 378,757 B (selah 1.0.1 `7ed1908`), with chitra 1.4.1, ranga 2.4.0 and sankoch-zlib 2.8.9 |
+| warnings under `--bounds` | **one**: `large static data (177256 bytes)`, the bundle alone over the 131,072 B advisory; the annotate call returns the PNG |
+| static data over soorat's leaves | 163,264 B: `sandhi` 113,376 (the HTTP client selah's daimon and hoosh clients use; `sigil` is 104,240 of it, through `tls`), the rest of the closure 20,320 (bayan, random, chrono, chitra, ranga, sankoch-zlib), selah's own modules 34,384 |
+| selah's core (no http, capture, daimon or sandhi) | 54,880 B over soorat's leaves |
+| soorat's gpu,ranga compile | 82,344 B alone; **224,704 B** with the bundle (93,632 over the advisory); **116,872 B** with selah's core (14,200 under) |
+| production binary | 1,607,016 B with DCE against 49,064 without selah (+1,557,952 B); 3,487,080 B without DCE |
+
+`names.py` finds no name selah shares with mabda or `src/` (soorat's vendored encoders are renamed, P34).
+
+**sigil.** 86,016 B of `sigil`'s static data is one buffer, `var _p1305_state[10752]`, the Poly1305 lane states
+(commented `168 * SIGIL_CRYPTO_BANKS (64)` and indexed `bk * 168` bytes). A top-level bare array is i64 slots, so it
+reserves eight times the 10,752 bytes it uses. Five more of sigil's byte buffers do the same (AES-NI's key, round keys,
+plaintext and ciphertext; SHA-NI's context): 89,600 B reserved for 11,200 used. As `u8[N]` they would free 78,400 B,
+but the gpu compile with the bundle would still hold 146,304 B, over the advisory.
+
+**Outcome.** No soorat compile can include selah 1.0.1's bundle without the advisory's warning, and the gate allows
+none. The cost is selah's HTTP client, which none of the six functions reach: selah's core, with the clipboard but not
+the daimon client, fits beside the gpu profile with 14 KB to spare. Filed: **L32** (selah: a bundle without the HTTP
+client) and **L33** (sigil: the byte buffers declared as i64 slots). `[lib.screenshot]` waits for L32; the six
+functions and Rust's three tests stay pending until then, unless the maintainer chooses a stand-in. **The maintainer's
+call** (2026-12-03): fix selah with a patch release, then return to soorat. selah 1.0.2 (tag `1.0.2`, `5609740`)
+answers L32 with a core bundle, measured by P35 (§1.30).
+
+### 1.30 P35: selah 1.0.2's core bundle as the screenshot profile's dependency (`bundle/p35_selah_core/`, M8 part e, 2026-12-03)
+
+**Question.** Does selah 1.0.2's `dist/selah-core.cyr` (`[lib.core]`: everything but the HTTP and daimon clients, no
+sandhi) fit a soorat compile? **Method.** `scripts/probes/bundle/run.sh p35`, P33's: a consumer of what the six
+functions call (`selah_annotate_image` and `selah_redact_image` on P31's 70-byte PNG, `selah_detect_session_type`) on
+soorat's own stdlib leaves; the static data against the same leaves without selah; soorat's gpu,ranga test compile
+(tests/screenshot.tcyr's includes) alone and with the bundle; production binaries with and without DCE; the name scans
+against mabda, `src/` and the other optional dependencies' bundles.
+
+| | |
+|---|---|
+| `dist/selah-core.cyr` | 313,236 B (selah 1.0.2 `5609740`), with chitra 1.4.1, ranga 2.4.0 and sankoch-zlib 2.8.9 |
+| warnings under `--bounds` | **0**; the PNG is annotated and redacted (nothing found), the session type read |
+| static data | 54,776 B (68,672 with, 13,896 without) |
+| soorat's gpu,ranga compile | 82,344 B alone; **116,728 B** with the core bundle, 14,344 under the advisory |
+| production binary | 782,600 B with DCE against 49,064 without selah (+733,536 B); 2,031,880 B without DCE |
+
+`names.py` finds no name the core bundle shares with mabda or `src/`. Against prakash, goonj, ushma, pravash and
+impetus it finds none either. Against hisab it finds only ranga's four colour functions, L18 as before. So the
+`screenshot` profile, like `ranga`, can't share a compile with `acoustics` or `thermo`.
+
+**Outcome.** The core bundle replaces the full one as the dependency. `[lib.screenshot]` is the `gpu` profile plus the
+bridge file `src/screenshot_selah.cyr`, which includes ranga and selah's core bundle. Its tests are their own files.
+L32 closes.
+
 ### 1.5 P6, P7 and P8: the GPU path (`scripts/probes/gpu/`)
 
 **Setup.**
@@ -3819,3 +3879,56 @@ formats; a zero size and a size other than the target's are refused.
   a top-down BMP, a JPEG's width, a missing EOI, and an Average row relabelled Sub.
 - 5 of 6 port mutants fail the test. Removing the overflow check is equivalent: only a side of 2^31 or more lets
   w·h·4 wrap, and selah's encoders refuse those sides.
+
+### 9.5 Part e: the screenshot profile (2026-12-03)
+
+**The dependency.** Probe P33 (§1.29) found that selah 1.0.1's bundle puts every including compile over the 128 KiB
+static-data advisory. Its HTTP client, `sandhi`, is 113 KB of that, and none of the six functions reaches it. Filed as
+L32 (selah) and L33 (sigil's oversized buffers). The maintainer's call: fix selah with a patch release, then come back.
+selah 1.0.2 (`5609740`) ships `dist/selah-core.cyr` without the network clients. Probe P35 (§1.30) measures it:
+- +54,776 B of static data;
+- a gpu,ranga compile of 116,728 B, 14,344 under the advisory;
+- about 733 KB with DCE;
+- no name shared with mabda or `src/`.
+
+`[deps.selah]` takes that bundle, behind the new `screenshot` feature (`--features gpu,screenshot`).
+
+**The port** (ADR 0002 #83):
+- **`src/screenshot_selah.cyr`** (new), the `[lib.screenshot]` profile (`gpu` plus this file, which includes ranga
+  and selah's core bundle). It holds `sr_to_selah_format`, `sr_capture_screenshot`, `sr_capture_screenshot_region`,
+  `sr_annotate_capture`, `sr_redact_capture`, `sr_copy_to_clipboard` and `sr_screenshot_free`.
+- **selah's own types:**
+  - a capture is an SlScreenshot record on the freelist that owns its encoded bytes;
+  - its id is a version 4 UUID soorat draws from the kernel (RFC 9562 §5.4);
+  - its time comes from `clock_epoch_ns()`;
+  - a region's Rect corners are the u32s rounded once to f32.
+- **The region** is checked before the readback (the same outcomes as Rust's order), and an empty one is refused as
+  the encoder refuses a zero side.
+- **The bundle.** `dist/soorat-screenshot.cyr` is the 13th bundle. distlib names three x86_64-agnos names that selah's
+  spawn needs and the AGNOS stdlib lacks: L34, appended to selah's cyrius issue. AGNOS isn't among soorat's targets.
+- **The profile's limits.** It can't share a compile with `acoustics` or `thermo` (ranga's L18), so its tests are their
+  own files. Their compile holds 116,744 B of static data.
+
+**The oracle** (no new class: what the bridge passes to selah and back must survive exactly):
+- **tests/screenshot_selah.tcyr** (28 assertions; Rust's 3 tests):
+  - an annotate with no annotations, and a redact that finds nothing, decode (chitra) back to the very pixels;
+  - a redaction annotation fills exactly its integer-edged pixel bounds with opaque black, by selah's `pixel_bounds`
+    rule and SL_COLOR_BLACK, as PNG and as BMP;
+  - the format mapping;
+  - the refusals: an unknown format, no vec, bytes that are no image;
+  - a record's v4 id, a time between the clock readings around it, and its source, size and format.
+- **tests/gpu_screenshot_selah.cyr** (19 on the Radeon):
+  - each capture's bytes equal the encoding of the target's pixels in all three formats;
+  - a region's bytes equal the encoding of its pixels, computed from the pattern's formula at the region's coordinates;
+  - a region's Rect is the exact corners, built from the spec's f32 bit patterns;
+  - the whole target as a region gives the full capture's bytes;
+  - overflows, edges, empty regions and a wrong size are refused.
+
+**Rust's tests:** all 10 of screenshot.rs's are ported (7 at part d, 3 here). Only M9's 15 remain pending.
+
+**Mutation:** 9 of 12 port mutants fail a test. Three are equivalent:
+- redact's targets can't change anything while selah's OCR stub locates nothing;
+- the u32 overflow check is implied by the edge check;
+- the encoder refuses an empty region anyway.
+
+The clipboard isn't run: it would change the desktop's clipboard, and Rust has no test of it.

@@ -1,0 +1,24 @@
+# P35 "selah 1.0.2's core bundle as the screenshot profile's dependency" (M8 part e): selah 1.0.2's dist/selah-core.cyr
+# (`[lib.core]`, no HTTP client: ledger L32, probe P33) as a [deps.selah] dependency, on soorat's own stdlib leaves, so
+# the measured cost is what the core bundle adds to a soorat compile (its leaves and its chitra, sankoch and ranga
+# dependencies resolved by `cyrius deps`).
+#   cd scripts/probes/bundle/p35_selah_core && cyrius deps && cyrius test --bounds tests/p35_selah_core.tcyr
+[package]
+name = "soorat-probes-p35-selah-core"
+version = "0.0.0"
+description = "soorat M8 probe P35: selah 1.0.2's core bundle ([deps.selah] git tag) on cyrius 6.7.18"
+license = "GPL-3.0-only"
+language = "cyrius"
+cyrius = "6.7.18"
+
+[deps]
+stdlib = ["string", "fmt", "alloc", "vec", "str", "syscalls", "io", "args", "math", "ganita", "tagged", "result",
+    "freelist", "sakshi", "fnptr"]
+
+[deps.selah]
+git = "https://github.com/MacCracken/selah.git"
+tag = "1.0.2"
+modules = ["dist/selah-core.cyr"]
+
+[test]
+stdlib = ["assert", "bench"]

@@ -1,0 +1,190 @@
+# screenshot_selah.cyr — Rust 1.2.0's src/screenshot.rs, its six selah-typed functions (M8 part e): to_selah_format,
+# capture_screenshot, capture_screenshot_region, annotate_capture, redact_capture and copy_to_clipboard.
+#
+# **OPTIONAL**, as Rust gates them behind `screenshot`: the `[lib.screenshot]` profile, which is the `gpu` profile plus
+# this file (ADR 0003 #7's M8 decision; ADR 0002 #83). It includes ranga 2.4.0 and selah 1.0.2's core bundle
+# (dist/selah-core.cyr: no HTTP client, probes P33 and P35, L32). ranga's four colour functions clash with hisab's
+# (L18), so this profile can't share a compile with `acoustics` or `thermo`; its tests are their own files.
+#
+# **selah's types are its Cyrius ones** (selah 1.0.2): an SlScreenshot record, a vec of *SlAnnotation, a vec of
+# *SlRedactionTarget, a vec of *SlRedactionSuggestion, an SlImageFormat. Rust's Err(RenderError::Screenshot("…
+# failed: {e}")) is Err(SR_ERR_SCREENSHOT) or SR_ERR_SCREENSHOT, without its message (ADR 0002 #1). Rust's tracing
+# events are sakshi events without their fields (ADR 0002 #17).
+
+include "lib/ranga.cyr"
+include "lib/selah-core.cyr"
+
+# selah's ImageFormat for a soorat ScreenshotFormat: SL_FMT_PNG, SL_FMT_JPEG or SL_FMT_BMP, or -1 for a value that is
+# no SrScreenshotFormat (Rust's enum is closed, so it has no such case). Mirrors `to_selah_format`.
+#must_use
+fn sr_to_selah_format(format): i64 {
+    if (format == SR_SCREENSHOT_FORMAT_PNG) { return SL_FMT_PNG; }
+    if (format == SR_SCREENSHOT_FORMAT_JPEG) { return SL_FMT_JPEG; }
+    if (format == SR_SCREENSHOT_FORMAT_BMP) { return SL_FMT_BMP; }
+    return 0 - 1;
+}
+
+# Writes a random version 4 UUID (RFC 9562 §5.4: 122 random bits, the version nibble 0100, the variant bits 10) into
+# out[0..16), from the kernel's entropy (stdlib random_bytes), as Rust's `Uuid::new_v4` does: 1, or 0 when the kernel
+# gives none. selah's own (_sl_uuid_v4) is private to it.
+fn _sr_uuid_v4(out): i64 {
+    if (random_bytes(out, 16) != 16) { return 0; }
+    store8(out + 6, (load8(out + 6) & 0x0F) | 0x40);
+    store8(out + 8, (load8(out + 8) & 0x3F) | 0x80);
+    return 1;
+}
+
+# An SlScreenshot as a typed pointer.
+#must_use
+fn _sr_as_screenshot(p): *SlScreenshot {
+    return p;
+}
+
+# A new SlScreenshot on the freelist holding the encoded bytes data[0..len) (the record owns them), its size, a random
+# v4 id, the time now (UTC, since the Unix epoch, as chrono's `Utc::now`), the source and the format: the record, or 0
+# when out of memory or entropy (data is then freed).
+fn _sr_screenshot_new(data, len, width, height, source: SlCaptureSource, format): i64 {
+    var s: *SlScreenshot = _sr_as_screenshot(fl_alloc(sizeof(SlScreenshot)));
+    if (s == 0) {
+        fl_free(data);
+        return 0;
+    }
+    if (_sr_uuid_v4(s) == 0) {
+        fl_free(data);
+        fl_free(s);
+        return 0;
+    }
+    var ns = clock_epoch_ns();
+    s.data = data;
+    s.len = len;
+    s.width = width;
+    s.height = height;
+    s.secs = ns / 1000000000;
+    s.nanos = ns % 1000000000;
+    s.source = source;
+    s.format = sr_to_selah_format(format);
+    return s;
+}
+
+# Frees a screenshot from sr_capture_screenshot or sr_capture_screenshot_region: its encoded bytes and the record.
+# Rust drops its Screenshot.
+fn sr_screenshot_free(s): i64 {
+    if (s == 0) { return 0; }
+    var r: *SlScreenshot = _sr_as_screenshot(s);
+    if (r.data != 0) { fl_free(r.data); }
+    fl_free(s);
+    return 0;
+}
+
+# The width × height RGBA8 render target target captured as an SlScreenshot: its bytes encoded as format
+# (sr_capture_render_target, the pixels read into a buffer from the allocator a), its size, a random v4 id, the time
+# now, the source full screen, and selah's format. Ok(the record on the freelist: free it with sr_screenshot_free), or
+# Err(SR_ERR_SCREENSHOT) when the readback or the encoding fails or memory or entropy runs out. The caller passes the
+# target's size (L31). Mirrors `capture_screenshot`.
+# UPSTREAM(L31): mabda:docs/development/issues/2026-12-03-texture-size-and-format-accessors.md
+fn sr_capture_screenshot(ctx, target, width, height, format, a): Result {
+    _sr_debug("soorat::screenshot: capturing screenshot");
+    var len = 0;
+    var t, data = sr_capture_render_target(ctx, target, width, height, format, a, &len);
+    if (is_ok(t) != 1) { return Err(SR_ERR_SCREENSHOT); }
+    var src: SlCaptureSource;
+    src.kind = SL_SOURCE_FULL_SCREEN;
+    src.region = SlRect_default();
+    src.window = 0;
+    var s = _sr_screenshot_new(data, len, width & 0xFFFFFFFF, height & 0xFFFFFFFF, src, format);
+    if (s == 0) { return Err(SR_ERR_SCREENSHOT); }
+    return Ok(s);
+}
+
+# The region (rx, ry) of rw × rh pixels of the width × height RGBA8 render target target captured as an SlScreenshot:
+# the target read back into a buffer from the allocator a, the region's rows copied out (to another buffer from a) and
+# encoded as format; its size rw × rh, the source the region as selah's Rect (each u32 rounded once to f32, as Rust's
+# `as f32`), and as sr_capture_screenshot otherwise. Ok(the record) or Err(SR_ERR_SCREENSHOT) when rx + rw or ry + rh
+# overflows a u32, the region passes the target's edge or is empty (rw or rh 0: the encoder refuses a zero side, as
+# sr_encode_pixels does), the readback or the encoding fails, or memory or entropy runs out. The region is checked
+# before the readback, which Rust does first: the outcome is the same. All six numbers are u32. Mirrors
+# `capture_screenshot_region`.
+# UPSTREAM(L31): mabda:docs/development/issues/2026-12-03-texture-size-and-format-accessors.md
+fn sr_capture_screenshot_region(ctx, target, width, height, rx, ry, rw, rh, format, a): Result {
+    _sr_debug("soorat::screenshot: capturing screenshot region");
+    var w = width & 0xFFFFFFFF;
+    var h = height & 0xFFFFFFFF;
+    var x0 = rx & 0xFFFFFFFF;
+    var y0 = ry & 0xFFFFFFFF;
+    var cw = rw & 0xFFFFFFFF;
+    var ch = rh & 0xFFFFFFFF;
+    var x1 = x0 + cw;
+    var y1 = y0 + ch;
+    if (x1 > 0xFFFFFFFF || y1 > 0xFFFFFFFF) { return Err(SR_ERR_SCREENSHOT); }
+    if (x1 > w || y1 > h || cw == 0 || ch == 0) { return Err(SR_ERR_SCREENSHOT); }
+    if (w > MABDA_MAX_TEXTURE_DIM_2D || h > MABDA_MAX_TEXTURE_DIM_2D) {
+        return Err(SR_ERR_SCREENSHOT);
+    }
+    var n = w * h * 4;
+    var px = alloc_via(a, n);
+    if (px == 0) { return Err(SR_ERR_SCREENSHOT); }
+    if (gpu_render_target_read(ctx, target, px, n) != 0) { return Err(SR_ERR_SCREENSHOT); }
+    var row = cw * 4;
+    var crop = alloc_via(a, row * ch);
+    if (crop == 0) { return Err(SR_ERR_SCREENSHOT); }
+    var y = 0;
+    while (y < ch) {
+        memcpy(crop + y * row, px + ((y0 + y) * w + x0) * 4, row);
+        y = y + 1;
+    }
+    var len = 0;
+    var t, data = sr_encode_pixels(cw, ch, crop, row * ch, format, &len);
+    if (is_ok(t) != 1) { return Err(SR_ERR_SCREENSHOT); }
+    var src: SlCaptureSource;
+    src.kind = SL_SOURCE_REGION;
+    src.region = SlRect_new(_sr_i64_to_f32(x0), _sr_i64_to_f32(y0), _sr_i64_to_f32(cw), _sr_i64_to_f32(ch));
+    src.window = 0;
+    var s = _sr_screenshot_new(data, len, cw, ch, src, format);
+    if (s == 0) { return Err(SR_ERR_SCREENSHOT); }
+    return Ok(s);
+}
+
+# The encoded image encoded[0..len) with annotations (a vec of *SlAnnotation, selah's; an empty vec for none) drawn on
+# it and re-encoded as format, through selah_annotate_image: Ok(the bytes; free them with selah_bytes_free), their
+# length stored at len_out, or Err(SR_ERR_SCREENSHOT) when annotations is 0 (no vec: Rust's slice can't be null), the
+# format is no SrScreenshotFormat, or selah refuses (an undecodable image, an invalid annotation). Mirrors
+# `annotate_capture`.
+fn sr_annotate_capture(encoded, len, annotations, format, len_out): Result {
+    store64(len_out, 0);
+    var f = sr_to_selah_format(format);
+    if (f < 0 || annotations == 0) { return Err(SR_ERR_SCREENSHOT); }
+    var t, v = selah_annotate_image(encoded, len, annotations, f, len_out);
+    if (is_ok(t) != 1) {
+        store64(len_out, 0);
+        return Err(SR_ERR_SCREENSHOT);
+    }
+    return Ok(v);
+}
+
+# The encoded image encoded[0..len) with its detected PII redacted and re-encoded as format, through
+# selah_redact_image: targets is a vec of *SlRedactionTarget to keep, or 0 for all (Rust's None). Ok(the bytes; free
+# them with selah_bytes_free), their length stored at len_out and the redactions made (a vec of
+# *SlRedactionSuggestion) at suggestions_out; or Err(SR_ERR_SCREENSHOT) when the format is no SrScreenshotFormat or
+# selah refuses. Mirrors `redact_capture`, which returns the pair.
+fn sr_redact_capture(encoded, len, targets, format, len_out, suggestions_out): Result {
+    store64(len_out, 0);
+    store64(suggestions_out, 0);
+    var f = sr_to_selah_format(format);
+    if (f < 0) { return Err(SR_ERR_SCREENSHOT); }
+    var t, v = selah_redact_image(encoded, len, targets, f, len_out, suggestions_out);
+    if (is_ok(t) != 1) {
+        store64(len_out, 0);
+        store64(suggestions_out, 0);
+        return Err(SR_ERR_SCREENSHOT);
+    }
+    return Ok(v);
+}
+
+# Copies the encoded image encoded[0..len) to the system clipboard through selah (`wl-copy` under Wayland, `xclip`
+# under X11, the MIME type sniffed from the bytes): 0, or SR_ERR_SCREENSHOT when the tool is missing or fails. Rust
+# returns Result<()>. Mirrors `copy_to_clipboard`.
+fn sr_copy_to_clipboard(encoded, len): i64 {
+    var t, v = SlCaptureClient_copy_to_clipboard(encoded, len);
+    if (is_ok(t) != 1) { return SR_ERR_SCREENSHOT; }
+    return 0;
+}

@@ -1,0 +1,177 @@
+# gpu_screenshot_selah.cyr — screenshot.rs's capture_screenshot and capture_screenshot_region (the `screenshot`
+# profile, M8 part e) on a real device (scripts/gpu_test.sh screenshot_selah), on mabda's @public API, with mabda's
+# error channel clear after each check. Rust has no test of either. Here an 8 × 4 Rgba8 target is written with a
+# pattern, and:
+# - a capture's record holds the encoding of the target's pixels (sr_encode_pixels of the same pixels, byte for byte,
+#   in all three formats), the target's size, the source full screen, selah's format, a version 4 id, and a time
+#   between the clock readings around it;
+# - a region's record holds the encoding of the region's pixels, computed here from the pattern's formula at the
+#   region's coordinates, its size, and the source the region as selah's Rect from the exact f32 corners;
+# - the whole target as a region encodes as the full capture does; a u32 overflow, a region past an edge, an empty
+#   region and a size that isn't the target's are refused. Its own program: ranga, which selah brings, can't share a
+#   compile with hisab (L18).
+
+include "tests/lib.cyr"
+include "src/compute.cyr"
+include "src/texture.cyr"
+include "src/sprite_pipeline.cyr"
+include "src/mesh_pipeline.cyr"
+include "src/shadow.cyr"
+include "src/environment.cyr"
+include "src/hdr.cyr"
+include "src/postprocess.cyr"
+include "src/ssao.cyr"
+include "src/gpu_particles.cyr"
+include "src/selah_enc.cyr"
+include "src/screenshot.cyr"
+include "src/screenshot_selah.cyr"
+
+var _gsx_ctx = 0;
+
+# 1 when mabda's error channel is clear, else 0 (its message printed); then clears it.
+fn gsx_clean(): i64 {
+    if (gpu_last_error() == GPU_ERR_NONE) { return 1; }
+    print("    mabda: ", 11);
+    println(gpu_last_error_message());
+    gpu_error_clear();
+    return 0;
+}
+
+# Writes the w × h window at (x0, y0) of the 8 × 4 pattern (tests/screenshot.tcyr's gradient formula, evaluated at the
+# target's coordinates) at out; returns its length.
+fn gsx_pattern(x0, y0, w, h, out): i64 {
+    var n = w * h * 4;
+    var i = 0;
+    while (i < n) {
+        var x = (i / 4) % w + x0;
+        var y = (i / 4) / w + y0;
+        var c = i % 4;
+        store8(out + i, (x * 13 + y * 29 + c * 71 + (x * y) % 17) & 0xFF);
+        i = i + 1;
+    }
+    return n;
+}
+
+# An SlScreenshot as a typed pointer.
+fn gsx_shot(p): *SlScreenshot {
+    return p;
+}
+
+# 1 when the screenshot s holds the encoding (format f) of the w × h pixels px[0..n), that size and selah's format.
+fn gsx_holds(s, px, n, w, h, f): i64 {
+    var r: *SlScreenshot = gsx_shot(s);
+    var el = 0;
+    var et, e = sr_encode_pixels(w, h, px, n, f, &el);
+    if (is_ok(et) != 1 || r.len != el || memeq(r.data, e, el) != 1) { return 0; }
+    return r.width == w && r.height == h && r.format == sr_to_selah_format(f);
+}
+
+# 1 when the 16-byte id at s is a version 4 UUID (RFC 9562 §5.4: the version nibble 4, the variant bits 10).
+fn gsx_v4(s): i64 {
+    return (load8(s + 6) >> 4) == 4 && (load8(s + 8) >> 6) == 2;
+}
+
+# 1 when the region (rx, ry, rw, rh) of the 8 × 4 target t is refused with Err(SR_ERR_SCREENSHOT).
+fn gsx_refused(t, rx, ry, rw, rh): i64 {
+    var a = arena_allocator_growable(1 << 12);
+    var r0, r1 = sr_capture_screenshot_region(_gsx_ctx, t, 8, 4, rx, ry, rw, rh, SR_SCREENSHOT_FORMAT_PNG, a);
+    return is_ok(r0) == 0 && r1 == SR_ERR_SCREENSHOT;
+}
+
+# The launcher's entry. Exit code: failed assertions, or 77 without an adapter.
+fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
+    wgpu_ffi_init_table(fn_table_ptr);
+    if (preinit_ptr == 0) {
+        println("gpu_screenshot_selah: no adapter");
+        return 77;
+    }
+    var rt0, ctx = gpu_context_from_preinit(preinit_ptr);
+    if (ctx == 0) {
+        println("gpu_screenshot_selah: no context");
+        return 77;
+    }
+    _gsx_ctx = ctx;
+    gpu_error_clear();
+    var px: u8[128];
+    var n = gsx_pattern(0, 0, 8, 4, &px);
+    var t = gpu_render_target_create(ctx, 8, 4, MABDA_TEXFMT_RGBA8, 1);
+    assert(t != 0 && gpu_texture_write(ctx, t, &px, n) == 0, "an 8 × 4 Rgba8 target holding the pattern");
+
+    test_group("cyrius: capture_screenshot's record holds the target's pixels, encoded");
+    var f = 0;
+    var holds = 1;
+    var ok_meta = 1;
+    var full_png = 0;
+    while (f < 3) {
+        var a = arena_allocator_growable(1 << 12);
+        var before = clock_epoch_ns();
+        var st, s = sr_capture_screenshot(ctx, t, 8, 4, f, a);
+        var after = clock_epoch_ns();
+        if (is_ok(st) != 1 || gsx_holds(s, &px, n, 8, 4, f) != 1) {
+            holds = 0;
+        } else {
+            var r: *SlScreenshot = gsx_shot(s);
+            var when = r.secs * 1000000000 + r.nanos;
+            if (r.source.kind != SL_SOURCE_FULL_SCREEN || gsx_v4(s) != 1 || when < before || when > after) {
+                ok_meta = 0;
+            }
+            if (f == SR_SCREENSHOT_FORMAT_PNG) { full_png = s; } else { sr_screenshot_free(s); }
+        }
+        f = f + 1;
+    }
+    assert_eq(holds, 1, "PNG, JPEG and BMP: the encoding of the 8 × 4 pixels, the size, selah's format");
+    assert_eq(ok_meta, 1, "the source full screen, a version 4 id, taken now");
+    assert(gsx_clean() == 1, "no error");
+
+    test_group("cyrius: capture_screenshot_region crops, encodes and records the region");
+    var crop: u8[40];
+    var cn = gsx_pattern(2, 1, 5, 2, &crop);
+    var a2 = arena_allocator_growable(1 << 12);
+    var gt, g = sr_capture_screenshot_region(ctx, t, 8, 4, 2, 1, 5, 2, SR_SCREENSHOT_FORMAT_PNG, a2);
+    assert(is_ok(gt) == 1 && gsx_holds(g, &crop, cn, 5, 2, SR_SCREENSHOT_FORMAT_PNG) == 1,
+      "(2, 1) 5 × 2: the encoding of those pixels, 5 × 2");
+    var b2 = 0x40000000;
+    var b1 = 0x3F800000;
+    var b5 = 0x40A00000;
+    var want: SlRect = SlRect_new(b2, b1, b5, b2);
+    var gr: *SlScreenshot = gsx_shot(g);
+    var got: SlRect = gr.source.region;
+    assert(is_ok(gt) == 1 && gr.source.kind == SL_SOURCE_REGION && memeq(&got, &want, sizeof(SlRect)) == 1,
+      "the source the region: min (2, 1), max (7, 3), exact f32");
+    assert(is_ok(gt) == 1 && gsx_v4(g) == 1, "a version 4 id");
+    var bmp_t, bmp = sr_capture_screenshot_region(ctx, t, 8, 4, 2, 1, 5, 2, SR_SCREENSHOT_FORMAT_BMP, a2);
+    assert(is_ok(bmp_t) == 1 && gsx_holds(bmp, &crop, cn, 5, 2, SR_SCREENSHOT_FORMAT_BMP) == 1, "the same as BMP");
+    var corner: u8[4];
+    var kn = gsx_pattern(7, 3, 1, 1, &corner);
+    var kt, k = sr_capture_screenshot_region(ctx, t, 8, 4, 7, 3, 1, 1, SR_SCREENSHOT_FORMAT_PNG, a2);
+    assert(is_ok(kt) == 1 && gsx_holds(k, &corner, kn, 1, 1, SR_SCREENSHOT_FORMAT_PNG) == 1,
+      "(7, 3) 1 × 1: the corner");
+    var wt, whole = sr_capture_screenshot_region(ctx, t, 8, 4, 0, 0, 8, 4, SR_SCREENSHOT_FORMAT_PNG, a2);
+    var fr: *SlScreenshot = gsx_shot(full_png);
+    var wr: *SlScreenshot = gsx_shot(whole);
+    assert(is_ok(wt) == 1 && full_png != 0 && wr.len == fr.len && memeq(wr.data, fr.data, fr.len) == 1,
+      "the whole target as a region: the full capture's bytes");
+    assert(gsx_clean() == 1, "no error");
+    sr_screenshot_free(g);
+    sr_screenshot_free(bmp);
+    sr_screenshot_free(k);
+    sr_screenshot_free(whole);
+    sr_screenshot_free(full_png);
+
+    test_group("cyrius: capture_screenshot_region refuses what Rust refuses");
+    assert_eq(gsx_refused(t, 0xFFFFFFFF, 0, 1, 1), 1, "x + width overflows a u32");
+    assert_eq(gsx_refused(t, 0, 0xFFFFFFFF, 1, 1), 1, "y + height overflows a u32");
+    assert_eq(gsx_refused(t, 4, 0, 5, 1), 1, "past the right edge (4 + 5 > 8)");
+    assert_eq(gsx_refused(t, 0, 3, 1, 2), 1, "past the bottom edge (3 + 2 > 4)");
+    assert_eq(gsx_refused(t, 0, 0, 0, 1), 1, "an empty region: width 0");
+    assert_eq(gsx_refused(t, 0, 0, 1, 0), 1, "an empty region: height 0");
+    var a3 = arena_allocator_growable(1 << 12);
+    var m0, m1 = sr_capture_screenshot(ctx, t, 16, 4, SR_SCREENSHOT_FORMAT_PNG, a3);
+    assert(is_ok(m0) == 0 && m1 == SR_ERR_SCREENSHOT, "capture_screenshot: 16 × 4 for an 8 × 4 target");
+    var z0, z1 = sr_capture_screenshot(ctx, t, 0, 4, SR_SCREENSHOT_FORMAT_PNG, a3);
+    assert(is_ok(z0) == 0 && z1 == SR_ERR_SCREENSHOT, "capture_screenshot: width 0");
+    gpu_error_clear();
+    gpu_render_target_release(ctx, t);
+    gpu_context_release(ctx);
+    return assert_summary();
+}

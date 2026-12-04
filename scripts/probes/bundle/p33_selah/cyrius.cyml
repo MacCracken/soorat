@@ -1,0 +1,23 @@
+# P33 "selah as the screenshot profile's dependency" (M8 part e, the six selah-typed screenshot functions): selah 1.0.1
+# as a [deps.selah] dependency, on soorat's own stdlib leaves, so the measured cost is what selah adds to a soorat
+# compile (its own leaves and its chitra, sankoch and ranga dependencies resolved by `cyrius deps`).
+#   cd scripts/probes/bundle/p33_selah && cyrius deps && cyrius test --bounds tests/p33_selah.tcyr
+[package]
+name = "soorat-probes-p33-selah"
+version = "0.0.0"
+description = "soorat M8 probe P33: selah 1.0.1 ([deps.selah] git tag) on cyrius 6.7.18, a minimal annotate consumer"
+license = "GPL-3.0-only"
+language = "cyrius"
+cyrius = "6.7.18"
+
+[deps]
+stdlib = ["string", "fmt", "alloc", "vec", "str", "syscalls", "io", "args", "math", "ganita", "tagged", "result",
+    "freelist", "sakshi", "fnptr"]
+
+[deps.selah]
+git = "https://github.com/MacCracken/selah.git"
+tag = "1.0.1"
+modules = ["dist/selah.cyr"]
+
+[test]
+stdlib = ["assert", "bench"]
