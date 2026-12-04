@@ -88,12 +88,25 @@ fn _sr_jopt(obj, key): i64 {
     return v;
 }
 
-# An integer member read as gltf reads it (validated already): its value, or dflt when absent or null.
+# An integer node's exact value (validated already by src/gltf_check.cyr's _sr_gc_int, which it calls for a FLOAT:
+# `1e2`'s decimal, not its binary64, which differs past 2^53). _sr_gc_iv, which callers also use to return a length,
+# is kept.
+#must_use
+fn _sr_jint(v): i64 {
+    if (_sr_jtag(v) == JTAG_INT) { return bayan_json_v_int(v); }
+    var keep = _sr_gc_iv;
+    var x = bayan_json_v_int(v);
+    if (_sr_gc_int(v) == 1) { x = _sr_gc_iv; }
+    _sr_gc_iv = keep;
+    return x;
+}
+
+# An integer member (validated already): its exact value, or dflt when absent or null.
 #must_use
 fn _sr_jint_or(obj, key, dflt): i64 {
     var v = _sr_jopt(obj, key);
     if (v == 0) { return dflt; }
-    return bayan_json_v_int(v);
+    return _sr_jint(v);
 }
 
 # An index member (checked in range already): its value, or −1 when absent.
@@ -101,7 +114,7 @@ fn _sr_jint_or(obj, key, dflt): i64 {
 fn _sr_jidx(obj, key): i64 {
     var v = _sr_jopt(obj, key);
     if (v == 0) { return 0 - 1; }
-    return bayan_json_v_int(v);
+    return _sr_jint(v);
 }
 
 # 1 when the string node s holds the C string lit.
@@ -220,11 +233,20 @@ fn _sr_gl_items(vi, start, count, esize): i64 {
 # Accessor ai's elements of esize bytes, packed: 1 with the buffer in _sr_gl_rd and the count in _sr_gl_rn; 0 when a
 # view it reads is unavailable. A sparse accessor starts from its view's items (or count zeros without a view) and
 # replaces the item at each sparse index (strictly increasing, below count: checked) with its value.
+# Each accessor is read once per document (_sr_gl_rc, 16 bytes per accessor: its buffer and element size, set up by
+# src/gltf_check.cyr's _sr_gc_uses), so primitives sharing an accessor share its buffer, which no reader writes.
 var _sr_gl_rd = 0;
 var _sr_gl_rn = 0;
+var _sr_gl_rc = 0;
 fn _sr_gl_read(ai, esize): i64 {
     var acc = _sr_gl_item(SR_GL_C_ACCESSORS, ai);
-    var count = bayan_json_v_int(_sr_jg(acc, "count"));
+    var count = _sr_jint(_sr_jg(acc, "count"));
+    var rc = _sr_gl_rc + ai * 16;
+    if (load64(rc) != 0 && load64(rc + 8) == esize) {
+        _sr_gl_rd = load64(rc);
+        _sr_gl_rn = count;
+        return 1;
+    }
     var bv = _sr_jidx(acc, "bufferView");
     var off = _sr_jint_or(acc, "byteOffset", 0);
     var sp = _sr_jopt(acc, "sparse");
@@ -235,17 +257,13 @@ fn _sr_gl_read(ai, esize): i64 {
     } else {
         base = alloc_via(_sr_gl_arena, count * esize + 8);
         if (base == 0) { return 0; }
-        var z = 0;
-        while (z < count * esize) {
-            store8(base + z, 0);
-            z = z + 1;
-        }
+        memset(base, 0, count * esize);
     }
     if (sp != 0) {
-        var sc = bayan_json_v_int(_sr_jg(sp, "count"));
+        var sc = _sr_jint(_sr_jg(sp, "count"));
         var si = _sr_jg(sp, "indices");
         var sv = _sr_jg(sp, "values");
-        var ict = bayan_json_v_int(_sr_jg(si, "componentType"));
+        var ict = _sr_jint(_sr_jg(si, "componentType"));
         var isz = 4;
         if (ict == 5121) { isz = 1; }
         if (ict == 5123) { isz = 2; }
@@ -266,6 +284,8 @@ fn _sr_gl_read(ai, esize): i64 {
             k = k + 1;
         }
     }
+    store64(rc, base);
+    store64(rc + 8, esize);
     _sr_gl_rd = base;
     _sr_gl_rn = count;
     return 1;
@@ -274,7 +294,7 @@ fn _sr_gl_read(ai, esize): i64 {
 # Accessor ai's componentType.
 #must_use
 fn _sr_gl_ctype(ai): i64 {
-    return bayan_json_v_int(_sr_jg(_sr_gl_item(SR_GL_C_ACCESSORS, ai), "componentType")) & 0xFFFFFFFF;
+    return _sr_jint(_sr_jg(_sr_gl_item(SR_GL_C_ACCESSORS, ai), "componentType")) & 0xFFFFFFFF;
 }
 
 # Rust's f32::max(a, b): a NaN operand gives the other.
@@ -322,7 +342,7 @@ fn _sr_gl_attr(at, kind, set): i64 {
     var i = 0;
     while (i < bayan_json_v_obj_len(at)) {
         if (_sr_gl_semantic(bayan_json_v_obj_key(at, i)) == kind && _sr_gl_sem_set == set) {
-            found = bayan_json_v_int(bayan_json_v_obj_val(at, i)) & 0xFFFFFFFF;
+            found = _sr_jint(bayan_json_v_obj_val(at, i)) & 0xFFFFFFFF;
         }
         i = i + 1;
     }
@@ -496,7 +516,10 @@ fn _sr_gl_vertex(v, j, nrm) {
 # read as c/k rounded once. Without NORMAL the normals are the implicit flat ones: each triangle gets its own three
 # vertices, the indices then 0, 1, 2, …. A mesh's material_index is its primitive's material or SR_MATERIAL_NONE. An
 # image is the bytes of its view, or of its `data:` URL (copied); empty when they are unavailable (an external file,
-# a `data:` URL that doesn't parse). Mirrors `load_gltf_meshes`.
+# a `data:` URL that doesn't parse); images on one bufferView share one copy. Everything comes from a: a document can
+# describe far more than its own size (accessors of zeros without a bufferView, many primitives on one accessor), so a
+# caller loading untrusted assets passes an allocator with a cap, past which the load is SR_ERR_MODEL ("out of
+# memory"). Mirrors `load_gltf_meshes`.
 fn sr_load_gltf_meshes(bytes, len, a, out): i64 {
     store64(out, 0);
     store64(out + 8, 0);
@@ -508,6 +531,10 @@ fn sr_load_gltf_meshes(bytes, len, a, out): i64 {
     var ni = _sr_gl_n(SR_GL_C_IMAGES);
     var imgs = alloc_via(a, ni * 16 + 8);
     if (imgs == 0) { _sr_gl_fail("out of memory"); return SR_ERR_MODEL; }
+    var nvw = _sr_gl_n(SR_GL_C_VIEWS);
+    var vcp = alloc_via(_sr_gl_arena, nvw * 8 + 8);
+    if (vcp == 0) { _sr_gl_fail("out of memory"); return SR_ERR_MODEL; }
+    memset(vcp, 0, nvw * 8 + 8);
     var k = 0;
     while (k < ni) {
         var im = _sr_gl_item(SR_GL_C_IMAGES, k);
@@ -526,7 +553,13 @@ fn sr_load_gltf_meshes(bytes, len, a, out): i64 {
             }
         }
         var n = load64(&sl + 8);
-        if (n > 0) {
+        var reuse = 0;
+        if (iv >= 0 && n > 0 && load64(vcp + iv * 8) != 0) {
+            reuse = 1;
+            store64(imgs + k * 16, load64(vcp + iv * 8));
+            store64(imgs + k * 16 + 8, n);
+        }
+        if (n > 0 && reuse == 0) {
             var cp = alloc_via(a, n);
             if (cp == 0) { _sr_gl_fail("out of memory"); return SR_ERR_MODEL; }
             var q = 0;
@@ -536,6 +569,7 @@ fn sr_load_gltf_meshes(bytes, len, a, out): i64 {
             }
             store64(imgs + k * 16, cp);
             store64(imgs + k * 16 + 8, n);
+            if (iv >= 0) { store64(vcp + iv * 8, cp); }
         }
         k = k + 1;
     }
@@ -1450,7 +1484,17 @@ fn sr_load_gltf_animations(bytes, len, a, out): i64 {
     if (skels == 0) { _sr_gl_fail("out of memory"); return SR_ERR_MODEL; }
     var ident = alloc_via(_sr_gl_arena, 64);
     _sr_copy_words(ident, SR_IDENTITY_MAT4, 64);
+    # Node → joint maps (−1: not a joint), set up once (the 2.0.1 audit's M1: one of every node per skin): the first
+    # skin's, kept for the clips, and a scratch each later skin sets and clears; and per node, 1 + the skin whose walk
+    # found no joint at or above it.
     var first = 0;
+    var jmap = alloc_via(_sr_gl_arena, nn * 8 + 8);
+    var jsc = alloc_via(_sr_gl_arena, nn * 8 + 8);
+    var clean = alloc_via(_sr_gl_arena, nn * 8 + 8);
+    if (ident == 0 || jmap == 0 || jsc == 0 || clean == 0) { _sr_gl_fail("out of memory"); return SR_ERR_MODEL; }
+    memset(jmap, 0xFF, nn * 8 + 8);
+    memset(jsc, 0xFF, nn * 8 + 8);
+    memset(clean, 0, nn * 8 + 8);
     var s = 0;
     while (s < ns) {
         var sk = _sr_gl_item(SR_GL_C_SKINS, s);
@@ -1470,27 +1514,23 @@ fn sr_load_gltf_animations(bytes, len, a, out): i64 {
         if (nj > SR_MAX_JOINTS) {
             _sr_warn("soorat::animation: glTF skin exceeds MAX_JOINTS — extra joints will not be posed");
         }
-        var jon = alloc_via(_sr_gl_arena, nn * 8 + 8);
         var par = alloc_via(_sr_gl_arena, nj * 8 + 8);
         var joints = alloc_via(a, nj * 112 + 8);
-        if (jon == 0 || par == 0 || joints == 0) { _sr_gl_fail("out of memory"); return SR_ERR_MODEL; }
+        if (par == 0 || joints == 0) { _sr_gl_fail("out of memory"); return SR_ERR_MODEL; }
+        var jon = jsc;
+        if (s == 0) { jon = jmap; }
         var q = 0;
-        while (q < nn) {
-            store64(jon + q * 8, 0 - 1);
-            q = q + 1;
-        }
-        q = 0;
         while (q < nj) {
-            store64(jon + bayan_json_v_int(_sr_jat(js, q)) * 8, q);
+            store64(jon + _sr_jint(_sr_jat(js, q)) * 8, q);
             store64(par + q * 8, 0 - 1);
             q = q + 1;
         }
         q = 0;
         while (q < nj) {
-            var ch = _sr_jopt(_sr_gl_item(SR_GL_C_NODES, bayan_json_v_int(_sr_jat(js, q))), "children");
+            var ch = _sr_jopt(_sr_gl_item(SR_GL_C_NODES, _sr_jint(_sr_jat(js, q))), "children");
             var c = 0;
             while (ch != 0 && c < _sr_jlen(ch)) {
-                var cj = load64(jon + bayan_json_v_int(_sr_jat(ch, c)) * 8);
+                var cj = load64(jon + _sr_jint(_sr_jat(ch, c)) * 8);
                 if (cj >= 0) { store64(par + cj * 8, q); }
                 c = c + 1;
             }
@@ -1501,13 +1541,18 @@ fn sr_load_gltf_animations(bytes, len, a, out): i64 {
         q = 0;
         while (q < nj) {
             if (load64(par + q * 8) < 0) {
-                var up = load64(_sr_gc_par + bayan_json_v_int(_sr_jat(js, q)) * 8);
-                while (up >= 0) {
+                var up = load64(_sr_gc_par + _sr_jint(_sr_jat(js, q)) * 8);
+                var u0 = up;
+                while (up >= 0 && load64(clean + up * 8) != s + 1) {
                     if (load64(jon + up * 8) >= 0) {
                         _sr_gl_fail("a joint below a non-joint node below a joint, which a skeleton can't hold");
                         return SR_ERR_MODEL;
                     }
                     up = load64(_sr_gc_par + up * 8);
+                }
+                while (u0 != up) {
+                    store64(clean + u0 * 8, s + 1);
+                    u0 = load64(_sr_gc_par + u0 * 8);
                 }
             }
             q = q + 1;
@@ -1517,7 +1562,7 @@ fn sr_load_gltf_animations(bytes, len, a, out): i64 {
             var jp = joints + q * 112;
             var ib = ident;
             if (q < nib) { ib = ibm + q * 64; }
-            if (_sr_gl_joint(_sr_gl_item(SR_GL_C_NODES, bayan_json_v_int(_sr_jat(js, q))), ib, jp) == 0) {
+            if (_sr_gl_joint(_sr_gl_item(SR_GL_C_NODES, _sr_jint(_sr_jat(js, q))), ib, jp) == 0) {
                 _sr_gl_fail("out of memory");
                 return SR_ERR_MODEL;
             }
@@ -1526,7 +1571,15 @@ fn sr_load_gltf_animations(bytes, len, a, out): i64 {
         }
         store64(skels + s * 16, joints);
         store64(skels + s * 16 + 8, nj);
-        if (first == 0) { first = jon; }
+        if (s == 0) {
+            first = jmap;
+        } else {
+            q = 0;
+            while (q < nj) {
+                store64(jsc + _sr_jint(_sr_jat(js, q)) * 8, 0 - 1);
+                q = q + 1;
+            }
+        }
         s = s + 1;
     }
     var nc = _sr_gl_n(SR_GL_C_ANIMATIONS);
@@ -1564,8 +1617,8 @@ fn _sr_gl_clip(an, jon, nn, a, cl): i64 {
         var tg = _sr_jg(c, "target");
         var nv0 = _sr_jg(tg, "node");
         if (nv0 == 0) { continue; }
-        var node = bayan_json_v_int(nv0);
-        var sm = _sr_jat(ss, bayan_json_v_int(_sr_jg(c, "sampler")));
+        var node = _sr_jint(nv0);
+        var sm = _sr_jat(ss, _sr_jint(_sr_jg(c, "sampler")));
         if (_sr_gl_read(_sr_jidx(sm, "input"), 4) == 0) {
             return _sr_gl_fail("an animation input's data is in an external resource, which this loader doesn't read");
         }

@@ -16,15 +16,20 @@
 # stored); `draw_into_pass` records into a pass the caller began, which must have a Depth32Float attachment. Each
 # returns 0, or SR_ERR_OTHER when mabda refuses a step (its reason in gpu_last_error_message()); Rust's can't fail, as
 # wgpu's default error handler panics. An empty batch draws nothing and touches no GPU object. The vertices upload
-# straight from the batch's own array (SrLineVertex is the GPU layout, 28 bytes) into a vertex buffer made for the call,
-# released once the pass has recorded its draw (wgpu keeps it until the work retires, as the sprite pipeline's).
+# straight from the batch's own array (SrLineVertex is the GPU layout, 28 bytes): `draw`'s into a vertex buffer the
+# pipeline keeps, grown when a batch needs more (×1.5), as its pass is submitted when it ends (the 2.0.1 audit's M2, as
+# the sprite pipeline's); `draw_into_pass`'s into one made for the call, released once the pass has recorded its draw
+# (wgpu keeps it until the work retires), as the caller's pass may hold another draw before it is submitted.
 #
 # Rust's tracing events are sakshi events (src/log.cyr), without their fields (ADR 0002 #17).
 
 # The line pipeline: the render pipeline, its bind group layout, the view-projection's uniform buffer and its bind
-# group, and the pass descriptor `draw` fills (`gpu_pass_desc_new`'s, 576 bytes from the stdlib's alloc, which never
-# frees: SrLinePipeline_drop leaves it, once per pipeline). Mirrors `LinePipeline`.
-struct SrLinePipeline { pipeline; uniform_layout; uniform_buffer; uniform_bind_group; pass_desc; }
+# group, the pass descriptor `draw` fills (`gpu_pass_desc_new`'s, 576 bytes from the stdlib's alloc, which never
+# frees: SrLinePipeline_drop leaves it, once per pipeline), and `draw`'s vertex buffer with its capacity in vertices (0
+# until the first draw). Mirrors `LinePipeline`.
+struct SrLinePipeline {
+    pipeline; uniform_layout; uniform_buffer; uniform_bind_group; pass_desc; draw_buffer; draw_capacity;
+}
 
 # SrLinePipeline field offsets.
 const _SR_LP_PIPELINE = 0;
@@ -32,6 +37,8 @@ const _SR_LP_LAYOUT = 8;
 const _SR_LP_UBUF = 16;
 const _SR_LP_UBG = 24;
 const _SR_LP_PASS = 32;
+const _SR_LP_DVB = 40;
+const _SR_LP_DCAP = 48;
 
 # The usage of the vertex buffer: Rust's, plus COPY_DST for the upload (`gpu_buffer_write`).
 const _SR_LP_VERTEX_USAGE = GPU_BUFFER_USAGE_VERTEX | GPU_BUFFER_USAGE_COPY_DST;
@@ -46,6 +53,7 @@ fn SrLineVertex_layout(): i64 {
 
 # Releases what p holds that is not 0, then p itself.
 fn _sr_lp_free(ctx, p) {
+    if (load64(p + _SR_LP_DVB) != 0) { gpu_buffer_release(ctx, load64(p + _SR_LP_DVB)); }
     if (load64(p + _SR_LP_UBG) != 0) { gpu_bind_group_release(ctx, load64(p + _SR_LP_UBG)); }
     if (load64(p + _SR_LP_UBUF) != 0) { gpu_buffer_release(ctx, load64(p + _SR_LP_UBUF)); }
     if (load64(p + _SR_LP_PIPELINE) != 0) { gpu_render_pipeline_release(ctx, load64(p + _SR_LP_PIPELINE)); }
@@ -141,6 +149,25 @@ fn _sr_lp_upload(ctx, b, n): i64 {
     return vb;
 }
 
+# Uploads b's n vertices (n ≥ 1) into p's own vertex buffer, grown first when it holds fewer: the buffer, or 0 when
+# mabda refuses it or the write (the pipeline then has none, to be made again by the next draw).
+fn _sr_lp_upload_kept(p, ctx, b, n): i64 {
+    var cap = load64(p + _SR_LP_DCAP);
+    if (cap < n) {
+        if (load64(p + _SR_LP_DVB) != 0) { gpu_buffer_release(ctx, load64(p + _SR_LP_DVB)); }
+        store64(p + _SR_LP_DVB, 0);
+        store64(p + _SR_LP_DCAP, 0);
+        cap = cap + cap / 2;
+        if (n > cap) { cap = n; }
+        var vb = gpu_buffer_create(ctx, cap * 28, _SR_LP_VERTEX_USAGE);
+        if (vb == 0) { return 0; }
+        store64(p + _SR_LP_DVB, vb);
+        store64(p + _SR_LP_DCAP, cap);
+    }
+    if (gpu_buffer_write(ctx, load64(p + _SR_LP_DVB), 0, load64(b), n * 28) != 0) { return 0; }
+    return load64(p + _SR_LP_DVB);
+}
+
 # Records the draw of the n vertices in vb with p's pipeline and view-projection: 0, or 1 when mabda refuses a call.
 fn _sr_lp_record(p, ctx, pass, vb, n): i64 {
     var bad = 0;
@@ -158,17 +185,13 @@ fn SrLinePipeline_draw(p, ctx, color_view, depth, batch): i64 {
     _sr_debug("soorat::debug_draw: drawing lines");
     var n = SrLineBatch_vertex_count(batch);
     if (n == 0) { return 0; }
-    var vb = _sr_lp_upload(ctx, batch, n);
+    var vb = _sr_lp_upload_kept(p, ctx, batch, n);
     if (vb == 0) { return SR_ERR_OTHER; }
     var zero: f64 = 0.0;
     var pass = _sr_pass_begin(load64(p + _SR_LP_PASS), ctx, color_view, 0, load64(depth), 0, zero);
-    if (pass == 0) {
-        gpu_buffer_release(ctx, vb);
-        return SR_ERR_OTHER;
-    }
+    if (pass == 0) { return SR_ERR_OTHER; }
     var bad = _sr_lp_record(p, ctx, pass, vb, n);
     if (gpu_render_pass_end(ctx, pass) != 0) { bad = 1; }
-    gpu_buffer_release(ctx, vb);
     if (bad == 1) { return SR_ERR_OTHER; }
     return 0;
 }

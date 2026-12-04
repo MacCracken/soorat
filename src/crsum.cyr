@@ -442,8 +442,17 @@ fn _sr_step32(r, cmp, ctx): i64 {
 
 var _SR_BN_MASK = 0x3FFFFFF;
 
+# Tests only: the big allocations to make before one fails, to reach each failure path (−1: none fails; −2 once it
+# has failed, the later ones made).
+var _sr_bn_fail_in = 0 - 1;
+
 # A new big of kind 0 with n zero limbs, or 0.
 fn _sr_bn_new(n): i64 {
+    if (_sr_bn_fail_in == 0) {
+        _sr_bn_fail_in = 0 - 2;
+        return 0;
+    }
+    if (_sr_bn_fail_in > 0) { _sr_bn_fail_in = _sr_bn_fail_in - 1; }
     var a = fl_alloc(32 + n * 8);
     if (a == 0) { return 0; }
     store64(a, 0);

@@ -1137,6 +1137,8 @@ fn sr_heat_flux_to_arrows(flux, y_pos, arrow_scale, batch): i64 {
     } else {
         var best = 0 - 1;
         var bm: f64 = zero;
+        var bka: f64 = zero;                           # the best's |q| parts, larger first
+        var bkb: f64 = zero;
         var k = 0;
         while (k < nv) {
             var qa: f64 = vec_get(fl, k * 2);
@@ -1164,7 +1166,9 @@ fn sr_heat_flux_to_arrows(flux, y_pos, arrow_scale, batch): i64 {
                     var fk: f64 = (mk - mk) + (bm - bm);
                     if (fk == zero && mk > bm * up) {
                         take = 1;
-                    } elif (fk != zero || mk >= bm * dn) {
+                    } elif ((fk != zero || mk >= bm * dn) && (ka != bka || kb != bkb)) {
+                        # Equal parts are an equal |q|, not a larger one (the 2.0.1 audit's M6: a uniform field took
+                        # the exact comparison at every cell).
                         var bx: f64 = vec_get(fl, best * 2);
                         var by: f64 = vec_get(fl, best * 2 + 1);
                         if (_sr_fx_qcmp(0, qa, qb, one, 0, bx, by, one) > 0) { take = 1; }
@@ -1173,6 +1177,8 @@ fn sr_heat_flux_to_arrows(flux, y_pos, arrow_scale, batch): i64 {
                 if (take == 1) {
                     best = k;
                     bm = mk;
+                    bka = ka;
+                    bkb = kb;
                 }
             }
             k = k + 1;
@@ -1219,6 +1225,11 @@ fn sr_heat_flux_to_arrows(flux, y_pos, arrow_scale, batch): i64 {
     var tp[16];
     var arm[16];
     var col[16];
+    # The last |q| (its parts, larger first) whose clamp the exact comparison decided, and the answer: |q| ≥ max depends
+    # on the parts alone, so a cell with the same parts takes it (the 2.0.1 audit's M6).
+    var cma: f64 = zero - one;
+    var cmb: f64 = zero;
+    var ccl = 0;
     var ok = 1;
     var iy = 0;
     while (iy < ny) {
@@ -1235,10 +1246,12 @@ fn sr_heat_flux_to_arrows(flux, y_pos, arrow_scale, batch): i64 {
             var draw = 0;
             var fin: f64 = (qx - qx) + (qy - qy);
             var magq: f64 = zero;
+            var ma: f64 = zero;
+            var mb: f64 = zero;
             if (fin == zero) {
-                var ma: f64 = qx;                    # |q| within 3·2^-53: the larger part times √(1 + r²)
+                ma = qx;                             # |q| within 3·2^-53: the larger part times √(1 + r²)
                 if (ma < zero) { ma = zero - ma; }
-                var mb: f64 = qy;
+                mb = qy;
                 if (mb < zero) { mb = zero - mb; }
                 if (mb > ma) {
                     var mt: f64 = ma;
@@ -1266,7 +1279,14 @@ fn sr_heat_flux_to_arrows(flux, y_pos, arrow_scale, batch): i64 {
                 if (fm2 == zero && magq > mf * up) {
                     clamp = 1;
                 } elif (fm2 != zero || magq >= mf * dn) {
-                    if (_sr_fx_qcmp(0, qx, qy, one, kind, r1, r2, one) >= 0) { clamp = 1; }
+                    if (ma == cma && mb == cmb) {
+                        clamp = ccl;
+                    } else {
+                        if (_sr_fx_qcmp(0, qx, qy, one, kind, r1, r2, one) >= 0) { clamp = 1; }
+                        cma = ma;
+                        cmb = mb;
+                        ccl = clamp;
+                    }
                 }
                 var t: f64 = one;
                 if (clamp == 0) { t = magq / mf; }

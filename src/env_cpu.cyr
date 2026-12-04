@@ -156,7 +156,7 @@ fn _sr_box_nonfinite(a, b, c, d): i64 {
 # channel (a + b + c + d)/4 over the block at (2x, 2y) at its exact value rounded once (_sr_box4), an odd edge clamped
 # to the last texel. Returns the texels written: 0 for size 0 or n < size². Mirrors `downsample`.
 fn sr_downsample(src, n, size, out): i64 {
-    if (size <= 0 || n < size * size) { return 0; }
+    if (size <= 0 || n / size < size) { return 0; }
     var last = size - 1;
     var dst = size / 2;
     if (dst < 1) { dst = 1; }
@@ -324,7 +324,7 @@ fn _sr_ch_avg_f16(a, b, c, d, o) {
 # One chain downsample of the size × size level src (n texels, tsz bytes each) into out: the box filter's taps,
 # clamped at an odd edge, averaged by enc's rule. Returns the texels written (0 for a short level, as in Rust).
 fn _sr_ch_box(enc, src, n, size, out, tsz): i64 {
-    if (size <= 0 || n < size * size) { return 0; }
+    if (size <= 0 || n / size < size) { return 0; }
     var last = size - 1;
     var dst = size / 2;
     if (dst < 1) { dst = 1; }
@@ -344,6 +344,46 @@ fn _sr_ch_box(enc, src, n, size, out, tsz): i64 {
             var b = src + (y0 * size + x1) * tsz;
             var c = src + (y1 * size + x0) * tsz;
             var d = src + (y1 * size + x1) * tsz;
+            var o = out + (y * dst + x) * tsz;
+            if (enc == SR_FACE_F16) { _sr_ch_avg_f16(a, b, c, d, o); } else { _sr_ch_avg_srgb(a, b, c, d, o); }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return dst * dst;
+}
+
+# Level 1 straight from the n texels (bpt bytes each) of the size × size face: _sr_ch_box of _sr_ch_init's level 0, each
+# pair of input rows decoded once into rows (2 · size texels of tsz bytes), so level 0 is never held whole (the 2.0.1
+# audit's M4: n·tsz bytes, 1.6 GB for a 4096² f16 face). Returns the texels written (0 for a short face).
+fn _sr_ch_box0(enc, face, n, size, out, tsz, bpt, rows): i64 {
+    if (size <= 0 || n / size < size) { return 0; }
+    var last = size - 1;
+    var dst = size / 2;
+    if (dst < 1) { dst = 1; }
+    var r1 = rows + size * tsz;
+    var y = 0;
+    while (y < dst) {
+        var y0 = 2 * y;
+        if (y0 > last) { y0 = last; }
+        var y1 = 2 * y + 1;
+        if (y1 > last) { y1 = last; }
+        _sr_ch_init(enc, face + y0 * size * bpt, size, rows);
+        var rb = rows;
+        if (y1 != y0) {
+            _sr_ch_init(enc, face + y1 * size * bpt, size, r1);
+            rb = r1;
+        }
+        var x = 0;
+        while (x < dst) {
+            var x0 = 2 * x;
+            if (x0 > last) { x0 = last; }
+            var x1 = 2 * x + 1;
+            if (x1 > last) { x1 = last; }
+            var a = rows + x0 * tsz;
+            var b = rows + x1 * tsz;
+            var c = rb + x0 * tsz;
+            var d = rb + x1 * tsz;
             var o = out + (y * dst + x) * tsz;
             if (enc == SR_FACE_F16) { _sr_ch_avg_f16(a, b, c, d, o); } else { _sr_ch_avg_srgb(a, b, c, d, o); }
             x = x + 1;
@@ -708,7 +748,18 @@ fn _sr_ch_hist(face, size, lv, x, y, c, hist): i64 {
 # threshold T_k, 0 when below, −1 when an allocation fails. Its exact value is Σ h_b·D(b)/4^lv (_sr_ch_hist): never on
 # a threshold (it has a byte above 10, so a fifth-root class of 40b + 561 that no 40k + 541 shares, by Besicovitch),
 # so precision doubles from 120 bits until the comparison is decided.
-fn _sr_ch_ge(face, size, lv, x, y, c, k): i64 {
+fn _sr_ch_ge(face, size, lv0, x, y, c, k): i64 {
+    # Past the 1 × 1 level, ⌊log₂ size⌋, each level is that texel averaged with itself: the same value, so the level is
+    # clamped there, keeping 4^lv within i64 and _sr_ch_mult's sizes within its 32 (the 2.0.1 audit's L8: a mip_count
+    # past 32 wrote past them).
+    var top = 0;
+    var sh = size;
+    while (sh > 1) {
+        sh = sh / 2;
+        top = top + 1;
+    }
+    var lv = lv0;
+    if (lv > top) { lv = top; }
     var hist = fl_alloc(256 * 8);
     var r = 0 - 1;
     if (hist != 0 && _sr_ch_hist(face, size, lv, x, y, c, hist) == 1) {
@@ -735,37 +786,62 @@ fn _sr_ch_ge(face, size, lv, x, y, c, k): i64 {
 
 # The CPU mip chain of one size × size face (len bytes at face, encoding enc): levels 1 … mip_count − 1, each the exact
 # average of the level before (the exactly decoded texels at level 0), encoded once. Into out, 24 bytes a level (edge
-# size, bytes pointer, byte length), every buffer from the allocator a. Returns the level count (0 when mip_count ≤ 1),
-# or −1 when an allocation fails. A face shorter than size² texels gives empty levels, as in Rust. Mirrors
-# `face_mip_chain`.
+# size, bytes pointer, byte length), each level's bytes from the allocator a. The exact levels being averaged are two
+# buffers from the freelist, the odd levels' (level 1's size) and the even ones' (level 2's), and two decoded rows,
+# freed before it returns: with level 1 read straight from the face, a chain holds 5/16 of the face's texels in exact
+# form, not twice them in the caller's allocator (the 2.0.1 audit's M4: six faces' scratch at once, so a 2048² HDR
+# cube took 4.8 GB and one past 4729² failed). Returns the level count (0 when mip_count ≤ 1), or −1 when an
+# allocation fails. A face shorter than size² texels gives empty levels, as in Rust. Mirrors `face_mip_chain`.
 fn sr_face_mip_chain(enc, face, len, size, mip_count, a, out): i64 {
     if (mip_count <= 1) { return 0; }
     var bpt = sr_face_bytes_per_texel(enc);
     var tsz = 64;
     if (enc == SR_FACE_F16) { tsz = 96; }
     var n = len / bpt;
-    var level = alloc_via(a, n * tsz + 16);
-    var next = alloc_via(a, n * tsz + 16);
-    if (level == 0 || next == 0) { return 0 - 1; }
-    _sr_ch_init(enc, face, n, level);
+    var s1 = size / 2;
+    if (s1 < 1) { s1 = 1; }
+    var s2 = size / 4;
+    if (s2 < 1) { s2 = 1; }
+    var na = _sr_size_mul(_sr_size_mul(s1, s1), tsz);
+    var nb = _sr_size_mul(_sr_size_mul(s2, s2), tsz);
+    var nr = _sr_size_mul(_sr_size_mul(2, size), tsz);
+    if (na < 0 || nb < 0 || nr < 0) { return 0 - 1; }
+    var odd = fl_alloc(na + 16);
+    var even = fl_alloc(nb + 16);
+    var rows = fl_alloc(nr + 16);
+    var r = mip_count - 1;
+    if (odd == 0 || even == 0 || rows == 0) { r = 0 - 1; }
+    var cur = odd;
+    var spare = even;
     var ls = size;
     var i = 1;
-    while (i < mip_count) {
-        var m = _sr_ch_box(enc, level, n, ls, next, tsz);
+    while (r > 0 && i < mip_count) {
+        var m = 0;
+        if (i == 1) {
+            m = _sr_ch_box0(enc, face, n, ls, odd, tsz, bpt, rows);
+        } else {
+            m = _sr_ch_box(enc, cur, n, ls, spare, tsz);
+            var t = cur;
+            cur = spare;
+            spare = t;
+        }
         ls = ls / 2;
         if (ls < 1) { ls = 1; }
         var bytes = alloc_via(a, m * bpt + 8);
-        if (bytes == 0) { return 0 - 1; }
-        var bl = _sr_ch_encode(enc, next, m, i, face, size, ls, bytes);
-        var o = out + (i - 1) * 24;
-        store64(o, ls);
-        store64(o + 8, bytes);
-        store64(o + 16, bl);
-        var t = level;
-        level = next;
-        next = t;
+        if (bytes == 0) {
+            r = 0 - 1;
+        } else {
+            var bl = _sr_ch_encode(enc, cur, m, i, face, size, ls, bytes);
+            var o = out + (i - 1) * 24;
+            store64(o, ls);
+            store64(o + 8, bytes);
+            store64(o + 16, bl);
+        }
         n = m;
         i = i + 1;
     }
-    return mip_count - 1;
+    if (odd != 0) { fl_free(odd); }
+    if (even != 0) { fl_free(even); }
+    if (rows != 0) { fl_free(rows); }
+    return r;
 }

@@ -66,12 +66,15 @@ fn _sr_gps_build(ctx, s): i64 {
 }
 
 # A particle system of capacity particles (a u32, clamped to 1 … SR_MAX_PARTICLES: a zero-size storage binding is
-# invalid, and more would pass the dispatch limit), its count 0: the SrGpuParticleSystem, freed with
-# SrGpuParticleSystem_drop, or 0 when mabda refuses a step or memory runs out. Mirrors `GpuParticleSystem::new`.
+# invalid, and more would pass the dispatch limit; and to WebGPU's default storage binding, 134,217,728 bytes, 2,796,202
+# particles of 48 bytes, past which the binding is refused and Rust's wgpu panics: ADR 0002 #88, the 2.0.1 audit's L1),
+# its count 0: the SrGpuParticleSystem, freed with SrGpuParticleSystem_drop, or 0 when mabda refuses a step or memory
+# runs out. Mirrors `GpuParticleSystem::new`.
 fn SrGpuParticleSystem_new(ctx, capacity): i64 {
     var c = capacity & 0xFFFFFFFF;
     if (c < 1) { c = 1; }
     if (c > SR_MAX_PARTICLES) { c = SR_MAX_PARTICLES; }
+    if (c > WEBGPU_MAX_STORAGE_BUFFER / 48) { c = WEBGPU_MAX_STORAGE_BUFFER / 48; }
     _sr_debug("soorat::gpu_particles: creating gpu particle system");
     var s = fl_alloc(sizeof(SrGpuParticleSystem));
     if (s == 0) { return 0; }

@@ -31,7 +31,9 @@ fn SrLineBatch_with_capacity(lines): i64 {
     var b = fl_calloc(sizeof(SrLineBatch));
     if (b == 0) { return 0; }
     if (lines > 0) {
-        var p = fl_alloc(lines * 2 * 28);
+        var p = 0;
+        var nb = _sr_size_mul(lines, 56);
+        if (nb > 0) { p = fl_alloc(nb); }
         if (p == 0) {
             fl_free(b);
             return 0;
@@ -56,11 +58,16 @@ fn SrLineBatch_drop(b) {
     return 0;
 }
 
+# Tests only: the batch growths to make before every later one fails (−1: none fails), as memory running out would.
+var _sr_lb_fail_in = 0 - 1;
+
 # Makes room for 2 more vertices, doubling (from 8): 1, or 0 when the allocation fails.
 fn _sr_line_room(b): i64 {
     var len = load64(b + 8);
     var cap = load64(b + 16);
     if (len + 2 <= cap) { return 1; }
+    if (_sr_lb_fail_in == 0) { return 0; }
+    if (_sr_lb_fail_in > 0) { _sr_lb_fail_in = _sr_lb_fail_in - 1; }
     var ncap = cap * 2;
     if (ncap < 8) { ncap = 8; }
     var p = fl_alloc(ncap * 28);
@@ -349,7 +356,7 @@ fn _sr_dg_circle(b, c0, c1, c2, r: f64, n, color, sphere): i64 {
     var ax: f64 = load64(&x) & 0x7FFFFFFFFFFFFFFF;
     var ay: f64 = load64(&y) & 0x7FFFFFFFFFFFFFFF;
     var az: f64 = load64(&z) & 0x7FFFFFFFFFFFFFFF;
-    while (i <= n) {
+    while (i <= n && ok == 1) {                      # stops when the batch can't grow (the 2.0.1 audit's L6)
         var t = _sr_trig_at(n, i, &sc);
         var sv: f64 = load64(t);
         var cv: f64 = load64(t + 8);
@@ -509,7 +516,7 @@ fn SrLineBatch_grid(b, half_extent, spacing, color): i64 {
     var sd: f64 = f32_to(spacing & 0xFFFFFFFF);
     var ok = 1;
     var i = 0 - count;
-    while (i <= count) {
+    while (i <= count && ok == 1) {                  # stops when the batch can't grow (the 2.0.1 audit's L6)
         var pos = 0;
         if (i > 0 - 0x20000000 && i < 0x20000000) {
             var fi: f64 = f64_from(i);

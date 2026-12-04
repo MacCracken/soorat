@@ -183,11 +183,11 @@ fn gk_clamps() {
     var inst = 0;
     assert_eq(SrGpuParticleSystem_to_instance_data(e, ctx, a, &inst), 0, "no instances");
     assert_eq(inst, 0, "out 0");
+    # 2.0.1 audit L1: MAX_PARTICLES' 48 bytes each pass the 128 MiB storage binding, so it was refused (big == 0).
     var big = SrGpuParticleSystem_new(ctx, 0xFFFFFFFF);
-    assert(big == 0 || SrGpuParticleSystem_capacity(big) == SR_MAX_PARTICLES, "u32::MAX clamped to MAX_PARTICLES");
-    gpu_error_clear();
-    SrGpuParticleSystem_drop(ctx, big);
+    assert(big != 0 && SrGpuParticleSystem_capacity(big) == 2796202, "u32::MAX: 2,796,202, what binds (ADR 0002 #88)");
     assert(gk_clean() == 1, "no error");
+    SrGpuParticleSystem_drop(ctx, big);
     SrGpuParticleSystem_drop(ctx, s);
     SrGpuParticleSystem_drop(ctx, e);
     return 0;

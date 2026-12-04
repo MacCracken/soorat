@@ -232,6 +232,21 @@ fn gl_scenes() {
     assert_eq(gl_depth_half(depth), 1, "the depth buffer still 1/2 everywhere: never written");
     assert(gl_clean() == 1, "no error");
 
+    # 2.0.1 audit M2: draw made and released a vertex buffer per call.
+    test_group("cyrius: draw keeps one vertex buffer across draws");
+    var kvb = load64(p + _SR_LP_DVB);
+    assert(kvb != 0 && load64(p + _SR_LP_DCAP) >= 10, "the pipeline holds it, grown for 10 vertices");
+    assert_eq(gl_clear(rt, depth), 0, "cleared");
+    var rr = 0;
+    var okl = 1;
+    while (rr < 50) {
+        if (SrLinePipeline_draw(p, ctx, rt, depth, b) != 0) { okl = 0; }
+        rr = rr + 1;
+    }
+    assert(okl == 1 && load64(p + _SR_LP_DVB) == kvb, "50 draws: the same buffer");
+    assert_eq(gl_image_ok(rt), 1, "and every pixel the model's");
+    assert(gl_clean() == 1, "no error");
+
     test_group("cyrius: class G, draw_into_pass records into the caller's pass");
     var b2 = SrLineBatch_new();
     gl_line(b2, 0, 7, 2, 0, 1, 1, 1);            # row 7 cyan, over the green at (20, 7)

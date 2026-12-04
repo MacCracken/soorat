@@ -81,6 +81,28 @@ fn main(): i64 {
     bench_batch_stop(b2, 500);
     bench_report(b2);
 
+    # Every flux (1/3, 1/7), its |q| tying the largest at each cell, qx² + qy² inexact in f64 (the 2.0.1 audit's M6:
+    # 63.9 ms, against 0.33 ms above).
+    var ful = vec_new();
+    q = 0;
+    while (q < 1024) {
+        vec_push(ful, fr(1, 3));
+        vec_push(ful, fr(1, 7));
+        q = q + 1;
+    }
+    fx.fluxes = ful;
+    var b2u = bench_new("thermo/flux_uniform_32x32");
+    bench_batch_start(b2u);
+    i = 0;
+    while (i < 50) {
+        SrLineBatch_clear(lb);
+        _sink = sr_heat_flux_to_arrows(fm, 0, 0x3E800000, lb);
+        i = i + 1;
+    }
+    bench_batch_stop(b2u, 50);
+    bench_report(b2u);
+    fx.fluxes = fl;
+
     var nm = alloc(sizeof(UsNetworkVisualization));
     memset(nm, 0, sizeof(UsNetworkVisualization));
     var nw: *UsNetworkVisualization = _sr_us_network(nm);

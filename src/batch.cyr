@@ -5,9 +5,10 @@
 # (65,535 / 4); the u32 forms have no limit.
 #
 # **Buffers (ADR 0002 #6).** Rust returns two `Vec`s, or refills the caller's (`_into`). Here `_into` writes into
-# caller memory: vertices must hold n × 32 bytes and indices n × 12 (u16) or n × 24 (u32) bytes, n the sprites
-# emitted, which `sr_batch_sprite_count` gives. The allocating forms take an allocator (a frame arena, `alloc_via`)
-# and fill an SrQuadData with the two arrays and their counts.
+# caller memory: vertices must hold n × 128 bytes (four 32-byte vertices a sprite) and indices n × 12 (u16) or n × 24
+# (u32) bytes, n the sprites emitted, which `sr_batch_sprite_count` gives (2.0.0 said n × 32, a quarter of it). The
+# allocating forms take an allocator (a frame arena, `alloc_via`) and fill an SrQuadData with the two arrays and their
+# counts.
 #
 # **Precision (ADR 0003).** Each position is the exact value of Rust's formula, rounded once to f32: for the corner
 # (kx, ky) = (±w/2, ±h/2), x = (kx·cos θ − ky·sin θ) + (x + w/2) and y = (kx·sin θ + ky·cos θ) + (y + h/2). A rotation
@@ -569,13 +570,13 @@ fn _sr_batch_emit(b, n, vertices, indices, u32) {
 }
 
 # Writes b's quads (up to SR_MAX_SPRITES_PER_BATCH sprites) at vertices and their u16 indices at indices, which must
-# hold sr_batch_sprite_count(b, 0) × 32 and × 12 bytes. Returns the number of sprites written. Mirrors
+# hold sr_batch_sprite_count(b, 0) × 128 and × 12 bytes. Returns the number of sprites written. Mirrors
 # `batch_to_vertices_into`.
 fn sr_batch_to_vertices_into(b, vertices, indices): i64 {
     return _sr_batch_emit(b, sr_batch_sprite_count(b, 0), vertices, indices, 0);
 }
 
-# As sr_batch_to_vertices_into for every sprite, with u32 indices (n × 24 bytes). Mirrors
+# As sr_batch_to_vertices_into for every sprite, with u32 indices (n × 128 and n × 24 bytes). Mirrors
 # `batch_to_vertices_u32_into`.
 fn sr_batch_to_vertices_u32_into(b, vertices, indices): i64 {
     return _sr_batch_emit(b, sr_batch_sprite_count(b, 1), vertices, indices, 1);

@@ -7,12 +7,15 @@
 
 # A size × size BRDF LUT texture at samples samples a texel: its bytes generated from the allocator a (the caller's
 # frame arena; Rust's frees its Vec, ADR 0002 #74), uploaded as a linear RGBA8 SrTexture with a linear clamp sampler.
-# Ok(the SrTexture), or Err(SR_ERR_TEXTURE) when the allocation fails, the size is 0 or past the device's limit, or
-# mabda refuses the texture. Mirrors `create_brdf_lut_texture`.
+# Ok(the SrTexture), or Err(SR_ERR_TEXTURE) when the size is 0 or past the device's limit (checked first: 2.0.0
+# generated the LUT, minutes and gigabytes for a large size, before the upload refused it), the allocation fails, or
+# mabda refuses the sampler (2.0.0 uploaded with none) or the texture (the 2.0.1 audit's M8). Mirrors
+# `create_brdf_lut_texture`.
 fn sr_create_brdf_lut_texture(ctx, size, samples, a): Result {
-    var px = 0;
-    if (size > 0) { px = sr_generate_brdf_lut(size, samples, a); }
-    if (size > 0 && px == 0) { return Err(SR_ERR_TEXTURE); }
+    if (size <= 0 || size > MABDA_MAX_TEXTURE_DIM_2D) { return Err(SR_ERR_TEXTURE); }
+    var px = sr_generate_brdf_lut(size, samples, a);
+    if (px == 0) { return Err(SR_ERR_TEXTURE); }
     var s = gpu_sampler_object_create(ctx, GPU_FILTER_LINEAR, GPU_ADDRESS_CLAMP, GPU_COMPARE_NONE);
+    if (s == 0) { return Err(SR_ERR_TEXTURE); }
     return SrTexture_from_rgba_linear(ctx, px, size * size * 4, size, size, s);
 }

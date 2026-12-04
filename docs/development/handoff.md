@@ -1,4 +1,4 @@
-# Agent hand-over — soorat (2026-12-03)
+# Agent hand-over — soorat (2026-12-04)
 
 For the next agent picking this repository up. Read this first, then `CLAUDE.md` (the rules) and
 [ADR 0003](../adr/0003-correctness-is-the-oracle.md) (the oracle). The [port plan](soorat-port-plan.md) is still the
@@ -22,6 +22,11 @@ We are porting **away from Rust to Cyrius**.
 
 ## Where things stand
 
+- **Now (2026-12-04):** 2.0.0 is released (tag `2.0.0`; CI green on `9cc4e7c`). **2.0.1** is the first P(-1) audit
+  of the port and its repairs: [the audit](../audit/2026-12-04-2.0.1-audit.md) (H1–H4, M1–M8, L1–L10, each fixed
+  with a regression test), CHANGELOG `[2.0.1]`, ADR 0002 #88 and notes on #7, #15, #25, #62, #69, #70 and #81,
+  ledger L41 (mabda, filed). Open work is [the roadmap](roadmap.md): 2.0.x patches, 2.1.0 (`em_render`), the 2.x
+  backlog. The milestone record below is the port's history.
 - **Rust 1.2.0** (tag `1.2.0`) is frozen in `rust-old/` as the functionality reference.
 - **The Cyrius port (2.0.0) has M0–M8 ported: the CPU track, the GPU core, shadows with image-based lighting, and
   post-processing, particles and screenshots. Part 0 is complete** (2026-12-03). M9 is complete too. The

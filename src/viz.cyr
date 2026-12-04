@@ -312,13 +312,17 @@ fn _sr_mesh_empty(out) {
     return out;
 }
 
-# Allocates nv vertices and ni indices from a into out: 1, or 0 when an allocation fails (out empty).
+# Allocates nv vertices and ni indices from a into out: 1, or 0 when a count is negative (a refused _sr_size_mul) or
+# an allocation fails (out empty).
 fn _sr_mesh_alloc(a, out, nv, ni): i64 {
     _sr_mesh_empty(out);
+    var vbytes = _sr_size_mul(nv, 48);
+    var ibytes = _sr_size_mul(ni, 4);
+    if (vbytes < 0 || ibytes < 0) { return 0; }
     var vb = 0;
     var ib = 0;
-    if (nv > 0) { vb = alloc_via(a, nv * 48); }
-    if (ni > 0) { ib = alloc_via(a, ni * 4); }
+    if (nv > 0) { vb = alloc_via(a, vbytes); }
+    if (ni > 0) { ib = alloc_via(a, ibytes); }
     if ((nv > 0 && vb == 0) || (ni > 0 && ib == 0)) { return 0; }
     store64(out, vb);
     store64(out + 8, nv);
@@ -381,7 +385,10 @@ fn _sr_xz_mesh(nx, nz, gy, edge_fn, ectx, color_fn, ctx, a, out) {
         return _sr_mesh_empty(out);
     }
     var colx = alloc_via(a, nx * 16);
-    if (colx == 0) { return 0; }
+    if (colx == 0) {                                 # out empty on every failure (the 2.0.1 audit's L5)
+        _sr_mesh_empty(out);
+        return 0;
+    }
     if (_sr_mesh_alloc(a, out, cells * 4, cells * 6) == 0) { return 0; }
     var vb = load64(out);
     var ib = load64(out + 16);
@@ -967,7 +974,10 @@ fn sr_heightfield_mesh(hf, height_fn, hctx, color_fn, cctx, a, out) {
         return _sr_mesh_empty(out);
     }
     var sc[32];
-    if (_sr_hf_scratch(a, cols, rows, &sc) == 0) { return 0; }
+    if (_sr_hf_scratch(a, cols, rows, &sc) == 0) {  # out empty on every failure (the 2.0.1 audit's L5)
+        _sr_mesh_empty(out);
+        return 0;
+    }
     if (_sr_mesh_alloc(a, out, count, (cols - 1) * (rows - 1) * 6) == 0) { return 0; }
     var hs = load64(&sc);
     var hy = load64(&sc + 8);
@@ -1018,11 +1028,14 @@ fn sr_heightfield_mesh(hf, height_fn, hctx, color_fn, cctx, a, out) {
 }
 
 # The triangle indices of a (rows + 1) × (cols + 1) vertex lattice, two per cell, (tl, tr, bl) and (tr, br, bl):
-# rows · cols · 6 u32 allocated from a, or 0 (also for an empty lattice). Mirrors `lattice_indices`.
+# rows · cols · 6 u32 allocated from a, or 0 (also for an empty lattice, a negative side, or a size past what can be
+# allocated). Mirrors `lattice_indices`.
 fn sr_lattice_indices(rows, cols, a): i64 {
-    var n = rows * cols * 6;
+    var n = _sr_size_mul(_sr_size_mul(rows, cols), 6);
     if (n <= 0) { return 0; }
-    var ib = alloc_via(a, n * 4);
+    var nb = _sr_size_mul(n, 4);
+    if (nb < 0) { return 0; }
+    var ib = alloc_via(a, nb);
     if (ib == 0) { return 0; }
     _sr_lattice_into(rows, cols, ib);
     return ib;

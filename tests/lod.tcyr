@@ -79,6 +79,10 @@ fn main() {
     assert(is_ok(t5) == 1, "equal lengths");
     SrTerrainLod_drop(v5);
 
+    # 2.0.1 audit L9: a negative count was kept, and select read levels + (n − 1)·16, before address 0.
+    test_group("cyrius: a negative level count is refused");
+    assert_eq(SrLodChain_new(0, 0 - 1), 0, "n = -1: 0");
+
     return assert_summary();
 }
 

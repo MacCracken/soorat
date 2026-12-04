@@ -178,7 +178,9 @@ fn sr_sphere(segments, rings, a, out) {
     if (rng < 2) { rng = 2; }
     var trig = alloc_via(a, (seg + 1) * 32);
     if (trig == 0) { return 0; }
-    if (_sr_mesh_alloc(a, out, (rng + 1) * (seg + 1), rng * seg * 6) == 0) { return 0; }
+    if (_sr_mesh_alloc(a, out, _sr_size_mul(rng + 1, seg + 1), _sr_size_mul(_sr_size_mul(rng, seg), 6)) == 0) {
+        return 0;
+    }
     var vb = load64(out);
     var k = 0;
     while (k <= seg) {
@@ -261,7 +263,9 @@ fn sr_plane(subdivisions, a, out) {
     var divs = subdivisions & 0xFFFFFFFF;
     if (divs < 1) { divs = 1; }
     var cols = divs + 1;
-    if (_sr_mesh_alloc(a, out, cols * cols, divs * divs * 6) == 0) { return 0; }
+    if (_sr_mesh_alloc(a, out, _sr_size_mul(cols, cols), _sr_size_mul(_sr_size_mul(divs, divs), 6)) == 0) {
+        return 0;
+    }
     var vb = load64(out);
     var ib = load64(out + 16);
     var z = 0;

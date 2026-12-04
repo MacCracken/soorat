@@ -499,6 +499,22 @@ fn gs_other_draws() {
     gs_model(&img, 24, 16, 0xFFFF00FF);
     assert_eq(gs_image_is(rt, 24, 16, &img), 1, "drawn at 24 x 16 still");
     assert(gs_clean() == 1, "no error");
+
+    # 2.0.1 audit M2: draw and draw_batched made and released a buffer pair per call.
+    test_group("cyrius: draw keeps one buffer pair across draws");
+    var kv = load64(p + _SR_SPP_DVB);
+    var ki = load64(p + _SR_SPP_DIB);
+    assert(kv != 0 && ki != 0, "the pipeline holds them");
+    assert_eq(load64(p + _SR_SPP_DCAP), 1, "grown for one sprite, the most this pipeline has drawn");
+    var r = 0;
+    var okd = 1;
+    while (r < 50) {
+        if (SrSpritePipeline_draw(p, ctx, rt, b2, bg, &magenta, &s) != 0) { okd = 0; }
+        r = r + 1;
+    }
+    assert(okd == 1 && load64(p + _SR_SPP_DVB) == kv && load64(p + _SR_SPP_DIB) == ki, "50 draws: the same pair");
+    assert_eq(gs_image_is(rt, 24, 16, &img), 1, "and the same pixels");
+    assert(gs_clean() == 1, "no error");
     SrSpriteBuffers_drop(ctx, bufs);
     SrSpriteBatch_drop(b);
     SrSpriteBatch_drop(b2);

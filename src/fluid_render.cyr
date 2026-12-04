@@ -558,7 +558,10 @@ fn sr_shallow_water_to_mesh(water, y_scale, color, a, out) {
         return _sr_mesh_empty(out);
     }
     var sc[32];
-    if (_sr_hf_scratch(a, cols, rows, &sc) == 0) { return 0; }
+    if (_sr_hf_scratch(a, cols, rows, &sc) == 0) {  # out empty on every failure (the 2.0.1 audit's L5)
+        _sr_mesh_empty(out);
+        return 0;
+    }
     if (_sr_mesh_alloc(a, out, count, (cols - 1) * (rows - 1) * 6) == 0) { return 0; }
     var hs = load64(&sc);
     var hy = load64(&sc + 8);

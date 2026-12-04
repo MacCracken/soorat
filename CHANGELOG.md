@@ -5,6 +5,110 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.1] - 2026-12-04
+
+The first P(-1) audit of the Cyrius port, and its repairs: four independent reviews of the parsers, the GPU half, the
+CPU core and the science profiles found 4 high, 8 medium and 10 low findings, recorded in
+[docs/audit/2026-12-04-2.0.1-audit.md](docs/audit/2026-12-04-2.0.1-audit.md) (H1–H4, M1–M8, L1–L10). Each is fixed
+here with a regression test, but M3 (mabda's, filed upstream: ledger L41), M6 (a new bench) and L7 (a second read
+removed). The tests of H1–H4, M1, M5, L4 and L10 were also run against 2.0.0's code, where they fail or crash. No
+function is removed and no signature changes.
+
+### Security
+- **glTF bounds checks no longer wrap (H1).** A buffer view's, accessor's or sparse range's end (`offset + length`)
+  wrapped in i64 for offsets near 2^63, which the schema allows, and the loader then read outside the buffer: one
+  36-byte document returned heap bytes as vertex colours, another crashed. Each bound is now decided without the sum.
+  An integer written as a decimal (`9007199254740993.0`) is now read as its exact decimal everywhere, not as its
+  binary64. One past i64 is refused, as bayan refuses one written without a fraction (ADR 0002 #62).
+- **Image decodes free their memory (H2).** `SrTexture_from_bytes` (and so the texture cache and `sr_load_model`)
+  decoded through chitra's allocator 0, the global bump heap, which `chitra_image_free` can't free: each decode kept
+  its pixels and working buffers, up to the 256 MiB budget and about twice that again. It now decodes through the
+  freelist, as ADR 0002 #15 said it did.
+- **Tiny glTF documents can't demand gigabytes (H3).** The validator copied every accessor as 8-byte components, and
+  an accessor without a bufferView as that many zeros; each primitive copied its accessors again. A 153-byte document
+  reached about 1 GB. Accessor data is now read in place, sparse values found by binary search. Each accessor is
+  decoded once per load, and images on one buffer view share one copy. A new loader limit refuses documents whose
+  accessors hold more than 2^28 components in all (2^26 in one accessor, as before). The loader's output still comes
+  from the caller's allocator, which a caller loading untrusted assets should cap.
+- **Size arithmetic is checked before it allocates (H4).** Products of caller-given counts wrapped to small sizes:
+  - `sr_plane(2^32 − 1)` wrote through address 0;
+  - `sr_sphere`, `sr_lattice_indices`, `sr_flat_heightmap`, `sr_downsample` and the mip chain's box step, and the
+    sprite and line batches' `_with_capacity` filled or recorded buffers far smaller than their counts;
+  - `sr_generate_brdf_lut(2^31)` got an 8-byte buffer for 2^62 texels.
+
+  A new `_sr_size_mul` refuses a product past 2^62 or a negative count, and each of these returns 0 or an empty mesh
+  instead.
+
+### Fixed
+- **glTF time and memory quadratic in the node count (M1):** a node table per children array, a walk from every node
+  to its root, a node map per skin, a walk up from every root joint, and each animation channel compared with every
+  earlier one. A 30,000-node chain took 900 MB; 20,000 nodes now take under 32 MiB.
+- **Sprite and line draws made GPU buffers on every call (M2).** `SrSpritePipeline_draw` and `_draw_batched` and
+  `SrLinePipeline_draw` now keep their buffers between draws, grown as needed. Each pass is submitted when it ends, so
+  the next draw's write follows the last one's reads. The `draw_into_pass` forms still make theirs per call (the
+  caller's pass can hold another draw). mabda leaks 48 bytes per buffer created (L41).
+- **An environment map no longer holds six faces of mip-chain scratch (M4).** `sr_face_mip_chain` took two buffers
+  of the face's size in exact form (2·n·96 bytes for f16) from the caller's allocator per face, so a 2048² HDR cube
+  needed about 4.8 GB, and past about 4729² one buffer passed alloc's 2 GiB cap. Level 1 is now read straight from
+  the face a pair of rows at a time, and the two working levels (5/16 of the face) come from the freelist and are
+  freed per face. All 37 `face_mip_chain` rows are unchanged. The cost: `env/face_mip_chain_128_srgb` 1.48 → 1.62 ms
+  (+9%), the freelist mapping fresh pages where the caller's arena reused them; the chain runs once per map load.
+- **The acoustic decay curve with a tiny RT60 (M5).** Below about 7.7e-308, or with a long T, 6·ln 10·t/RT60 passed
+  f64. Its error bound became ∞ or NaN, so a curve above the floor was drawn at it and one below it wasn't. 4 rows
+  from `validate.py`'s model pin it.
+- **`batch.cyr` documented a quarter of the vertex buffer the `_into` forms write (M7):** n × 32 bytes where they
+  write n × 128.
+- **Refusals no longer pass silently (M8).** `SrMaterial_new` returned a material with no bind group when mabda
+  refused one; it now returns 0. `sr_create_brdf_lut_texture` used a refused (0) sampler; it is now `Err`. It also
+  checks the size before generating the LUT, where an 8193² LUT once took minutes before the upload refused it.
+- **GPU particle systems above 2,796,202 particles (L1).** Rust's `MAX_PARTICLES` (65,535 × 64) at 48 bytes each passes
+  WebGPU's default 128 MiB storage binding, so 2.0.0 refused them and Rust's wgpu panics. The capacity is now also
+  clamped to what binds (ADR 0002 #88).
+- **`sr_create_storage_buffer` (L3)** returned its buffer when a write was refused, and copied an unaligned payload
+  whole through a temporary. It now checks each write and sends only the last 1–3 bytes through one padded word.
+- **Allocation failures in the acoustic portal's exact path (L4)** dereferenced a null big number;
+  `sr_portal_to_lines` now returns 0, as documented. A test makes each of its big allocations fail in turn.
+- **Mesh builders leave `out` empty when an allocation fails (L5)**: the heat map, height field, room mode,
+  directivity balloon, pressure slice and shallow water.
+- **Loops stop when the line batch can't grow (L6)**: the decay curve, the grid and the wire circle and sphere. A grid
+  of 2^31 lines a side ran on for minutes.
+- **A mip level past 31 (L8)** wrote past `_sr_ch_mult`'s table, and 4^lv passed i64. Levels past the 1 × 1 one are
+  now clamped to it, which has the same value.
+- **`SrLodChain_new` with a negative count (L9)** kept it, and `select` read before address 0; it now returns 0.
+- **`sr_compose_trs` with `out` the translation's memory (L10)** read the translation after writing `out`; the header
+  promises that an out pointer may alias an input.
+
+### Changed
+- **The thermal flux arrows of a uniform field (M6)** took the exact comparison at every cell, each |q| tying the
+  largest. It is now taken once per distinct (|qx|, |qy|): 3.88 ms → 0.30 ms for a 32 × 32 field of (1/3, 1/7), and
+  1.83 ms → 0.26 ms with its maximum given (`thermo/flux_uniform_32x32`, a new bench).
+- **The pressure slice (L7)** reads each value once.
+- **`SrSpritePipeline` and `SrLinePipeline` are 72 and 56 bytes** (were 48 and 40), holding `draw`'s buffers (M2).
+  Only their `_new` functions make them.
+- **The mesh pipeline's header (L2)** says that only the camera has per-draw slots: the material, lights and
+  shadow-pass uniforms read their last write within one pass. Slots for them are on the 2.1.0 roadmap.
+- **The roadmap** ([docs/development/roadmap.md](docs/development/roadmap.md)) holds open work only, organized into
+  2.0.x, 2.1.0, 2.x, native backends and the upstream-gated list.
+- **The bench process:** CLAUDE.md's work loop now runs `taskset -c 10 cyrius bench` twice and records the second run
+  with `scripts/bench_record.py` (its new *Benchmarks* section). The Rust column stays 1.2.0's frozen run.
+
+### Removed
+- **`scripts/bench-history.sh`**, which re-measured the frozen Rust crate with `cargo` (the maintainer's decision; no
+  Rust in `scripts/`).
+
+### Performance
+Against 2.0.0's recorded run (`a8891e2+wip`), both on one core (`taskset -c 10`), the second of two runs:
+- `thermo/flux_uniform_32x32` (new, M6): 3.88 ms → 0.30 ms (−92%), measured against 2.0.0's code;
+- `gltf/load_spec_ok`: 243.7 → 239.7 µs; `gltf/load_spec_float_stress`: 12.08 → 11.81 ms (−2%: H3's in-place reads
+  cost nothing);
+- `acoustic/pressure_slice_32x32`: 173.5 → 167.8 µs (−3%, L7);
+- `env/face_mip_chain_128_srgb`: 1.48 → 1.62 ms (+9%, M4, above).
+
+### Upstream
+- **mabda (L41, filed):** the wgpu path's builders, descriptors and records come from the bump heap and are never
+  freed: 48 bytes a buffer, 656 a bind group, 776 a layout, 4,112 a pipeline descriptor, 576 a pass descriptor, 80 a
+  texture record, 48 a nested pass.
+
 ## [2.0.0] - 2026-12-04
 
 soorat is ported to Cyrius. 2.0.0 renders what 1.2.0 rendered, with the same WGSL shaders, as a Cyrius library on

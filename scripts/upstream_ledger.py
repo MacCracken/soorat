@@ -80,6 +80,7 @@ NO_STANDIN = {
     "L37": "none: src/drm.cyr copies each result into its caller's allocator; agnodrm's own allocations stay on the heap",
     "L39": "none: shipped in mabda 4.5.1; src/surface.cyr makes a surface of its own per window",
     "L40": "none: shipped in mabda 4.5.1; src/surface.cyr configures the first listed alpha mode",
+    "L41": "none: soorat calls the public API as documented; 2.0.1 keeps its draw buffers, mabda's allocations stay",
 }
 
 

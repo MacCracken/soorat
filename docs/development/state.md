@@ -8,8 +8,9 @@
 - **Rust 1.2.0** (tag `1.2.0`, `6625dc2`, released 2026-11-15) is the **final Rust release** and the functionality
   reference, frozen in `rust-old/`: never edited, and never deleted until the port is finished. The oracle is
   correctness (ADR 0003), not Rust's outputs.
-- **The Cyrius port** targets **2.0.0**. `VERSION` stays `1.2.0` until the 2.0.0 release (M10);
-  `cyrius.cyml` reads it through `${file:VERSION}`.
+- **The Cyrius port** shipped as **2.0.0** (2026-12-04). **2.0.1** is its first P(-1) audit and the repairs
+  ([the audit](../audit/2026-12-04-2.0.1-audit.md), CHANGELOG `[2.0.1]`). `VERSION` is the single source;
+  `cyrius.cyml` reads it through `${file:VERSION}`. Open work: [roadmap.md](roadmap.md).
 
 ## Port progress
 
@@ -47,6 +48,7 @@ Decisions: [ADR 0001](../adr/0001-cyrius-port-with-rust-oracle.md),
 | M8: post, particles, screenshots | ✅ 2026-12-03: **M8 complete**. Class G and the screenshot profile decided (ADR 0003 #7); part a, hdr and postprocess (port-parity §9.1; ADR 0002 #79); part b, ssao (§9.2; #80; L30 filed); part c, gpu_particles (§9.3; #81); part d, the screenshot core (§9.4; #82; L31 filed); part e, the `screenshot` profile (§9.5; #83): probe P33 found selah 1.0.1's bundle over the static-data advisory (L32, L33 filed), selah 1.0.2's core bundle fits (P35, §1.30), `src/screenshot_selah.cyr`, Rust's 3 tests; closed on three targets, every Rust bench twinned (§9.6) |
 | M9: integration | ✅ 2026-12-03: **M9 complete**. The sRGB bound, mabda's Wayland client and the drm profile decided (ADR 0003 #7); part a, WindowConfig (port-parity §10.1; ADR 0002 #84); part b, drm (§10.2; #85; P36; L37, L38 filed); part c, the surface glue (§10.3; #86), then on mabda 4.5.1, which shipped L36, L39 and L40 (§10.4); part d, the end-to-end frame and the example (§10.5; #87; the example's grid checked offscreen and presented, 27 / 27 from Hyprland; ADR 0003 #7 corrected: the corpus `sprite_grid` pending); closed on three targets (§10.6) |
 | M10: the 2.0.0 release | ✅ 2026-12-04: **M10 complete, 2.0.0 ready to tag.** Decided (CHANGELOG summary and port log, sprite_grid pending, doc examples, ADR 0002 #7 and #8 built); #7 and #8 built with class G; the docs, the migration guide, the CHANGELOG and VERSION 2.0.0; every test file identical on three targets; the gate, 18 GPU programs (591), the bench recorded (port-parity §11) |
+| 2.0.1: the P(-1) audit and repairs | ✅ 2026-12-04. Four reviews; H1–H4, M1–M8, L1–L10 fixed with regression tests (the glTF bounds, decode leak, memory amplification and quadratic walks; size products; kept draw buffers; the decay curve's overflow; the portal's allocation failures; the rest); mabda's leaks filed (L41, ADR 0002 #88 new); the roadmap rewritten to open work |
 
 **M1.** 13,793 golden rows over nine modules pass:
 - the 1,436 `math` rows hold the correct value since ADR 0003 (Part 0b, 2026-11-18), all bit-identical; Rust 1.2.0

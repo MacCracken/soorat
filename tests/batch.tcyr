@@ -206,6 +206,25 @@ fn main() {
     var last = load16(load64(Q + 16) + (16383 * 6 - 1) * 2) & 0xFFFF;
     assert(last < 65535, "the last index is a valid u16");
 
+    # 2.0.1 audit M7: the header said n × 32 vertex bytes for the _into forms, which write n × 128.
+    test_group("cyrius: the _into forms write n x 128 vertex bytes, no more");
+    var b3 = SrSpriteBatch_new();
+    SrSpriteBatch_push(b3, SrSprite_new(f(1), f(2), f(3), f(4), S));
+    SrSpriteBatch_push(b3, SrSprite_new(f(5), f(6), f(7), f(8), S));
+    SrSpriteBatch_push(b3, SrSprite_new(f(9), f(10), f(11), f(12), S));
+    var vg = alloc(3 * 128 + 16);
+    var ig = alloc(3 * 24 + 16);
+    memset(vg, 0xA5, 3 * 128 + 16);
+    memset(ig, 0xA5, 3 * 24 + 16);
+    assert_eq(sr_batch_to_vertices_into(b3, vg, ig), 3, "3 sprites");
+    assert(load32(vg + 3 * 128 - 32) == f(9) && load32(vg + 3 * 128 - 28) == f(22),
+      "the last vertex, (9, 22), at 3·128 − 32");
+    assert(load64(vg + 3 * 128) == 0xA5A5A5A5A5A5A5A5 && load64(ig + 36) == 0xA5A5A5A5A5A5A5A5, "nothing past u16's");
+    memset(ig, 0xA5, 3 * 24 + 16);
+    assert_eq(sr_batch_to_vertices_u32_into(b3, vg, ig), 3, "3 sprites, u32");
+    assert(load64(vg + 3 * 128) == 0xA5A5A5A5A5A5A5A5 && load64(ig + 72) == 0xA5A5A5A5A5A5A5A5, "nothing past n × 24");
+    SrSpriteBatch_drop(b3);
+
     return assert_summary();
 }
 

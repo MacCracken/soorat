@@ -314,6 +314,9 @@ OK_INVALID = {
     "buffer_oob": [_set(["bufferViews", 0, "buffer"], 1)],
     "buffer_no_length": [_set(["buffers", 0, "byteLength"], _DEL)],
     "accessor_past_view": [_set(["accessors", 0, "count"], 5)],
+    # an offset near 2^63, whose sum with the length wraps in i64 (2.0.1 audit H1)
+    "view_offset_wraps": [_set(["bufferViews", 4, "byteOffset"], 2 ** 63 - 8)],
+    "accessor_offset_wraps": [_set(["accessors", 0, "byteOffset"], 2 ** 63 - 4)],
     "accessor_misaligned": [_set(["accessors", 3, "byteOffset"], 1), _set(["accessors", 3, "count"], 2)],
     "indices_float": [_set(["accessors", 3, "componentType"], 5126), _set(["accessors", 3, "count"], 1)],
     "indices_vec2": [_set(["accessors", 3, "type"], "VEC2"), _set(["accessors", 3, "count"], 1)],
@@ -1006,6 +1009,12 @@ def _unused_sparse(d, bn, idx_raw, idx_off, val_raw, val_off, count=2, acount=4,
     _acc(d, None, 5126, "SCALAR", acount, sparse=sp)
 
 
+def _external_view(d, off):
+    """An unused view of one byte at offset off in an external buffer of 2^53 + 1 bytes."""
+    d["buffers"].append({"byteLength": 2 ** 53 + 1, "uri": "external.bin"})
+    d["bufferViews"].append({"buffer": len(d["buffers"]) - 1, "byteOffset": off, "byteLength": 1})
+
+
 def _index_view_shared(d, bn):
     """An animation input read from the index view (target removed): index data and animation data in one view."""
     del d["bufferViews"][3]["target"]
@@ -1162,6 +1171,16 @@ ISOLATED = {
     "sparse_indices_equal": (base_ok, lambda d, bn: _unused_sparse(d, bn, struct.pack("<2H", 1, 1), 0,
                                                                    struct.pack("<2f", 0.5, 1.5), 0), False),
     "unused_accessor_past_view": (base_ok, lambda d, bn: _acc(d, 2, 5126, "VEC2", 5), False),
+    # 2.0.1 audit H1: offsets near 2^63, whose sums wrap in i64, and an offset written as a decimal past 2^53, whose
+    # binary64 is one less
+    "sparse_indices_offset_wraps": (base_ok, lambda d, bn: _unused_sparse(d, bn, struct.pack("<2H", 1, 3),
+                                                                          2 ** 63 - 2, struct.pack("<2f", 0.5, 1.5),
+                                                                          0), False),
+    "sparse_values_offset_wraps": (base_ok, lambda d, bn: _unused_sparse(d, bn, struct.pack("<2H", 1, 3), 0,
+                                                                         struct.pack("<2f", 0.5, 1.5), 2 ** 63 - 4),
+                                   False),
+    "view_offset_decimal_past": (base_ok, lambda d, bn: _external_view(d, Raw("9007199254740993.0")), False),
+    "view_offset_decimal_fits": (base_ok, lambda d, bn: _external_view(d, Raw("9007199254740992.0")), True),
     "children_oob": (base_ok, lambda d, bn: _set(["nodes", 1, "children"], [3])(d), False),
     "node_skin_no_mesh": (mesh_morph_skin, lambda d, bn: _set(["nodes", 1, "mesh"], _DEL)(d), False),
     "normal_infinite": (base_ok, lambda d, bn: _patch_f32(d, bn, 1, 0, float("inf")), False),

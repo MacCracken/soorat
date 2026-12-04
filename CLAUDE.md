@@ -84,7 +84,7 @@ layout rules) through an independent model.
 0. Read roadmap, CHANGELOG, and open issues — know what was intended before auditing what was built
 1. Test + benchmark sweep of existing code
 2. Cleanliness check: see *Cyrius Port* above
-3. Get baseline benchmarks (`./scripts/bench-history.sh`)
+3. Get baseline benchmarks: see *Benchmarks* below
 4. Internal deep review — gaps, optimizations, security, logging/errors, docs
 5. External research — domain completeness, missing capabilities, best practices, world-class accuracy
 6. Cleanliness check — must be clean after review
@@ -97,7 +97,7 @@ layout rules) through an independent model.
 1. Work phase — new features, roadmap items, bug fixes
 2. Cleanliness check: see *Cyrius Port* above
 3. Test + benchmark additions for new code
-4. Run benchmarks (`./scripts/bench-history.sh`)
+4. Run benchmarks: see *Benchmarks* below
 5. Internal review — performance, memory, security, throughput, correctness
 6. Cleanliness check — must be clean after audit
 7. Deeper tests/benchmarks from audit observations
@@ -106,6 +106,15 @@ layout rules) through an independent model.
 10. Documentation — update CHANGELOG, roadmap, docs
 11. Version check — VERSION, Cargo.toml, recipe all in sync
 12. Return to step 1
+
+### Benchmarks
+
+- Run `taskset -c 10 cyrius bench` twice, logging each run to `build/logs/` first; the second run is the one recorded.
+- Record it: `python3 -I -B scripts/bench_record.py . --append LOG --commit <sha>+wip` adds it to `bench-history.csv`.
+- Regenerate the record with `python3 -I -B scripts/bench_record.py .`; `--check` is the gate.
+- A Cyrius-only bench needs an `EXTRA` entry in `scripts/bench_record.py`.
+- Compare against the previous recorded run, and put the numbers in the CHANGELOG.
+- The Rust column is frozen: `rust-old/bench-history.csv`, 1.2.0's run. Nothing re-measures Rust.
 
 ### Task Sizing
 

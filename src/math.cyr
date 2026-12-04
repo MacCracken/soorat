@@ -369,6 +369,10 @@ fn _sr_trs_two(s: f64, p: f64, q: f64, u: f64, v: f64, sub): i64 {
 # (ADR 0003): s_c·(1 − 2(p² + q²)) or s_c·2(pq ± uv) as exact terms (_sr_trs_one, _sr_trs_two); with an input not
 # finite, the f64 evaluation, exact there (an infinity or NaN).
 fn sr_compose_trs(t, r, s, out) {
+    # t is read first, as out may be t (2.0.0 read it last: the 2.0.1 audit's L10).
+    var t0 = load32(t);
+    var t1 = load32(t + 4);
+    var t2 = load32(t + 8);
     var x: f64 = f32_to(load32(r));
     var y: f64 = f32_to(load32(r + 4));
     var z: f64 = f32_to(load32(r + 8));
@@ -536,9 +540,9 @@ fn sr_compose_trs(t, r, s, out) {
     store32(out + 12, _SR_F0);
     store32(out + 28, _SR_F0);
     store32(out + 44, _SR_F0);
-    store32(out + 48, load32(t));
-    store32(out + 52, load32(t + 4));
-    store32(out + 56, load32(t + 8));
+    store32(out + 48, t0);
+    store32(out + 52, t1);
+    store32(out + 56, t2);
     store32(out + 60, _SR_F1);
     return out;
 }

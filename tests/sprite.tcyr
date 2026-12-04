@@ -174,6 +174,13 @@ fn main() {
     assert(load64(b) == before && load64(b + 24) == 0, "sorted input: no scratch, no move");
     SrSpriteBatch_drop(b);
 
+    # 2.0.1 audit H4: (2^62 + 1) · 68 wraps to 68, a one-sprite buffer recorded as room for 2^62 + 1.
+    test_group("cyrius: a capacity past i64 is refused");
+    assert_eq(SrSpriteBatch_with_capacity(4611686018427387905), 0, "2^62 + 1 sprites");
+    var b2 = SrSpriteBatch_with_capacity(4);
+    assert(b2 != 0 && load64(b2 + 16) == 4, "4 still allocate");
+    SrSpriteBatch_drop(b2);
+
     return assert_summary();
 }
 

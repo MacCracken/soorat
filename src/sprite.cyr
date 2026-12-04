@@ -255,7 +255,9 @@ fn SrSpriteBatch_with_capacity(capacity): i64 {
     var b = fl_calloc(sizeof(SrSpriteBatch));
     if (b == 0) { return 0; }
     if (capacity > 0) {
-        var p = fl_alloc(capacity * _SR_SPRITE_SIZE);
+        var p = 0;
+        var nb = _sr_size_mul(capacity, _SR_SPRITE_SIZE);
+        if (nb > 0) { p = fl_alloc(nb); }
         if (p == 0) {
             fl_free(b);
             return 0;

@@ -293,6 +293,52 @@ fn main() {
     assert_eq(_sr_srgb_byte(0xBF800000), 0, "-1: 0");
     assert(_sr_srgb_byte(0x7F800000) == 255 && _sr_srgb_byte(0x3F800000) == 255, "inf, 1: 255");
 
+    # 2.0.1 audit H4: size² wrapped to 0 for a size of 2^32, so a 16-texel image passed the n ≥ size² check.
+    test_group("cyrius: a level whose size² passes i64 is short, not read");
+    var tiny = alloc(16 * 16);
+    assert_eq(sr_downsample(tiny, 16, 4294967296, out), 0, "downsample of a 2^32 side");
+    assert_eq(_sr_ch_box(0, tiny, 16, 4294967296, out, 16), 0, "a chain step of a 2^32 side");
+    assert_eq(sr_downsample(tiny, 16, 4, out), 4, "a real 4 x 4 still halves");
+
+    # 2.0.1 audit L8: a level past 31 wrote past _sr_ch_mult's 32 sizes, and 4^lv passed i64.
+    test_group("cyrius: a level past the 1 x 1 one is the 1 x 1 one's");
+    var sf = alloc(4 * 4 * 4);
+    var sq = 0;
+    while (sq < 64) {
+        store8(sf + sq, 11 + (sq * 37) % 240);
+        sq = sq + 1;
+    }
+    var same = 1;
+    var kk = 11;
+    while (kk < 256) {
+        var g2 = _sr_ch_ge(sf, 4, 2, 0, 0, 0, kk);
+        if (_sr_ch_ge(sf, 4, 33, 0, 0, 0, kk) != g2 || _sr_ch_ge(sf, 4, 200, 0, 0, 0, kk) != g2) { same = 0; }
+        kk = kk + 61;
+    }
+    assert_eq(same, 1, "levels 33 and 200 of a 4 x 4 face compare as level 2");
+
+    # 2.0.1 audit M4: the chain took two face-sized exact buffers (2 · n · 96 bytes for f16) from the caller's
+    # allocator.
+    test_group("cyrius: a chain's scratch is the freelist's, not the caller's");
+    var f16face = alloc(64 * 64 * 8);
+    var q = 0;
+    while (q < 64 * 64 * 4) {
+        store16(f16face + q * 2, 0x3C00 + (q % 7));
+        q = q + 1;
+    }
+    var fa = arena_allocator_growable(65536);
+    var flv = alloc(24 * 8);
+    assert_eq(sr_face_mip_chain(SR_FACE_F16, f16face, 64 * 64 * 8, 64, 7, fa, flv), 6, "six levels of a 64² f16 face");
+    assert_eq(arena_capacity_total(allocator_state(fa)), 65536, "within the first 64 KiB chunk (it took 786 KiB more)");
+    var used = alloc_used();
+    var rr = 0;
+    while (rr < 20) {
+        reset_via(fa);
+        sr_face_mip_chain(SR_FACE_F16, f16face, 64 * 64 * 8, 64, 7, fa, flv);
+        rr = rr + 1;
+    }
+    assert_eq(alloc_used(), used, "20 more chains: no global heap growth");
+
     return assert_summary();
 }
 

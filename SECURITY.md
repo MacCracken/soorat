@@ -11,7 +11,7 @@ through mabda, which reports a refused call as an error code rather than abortin
 
 | Area | Risk | Mitigation |
 |------|------|------------|
-| glTF loading (opt-in) | Malformed documents, buffers, accessors and indices | Checked against the glTF 2.0 specification's validity rules (`src/gltf_check.cyr`); an invalid asset is refused whole, never partly loaded; every buffer-view and accessor range bounds-checked |
+| glTF loading (opt-in) | Malformed documents, buffers, accessors and indices; small documents that describe huge data | Checked against the glTF 2.0 specification's validity rules (`src/gltf_check.cyr`); an invalid asset is refused whole, never partly loaded; every buffer-view and accessor range bounds-checked without overflow; accessor data read in place, at most 2^28 components a document; the output from the caller's allocator, which should be capped for untrusted assets |
 | JSON (opt-in) | Malformed or hostile documents | bayan's parser with soorat's field checks; invalid UTF-8 and lone surrogates refused |
 | Image decoding | Decompression bombs, oversized textures | chitra decodes within a budget (at most 16,777,216 pixels) through a freeing allocator; dimensions checked against the device's 8192 before upload |
 | Visualisation data | Grid headers larger than their data, NaN and infinite samples | Grids must be backed by their data (checked products); non-finite samples map to neutral colours; segment counts clamped |

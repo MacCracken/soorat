@@ -28,6 +28,9 @@
 # ── per-document state ─────────────────────────────────────────────────────────────────
 
 var _sr_gc_used = 0;     # the root's extensionsUsed array, or 0
+var _sr_gc_seen = 0;     # per node: the last _sr_gs_ids call (its generation) whose array named it, and its size
+var _sr_gc_seen_n = 0;
+var _sr_gc_seen_g = 0;
 var _sr_gc_nsamp = 0;    # the animation being checked: its sampler count (a channel's `sampler` bound)
 var _sr_gc_iv = 0;       # the value of the integer _sr_gc_int last accepted
 var _sr_gc_vmaj = 0;     # the version string _sr_gc_version last read
@@ -35,7 +38,10 @@ var _sr_gc_vmin = 0;
 var _sr_gc_bdp = 0;      # per buffer: its data, and the data's length (−1: unavailable)
 var _sr_gc_bdl = 0;
 var _sr_gc_use = 0;      # per accessor: _SR_GU_* bits
-var _sr_gc_el = 0;       # per accessor: its elements' raw components (count × components i64), 0 when unavailable
+var _sr_gc_el = 0;       # per accessor: 1 when its data is readable in place (_sr_gc_get), 0 when unavailable
+var _sr_gc_ad = 0;       # per accessor, 48 bytes (_sr_gc_read): its first element (0: zeros) and stride, and its sparse
+# count, indices, their componentType, and values
+var _sr_gc_ncs = 0;      # the components of the accessors read so far (_SR_GC_MAX_TOTAL bounds them)
 var _sr_gc_at = 0;       # per accessor: type (_SR_GT_*), count, componentType, normalized
 var _sr_gc_ac = 0;
 var _sr_gc_act = 0;
@@ -115,8 +121,10 @@ enum SrGltfRange {
 
 # ── values ─────────────────────────────────────────────────────────────────────────────
 
-# 1 when v is an integer (an INT, or a FLOAT whose decimal is integral: `100.0`, `1e2`), its value in _sr_gc_iv (2^62
-# in magnitude past 10^18, which every bound refuses).
+# 1 when v is an integer (an INT, or a FLOAT whose decimal is integral: `100.0`, `1e2`), its exact value in _sr_gc_iv.
+# A FLOAT's value is its decimal's, not its binary64's, which differs past 2^53. An integer outside i64 is refused
+# (0, with the reason set): bayan refuses one written without a fraction (ADR 0002 #62, ledger L23), and soorat reads
+# every integer as an i64.
 #must_use
 fn _sr_gc_int(v): i64 {
     var t = _sr_jtag(v);
@@ -143,18 +151,23 @@ fn _sr_gc_int(v): i64 {
         return 1;
     }
     if (dl > e) { return 0; }
-    var n = 4611686018427387904;
-    if (e <= 18) {
-        n = 0;
-        var i = 0;
-        while (i < e) {
-            var dig = 0;
-            if (i < dl) { dig = load8(load64(&d + 8) + i) - 48; }
-            n = n * 10 + dig;
-            i = i + 1;
-        }
+    if (e > 19) { return _sr_gl_fail("an integer is outside i64"); }
+    # Accumulated as −|value|, so that −2^63 fits: n·10 − dig stays in i64 while n ≥ ⌈(−2^63 + dig) / 10⌉, which is
+    # the truncated quotient of a negative dividend.
+    var lo = 0 - 0x7FFFFFFFFFFFFFFF - 1;
+    var n = 0;
+    var i = 0;
+    while (i < e) {
+        var dig = 0;
+        if (i < dl) { dig = load8(load64(&d + 8) + i) - 48; }
+        if (n < (lo + dig) / 10) { return _sr_gl_fail("an integer is outside i64"); }
+        n = n * 10 - dig;
+        i = i + 1;
     }
-    if (load64(&d) == 1) { n = 0 - n; }
+    if (load64(&d) == 0) {
+        if (n == lo) { return _sr_gl_fail("an integer is outside i64"); }
+        n = 0 - n;
+    }
     _sr_gc_iv = n;
     return 1;
 }
@@ -826,20 +839,24 @@ fn _sr_gs_ids(o, key, req, n): i64 {
     if (_sr_jtag(v) != JTAG_ARR) { return _sr_gl_fail("an array property is not an array"); }
     var m = _sr_jlen(v);
     if (m < 1) { return _sr_gl_fail("an array property is empty"); }
-    var seen = alloc_via(_sr_gl_arena, n + 8);
-    if (seen == 0) { return _sr_gl_fail("out of memory"); }
-    var z = 0;
-    while (z < n) {
-        store8(seen + z, 0);
-        z = z + 1;
+    # One table per document, stamped with each call's generation, so a call costs its array's length, not n (the
+    # 2.0.1 audit's M1: a table of n per children array made a chain of nodes quadratic).
+    if (n > _sr_gc_seen_n) {
+        _sr_gc_seen = alloc_via(_sr_gl_arena, n * 8 + 8);
+        if (_sr_gc_seen == 0) { return _sr_gl_fail("out of memory"); }
+        memset(_sr_gc_seen, 0, n * 8 + 8);
+        _sr_gc_seen_n = n;
     }
+    _sr_gc_seen_g = _sr_gc_seen_g + 1;
     var i = 0;
     while (i < m) {
         var e = _sr_jat(v, i);
         if (_sr_gc_int(e) == 0 || _sr_gc_iv < 0) { return _sr_gl_fail("an index is not a non-negative integer"); }
         if (_sr_gc_iv >= n) { return _sr_gl_fail("an index is out of range"); }
-        if (load8(seen + _sr_gc_iv) != 0) { return _sr_gl_fail("an array's items are not unique"); }
-        store8(seen + _sr_gc_iv, 1);
+        if (load64(_sr_gc_seen + _sr_gc_iv * 8) == _sr_gc_seen_g) {
+            return _sr_gl_fail("an array's items are not unique");
+        }
+        store64(_sr_gc_seen + _sr_gc_iv * 8, _sr_gc_seen_g);
         i = i + 1;
     }
     return v;
@@ -1408,7 +1425,7 @@ fn _sr_gc_buffers(): i64 {
     var i = 0;
     while (i < nb) {
         var b = _sr_gl_item(SR_GL_C_BUFFERS, i);
-        var bl = bayan_json_v_int(_sr_jg(b, "byteLength"));
+        var bl = _sr_jint(_sr_jg(b, "byteLength"));
         store64(_sr_gc_bdp + i * 8, 0);
         store64(_sr_gc_bdl + i * 8, 0 - 1);
         var uri = _sr_jg(b, "uri");
@@ -1436,9 +1453,9 @@ fn _sr_gc_buffers(): i64 {
 # View vi's bytes: the pointer, with the length in _sr_gc_iv, or 0 when its buffer's data is unavailable.
 fn _sr_gc_view(vi): i64 {
     var v = _sr_gl_item(SR_GL_C_VIEWS, vi);
-    var bi = bayan_json_v_int(_sr_jg(v, "buffer"));
+    var bi = _sr_jint(_sr_jg(v, "buffer"));
     if (load64(_sr_gc_bdl + bi * 8) < 0) { return 0; }
-    _sr_gc_iv = bayan_json_v_int(_sr_jg(v, "byteLength"));
+    _sr_gc_iv = _sr_jint(_sr_jg(v, "byteLength"));
     return load64(_sr_gc_bdp + bi * 8) + _sr_jint_or(v, "byteOffset", 0);
 }
 
@@ -1458,21 +1475,28 @@ fn _sr_gc_uses(): i64 {
     _sr_gc_act = alloc_via(_sr_gl_arena, na * 8 + 8);
     _sr_gc_an = alloc_via(_sr_gl_arena, na * 8 + 8);
     _sr_gc_el = alloc_via(_sr_gl_arena, na * 8 + 8);
+    _sr_gc_ad = alloc_via(_sr_gl_arena, na * 48 + 8);
+    _sr_gc_ncs = 0;
+    _sr_gl_rc = alloc_via(_sr_gl_arena, na * 16 + 8);
+    if (_sr_gl_rc == 0) { return _sr_gl_fail("out of memory"); }
+    memset(_sr_gl_rc, 0, na * 16 + 8);
     _sr_gc_vk = alloc_via(_sr_gl_arena, nv * 8 + 8);
     _sr_gc_vn = alloc_via(_sr_gl_arena, nv * 8 + 8);
     _sr_gc_vx = alloc_via(_sr_gl_arena, nv * 8 + 8);
     if (_sr_gc_use == 0 || _sr_gc_at == 0 || _sr_gc_ac == 0 || _sr_gc_act == 0 || _sr_gc_an == 0) {
         return _sr_gl_fail("out of memory");
     }
-    if (_sr_gc_el == 0 || _sr_gc_vk == 0 || _sr_gc_vn == 0 || _sr_gc_vx == 0) { return _sr_gl_fail("out of memory"); }
+    if (_sr_gc_el == 0 || _sr_gc_ad == 0 || _sr_gc_vk == 0 || _sr_gc_vn == 0 || _sr_gc_vx == 0) {
+        return _sr_gl_fail("out of memory");
+    }
     var i = 0;
     while (i < na) {
         var a = _sr_gl_item(SR_GL_C_ACCESSORS, i);
         store64(_sr_gc_use + i * 8, 0);
         store64(_sr_gc_el + i * 8, 0);
         store64(_sr_gc_at + i * 8, _sr_gc_type_of(_sr_jg(a, "type")));
-        store64(_sr_gc_ac + i * 8, bayan_json_v_int(_sr_jg(a, "count")));
-        store64(_sr_gc_act + i * 8, bayan_json_v_int(_sr_jg(a, "componentType")));
+        store64(_sr_gc_ac + i * 8, _sr_jint(_sr_jg(a, "count")));
+        store64(_sr_gc_act + i * 8, _sr_jint(_sr_jg(a, "componentType")));
         var nz = _sr_jg(a, "normalized");
         var nf = 0;
         if (nz != 0 && bayan_json_v_bool(nz) != 0) { nf = 1; }
@@ -1493,11 +1517,11 @@ fn _sr_gc_uses(): i64 {
         while (pj < _sr_jlen(prims)) {
             var p = _sr_jat(prims, pj);
             var ix = _sr_jg(p, "indices");
-            if (ix != 0) { _sr_gc_use_acc(bayan_json_v_int(ix), _SR_GU_INDEX); }
+            if (ix != 0) { _sr_gc_use_acc(_sr_jint(ix), _SR_GU_INDEX); }
             var at = _sr_jg(p, "attributes");
             var k = 0;
             while (k < bayan_json_v_obj_len(at)) {
-                _sr_gc_use_acc(bayan_json_v_int(bayan_json_v_obj_val(at, k)), _SR_GU_ATTR);
+                _sr_gc_use_acc(_sr_jint(bayan_json_v_obj_val(at, k)), _SR_GU_ATTR);
                 k = k + 1;
             }
             var tg = _sr_jg(p, "targets");
@@ -1506,7 +1530,7 @@ fn _sr_gc_uses(): i64 {
                 var tt = _sr_jat(tg, t);
                 k = 0;
                 while (k < bayan_json_v_obj_len(tt)) {
-                    _sr_gc_use_acc(bayan_json_v_int(bayan_json_v_obj_val(tt, k)), _SR_GU_ATTR);
+                    _sr_gc_use_acc(_sr_jint(bayan_json_v_obj_val(tt, k)), _SR_GU_ATTR);
                     k = k + 1;
                 }
                 t = t + 1;
@@ -1518,7 +1542,7 @@ fn _sr_gc_uses(): i64 {
     i = 0;
     while (i < _sr_gl_n(SR_GL_C_SKINS)) {
         var ib = _sr_jg(_sr_gl_item(SR_GL_C_SKINS, i), "inverseBindMatrices");
-        if (ib != 0) { _sr_gc_use_acc(bayan_json_v_int(ib), _SR_GU_IBM); }
+        if (ib != 0) { _sr_gc_use_acc(_sr_jint(ib), _SR_GU_IBM); }
         i = i + 1;
     }
     i = 0;
@@ -1527,8 +1551,8 @@ fn _sr_gc_uses(): i64 {
         var s = 0;
         while (s < _sr_jlen(ss)) {
             var sm = _sr_jat(ss, s);
-            _sr_gc_use_acc(bayan_json_v_int(_sr_jg(sm, "input")), _SR_GU_INPUT);
-            _sr_gc_use_acc(bayan_json_v_int(_sr_jg(sm, "output")), _SR_GU_OUTPUT);
+            _sr_gc_use_acc(_sr_jint(_sr_jg(sm, "input")), _SR_GU_INPUT);
+            _sr_gc_use_acc(_sr_jint(_sr_jg(sm, "output")), _SR_GU_OUTPUT);
             s = s + 1;
         }
         i = i + 1;
@@ -1541,7 +1565,7 @@ fn _sr_gc_uses(): i64 {
         var u = load64(_sr_gc_use + i * 8);
         var bv = _sr_jg(a2, "bufferView");
         if (bv != 0) {
-            var vi = bayan_json_v_int(bv);
+            var vi = _sr_jint(bv);
             store64(_sr_gc_vx + vi * 8, 1);
             var kind = 0;
             if (u != 0) {
@@ -1553,8 +1577,8 @@ fn _sr_gc_uses(): i64 {
         }
         var sp = _sr_jg(a2, "sparse");
         if (sp != 0) {
-            var siv = bayan_json_v_int(_sr_jg(_sr_jg(sp, "indices"), "bufferView"));
-            var svv = bayan_json_v_int(_sr_jg(_sr_jg(sp, "values"), "bufferView"));
+            var siv = _sr_jint(_sr_jg(_sr_jg(sp, "indices"), "bufferView"));
+            var svv = _sr_jint(_sr_jg(_sr_jg(sp, "values"), "bufferView"));
             store64(_sr_gc_vk + siv * 8, load64(_sr_gc_vk + siv * 8) | _SR_GK_SPARSE);
             store64(_sr_gc_vk + svv * 8, load64(_sr_gc_vk + svv * 8) | _SR_GK_SPARSE);
             store64(_sr_gc_vx + siv * 8, 1);
@@ -1566,7 +1590,7 @@ fn _sr_gc_uses(): i64 {
     while (i < _sr_gl_n(SR_GL_C_IMAGES)) {
         var iv = _sr_jg(_sr_gl_item(SR_GL_C_IMAGES, i), "bufferView");
         if (iv != 0) {
-            var vj = bayan_json_v_int(iv);
+            var vj = _sr_jint(iv);
             store64(_sr_gc_vk + vj * 8, load64(_sr_gc_vk + vj * 8) | _SR_GK_IMAGE);
         }
         i = i + 1;
@@ -1575,6 +1599,17 @@ fn _sr_gc_uses(): i64 {
 }
 
 # ── buffer views (§3.6.1.2) ────────────────────────────────────────────────────────────
+
+# 1 when off + (n − 1)·st + size ≤ len (n items of size bytes, st apart, from off), decided without the sum: every
+# argument is a validated integer (off ≥ 0, n ≥ 1, st ≥ 1, size ≥ 1, len ≥ 0), and the sum can pass 2^63.
+#must_use
+fn _sr_gc_fits(off, n, st, size, len): i64 {
+    if (off > len) { return 0; }
+    var room = len - off;
+    if (size > room) { return 0; }
+    if (n - 1 > (room - size) / st) { return 0; }
+    return 1;
+}
 
 # 1 when the kind bits k hold more than one kind.
 #must_use
@@ -1588,9 +1623,9 @@ fn _sr_gc_views(): i64 {
     while (i < _sr_gl_n(SR_GL_C_VIEWS)) {
         var v = _sr_gl_item(SR_GL_C_VIEWS, i);
         var off = _sr_jint_or(v, "byteOffset", 0);
-        var ln = bayan_json_v_int(_sr_jg(v, "byteLength"));
-        var b = _sr_gl_item(SR_GL_C_BUFFERS, bayan_json_v_int(_sr_jg(v, "buffer")));
-        if (off + ln > bayan_json_v_int(_sr_jg(b, "byteLength"))) {
+        var ln = _sr_jint(_sr_jg(v, "byteLength"));
+        var b = _sr_gl_item(SR_GL_C_BUFFERS, _sr_jint(_sr_jg(v, "buffer")));
+        if (_sr_gc_fits(off, 1, 1, ln, _sr_jint(_sr_jg(b, "byteLength"))) == 0) {
             return _sr_gl_fail("a buffer view runs past its buffer");
         }
         var st = _sr_jint_or(v, "byteStride", 0);
@@ -1608,10 +1643,10 @@ fn _sr_gc_views(): i64 {
         }
         var tg = _sr_jg(v, "target");
         if (tg != 0) {
-            if (bayan_json_v_int(tg) == 34963 && (k & ~_SR_GK_INDEX) != 0) {
+            if (_sr_jint(tg) == 34963 && (k & ~_SR_GK_INDEX) != 0) {
                 return _sr_gl_fail("a buffer view's target doesn't match its data");
             }
-            if (bayan_json_v_int(tg) == 34962 && (k & ~_SR_GK_ATTR) != 0) {
+            if (_sr_jint(tg) == 34962 && (k & ~_SR_GK_ATTR) != 0) {
                 return _sr_gl_fail("a buffer view's target doesn't match its data");
             }
         }
@@ -1644,26 +1679,58 @@ fn _sr_gc_comp(p, ct): i64 {
     return h;
 }
 
-# Accessor ai's elements as raw components into dst (count × components i64), read from [vp, …) at offset off with
-# stride st.
-fn _sr_gc_fill(ai, dst, vp, off, st, cnt) {
+# What this loader reads: at most 2^26 components in one accessor, and 2^28 in all, each accessor counted once. Past
+# them an asset is refused as too large to read (a loader's limit, not the specification's: ADR 0002 #62), which bounds
+# the checks' time when a few bytes of JSON declare accessors of zeros (no bufferView), or many on one view.
+enum SrGltfLimits {
+    _SR_GC_MAX_ACCESSOR = 67108864;
+    _SR_GC_MAX_TOTAL = 268435456;
+}
+
+# The position of e among the sc strictly increasing sparse indices of componentType ict at ip, or −1.
+#must_use
+fn _sr_gc_sfind(ip, ict, sc, e): i64 {
+    var isz = _sr_gc_csize(ict);
+    var lo = 0;
+    var hi = sc;
+    while (lo < hi) {
+        var mid = (lo + hi) / 2;
+        var x = _sr_gc_comp(ip + mid * isz, ict);
+        if (x == e) { return mid; }
+        if (x < e) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return 0 - 1;
+}
+
+# Component i (element i / components, component i % components) of accessor ai, raw (an integer, or f32 bits), read
+# in place from its views (_sr_gc_read): the sparse value when a sparse index names the element, else the view's, else
+# zero (no bufferView).
+#must_use
+fn _sr_gc_get(ai, i): i64 {
     var ct = load64(_sr_gc_act + ai * 8);
     var t = load64(_sr_gc_at + ai * 8);
     var nc = _sr_gc_ncomp(t);
-    var e = 0;
-    while (e < cnt) {
-        var k = 0;
-        while (k < nc) {
-            store64(dst + (e * nc + k) * 8, _sr_gc_comp(vp + off + e * st + _sr_gc_coff(ct, t, k), ct));
-            k = k + 1;
-        }
-        e = e + 1;
+    var e = i / nc;
+    var co = _sr_gc_coff(ct, t, i % nc);
+    var d = _sr_gc_ad + ai * 48;
+    var sc = load64(d + 16);
+    if (sc > 0) {
+        var j = _sr_gc_sfind(load64(d + 24), load64(d + 32), sc, e);
+        if (j >= 0) { return _sr_gc_comp(load64(d + 40) + j * _sr_gc_esize(ct, t) + co, ct); }
     }
-    return 0;
+    var p = load64(d);
+    if (p == 0) { return 0; }
+    return _sr_gc_comp(p + e * load64(d + 8) + co, ct);
 }
 
-# Accessor ai's elements (sparse applied) into _sr_gc_el: 1, 0 when a view it reads is unavailable, or −1 after a
-# failure (sparse indices not strictly increasing or past count, an accessor too large to read).
+# Accessor ai's data, read in place: its descriptor in _sr_gc_ad and 1 in _sr_gc_el, and 1; 0 when a view it reads is
+# unavailable; −1 after a failure (sparse indices not strictly increasing or past count, more than this loader reads).
+# Nothing proportional to the count is allocated (2.0.1 audit H3: each accessor was copied as i64 components, an
+# accessor without a bufferView as zeros, so a 153-byte document took a gigabyte).
 fn _sr_gc_read(ai): i64 {
     var a = _sr_gl_item(SR_GL_C_ACCESSORS, ai);
     var ct = load64(_sr_gc_act + ai * 8);
@@ -1671,47 +1738,39 @@ fn _sr_gc_read(ai): i64 {
     var cnt = load64(_sr_gc_ac + ai * 8);
     var nc = _sr_gc_ncomp(t);
     var size = _sr_gc_esize(ct, t);
-    if (cnt > 67108864 / nc) {
+    if (cnt > _SR_GC_MAX_ACCESSOR / nc || cnt * nc > _SR_GC_MAX_TOTAL - _sr_gc_ncs) {
         _sr_gl_fail("an accessor too large for this loader to read");
         return 0 - 1;
     }
-    var dst = alloc_via(_sr_gl_arena, cnt * nc * 8 + 8);
-    if (dst == 0) {
-        _sr_gl_fail("out of memory");
-        return 0 - 1;
-    }
+    _sr_gc_ncs = _sr_gc_ncs + cnt * nc;
+    var d = _sr_gc_ad + ai * 48;
+    memset(d, 0, 48);
     var bv = _sr_jg(a, "bufferView");
     if (bv != 0) {
-        var vi = bayan_json_v_int(bv);
+        var vi = _sr_jint(bv);
         var vp = _sr_gc_view(vi);
         if (vp == 0) { return 0; }
         var st = _sr_jint_or(_sr_gl_item(SR_GL_C_VIEWS, vi), "byteStride", 0);
         if (st == 0) { st = size; }
-        _sr_gc_fill(ai, dst, vp, _sr_jint_or(a, "byteOffset", 0), st, cnt);
-    } else {
-        var z = 0;
-        while (z < cnt * nc) {
-            store64(dst + z * 8, 0);
-            z = z + 1;
-        }
+        store64(d, vp + _sr_jint_or(a, "byteOffset", 0));
+        store64(d + 8, st);
     }
     var sp = _sr_jg(a, "sparse");
     if (sp != 0) {
-        var sc = bayan_json_v_int(_sr_jg(sp, "count"));
+        var sc = _sr_jint(_sr_jg(sp, "count"));
         var si = _sr_jg(sp, "indices");
         var sv = _sr_jg(sp, "values");
-        var ip = _sr_gc_view(bayan_json_v_int(_sr_jg(si, "bufferView")));
+        var ip = _sr_gc_view(_sr_jint(_sr_jg(si, "bufferView")));
         if (ip == 0) { return 0; }
-        var vp2 = _sr_gc_view(bayan_json_v_int(_sr_jg(sv, "bufferView")));
+        var vp2 = _sr_gc_view(_sr_jint(_sr_jg(sv, "bufferView")));
         if (vp2 == 0) { return 0; }
-        var ict = bayan_json_v_int(_sr_jg(si, "componentType"));
+        var ict = _sr_jint(_sr_jg(si, "componentType"));
         var isz = _sr_gc_csize(ict);
-        var ioff = _sr_jint_or(si, "byteOffset", 0);
-        var voff = _sr_jint_or(sv, "byteOffset", 0);
+        ip = ip + _sr_jint_or(si, "byteOffset", 0);
         var prev = 0 - 1;
         var j = 0;
         while (j < sc) {
-            var x = _sr_gc_comp(ip + ioff + j * isz, ict);
+            var x = _sr_gc_comp(ip + j * isz, ict);
             if (x <= prev) {
                 _sr_gl_fail("an accessor's sparse indices don't strictly increase");
                 return 0 - 1;
@@ -1721,15 +1780,14 @@ fn _sr_gc_read(ai): i64 {
                 return 0 - 1;
             }
             prev = x;
-            var k = 0;
-            while (k < nc) {
-                store64(dst + (x * nc + k) * 8, _sr_gc_comp(vp2 + voff + j * size + _sr_gc_coff(ct, t, k), ct));
-                k = k + 1;
-            }
             j = j + 1;
         }
+        store64(d + 16, sc);
+        store64(d + 24, ip);
+        store64(d + 32, ict);
+        store64(d + 40, vp2 + _sr_jint_or(sv, "byteOffset", 0));
     }
-    store64(_sr_gc_el + ai * 8, dst);
+    store64(_sr_gc_el + ai * 8, 1);
     return 1;
 }
 
@@ -1748,7 +1806,6 @@ fn _sr_gc_fin(x): i64 {
 # after rounding the JSON value to f32).
 fn _sr_gc_bounds(ai): i64 {
     var a = _sr_gl_item(SR_GL_C_ACCESSORS, ai);
-    var el = load64(_sr_gc_el + ai * 8);
     var ct = load64(_sr_gc_act + ai * 8);
     var nc = _sr_gc_ncomp(load64(_sr_gc_at + ai * 8));
     var cnt = load64(_sr_gc_ac + ai * 8);
@@ -1759,10 +1816,10 @@ fn _sr_gc_bounds(ai): i64 {
         var c = 0;
         while (arr != 0 && c < nc) {
             var jv = _sr_jat(arr, c);
-            var best = load64(el + c * 8);
+            var best = _sr_gc_get(ai, c);
             var e = 0;
             while (e < cnt) {
-                var x = load64(el + (e * nc + c) * 8);
+                var x = _sr_gc_get(ai, e * nc + c);
                 if (ct == 5126) {
                     if (_sr_gc_nan(x) == 1) { return _sr_gl_fail("an accessor with min or max holds a NaN"); }
                     if (w == 0 && _sr_f32_lt(x, best) == 1) { best = x; }
@@ -1813,7 +1870,7 @@ fn _sr_gc_accessors(): i64 {
         var size = _sr_gc_esize(ct, t);
         var bv = _sr_jg(a, "bufferView");
         if (bv != 0) {
-            var v = _sr_gl_item(SR_GL_C_VIEWS, bayan_json_v_int(bv));
+            var v = _sr_gl_item(SR_GL_C_VIEWS, _sr_jint(bv));
             var off = _sr_jint_or(a, "byteOffset", 0);
             var voff = _sr_jint_or(v, "byteOffset", 0);
             var st0 = _sr_jint_or(v, "byteStride", 0);
@@ -1822,7 +1879,7 @@ fn _sr_gc_accessors(): i64 {
             if (off % cs != 0 || voff % cs != 0) {
                 return _sr_gl_fail("an accessor's offset is not a multiple of its component");
             }
-            if (off + (cnt - 1) * st + size > bayan_json_v_int(_sr_jg(v, "byteLength"))) {
+            if (_sr_gc_fits(off, cnt, st, size, _sr_jint(_sr_jg(v, "byteLength"))) == 0) {
                 return _sr_gl_fail("an accessor runs past its buffer view");
             }
             if (st0 != 0 && st0 < size) { return _sr_gl_fail("an accessor's byteStride is below its element size"); }
@@ -1832,13 +1889,13 @@ fn _sr_gc_accessors(): i64 {
         }
         var sp = _sr_jg(a, "sparse");
         if (sp != 0) {
-            var sc = bayan_json_v_int(_sr_jg(sp, "count"));
+            var sc = _sr_jint(_sr_jg(sp, "count"));
             if (sc > cnt) { return _sr_gl_fail("an accessor's sparse count exceeds its count"); }
             var si = _sr_jg(sp, "indices");
             var sv = _sr_jg(sp, "values");
-            var isz = _sr_gc_csize(bayan_json_v_int(_sr_jg(si, "componentType")));
-            var iv = _sr_gl_item(SR_GL_C_VIEWS, bayan_json_v_int(_sr_jg(si, "bufferView")));
-            var vv = _sr_gl_item(SR_GL_C_VIEWS, bayan_json_v_int(_sr_jg(sv, "bufferView")));
+            var isz = _sr_gc_csize(_sr_jint(_sr_jg(si, "componentType")));
+            var iv = _sr_gl_item(SR_GL_C_VIEWS, _sr_jint(_sr_jg(si, "bufferView")));
+            var vv = _sr_gl_item(SR_GL_C_VIEWS, _sr_jint(_sr_jg(sv, "bufferView")));
             var ioff = _sr_jint_or(si, "byteOffset", 0);
             var voff2 = _sr_jint_or(sv, "byteOffset", 0);
             if (ioff % isz != 0 || _sr_jint_or(iv, "byteOffset", 0) % isz != 0) {
@@ -1847,10 +1904,10 @@ fn _sr_gc_accessors(): i64 {
             if (voff2 % cs != 0 || _sr_jint_or(vv, "byteOffset", 0) % cs != 0) {
                 return _sr_gl_fail("an accessor's sparse values are misaligned");
             }
-            if (ioff + sc * isz > bayan_json_v_int(_sr_jg(iv, "byteLength"))) {
+            if (_sr_gc_fits(ioff, sc, isz, isz, _sr_jint(_sr_jg(iv, "byteLength"))) == 0) {
                 return _sr_gl_fail("an accessor's sparse indices run past their view");
             }
-            if (voff2 + sc * size > bayan_json_v_int(_sr_jg(vv, "byteLength"))) {
+            if (_sr_gc_fits(voff2, sc, size, size, _sr_jint(_sr_jg(vv, "byteLength"))) == 0) {
                 return _sr_gl_fail("an accessor's sparse values run past their view");
             }
         }
@@ -1968,7 +2025,7 @@ fn _sr_gc_finite(ai): i64 {
     var n = load64(_sr_gc_ac + ai * 8) * _sr_gc_ncomp(load64(_sr_gc_at + ai * 8));
     var i = 0;
     while (i < n) {
-        if (_sr_gc_fin(load64(el + i * 8)) == 0) { return 0; }
+        if (_sr_gc_fin(_sr_gc_get(ai, i)) == 0) { return 0; }
         i = i + 1;
     }
     return 1;
@@ -1995,14 +2052,13 @@ fn _sr_gc_weights(ja, wa, np): i64 {
         var ns = 0;
         k = 0;
         while (k < np) {
-            var jel = load64(_sr_gc_el + load64(ja + k * 8) * 8);
+            var jai = load64(ja + k * 8);
             var wi = load64(wa + k * 8);
-            var wel = load64(_sr_gc_el + wi * 8);
             var wct = load64(_sr_gc_act + wi * 8);
             var c = 0;
             while (c < 4) {
-                var jc = load64(jel + (vtx * 4 + c) * 8);
-                var wc = load64(wel + (vtx * 4 + c) * 8);
+                var jc = _sr_gc_get(jai, vtx * 4 + c);
+                var wc = _sr_gc_get(wi, vtx * 4 + c);
                 var nz = 0;
                 if (wct == 5126) {
                     if ((wc & 0x7FFFFFFF) != 0) { nz = 1; }
@@ -2050,7 +2106,7 @@ fn _sr_gc_primitive(p, ntp): i64 {
     while (i < na) {
         var kind = _sr_gl_semantic(bayan_json_v_obj_key(at, i));
         var set = _sr_gl_sem_set;
-        var ai = bayan_json_v_int(bayan_json_v_obj_val(at, i));
+        var ai = _sr_jint(bayan_json_v_obj_val(at, i));
         if (kind < 0) { return _sr_gl_fail("an attribute's indexed semantic has no valid index"); }
         var cnt = load64(_sr_gc_ac + ai * 8);
         if (nverts >= 0 && cnt != nverts) { return _sr_gl_fail("a primitive's attribute accessors differ in count"); }
@@ -2066,7 +2122,7 @@ fn _sr_gc_primitive(p, ntp): i64 {
             var e = 0;
             if (kind == 3 && el != 0) {
                 while (e < cnt) {
-                    if ((load64(el + (e * 4 + 3) * 8) & 0x7FFFFFFF) != 0x3F800000) {
+                    if ((_sr_gc_get(ai, e * 4 + 3) & 0x7FFFFFFF) != 0x3F800000) {
                         return _sr_gl_fail("a TANGENT w that is not ±1");
                     }
                     e = e + 1;
@@ -2076,7 +2132,7 @@ fn _sr_gc_primitive(p, ntp): i64 {
             if (kind == 4 && set == 0 && el != 0 && load64(_sr_gc_act + ai * 8) == 5126) {
                 e = 0;
                 while (e < cnt * nc) {
-                    var x = load64(el + e * 8);
+                    var x = _sr_gc_get(ai, e);
                     if (_sr_f32_lt(x, 0) == 1 || _sr_f32_lt(0x3F800000, x) == 1) {
                         return _sr_gl_fail("a COLOR_0 component outside [0, 1]");
                     }
@@ -2086,7 +2142,7 @@ fn _sr_gc_primitive(p, ntp): i64 {
             if (kind == 7 && el != 0 && load64(_sr_gc_act + ai * 8) == 5126) {
                 e = 0;
                 while (e < cnt * nc) {
-                    if (_sr_f32_lt(load64(el + e * 8), 0) == 1) { return _sr_gl_fail("a negative weight"); }
+                    if (_sr_f32_lt(_sr_gc_get(ai, e), 0) == 1) { return _sr_gl_fail("a negative weight"); }
                     e = e + 1;
                 }
             }
@@ -2113,7 +2169,7 @@ fn _sr_gc_primitive(p, ntp): i64 {
     var n = nverts;
     var ix = _sr_jg(p, "indices");
     if (ix != 0) {
-        var ii = bayan_json_v_int(ix);
+        var ii = _sr_jint(ix);
         var ict = load64(_sr_gc_act + ii * 8);
         if (load64(_sr_gc_at + ii * 8) != _SR_GT_SCALAR || _sr_gc_class(ii) != 3) {
             return _sr_gl_fail("an indices accessor is not unsigned integer scalars");
@@ -2125,7 +2181,7 @@ fn _sr_gc_primitive(p, ntp): i64 {
         n = load64(_sr_gc_ac + ii * 8);
         var q = 0;
         while (iel != 0 && q < n) {
-            var v = load64(iel + q * 8);
+            var v = _sr_gc_get(ii, q);
             if (v >= nverts) { return _sr_gl_fail("an index past the vertex count"); }
             if (v == restart) { return _sr_gl_fail("a primitive restart index"); }
             q = q + 1;
@@ -2151,7 +2207,7 @@ fn _sr_gc_primitive(p, ntp): i64 {
             var k = 0;
             while (k < bayan_json_v_obj_len(tt)) {
                 var name = bayan_json_v_obj_key(tt, k);
-                var tai = bayan_json_v_int(bayan_json_v_obj_val(tt, k));
+                var tai = _sr_jint(bayan_json_v_obj_val(tt, k));
                 if (bayan_json_v_obj_get_by_str(at, name) == 0) {
                     return _sr_gl_fail("a morph target's semantic is not among the attributes");
                 }
@@ -2278,23 +2334,49 @@ fn _sr_gc_nodes(): i64 {
         var ch = _sr_jg(_sr_gl_item(SR_GL_C_NODES, i), "children");
         var k = 0;
         while (ch != 0 && k < _sr_jlen(ch)) {
-            var c = bayan_json_v_int(_sr_jat(ch, k));
+            var c = _sr_jint(_sr_jat(ch, k));
             if (load64(_sr_gc_par + c * 8) >= 0) { return _sr_gl_fail("a node has two parents"); }
             store64(_sr_gc_par + c * 8, i);
             k = k + 1;
         }
         i = i + 1;
     }
+    # Each node's root, each node walked once (the 2.0.1 audit's M1: a walk from every node to its root was quadratic
+    # in a chain): a walk stops at a root or at a node whose root is known, and meeting a node of the walk itself is a
+    # cycle (no node has two parents by now).
+    var st = alloc_via(_sr_gl_arena, nn * 8 + 8);
+    var path = alloc_via(_sr_gl_arena, nn * 8 + 8);
+    if (st == 0 || path == 0) { return _sr_gl_fail("out of memory"); }
+    memset(st, 0, nn * 8 + 8);
     i = 0;
     while (i < nn) {
         var x = i;
-        var steps = 0;
-        while (load64(_sr_gc_par + x * 8) >= 0) {
-            x = load64(_sr_gc_par + x * 8);
-            steps = steps + 1;
-            if (steps > nn) { return _sr_gl_fail("the node hierarchy has a cycle"); }
+        var np = 0;
+        var r = 0 - 1;
+        while (r < 0) {
+            var sx = load64(st + x * 8);
+            if (sx == 2) {
+                r = load64(_sr_gc_rt + x * 8);
+            } elif (sx == 1) {
+                return _sr_gl_fail("the node hierarchy has a cycle");
+            } else {
+                store64(st + x * 8, 1);
+                store64(path + np * 8, x);
+                np = np + 1;
+                var px = load64(_sr_gc_par + x * 8);
+                if (px < 0) {
+                    r = x;
+                } else {
+                    x = px;
+                }
+            }
         }
-        store64(_sr_gc_rt + i * 8, x);
+        var w = 0;
+        while (w < np) {
+            store64(_sr_gc_rt + load64(path + w * 8) * 8, r);
+            store64(st + load64(path + w * 8) * 8, 2);
+            w = w + 1;
+        }
         i = i + 1;
     }
     i = 0;
@@ -2302,7 +2384,7 @@ fn _sr_gc_nodes(): i64 {
         var sn = _sr_jg(_sr_gl_item(SR_GL_C_SCENES, i), "nodes");
         var k2 = 0;
         while (sn != 0 && k2 < _sr_jlen(sn)) {
-            if (load64(_sr_gc_par + bayan_json_v_int(_sr_jat(sn, k2)) * 8) >= 0) {
+            if (load64(_sr_gc_par + _sr_jint(_sr_jat(sn, k2)) * 8) >= 0) {
                 return _sr_gl_fail("a scene's node is not a root");
             }
             k2 = k2 + 1;
@@ -2334,7 +2416,7 @@ fn _sr_gc_nodes(): i64 {
         }
         var me = _sr_jg(nd, "mesh");
         var w = _sr_jg(nd, "weights");
-        if (me != 0 && w != 0 && _sr_jlen(w) != load64(_sr_gc_mt + bayan_json_v_int(me) * 8)) {
+        if (me != 0 && w != 0 && _sr_jlen(w) != load64(_sr_gc_mt + _sr_jint(me) * 8)) {
             return _sr_gl_fail("a node's weights don't match its mesh's morph targets");
         }
         i = i + 1;
@@ -2360,7 +2442,7 @@ fn _sr_gc_in_scene(x, si): i64 {
     var r = load64(_sr_gc_rt + x * 8);
     var k = 0;
     while (sn != 0 && k < _sr_jlen(sn)) {
-        if (bayan_json_v_int(_sr_jat(sn, k)) == r) { return 1; }
+        if (_sr_jint(_sr_jat(sn, k)) == r) { return 1; }
         k = k + 1;
     }
     return 0;
@@ -2374,20 +2456,20 @@ fn _sr_gc_skins(): i64 {
         var sk = _sr_gl_item(SR_GL_C_SKINS, s);
         var js = _sr_jg(sk, "joints");
         var nj = _sr_jlen(js);
-        var r0 = load64(_sr_gc_rt + bayan_json_v_int(_sr_jat(js, 0)) * 8);
+        var r0 = load64(_sr_gc_rt + _sr_jint(_sr_jat(js, 0)) * 8);
         var skel = _sr_jg(sk, "skeleton");
         var q = 0;
         while (q < nj) {
-            var j = bayan_json_v_int(_sr_jat(js, q));
+            var j = _sr_jint(_sr_jat(js, q));
             if (load64(_sr_gc_rt + j * 8) != r0) { return _sr_gl_fail("a skin's joints have no common ancestor"); }
-            if (skel != 0 && _sr_gc_above(bayan_json_v_int(skel), j) == 0) {
+            if (skel != 0 && _sr_gc_above(_sr_jint(skel), j) == 0) {
                 return _sr_gl_fail("a skin's skeleton is not every joint's ancestor");
             }
             q = q + 1;
         }
         var ib = _sr_jg(sk, "inverseBindMatrices");
         if (ib != 0) {
-            var ai = bayan_json_v_int(ib);
+            var ai = _sr_jint(ib);
             if (load64(_sr_gc_at + ai * 8) != _SR_GT_MAT4 || _sr_gc_class(ai) != 1) {
                 return _sr_gl_fail("a skin's inverseBindMatrices are not float MAT4");
             }
@@ -2397,16 +2479,16 @@ fn _sr_gc_skins(): i64 {
             while (el != 0 && q < nj) {
                 var c = 0;
                 while (c < 16) {
-                    if (_sr_gc_fin(load64(el + (q * 16 + c) * 8)) == 0) {
+                    if (_sr_gc_fin(_sr_gc_get(ai, q * 16 + c)) == 0) {
                         return _sr_gl_fail("a bind matrix that isn't finite");
                     }
                     c = c + 1;
                 }
                 var z = 0;
-                if ((load64(el + (q * 16 + 3) * 8) & 0x7FFFFFFF) != 0) { z = 1; }
-                if ((load64(el + (q * 16 + 7) * 8) & 0x7FFFFFFF) != 0) { z = 1; }
-                if ((load64(el + (q * 16 + 11) * 8) & 0x7FFFFFFF) != 0) { z = 1; }
-                if (load64(el + (q * 16 + 15) * 8) != 0x3F800000) { z = 1; }
+                if ((_sr_gc_get(ai, q * 16 + 3) & 0x7FFFFFFF) != 0) { z = 1; }
+                if ((_sr_gc_get(ai, q * 16 + 7) & 0x7FFFFFFF) != 0) { z = 1; }
+                if ((_sr_gc_get(ai, q * 16 + 11) & 0x7FFFFFFF) != 0) { z = 1; }
+                if (_sr_gc_get(ai, q * 16 + 15) != 0x3F800000) { z = 1; }
                 if (z == 1) { return _sr_gl_fail("a bind matrix's last row is not (0, 0, 0, 1)"); }
                 q = q + 1;
             }
@@ -2418,9 +2500,9 @@ fn _sr_gc_skins(): i64 {
         var nd = _sr_gl_item(SR_GL_C_NODES, ni);
         var sv = _sr_jg(nd, "skin");
         if (sv != 0) {
-            var js2 = _sr_jg(_sr_gl_item(SR_GL_C_SKINS, bayan_json_v_int(sv)), "joints");
+            var js2 = _sr_jg(_sr_gl_item(SR_GL_C_SKINS, _sr_jint(sv)), "joints");
             var nj2 = _sr_jlen(js2);
-            var prims = _sr_jg(_sr_gl_item(SR_GL_C_MESHES, bayan_json_v_int(_sr_jg(nd, "mesh"))), "primitives");
+            var prims = _sr_jg(_sr_gl_item(SR_GL_C_MESHES, _sr_jint(_sr_jg(nd, "mesh"))), "primitives");
             var pj = 0;
             while (pj < _sr_jlen(prims)) {
                 var at = _sr_jg(_sr_jat(prims, pj), "attributes");
@@ -2430,11 +2512,11 @@ fn _sr_gc_skins(): i64 {
                 var k = 0;
                 while (k < bayan_json_v_obj_len(at)) {
                     if (_sr_gl_semantic(bayan_json_v_obj_key(at, k)) == 6) {
-                        var ai2 = bayan_json_v_int(bayan_json_v_obj_val(at, k));
+                        var ai2 = _sr_jint(bayan_json_v_obj_val(at, k));
                         var jel = load64(_sr_gc_el + ai2 * 8);
                         var e = 0;
                         while (jel != 0 && e < load64(_sr_gc_ac + ai2 * 8) * 4) {
-                            if (load64(jel + e * 8) >= nj2) {
+                            if (_sr_gc_get(ai2, e) >= nj2) {
                                 return _sr_gl_fail("a joint index past its skin's joints");
                             }
                             e = e + 1;
@@ -2449,7 +2531,7 @@ fn _sr_gc_skins(): i64 {
                 if (_sr_gc_in_scene(ni, sc) == 1) {
                     var q2 = 0;
                     while (q2 < nj2) {
-                        if (_sr_gc_in_scene(bayan_json_v_int(_sr_jat(js2, q2)), sc) == 0) {
+                        if (_sr_gc_in_scene(_sr_jint(_sr_jat(js2, q2)), sc) == 0) {
                             return _sr_gl_fail("a skinned node's joints are outside its scene");
                         }
                         q2 = q2 + 1;
@@ -2466,15 +2548,20 @@ fn _sr_gc_skins(): i64 {
 # ── animations (§3.11) ────────────────────────────────────────────────────────────────
 
 fn _sr_gc_animations(): i64 {
+    # Per node: 16 × the last animation (plus one) whose channels targeted it, plus the paths they targeted (a bit
+    # each), so a property targeted twice is found in a channel's time (the 2.0.1 audit's M1: each channel was
+    # compared with every earlier one).
+    var nn = _sr_gl_n(SR_GL_C_NODES);
+    var tgt = alloc_via(_sr_gl_arena, nn * 8 + 8);
+    if (tgt == 0) { return _sr_gl_fail("out of memory"); }
+    memset(tgt, 0, nn * 8 + 8);
     var ai = 0;
     while (ai < _sr_gl_n(SR_GL_C_ANIMATIONS)) {
         var an = _sr_gl_item(SR_GL_C_ANIMATIONS, ai);
         var cs = _sr_jg(an, "channels");
         var ss = _sr_jg(an, "samplers");
         var nc = _sr_jlen(cs);
-        var keys = alloc_via(_sr_gl_arena, nc * 8 + 8);
-        if (keys == 0) { return _sr_gl_fail("out of memory"); }
-        var nk = 0;
+        var gen = (ai + 1) * 16;
         var c = 0;
         while (c < nc) {
             var ch = _sr_jat(cs, c);
@@ -2482,27 +2569,23 @@ fn _sr_gc_animations(): i64 {
             var nv = _sr_jg(tg, "node");
             c = c + 1;
             if (nv == 0) { continue; }
-            var node = bayan_json_v_int(nv);
+            var node = _sr_jint(nv);
             var path = _sr_gc_path_of(_sr_jg(tg, "path"));
-            var key = node * 4 + path;
-            var q = 0;
-            while (q < nk) {
-                if (load64(keys + q * 8) == key) { return _sr_gl_fail("an animation targets a property twice"); }
-                q = q + 1;
-            }
-            store64(keys + nk * 8, key);
-            nk = nk + 1;
+            var tv = load64(tgt + node * 8);
+            if (tv - (tv & 15) != gen) { tv = gen; }
+            if ((tv & (1 << path)) != 0) { return _sr_gl_fail("an animation targets a property twice"); }
+            store64(tgt + node * 8, tv | (1 << path));
             var nd = _sr_gl_item(SR_GL_C_NODES, node);
             var morph = 0;
             var me = _sr_jg(nd, "mesh");
-            if (me != 0) { morph = load64(_sr_gc_mt + bayan_json_v_int(me) * 8); }
+            if (me != 0) { morph = load64(_sr_gc_mt + _sr_jint(me) * 8); }
             if (path == 3) {
                 if (morph == 0) { return _sr_gl_fail("weights animated on a node without morph targets"); }
             } elif (_sr_jg(nd, "matrix") != 0) {
                 return _sr_gl_fail("a node with a matrix is animated");
             }
-            var sm = _sr_jat(ss, bayan_json_v_int(_sr_jg(ch, "sampler")));
-            var oa = bayan_json_v_int(_sr_jg(sm, "output"));
+            var sm = _sr_jat(ss, _sr_jint(_sr_jg(ch, "sampler")));
+            var oa = _sr_jint(_sr_jg(sm, "output"));
             var ot = load64(_sr_gc_at + oa * 8);
             var oc = _sr_gc_class(oa);
             var ok = 0;
@@ -2512,7 +2595,7 @@ fn _sr_gc_animations(): i64 {
             if (ok == 0) { return _sr_gl_fail("an animation output's type doesn't suit its path"); }
             var width = 1;
             if (path == 3) { width = morph; }
-            var need = load64(_sr_gc_ac + bayan_json_v_int(_sr_jg(sm, "input")) * 8) * width;
+            var need = load64(_sr_gc_ac + _sr_jint(_sr_jg(sm, "input")) * 8) * width;
             if (_sr_jstr_is(_sr_jg(sm, "interpolation"), "CUBICSPLINE") == 1) { need = need * 3; }
             if (load64(_sr_gc_ac + oa * 8) != need) {
                 return _sr_gl_fail("an animation output's count doesn't match its keyframes");
@@ -2521,7 +2604,7 @@ fn _sr_gc_animations(): i64 {
         var s = 0;
         while (s < _sr_jlen(ss)) {
             var sm2 = _sr_jat(ss, s);
-            var ia = bayan_json_v_int(_sr_jg(sm2, "input"));
+            var ia = _sr_jint(_sr_jg(sm2, "input"));
             var iacc = _sr_gl_item(SR_GL_C_ACCESSORS, ia);
             if (load64(_sr_gc_at + ia * 8) != _SR_GT_SCALAR || _sr_gc_class(ia) != 1) {
                 return _sr_gl_fail("an animation input is not float scalars");
@@ -2533,10 +2616,10 @@ fn _sr_gc_animations(): i64 {
             var cnt = load64(_sr_gc_ac + ia * 8);
             var e = 0;
             while (el != 0 && e < cnt) {
-                var x = load64(el + e * 8);
+                var x = _sr_gc_get(ia, e);
                 if (_sr_gc_fin(x) == 0) { return _sr_gl_fail("an animation time that isn't finite"); }
                 if (_sr_f32_lt(x, 0) == 1) { return _sr_gl_fail("a negative animation time"); }
-                if (e > 0 && _sr_f32_le(x, load64(el + (e - 1) * 8)) == 1) {
+                if (e > 0 && _sr_f32_le(x, _sr_gc_get(ia, e - 1)) == 1) {
                     return _sr_gl_fail("animation times that don't strictly increase");
                 }
                 e = e + 1;
@@ -2544,7 +2627,7 @@ fn _sr_gc_animations(): i64 {
             if (_sr_jstr_is(_sr_jg(sm2, "interpolation"), "CUBICSPLINE") == 1 && cnt < 2) {
                 return _sr_gl_fail("a CUBICSPLINE sampler with one keyframe");
             }
-            if (_sr_gc_finite(bayan_json_v_int(_sr_jg(sm2, "output"))) == 0) {
+            if (_sr_gc_finite(_sr_jint(_sr_jg(sm2, "output"))) == 0) {
                 return _sr_gl_fail("animation output data that isn't finite");
             }
             s = s + 1;
@@ -2606,7 +2689,7 @@ fn _sr_gc_materials(): i64 {
             var p = _sr_jat(prims, pj);
             var mv = _sr_jg(p, "material");
             if (mv != 0) {
-                var m = _sr_gl_item(SR_GL_C_MATERIALS, bayan_json_v_int(mv));
+                var m = _sr_gl_item(SR_GL_C_MATERIALS, _sr_jint(mv));
                 var at = _sr_jg(p, "attributes");
                 var pbr = _sr_jg(m, "pbrMetallicRoughness");
                 var ok = 1;
@@ -2632,6 +2715,9 @@ fn _sr_gc_materials(): i64 {
 # sr_gltf_last_error().
 fn _sr_gl_validate(): i64 {
     _sr_gc_used = 0;
+    _sr_gc_seen = 0;
+    _sr_gc_seen_n = 0;
+    _sr_gc_seen_g = 0;
     if (_sr_gc_schema() == 0) { return 0; }
     if (_sr_gc_asset() == 0) { return 0; }
     if (_sr_gc_buffers() == 0) { return 0; }

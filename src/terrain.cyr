@@ -167,11 +167,13 @@ fn sr_generate_terrain(config, heights, n, a, out) {
     return _sr_terrain_set(out, load64(mp), load64(mp + 8), load64(mp + 16), load64(mp + 24));
 }
 
-# A zero height map for a width × depth terrain: (width + 1)·(depth + 1) f32 zeros allocated from a, or 0. Mirrors
-# `flat_heightmap` (its length is (width + 1)·(depth + 1)).
+# A zero height map for a width × depth terrain: (width + 1)·(depth + 1) f32 zeros allocated from a, or 0 (also when
+# the size can't be allocated). Mirrors `flat_heightmap` (its length is (width + 1)·(depth + 1)).
 fn sr_flat_heightmap(width, depth, a): i64 {
-    var n = ((width & 0xFFFFFFFF) + 1) * ((depth & 0xFFFFFFFF) + 1);
-    var p = alloc_via(a, n * 4);
+    var n = _sr_size_mul((width & 0xFFFFFFFF) + 1, (depth & 0xFFFFFFFF) + 1);
+    var nb = _sr_size_mul(n, 4);
+    if (nb < 0) { return 0; }
+    var p = alloc_via(a, nb);
     if (p == 0) { return 0; }
     memset(p, 0, n * 4);
     return p;

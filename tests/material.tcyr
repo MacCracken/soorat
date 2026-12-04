@@ -20,6 +20,12 @@ fn main() {
     assert_eq(load64(&m + 24), 0x2222, "the bind group at 24, after the 16-byte factor at 8");
     assert_eq(SrMaterial_drop(0, 0), 0, "dropping none");
 
+    # 2.0.1 audit M8: a refused bind group (no context here) gave a material holding none.
+    test_group("cyrius: a refused bind group is no material");
+    var tx = fl_alloc(sizeof(SrTexture));
+    memset(tx, 0, sizeof(SrTexture));
+    assert_eq(SrMaterial_new(0, 1, tx, SR_COLOR_WHITE), 0, "0, the texture released");
+
     return assert_summary();
 }
 

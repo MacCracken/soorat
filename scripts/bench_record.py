@@ -97,6 +97,8 @@ EXTRA = {
     # The thermal renderers (M5 part c, the `thermo` profile) have no Rust bench.
     "thermo/grid_32x32": "M5 (`thermo`): a 32 × 32 ushma thermal grid as a heat-map mesh; no Rust bench",
     "thermo/flux_32x32": "M5 (`thermo`): a 32 × 32 ushma heat-flux field as arrows (3 lines each); no Rust bench",
+    "thermo/flux_uniform_32x32": "2.0.1 (audit M6): the same field with every flux (1/3, 1/7), each magnitude tying "
+                                 "the largest; no Rust bench",
     "thermo/network_32": "M5 (`thermo`): a 32-node ring network (correctly rounded cos and sin); no Rust bench",
     "thermo/profile_100": "M5 (`thermo`): a 100-sample temperature profile as 99 lines; no Rust bench",
     "thermo/cycle_2x100": "M5 (`thermo`): a cycle's T-s and P-v diagrams of 100 points each as lines; no Rust bench",

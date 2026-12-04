@@ -169,7 +169,9 @@ fn _sr_lut_q8(v: f64): i64 {
 # (0, 0, 0, 255) texels, as Rust's NaN did).
 fn sr_generate_brdf_lut(size, samples, a): i64 {
     var s = size & 0xFFFFFFFF;
-    var px = alloc_via(a, s * s * 4 + 8);
+    var nb = _sr_size_mul(_sr_size_mul(s, s), 4);
+    if (nb < 0) { return 0; }
+    var px = alloc_via(a, nb + 8);
     if (px == 0) { return 0; }
     var fs: f64 = f64_from(s);
     var h: f64 = 0.5;

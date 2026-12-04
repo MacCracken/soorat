@@ -160,6 +160,9 @@ struct SrMeshDrawParams {
 # slots, SR_DRAW_SLOT_STRIDE bytes apart (WebGPU's minimum uniform offset alignment), bound with a dynamic offset: so
 # meshes drawn in one pass each take their own model. Slot 0 is the one Rust's calls read and write (`update_camera`,
 # `draw`, `draw_into_pass`, `ShadowPipeline::render`), so they behave as Rust's do. The shaders are unchanged.
+# Only these uniforms have slots: the material, lights and shadow-pass uniforms are one buffer each, so values
+# written between draws recorded into one pass (before it is submitted) all read the last write; give such draws their
+# own passes, or the same values. Slots for them are on the 2.x roadmap (the 2.0.1 audit's L2).
 const SR_DRAW_SLOTS = 64;
 const SR_DRAW_SLOT_STRIDE = 256;
 

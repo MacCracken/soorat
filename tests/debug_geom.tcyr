@@ -105,6 +105,28 @@ fn main() {
     assert(SrLineBatch_is_empty(b) == 1, "-0 half-extent: nothing");
     SrLineBatch_drop(b);
 
+    # 2.0.1 audit L6: once the batch couldn't grow, the loops ran on: a grid of 2^31 lines a side took minutes.
+    test_group("cyrius: a batch that can't grow stops the loop");
+    var gb = SrLineBatch_new();
+    _sr_lb_fail_in = 2;
+    assert_eq(SrLineBatch_grid(gb, 0x4F000000, 0x3F800000, SR_COLOR_WHITE), 0,
+      "a grid of 2^31 lines a side: 0, at once");
+    assert_eq(SrLineBatch_line_count(gb), 8, "the 8 lines two growths hold");
+    var cpt: u8[12];
+    memset(&cpt, 0, 12);
+    SrLineBatch_clear(gb);
+    assert_eq(SrLineBatch_wire_circle(gb, &cpt, 0x3F800000, 0xFFFFFFFF, SR_COLOR_WHITE), 0,
+      "a circle of 2^32 - 1 segments");
+    _sr_lb_fail_in = 0 - 1;
+    SrLineBatch_drop(gb);
+
+    # 2.0.1 audit H4: (2^61 + 1) · 56 wraps to 56, one line's buffer recorded as room for 2^62 + 2 vertices.
+    test_group("cyrius: a capacity past i64 is refused");
+    assert_eq(SrLineBatch_with_capacity(2305843009213693953), 0, "2^61 + 1 lines");
+    var lb2 = SrLineBatch_with_capacity(4);
+    assert(lb2 != 0 && load64(lb2 + 16) == 8, "4 lines still allocate 8 vertices");
+    SrLineBatch_drop(lb2);
+
     return assert_summary();
 }
 

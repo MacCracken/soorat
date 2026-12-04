@@ -97,6 +97,87 @@ fn loads(name, out): i64 {
     return 1;
 }
 
+# sr_load_gltf_meshes on the JSON text a then b (BUF_MAX bytes at most), into out: its result.
+fn text_doc(a, b, out): i64 {
+    var la = strlen(a);
+    var lb = strlen(b);
+    memcpy(BUF, a, la);
+    memcpy(BUF + la, b, lb);
+    reset_via(A);
+    return sr_load_gltf_meshes(BUF, la + lb, A, out);
+}
+
+# Appends the C string x to the C string at d n times: d.
+fn t_cat(d, x, n): i64 {
+    var i = 0;
+    while (i < n) {
+        var l = strlen(d);
+        var lx = strlen(x);
+        memcpy(d + l, x, lx);
+        store8(d + l + lx, 0);
+        i = i + 1;
+    }
+    return d;
+}
+
+# The tail of a document whose head opens one float accessor: 3072 zero POSITIONs, and a mesh of 16 triangle-list
+# primitives on them, into d.
+fn t_many(d) {
+    store8(d, 0);
+    t_cat(d, "\"type\":\"VEC3\",\"count\":3072,\"min\":[0,0,0],\"max\":[0,0,0]}],\"meshes\":[{\"primitives\":[", 1);
+    t_cat(d, "{\"attributes\":{\"POSITION\":0}},", 15);
+    t_cat(d, "{\"attributes\":{\"POSITION\":0}}]}]}", 1);
+    return d;
+}
+
+# text_doc(a, b, out) on a fresh decode arena: the bytes of the arena's chunks afterwards (its high-water mark).
+fn fresh_arena_bytes(a, b, out): i64 {
+    _sr_gl_arena = 0;
+    text_doc(a, b, out);
+    return arena_capacity_total(allocator_state(_sr_gl_arena));
+}
+
+# Appends the decimal digits of k ≥ 0 at p: the address after them.
+fn t_digits(p, k): i64 {
+    var dg: u8[24];
+    var m = 0;
+    var c = k;
+    while (c > 0 || m == 0) {
+        dg[m] = 48 + c % 10;
+        c = c / 10;
+        m = m + 1;
+    }
+    while (m > 0) {
+        m = m - 1;
+        store8(p, dg[m]);
+        p = p + 1;
+    }
+    return p;
+}
+
+# Writes at d a document of n nodes (n ≥ 2), node k the parent of k + 1; the last one a leaf, or with cyc 1 node 0's
+# parent (a cycle). Its length.
+fn t_chain(d, n, cyc): i64 {
+    var h = "{\"asset\":{\"version\":\"2.0\"},\"scenes\":[{\"nodes\":[0]}],\"nodes\":[";
+    var p = d;
+    memcpy(p, h, strlen(h));
+    p = p + strlen(h);
+    var k = 0;
+    while (k < n - 1) {
+        memcpy(p, "{\"children\":[", 13);
+        p = t_digits(p + 13, k + 1);
+        memcpy(p, "]},", 3);
+        p = p + 3;
+        k = k + 1;
+    }
+    if (cyc == 1) {
+        memcpy(p, "{\"children\":[0]}]}", 18);
+        return p + 18 - d;
+    }
+    memcpy(p, "{}]}", 4);
+    return p + 4 - d;
+}
+
 # Runs the ported and Cyrius-only glTF tests.
 fn main() {
     alloc_init();
@@ -204,6 +285,68 @@ fn main() {
     assert(refused("spec_bad_alpha_cutoff_tiny_negative.glb", out) == 1, "an alphaCutoff of -1e-400, below 0");
     assert(loads("spec_ok_zfar_tiny_above.glb", out) == 1, "zfar 2.00000000000000000001 beyond znear 2");
     assert(refused("spec_bad_zfar_tiny_below.glb", out) == 1, "zfar 1.99999999999999999999 short of znear 2");
+
+    # 2.0.1 audit H1: a bound's sum past 2^63 wrapped and passed, and an integer written as a decimal was checked
+    # exactly but read as its binary64.
+    test_group("bounds_exact_past_2_63");
+    assert(refused("spec_bad_view_offset_wraps.glb", out) == 1, "a view at 2^63 - 8: its end wraps past i64");
+    assert(refused("spec_bad_accessor_offset_wraps.glb", out) == 1, "an accessor at 2^63 - 4");
+    assert(refused("spec_bad_sparse_indices_offset_wraps.glb", out) == 1, "sparse indices at 2^63 - 2");
+    assert(refused("spec_bad_sparse_values_offset_wraps.glb", out) == 1, "sparse values at 2^63 - 4");
+    assert(refused("spec_bad_view_offset_decimal_past.glb", out) == 1, "an offset 9007199254740993.0 (2^53 as f64)");
+    assert(loads("spec_ok_view_offset_decimal_fits.glb", out) == 1, "9007199254740992.0, the last that fits");
+    var tx = "{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"uri\":\"x.bin\",\"byteLength\":";
+    assert(text_doc(tx, "9.223372036854775807e18}]}", out) == 0, "i64::MAX written as a decimal loads");
+    assert(text_doc(tx, "9.223372036854775808e18}]}", out) == SR_ERR_MODEL, "one more is outside i64: refused");
+    assert(text_doc(tx, "1e19}]}", out) == SR_ERR_MODEL, "1e19: refused");
+    assert(text_doc(tx, "-9.223372036854775808e18}]}", out) == SR_ERR_MODEL, "-2^63 is an integer, below 1: refused");
+    assert(text_doc(tx, "4.0000000000000001e17}]}", out) == 0, "400000000000000010, read exactly, loads");
+
+    # 2.0.1 audit H3: the checks copied every accessor as i64 components (an accessor without a bufferView as zeros),
+    # and each primitive copied its accessors again. Each measured on a fresh decode arena: its chunks' total.
+    test_group("memory_bounded_by_the_data");
+    var hd = "{\"asset\":{\"version\":\"2.0\"},\"accessors\":[{\"componentType\":5126,\"type\":\"SCALAR\",";
+    assert(text_doc(hd, "\"min\":[0],\"max\":[0],\"count\":1048576}]}", out) == 0, "2^20 zeros checked");
+    assert(fresh_arena_bytes(hd, "\"min\":[0],\"max\":[0],\"count\":1048576}]}", out) < 262144,
+      "without 8 MiB of copies");
+    var hvec = "{\"asset\":{\"version\":\"2.0\"},\"accessors\":[{\"componentType\":5126,";
+    var many = alloc(1024);
+    t_many(many);
+    assert(fresh_arena_bytes(hvec, many, out) < 262144, "16 primitives on one 3072-vertex accessor: one copy");
+    assert(text_doc(hvec, many, out) == 0 && load64(out + 8) == 16, "16 meshes");
+    assert_eq(load64(load64(out) + 8), 3072, "of 3072 vertices");
+    var four = alloc(512);
+    t_cat(four, "\"count\":67108864},", 1);
+    t_cat(four, "{\"componentType\":5126,\"type\":\"SCALAR\",\"count\":67108864},", 3);
+    assert(text_doc(hd, t_cat(four, "{\"componentType\":5126,\"type\":\"SCALAR\",\"count\":1}]}", 1), out) ==
+      SR_ERR_MODEL, "2^28 + 1 components: past the loader's limit");
+    four = alloc(512);
+    t_cat(four, "\"count\":67108864},", 1);
+    t_cat(four, "{\"componentType\":5126,\"type\":\"SCALAR\",\"count\":67108864},", 2);
+    assert(text_doc(hd, t_cat(four, "{\"componentType\":5126,\"type\":\"SCALAR\",\"count\":67108864}]}", 1), out) == 0,
+      "2^28: loads, with nothing allocated for them");
+    var dim = "{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":4,\"uri\":\"data:application/";
+    var dim2 = "octet-stream;base64,AQIDBA==\"}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":4}],\"images\":[";
+    var ims = alloc(512);
+    t_cat(ims, dim2, 1);
+    t_cat(ims, "{\"bufferView\":0,\"mimeType\":\"image/png\"},", 2);
+    t_cat(ims, "{\"bufferView\":0,\"mimeType\":\"image/png\"}]}", 1);
+    assert(text_doc(dim, ims, out) == 0 && load64(out + 24) == 3, "three images on one view");
+    var ig = load64(out + 16);
+    assert(load64(ig) != 0 && load64(ig) == load64(ig + 16) && load64(ig) == load64(ig + 32), "share one copy");
+    assert(load64(ig + 8) == 4 && load32(load64(ig)) == 0x04030201, "of its 4 bytes");
+
+    # 2.0.1 audit M1: a table of every node per children array, and a walk from every node to its root, made a chain
+    # of nodes quadratic (30,000 took 900 MB).
+    test_group("hierarchy_linear_in_nodes");
+    var cl = t_chain(BUF, 20000, 0);
+    _sr_gl_arena = 0;
+    reset_via(A);
+    assert_eq(sr_load_gltf_meshes(BUF, cl, A, out), 0, "a chain of 20,000 nodes loads");
+    assert(arena_capacity_total(allocator_state(_sr_gl_arena)) < 33554432, "in under 32 MiB (it took 400 MB)");
+    cl = t_chain(BUF, 20000, 1);
+    reset_via(A);
+    assert_eq(sr_load_gltf_meshes(BUF, cl, A, out), SR_ERR_MODEL, "node 0 below the last: a cycle");
 
     test_group("json_text_check");
     assert(refused("raw_control.glb", out) == 1, "a raw control byte in a string (bayan reads it)");

@@ -1,4 +1,4 @@
-# mathx.cyr — Rust's f32 std semantics on top of the Cyrius builtins (M1 part b).
+# mathx.cyr — Rust's f32 std semantics on top of the Cyrius builtins (M1 part b), and checked size products (2.0.1).
 #
 # Port plan §9.1. An f32 is its bits in the low 32 bits of an i64 (ganita's convention). Each helper mirrors one std
 # f32 operation exactly as rustc 1.100 compiles it, where the stdlib or ganita's f32 tier differs:
@@ -233,4 +233,16 @@ fn _sr_f32_fmod(x, y): i64 {
     var p2: f64 = pb;
     var v: f64 = rv * p2;
     return f32_from(v) | (xb & 0x80000000);
+}
+
+# ── sizes ────────────────────────────────────────────────────────────────────────────
+
+# a · b as a size: the product when a and b are non-negative and it stays below 2^62 (past every allocator's limit),
+# else −1; a −1 operand gives −1, so products chain (`_sr_size_mul(_sr_size_mul(r, c), 6)`). A caller refuses a
+# negative size before it allocates (the 2.0.1 audit's H4: a wrapped product gave an undersized buffer).
+#must_use
+fn _sr_size_mul(a, b): i64 {
+    if (a < 0 || b < 0) { return 0 - 1; }
+    if (b != 0 && a > 4611686018427387904 / b) { return 0 - 1; }
+    return a * b;
 }

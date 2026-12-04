@@ -95,7 +95,7 @@ fn sp_types() {
     test_group("cyrius: the structs' sizes");
     assert_eq(sizeof(SrFrameStats), 12, "FrameStats: three u32");
     assert_eq(sizeof(SrSpriteBatchDrawParams), 40, "SpriteBatchDrawParams: five words");
-    assert_eq(sizeof(SrSpritePipeline), 48, "SpritePipeline");
+    assert_eq(sizeof(SrSpritePipeline), 72, "SpritePipeline, with draw's kept buffers (2.0.1)");
     assert_eq(sizeof(SrSpriteBuffers), 56, "SpriteBuffers");
 
     test_group("cyrius: buffers grow to the need or x1.5, whichever is more");

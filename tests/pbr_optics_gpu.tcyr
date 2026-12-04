@@ -20,6 +20,11 @@ fn main() {
     assert(is_err_result(t0) == 1 && v0 == SR_ERR_TEXTURE, "size 0: Err(Texture)");
     var t1, v1 = sr_create_brdf_lut_texture(0, 4, 8, a);
     assert(is_err_result(t1) == 1 && v1 == SR_ERR_TEXTURE, "no context: Err(Texture)");
+    # 2.0.1 audit M8: the size was checked only by the upload, after the LUT was generated (minutes for 8193²).
+    var t2, v2 = sr_create_brdf_lut_texture(0, 8193, 64, a);
+    assert(is_err_result(t2) == 1 && v2 == SR_ERR_TEXTURE, "past 8192: Err(Texture), before generating");
+    var t3, v3 = sr_create_brdf_lut_texture(0, 0 - 4, 8, a);
+    assert(is_err_result(t3) == 1 && v3 == SR_ERR_TEXTURE, "a negative size: Err(Texture)");
     return assert_summary();
 }
 

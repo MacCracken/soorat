@@ -101,6 +101,10 @@ fn main() {
     sr_generate_terrain(cfg(5, 0), 0, 0, A, M);
     assert(load64(M + 8) == 0, "0 deep: empty");
 
+    # 2.0.1 audit H4: 3340214413 · 1380655685 = 2^62 + 1, whose 4 bytes a sample wrap to 4.
+    test_group("cyrius: a height map past i64 is refused");
+    assert_eq(sr_flat_heightmap(3340214412, 1380655684, A), 0, "(w + 1)(d + 1) = 2^62 + 1");
+
     return assert_summary();
 }
 

@@ -45,7 +45,7 @@ fn main() {
     assert_eq(SrLinePipeline_draw(0, 0, 0, 0, b), 0, "draw: 0");
     assert_eq(SrLinePipeline_draw_into_pass(0, 0, 0, b), 0, "draw_into_pass: 0");
     SrLineBatch_drop(b);
-    assert_eq(sizeof(SrLinePipeline), 40, "SrLinePipeline: five words");
+    assert_eq(sizeof(SrLinePipeline), 56, "SrLinePipeline: seven words, with draw's kept buffer (2.0.1)");
     assert_eq(SrLinePipeline_drop(0, 0), 0, "dropping 0 is a no-op");
     return assert_summary();
 }

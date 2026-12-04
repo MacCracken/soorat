@@ -4,6 +4,16 @@
 > has no panics: a GPU call mabda refuses comes back as an error code (mabda records wgpu's validation errors rather
 > than aborting), glTF assets are checked against the specification and refused whole when invalid, and images decode
 > through chitra within a budget. `SECURITY.md` has 2.0's table.
+>
+> **2.0.1.** The first audit of the port ([2026-12-04-2.0.1-audit.md](../audit/2026-12-04-2.0.1-audit.md)) found
+> the Cyrius mechanisms' own failure modes:
+> - glTF bounds sums that wrapped past 2^63;
+> - documents a few hundred bytes long that demanded gigabytes, or time quadratic in their node count;
+> - image decodes that never freed;
+> - size products of caller-given counts that wrapped before an allocation.
+>
+> All are fixed, with regression tests. Accessor data is read in place, under a limit of 2^28 components a
+> document; the loader's output comes from the caller's allocator, which should be capped for untrusted assets.
 
 Soorat runs inside games, editors and visualization tools that load content
 they did not author. The relevant failure modes are crashes (panics, wgpu

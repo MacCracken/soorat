@@ -278,6 +278,27 @@ fn main() {
     _sr_xs_prodn(&acc, &fac, 1, 0);
     assert(_sr_xs_sign(&acc) == 1, "3·max − max·3 + 2^-149 > 0");
 
+    # 2.0.1 audit L5: a builder whose scratch couldn't be allocated returned 0 with out as it was.
+    test_group("cyrius: out is empty when an allocation fails");
+    var tiny = arena_allocator(64);
+    store64(M, 0x1234);
+    store64(M + 8, 7);
+    store64(M + 16, 0x5678);
+    store64(M + 24, 9);
+    assert(sr_xz_heatmap_mesh(grid(3, 2), &white4, 0, tiny, M) == 0 && load64(M) == 0 && load64(M + 8) == 0,
+      "a heat map: 0, out empty");
+    store64(M, 0x1234);
+    store64(M + 8, 7);
+    var one2: f64 = 1.0;
+    assert(sr_heightfield_mesh(hf(4, 3, one2, one2), &h_two, 0, &white5, 0, tiny, M) == 0 && load64(M + 8) == 0 &&
+      load64(M + 24) == 0, "a height field: 0, out empty");
+
+    # 2.0.1 audit H4: 3 · 3074457345618258603 · 6 wraps to 6 in i64, and 24 bytes were filled with 5.5e19 indices.
+    test_group("cyrius: a lattice past i64 is refused");
+    assert_eq(sr_lattice_indices(3, 3074457345618258603, A), 0, "rows · cols · 6 wraps to 6");
+    assert_eq(sr_lattice_indices(0 - 1, 0 - 1, A), 0, "negative sides");
+    assert(sr_lattice_indices(1, 1, A) != 0, "one cell still allocates");
+
     return assert_summary();
 }
 

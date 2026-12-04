@@ -578,6 +578,39 @@ fn test_ac_portal() {
         i = i + 1;
     }
     assert_eq(bad, 0, "corners, tips and arms: the same bits on both paths");
+    # 2.0.1 audit L4: an allocation failure in the exact path dereferenced the null big. Every big allocation of one
+    # portal's exact path made to fail in turn, the others made (the slack at 2^-20 sends each coordinate there): no
+    # crash, and 0 whenever one failed.
+    var fp = portal_new(hvec3_new(ac_f64(1015, 1030), ac_f64(1015, 1030), ac_f64(1015, 1030)),
+      hvec3_new(ac_f64(1015, 1030), ac_f64(1015, 1030), ac_f64(1015, 1030)), ac_f64(1015, 1030),
+      ac_f64(1015, 1030));
+    var keepf: f64 = _sr_xq_slack;
+    var widef: f64 = 0x3EB0000000000000;
+    _sr_xq_slack = widef;
+    var fcol[16];
+    _sr_color_set(&fcol, 0x3F800000, 0x3F000000, 0x3E800000, 0x3F800000);
+    var fb = SrLineBatch_new();
+    var fails = 0;
+    var wrong = 0;
+    var nf = 0;
+    var done = 0;
+    while (done == 0 && nf < 100000) {
+        SrLineBatch_clear(fb);
+        _sr_bn_fail_in = nf;
+        var r = sr_portal_to_lines(fp, &fcol, 0x3F800000, fb);
+        var hit = 0;
+        if (_sr_bn_fail_in == 0 - 2) { hit = 1; }
+        _sr_bn_fail_in = 0 - 1;
+        if (hit == 0) { done = 1; }
+        if (hit == 1 && r == 0) { fails = fails + 1; }
+        if (hit == 1 && r != 0) { wrong = wrong + 1; }
+        if (hit == 0 && r != 1) { wrong = wrong + 1; }
+        nf = nf + 1;
+    }
+    _sr_xq_slack = keepf;
+    SrLineBatch_drop(fb);
+    assert(done == 1 && fails == nf - 1, "each failure point: 0, never a crash; none left: 1");
+    assert_eq(wrong, 0, "no failure missed");
     # goonj's f64 position 1 + 3·2^-24, an f32 midpoint, less n·len = 2^-61: the tip rounds down, where f64 drops
     # the 2^-61 and rounds the tie up.
     var px: f64 = 0x3FF0000030000000;
@@ -823,14 +856,14 @@ fn main() {
     test_group("portal_to_lines_basic");
     lb = SrLineBatch_new();
     sr_portal_to_lines(portal_new(hv(0, 0, 0), hv(0, 0, 0x3F800000), f32_to(0x40000000), f32_to(0x40400000)),
-        SR_COLOR_WHITE, 0x3F800000, lb);
+      SR_COLOR_WHITE, 0x3F800000, lb);
     assert_eq(SrLineBatch_line_count(lb), 7, "4 edges, the arrow and its head");
     SrLineBatch_drop(lb);
 
     test_group("portal_different_normal");
     lb = SrLineBatch_new();
     sr_portal_to_lines(portal_new(hv(0x40A00000, 0, 0), hv(0x3F800000, 0, 0), f32_to(0x3F800000), f32_to(0x40000000)),
-        SR_COLOR_RED, 0x3F000000, lb);
+      SR_COLOR_RED, 0x3F000000, lb);
     assert_eq(SrLineBatch_line_count(lb), 7, "7 lines");
     SrLineBatch_drop(lb);
 
@@ -975,13 +1008,13 @@ fn main() {
     test_group("mode_pattern_3x3");
     reset_via(A);
     sr_mode_pattern_to_mesh(soorat_mode_visualization_for_shoebox(1, 0, w10, w8, c343, 3), 0x41200000, 0x41000000,
-        0x3F800000, &vp2, A, M);
+      0x3F800000, &vp2, A, M);
     assert(load64(M + 8) == 9 && load64(M + 24) == 24, "9 vertices, 24 indices");
 
     test_group("mode_pattern_has_height");
     reset_via(A);
     sr_mode_pattern_to_mesh(soorat_mode_visualization_for_shoebox(1, 0, w10, w8, c343, 5), 0x41200000, 0x41000000,
-        0x40000000, &vp2, A, M);
+      0x40000000, &vp2, A, M);
     var lifted = 0;
     var cent: f64 = 0.01;
     i = 0;
@@ -1036,7 +1069,7 @@ fn main() {
     assert(sizeof(SrAcousticVisParams) == 32 && sizeof(SrDecayCurveParams) == 72, "32 and 72 bytes");
     SrDecayCurveParams_default(&dp);
     assert(load32(&dp + 12) == 0x40400000 && load32(&dp + 16) == 0xC2700000 && load64(&dp + 32) == 100,
-        "3 s, -60 dB, 100 steps at their offsets");
+      "3 s, -60 dB, 100 steps at their offsets");
     assert(memeq(&dp + 40, SR_COLOR_GREEN, 16) == 1 && memeq(&dp + 56, SR_COLOR_RED, 16) == 1, "green, red");
 
     # Cyrius-only: a NaN band makes the average NaN, so the next segment carries no energy (end colour), as Rust's does.

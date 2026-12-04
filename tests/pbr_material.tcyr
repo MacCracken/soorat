@@ -99,6 +99,10 @@ fn main() {
     var rd: f64 = _sr_f0_exact(s0, s1, d0, d1, qd);
     assert(ru == qa && rd == qa, "¼ from 5 ulps above and below");
 
+    # 2.0.1 audit H4: 2^31 · 2^31 · 4 wraps to 0, an 8-byte buffer for 2^62 texels.
+    test_group("cyrius: a LUT past i64 is refused");
+    assert_eq(sr_generate_brdf_lut(2147483648, 1, a), 0, "a 2^31 side");
+
     return assert_summary();
 }
 

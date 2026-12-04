@@ -8245,6 +8245,15 @@ def acoustic_decay_extra():
         _ac_decay_row([4.0, 2.0, 1.0, 0.5], (-0.0, -0.0, -0.0), 3.0, -60.0, -0.0, 1.0, 3, (-0.0, -0.0, 0.0, 1.0),
                       (-3.0, 0.0, -0.0, 1.0), "zeros (RT60 early 4, above the floor): f = 1 (t = 0 for the lerp): "
                       "−0 + (−3 − −0)·(+0) = −0"),
+        # 2.0.1 audit M5: an RT60 below 6·ln 10/DBL_MAX (about 7.7e-308), whose 6·ln 10/RT60 overflows f64
+        _ac_decay_row([5e-310, 2.0, 0.5, 0.5], o, 3.0, -60.0, 1.0, 1.0, 4, g, r,
+                      "RT60 early 5e-310: its factor 1 at t = 0, 10^(−3.6e310·t) after, the late term alone"),
+        _ac_decay_row([5e-310, 1e-309, 0.5, 0.5], o, 3.0, -60.0, 1.0, 1.0, 4, g, r,
+                      "both RT60s subnormal: E = 1 at t = 0, the floor after"),
+        _ac_decay_row([5e-324, 2.0, 1.0, 0.5], (1.0, 2.0, 0.0), 3.0, -60.0, 1.0, 1.0, 3, g, r,
+                      "RT60 early the least subnormal, one term (aₑ = 1): 1 at t = 0, the floor after"),
+        _ac_decay_row([1e-300, 1e9, 0.5, 0.5], o, 1e10, -60.0, 1e-9, 1.0, 4, g, r,
+                      "RT60 early 1e-300 over T = 1e10: t·6·ln 10/RT60 past f64 at every t > 0"),
     ]
     # A transcendental y tuned through goonj's f64 RT60 to within f64's reach of a midpoint (step 1 of 4, T = 3).
     base = ([0.5, None, 0.7, 0.5], (0.0, 1.0, 0.0), 3.0, -60.0, 1.0, -0.125, 4, g, r)

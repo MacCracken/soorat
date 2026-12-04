@@ -5,8 +5,9 @@
 # mabda's GpuContext where Rust took a device and queue, on mabda's @public API (ADR 0002 #65).
 #
 # An SrMaterial owns its texture and bind group; SrMaterial_drop releases both, as Rust's Drop does. The colour factor
-# is copied in (an SrColor, 16 bytes inline). Rust's `new` can't fail; here a material is allocated, so SrMaterial_new
-# returns 0 when memory runs out, the texture then released, and default_material's Err covers that too.
+# is copied in (an SrColor, 16 bytes inline). Rust's `new` can't fail (wgpu's default error handler panics); here a
+# material is allocated and its bind group may be refused, so SrMaterial_new returns 0 for either, the texture then
+# released, and default_material's Err covers both (2.0.0 returned a material with no bind group: the 2.0.1 audit's M8).
 
 # A material: its base-colour texture (an SrTexture), its colour factor, and the texture's bind group. Mirrors
 # `Material`.
@@ -14,22 +15,26 @@ struct SrMaterial { base_color_texture; base_color_factor: SrColor; bind_group; 
 
 # A material owning texture (an SrTexture), with the colour factor at c copied and texture's bind group in layout (the
 # mesh pipeline's material group, a mabda bind group layout: the texture at binding 0, the sampler at 1). The SrMaterial
-# to free with SrMaterial_drop, or 0 when memory runs out (texture released). Mirrors `Material::new`.
+# to free with SrMaterial_drop, or 0 when memory runs out or mabda refuses the bind group (its reason in
+# gpu_last_error_message(); the texture released). Mirrors `Material::new`.
 fn SrMaterial_new(ctx, layout, texture, c): i64 {
     var m = fl_alloc(sizeof(SrMaterial));
-    if (m == 0) {
+    var g = 0;
+    if (m != 0) { g = SrTexture_bind_group(texture, ctx, layout); }
+    if (m == 0 || g == 0) {
+        if (m != 0) { fl_free(m); }
         SrTexture_drop(ctx, texture);
         return 0;
     }
     store64(m, texture);
     store64(m + 8, load64(c));
     store64(m + 16, load64(c + 8));
-    store64(m + 24, SrTexture_bind_group(texture, ctx, layout));
+    store64(m + 24, g);
     return m;
 }
 
 # The default material: a 1×1 white texture and a white factor. Ok(an SrMaterial) or Err(SR_ERR_TEXTURE) when the
-# texture can't be made or memory runs out. Mirrors `Material::default_material`.
+# texture or its bind group can't be made or memory runs out. Mirrors `Material::default_material`.
 fn SrMaterial_default_material(ctx, layout): Result {
     var t, v = SrTexture_white_pixel(ctx);
     if (is_err_result(t) == 1) { return Err(v); }

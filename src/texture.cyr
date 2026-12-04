@@ -1,5 +1,5 @@
 # texture.cyr — Rust 1.2.0's src/texture.rs (M6 part a): Texture, an RGBA8 GPU texture with its sampler; TextureCache,
-# textures and their bind groups by id; and create_default_sampler, which Rust re-exports from mabda 1.0 and mabda 4.5.0
+# textures and their bind groups by id; and create_default_sampler, which Rust re-exports from mabda 1.0 and mabda 4.5.1
 # has no function of that name for.
 #
 # **OPTIONAL**: the `[lib.gpu]` profile (ADR 0002 #63). It includes mabda after mmap, dynlib and sakshi (mabda's README
@@ -114,15 +114,70 @@ fn SrTexture_white_pixel(ctx): Result {
     return SrTexture_from_color(ctx, SR_COLOR_WHITE);
 }
 
-# A texture from the len encoded bytes at bytes (PNG, JPEG, BMP or GIF), decoded to RGBA8 by chitra within the largest
-# texture's budget, then SrTexture_from_rgba: Ok(an SrTexture) or Err(SR_ERR_TEXTURE), a refused decode included.
-# Mirrors `Texture::from_bytes`.
-fn SrTexture_from_bytes(ctx, bytes, len): Result {
-    _sr_debug("soorat::texture: loading texture from bytes");
+# ── chitra's allocator ──────────────────────────────────────────────────────────────
+#
+# chitra's `_via` decode takes a stdlib Allocator (lib/alloc.cyr's 40-byte vtable) for every allocation of a decode.
+# soorat's is the freelist, so each decode's pixels and working buffers come back (ADR 0002 #15): chitra's own default,
+# allocator 0, is the global bump, which chitra_image_free can't free (the 2.0.1 audit's H2). chitra zeroes every block
+# it takes, and never reallocates or resets.
+
+# The vtable, written on every call with the same values, so two threads filling it at once leave no slot different.
+var _sr_chitra_vt: i64[5];
+
+# alloc_fn: a freelist block.
+fn _sr_chitra_alloc(st, size): i64 {
+    return fl_alloc(size);
+}
+
+# realloc_fn: a new block with the old contents, the old one freed.
+fn _sr_chitra_realloc(st, old, old_size, new_size): i64 {
+    var p = fl_alloc(new_size);
+    if (p == 0) { return 0; }
+    if (old != 0) {
+        var m = old_size;
+        if (new_size < m) { m = new_size; }
+        if (m > 0) { memcpy(p, old, m); }
+        fl_free(old);
+    }
+    return p;
+}
+
+# free_fn: back to the freelist.
+fn _sr_chitra_free(st, ptr): i64 {
+    return fl_free(ptr);
+}
+
+# reset_fn: nothing to rewind.
+fn _sr_chitra_reset(st): i64 {
+    return 0;
+}
+
+# The freelist as a stdlib Allocator, for chitra.
+fn _sr_chitra_allocator(): i64 {
+    var a = &_sr_chitra_vt;
+    store64(a, &_sr_chitra_alloc);
+    store64(a + 8, &_sr_chitra_realloc);
+    store64(a + 16, &_sr_chitra_free);
+    store64(a + 24, &_sr_chitra_reset);
+    store64(a + 32, 0);
+    return a;
+}
+
+# The len encoded bytes at bytes (PNG, JPEG, BMP or GIF) decoded to RGBA8 by chitra within the largest texture's budget,
+# through the freelist: chitra's image (free it with chitra_image_free, which returns every byte of the decode), or 0
+# when chitra refuses it.
+fn _sr_texture_decode(bytes, len): i64 {
     var err[8];
     store64(&err, 0);
     var budget = MABDA_MAX_TEXTURE_DIM_2D * MABDA_MAX_TEXTURE_DIM_2D * 4;
-    var img = chitra_image_decode_budget(bytes, len, budget, &err);
+    return chitra_image_decode_budget_via(_sr_chitra_allocator(), bytes, len, budget, &err);
+}
+
+# A texture from the len encoded bytes at bytes (_sr_texture_decode's formats and budget), then SrTexture_from_rgba:
+# Ok(an SrTexture) or Err(SR_ERR_TEXTURE), a refused decode included. Mirrors `Texture::from_bytes`.
+fn SrTexture_from_bytes(ctx, bytes, len): Result {
+    _sr_debug("soorat::texture: loading texture from bytes");
+    var img = _sr_texture_decode(bytes, len);
     if (img == 0) { return Err(SR_ERR_TEXTURE); }
     var w = chitra_image_width(img);
     var h = chitra_image_height(img);

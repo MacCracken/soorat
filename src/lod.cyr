@@ -47,9 +47,12 @@ fn _sr_lod_sign(cp, op, s: f64): i64 {
 }
 
 # A chain from the n distances (f32, nearest first): level i has mesh index i and max_distance_sq = d·d in f32.
-# Returns an SrLodChain to free with SrLodChain_drop, or 0 when the allocation fails. Mirrors `LodChain::new`.
+# Returns an SrLodChain to free with SrLodChain_drop, or 0 when the allocation fails or n is negative (Rust's slice
+# length can't be; 2.0.0 kept it, and select then read before address 0: the 2.0.1 audit's L9). Mirrors
+# `LodChain::new`.
 #must_use
 fn SrLodChain_new(distances, n): i64 {
+    if (n < 0) { return 0; }
     var chain = fl_alloc(sizeof(SrLodChain));
     if (chain == 0) { return 0; }
     var levels = 0;
