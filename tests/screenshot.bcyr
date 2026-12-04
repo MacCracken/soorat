@@ -1,0 +1,50 @@
+# screenshot.bcyr — Rust 1.2.0's `screenshot/encode_png_256` twin (M8 part d's `sr_encode_pixels`, the gpu profile):
+# a 256 × 256 RGBA8 frame, byte i = (i·31) mod 251 as Rust's bench builds it, encoded as PNG by the vendored selah
+# encoder (src/selah_enc.cyr: per-row least-sum filters, one zlib stream at level 6) and freed each time.
+
+include "tests/lib.cyr"
+include "src/compute.cyr"
+include "src/texture.cyr"
+include "src/sprite_pipeline.cyr"
+include "src/mesh_pipeline.cyr"
+include "src/shadow.cyr"
+include "src/environment.cyr"
+include "src/hdr.cyr"
+include "src/postprocess.cyr"
+include "src/ssao.cyr"
+include "src/gpu_particles.cyr"
+include "src/selah_enc.cyr"
+include "src/screenshot.cyr"
+
+var _sink = 0;
+
+# Runs the screenshot bench.
+fn main(): i64 {
+    alloc_init();
+    var n = 256 * 256 * 4;
+    var rgba = fl_alloc(n);
+    var i = 0;
+    while (i < n) {
+        store8(rgba + i, (i * 31) % 251);
+        i = i + 1;
+    }
+    var b = bench_new("screenshot/encode_png_256");
+    var len = 0;
+    bench_batch_start(b);
+    var k = 0;
+    while (k < 100) {
+        var t, png = sr_encode_pixels(256, 256, rgba, n, SR_SCREENSHOT_FORMAT_PNG, &len);
+        if (is_ok(t) == 1) {
+            _sink = _sink + len;
+            fl_free(png);
+        }
+        k = k + 1;
+    }
+    bench_batch_stop(b, 100);
+    bench_report(b);
+    if (_sink != 100 * len) { return 1; }
+    return 0;
+}
+
+var exit_code = main();
+sys_exit_group(exit_code);

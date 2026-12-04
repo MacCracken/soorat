@@ -864,6 +864,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     - **Ledgers:** all 10 of screenshot.rs's Rust tests are ported, and only M9's 15 are pending. Surface: 734 ported,
       34 pending. L32 is shipped. L34 is appended to selah's cyrius spawn issue: x86_64-agnos lacks three names selah's
       spawn calls, and AGNOS is not among soorat's targets.
+  - **M8's close** (port-parity §9.6).
+    - **The gate** is clean, and all 16 GPU programs pass on the Radeon (539 assertions).
+    - **Three targets:** M8's seven CPU test files, the parity harness among them, print identical output on x86_64
+      ELF, aarch64 and x86_64 PE.
+    - **The last bench twin:** `screenshot/encode_png_256`, tests/screenshot.bcyr. It takes 9.02 ms against Rust's
+      461.65 µs: half is selah's row filter (data point on L9) and half is sankoch's deflate (L35, data point on selah's
+      sankoch issue). All 35 Rust benches are twinned. The owed extras `texture/cache_lookup_1000` and
+      `mesh/set_model_1000` are recorded.
+    - **M8 is complete:** all 35 Rust tests are ported.
 
 ### Fixed (M6)
 - **`face_mip_chain`'s NaN sign depended on the CPU** (ADR 0002 #48). An f16 level whose taps include a NaN, or both

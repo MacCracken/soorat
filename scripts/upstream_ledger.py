@@ -74,6 +74,7 @@ NO_STANDIN = {
     "L32": "none: shipped in selah 1.0.2; the screenshot profile takes its core bundle (P35); no soorat code",
     "L33": "none: since selah 1.0.2's core bundle (L32), no soorat compile includes sigil",
     "L34": "none: AGNOS is not among soorat's targets yet; distlib's advisory names the three undefined names",
+    "L35": "none: the PNG encode bench is measured, not gated (port plan §0.1); a data point on selah's sankoch issue",
 }
 
 

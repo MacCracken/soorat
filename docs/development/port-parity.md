@@ -3712,7 +3712,7 @@ line_pipeline.tcyr, sprite_pipeline.tcyr, texture.tcyr and mesh_uniforms.tcyr. E
 
 Next is M8: post-processing, particles and screenshots.
 
-## 9. M8: post-processing, particles, screenshots (in progress)
+## 9. M8: post-processing, particles, screenshots (parts a–e, 2026-12-03; M8 complete)
 
 M8 began on 2026-12-03. Its surface is 69 items in five modules (hdr, postprocess, ssao, gpu_particles, screenshot) and
 its Rust tests 35, gpu_smoke's four among them.
@@ -3932,3 +3932,62 @@ selah 1.0.2 (`5609740`) ships `dist/selah-core.cyr` without the network clients.
 - the encoder refuses an empty region anyway.
 
 The clipboard isn't run: it would change the desktop's clipboard, and Rust has no test of it.
+
+### 9.6 M8's close (2026-12-03)
+
+**The gate** is clean:
+- 53 test files with zero warnings, and every parity row;
+- fmt and lint 0, audit 0 (22 bench files);
+- 13 bundles, and every script.
+
+**The device:** `sh scripts/gpu_test.sh` passes all sixteen GPU programs on the Radeon, 539 assertions:
+
+| Program | Assertions |
+|---|---|
+| sprite | 76 |
+| post | 71 |
+| lit | 58 |
+| shadow | 55 |
+| mesh | 42 |
+| environment | 38 |
+| particles | 38 |
+| texture | 37 |
+| line | 28 |
+| model | 20 |
+| screenshot_selah | 19 |
+| pbr | 18 |
+| material | 12 |
+| optics | 12 |
+| ranga | 8 |
+| screenshot | 7 |
+
+**Three targets.** M8 changed the CPU core (`src/post_uniforms.cyr`, `src/particle_params.cyr`, the `post` golden module
+and the `MAX_PARTICLES` row). So its seven CPU test files ran on x86_64 ELF, aarch64 (qemu) and x86_64 PE (wine):
+tests/hdr.tcyr, postprocess.tcyr, ssao.tcyr, gpu_particles.tcyr, screenshot.tcyr, screenshot_selah.tcyr and parity.tcyr.
+- Each file's whole output was compared: group headers, summaries, and the parity harness's 214 per-function lines with
+  their ulp histograms. Every line is identical on the three targets.
+- tests/screenshot.tcyr compares each encoding with its fixture byte for byte, so the vendored encoders give the same
+  bytes on all three.
+
+**The bench.** M8's one Rust bench, `screenshot/encode_png_256`, was its last missing twin. It is now
+tests/screenshot.bcyr (Rust's input: byte i = (i·31) mod 251).
+- **The runs:** `taskset -c 10 cyrius bench` twice, at a load average of 3.4–3.5 on 16 cores. The second run is
+  recorded (`8838478+wip`).
+- **The result:** 9.02 ms a 256 × 256 PNG, against Rust's 461.65 µs. Timed apart, half is selah's row filter (4.81 ms)
+  and half is sankoch's deflate (4.32 ms, about 16 ns a byte).
+- **Filed:** soorat's data point is appended to selah's L9 issue and, as L35, to selah's sankoch issue. The bench is
+  measured, not gated (plan §0.1).
+- **The extras:** the run also records `texture/cache_lookup_1000` (17.3 µs) and `mesh/set_model_1000` (327.5 µs),
+  owed since M6. No bench moved more than 10% from the previous run.
+- **All 35 Rust benches now have twins.**
+
+**M8 is complete:**
+- **Surface:** hdr, postprocess, ssao, gpu_particles and screenshot hold 87 items, counting their M1 layout types. 86 are
+  ported. The one n/a is `HdrFramebuffer::view`: mabda's record carries its view (#79).
+- **Rust tests:** all 35 ported (hdr.rs 6, postprocess.rs 6, ssao.rs 4, gpu_particles.rs 5, screenshot.rs 10,
+  gpu_smoke.rs 4).
+- **Overall:** 734 surface items and 415 Rust tests. 34 items and 15 tests remain, all M9's.
+
+**Still waiting:** Rust's `sprite_grid` scene waits for a bound on sRGB conversion.
+
+Next is M9.

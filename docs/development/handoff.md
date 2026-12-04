@@ -24,7 +24,7 @@ We are porting **away from Rust to Cyrius**.
 
 - **Rust 1.2.0** (tag `1.2.0`) is frozen in `rust-old/` as the functionality reference.
 - **The Cyrius port (2.0.0) has M0–M7 ported: the CPU track, the GPU core, and shadows with image-based lighting. Part
-  0 is complete** (2026-12-03). M8 parts a–e are done too; its close is next. The maintainer's last commit is
+  0 is complete** (2026-12-03). M8 is complete too (2026-12-03). The maintainer's last commit is
   `8838478` ("m8 d"). Uncommitted: part e (probes P33 and P35, `src/screenshot_selah.cyr`, its tests, the profile and
   docs), and the L33 and L34 notes in the sigil and cyrius repositories.
   - **Every golden row expects the correct value** (ADR 0003): 28,471 rows in 31 modules (`mesh` joined at M6, `post` at M8), all class A, compared bit
@@ -630,7 +630,7 @@ skinned pipeline, and the plan's skinned scene is dropped. Anything else with fr
     sphere).
   - **Size out-records by their struct:** `SrMeshData` is 40 bytes, not 32.
 
-## Then M8: post-processing, particles, screenshots
+## M8: post-processing, particles, screenshots (complete)
 
 Plan §3.1 and §7: `hdr.rs`, `postprocess.rs` and `ssao.rs` (mabda MB3), `gpu_particles.rs` (MB4) and `screenshot.rs`
 (MB3, selah: D8). 35 Rust tests and 69 surface items are pending at M8, among them gpu_smoke's four
@@ -668,7 +668,13 @@ d, the screenshot core; e, the `screenshot` profile.
   - Tests: tests/screenshot_selah.tcyr (Rust's 3) and tests/gpu_screenshot_selah.cyr. Like ranga's, they are their own
     files (L18).
   - L34 appended to selah's cyrius spawn issue (x86_64-agnos).
-- **Next: M8's close.** Run the three targets for M8's CPU test files, mark the plan's M8 row ✅, then M9.
+- **Closed 2026-12-03** (port-parity §9.6). On three targets, M8's seven CPU files are identical. All 35 Rust benches
+  are twinned: `screenshot/encode_png_256`, 9.02 ms against Rust's 461.65 µs (L9's data point, L35). **M8 is
+  complete.**
+- **Next: M9, integration** (plan §3.1):
+  - `window.rs`: surface glue only (D5); 3 functions not carried;
+  - `drm.rs`: the reduced drm subset on agnodrm (D8, L10), behind `drm`.
+  - M9 holds the last 34 surface items and Rust's last 15 tests.
 
 ## The maintainer's standing rules
 
