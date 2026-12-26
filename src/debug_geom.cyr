@@ -173,7 +173,7 @@ fn _sr_dg_sum(a: f64, b: f64): i64 {
 # and bit 1 for an exact cos.
 # - **Exact.** sin r is rational at m = 0 (0) and 3m = ±n (±1/2), cos r at m = 0 (1): the only rational values at a
 #   rational multiple of π (Niven). They map to sin and cos of the angle with the quadrant; an exact zero is +0.
-# - **Fast.** r as a double-double: m/n = q0 + q1 (q1 from the exact residual m − q0·n), times crmath's π/2 parts,
+# - **Fast.** r as a double-double: m/n = q0 + q1 (q1 from the exact residual m − q0·n), times ganita's π/2 parts,
 #   within 2^-104 of r. Then _sr_sc_kernel, within 11.2·2^-53 of the value (src/batch.cyr).
 fn _sr_circ_angle(i, n, out) {
     var k = (8 * i + n) / (2 * n);
@@ -189,14 +189,14 @@ fn _sr_circ_angle(i, n, out) {
         var mf: f64 = f64_from(m);
         var nf: f64 = f64_from(n);
         var q0: f64 = mf / nf;
-        var pp, pe = _sr_km_two_prod(q0, nf);
+        var pp, pe = _gcr_two_prod(q0, nf);
         var rho: f64 = (mf - pp) - pe;            # m − pp exact (pp is within 2^-53 of m)
         var q1: f64 = rho / nf;
-        var h: f64 = _SR_KM_CR_SC_PIO2H;
-        var hm: f64 = _SR_KM_CR_SC_PIO2M;
-        var ph, pl = _sr_km_two_prod(h, q0);
+        var h: f64 = _GCR_CR_SC_PIO2H;
+        var hm: f64 = _GCR_CR_SC_PIO2M;
+        var ph, pl = _gcr_two_prod(h, q0);
         var low: f64 = pl + ((h * q1) + (hm * q0));
-        var rh, rl = _sr_km_fast_two_sum(ph, low);
+        var rh, rl = _gcr_fast_two_sum(ph, low);
         var kb: f64[2];
         _sr_sc_kernel(rh, rl, 0, &kb);
         store64(&sr, load64(&kb));
@@ -236,7 +236,7 @@ fn _sr_circ_angle(i, n, out) {
 }
 
 # The accurate sin and cos of angle i of n (not exact): triple-doubles at out[0..2] (sin) and out[3..5] (cos), by
-# crmath's accurate path on r = (π/2)·(m/n), m/n by crmath's triple-double division (2^-151) times its π/2 (2^-153).
+# ganita's accurate path on r = (π/2)·(m/n), m/n by ganita's triple-double division (2^-151) times its π/2 (2^-153).
 fn _sr_circ_angle_acc(i, n, out) {
     var k = (8 * i + n) / (2 * n);
     var m = 4 * i - k * n;
@@ -244,12 +244,12 @@ fn _sr_circ_angle_acc(i, n, out) {
     var nf: f64 = f64_from(n);
     var zero: f64 = 0.0;
     var qb: f64[3];
-    _sr_km_td_div(mf, zero, zero, nf, zero, zero, &qb);
-    var h: f64 = _SR_KM_CR_SC_PIO2H;
-    var hm: f64 = _SR_KM_CR_SC_PIO2M;
-    var hl: f64 = _SR_KM_CR_SC_PIO2L;
-    var r0, r1, r2 = _sr_km_td_mul(h, hm, hl, qb[0], qb[1], qb[2]);
-    _sr_km_sc_acc_td(k & 3, r0, r1, r2, 1, out);
+    _gcr_td_div(mf, zero, zero, nf, zero, zero, &qb);
+    var h: f64 = _GCR_CR_SC_PIO2H;
+    var hm: f64 = _GCR_CR_SC_PIO2M;
+    var hl: f64 = _GCR_CR_SC_PIO2L;
+    var r0, r1, r2 = _gcr_td_mul(h, hm, hl, qb[0], qb[1], qb[2]);
+    _gcr_sc_acc_td(k & 3, r0, r1, r2, 1, out);
     return out;
 }
 
@@ -450,7 +450,7 @@ fn _sr_ceil32(x): i64 {
 # x as i32, as Rust's saturating `as`: NaN → 0, beyond the range → i32::MIN / MAX, else truncated.
 #must_use
 fn _sr_f32_to_i32(x): i64 {
-    if (_sr_f32_is_nan(x) == 1) { return 0; }
+    if (f32_is_nan(x) == 1) { return 0; }
     var v: f64 = f32_to(x & 0xFFFFFFFF);
     var top: f64 = 2147483647.0;
     var bottom: f64 = 0.0 - 2147483648.0;
@@ -472,7 +472,7 @@ fn _sr_f32_le0(x): i64 {
 fn _sr_grid_covers(c, s: f64, h: f64): i64 {
     if (c <= 0) { return 0; }
     var cf: f64 = f64_from(c);
-    var p, e = _sr_km_two_prod(cf, s);
+    var p, e = _gcr_two_prod(cf, s);
     var d: f64 = (p - h) + e;
     var zero: f64 = 0.0;
     if (d >= zero) { return 1; }
@@ -485,7 +485,7 @@ fn _sr_grid_covers(c, s: f64, h: f64): i64 {
 # so the answer is its ceiling k or a neighbour, which the exact test settles.
 #must_use
 fn _sr_grid_count(h, s): i64 {
-    if (_sr_f32_is_nan(h) == 1 || _sr_f32_is_nan(s) == 1) { return 0; }
+    if (f32_is_nan(h) == 1 || f32_is_nan(s) == 1) { return 0; }
     if ((h & 0x7F800000) == 0x7F800000 || (s & 0x7F800000) == 0x7F800000) {
         return _sr_f32_to_i32(_sr_ceil32(_sr_f32_div(h, s)));
     }

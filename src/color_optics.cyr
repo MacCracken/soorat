@@ -2,37 +2,18 @@
 #
 # **OPTIONAL** (ADR 0002 #9, #18). Rust gates these behind the `optics` Cargo feature; here the file is outside
 # `[lib]` and is bundled by the `[lib.optics]` profile as dist/soorat-optics.cyr. It includes prakash itself. A
-# consumer that wants it takes that bundle, declares prakash 2.15.2 and enables `optics`; nothing in soorat's core
-# depends on it. (ranga's `spectral` is the precedent.)
+# consumer that wants it takes that bundle, declares prakash 2.16.0 or later and enables `optics`; nothing in soorat's
+# core depends on it. (ranga's `spectral` is the precedent.)
 #
-# **Two allocators.** prakash's `Rgb` (24 bytes: r, g, b as f64) comes from the bump allocator.
-# - `SrColor_from_prakash` only reads one, and clamps per channel itself. prakash's `rgb_clamp` would allocate a
-#   copy.
-# - `SrColor_to_prakash` writes into an `Rgb` the caller owns (`var rgb: Rgb;` works), so it allocates nothing;
-#   Rust returns one by value.
-# - `SrColor_from_temperature` and `SrColor_from_wavelength` call prakash's `color_temperature_to_rgb` and
-#   `wavelength_to_rgb`, each of which returns a fresh `Rgb`: **24 bytes on the bump heap per call**, never freed.
-#   Call them at setup, not per frame.
-#
-# UPSTREAM(L21): prakash:docs/development/issues/2026-11-15-allocation-free-rgb-results.md
-#   call prakash's out-pointer forms once they ship, and drop the 24 B per call; parity: the
-#   `Color::from_temperature` and `Color::from_wavelength` rows of tests/golden/color_optics.tsv (class A).
+# **No allocation.** Rust's functions return a Color or an `Rgb` by value; here each writes into storage the caller
+# owns (`var rgb: Rgb;` works), and prakash's own results go into an `Rgb` on this file's stack.
 #
 # **Precision.** Each channel is clamped to [0, 1] in f64 (Rust's `f64::clamp`: −0 and NaN kept) and narrowed once to
 # f32 (ties to even). That is correct by construction for `from_prakash` and `to_prakash`. For `from_temperature` and
-# `from_wavelength`, the correct value (ADR 0003, the composition rule) is that narrowing of prakash's *correct*
-# result: each channel's exact value rounded once to f64. The exact values are Tanner Helland's fit with his published
-# coefficients, and the piecewise-linear approximation with 0.3 and 0.7 exact. So these two are correct wherever
-# prakash's f64 is. tests/golden/color_optics.tsv (class A, scripts/oracle/validate.py) is right on every active row.
-# Seven rows wait on prakash, named `Color::from_*_prakash` and pending in tests/parity_features.tcyr:
-#
-# UPSTREAM(L26): prakash:docs/development/issues/2026-11-19-temperature-fit-green-exponent-is-not-tanner-hellands.md
-#   prakash's green exponent above 6,600 K is −0.07551484937, the fit's −0.0755148492. 5 rows (13,600, 19,600 and
-#   34,700 K among them) get a green 1 ulp low; parity: they pass once a prakash with the fix is pinned.
-# UPSTREAM(L27): prakash:docs/development/issues/2026-11-19-temperature-and-wavelength-rgb-are-not-correctly-rounded.md
-#   prakash's f64 is up to 9 ulp off (353 where the blue fit cancels) for temperature, and 2 for wavelength. That
-#   matters only within that error of an f32 midpoint; parity: the 2 emitted rows there pass once prakash's results
-#   are correctly rounded.
+# `from_wavelength`, the correct value (ADR 0003, the composition rule) is that narrowing of prakash's correct result:
+# each channel's exact value rounded once to f64. The exact values are Tanner Helland's fit with his published
+# coefficients, and the piecewise-linear approximation with 0.3 and 0.7 exact; prakash computes both correctly rounded
+# since 2.16.0. tests/golden/color_optics.tsv (class A, scripts/oracle/validate.py) holds the correct values.
 
 include "lib/prakash.cyr"
 
@@ -69,20 +50,19 @@ fn SrColor_to_prakash(c, out) {
     return out;
 }
 
-# The opaque colour of a blackbody at kelvin (f64 bits), by prakash's `color_temperature_to_rgb`, into out. Leaves
-# prakash's 24-byte Rgb on the bump heap (UPSTREAM L21 above). Mirrors `Color::from_temperature`.
+# The opaque colour of a blackbody at kelvin (f64 bits), by prakash's `color_temperature_to_rgb_into`, into out.
+# Mirrors `Color::from_temperature`.
 fn SrColor_from_temperature(kelvin, out) {
-    var rgb = color_temperature_to_rgb(kelvin);
-    return SrColor_from_prakash(rgb, 0x3F800000, out);
+    var rgb: Rgb;
+    color_temperature_to_rgb_into(kelvin, &rgb);
+    return SrColor_from_prakash(&rgb, 0x3F800000, out);
 }
 
-# The opaque colour of the wavelength nm (f64 bits, nanometres), by prakash's `wavelength_to_rgb`, into out:
-# Some(out), or None outside 380–780 nm (a NaN included). Leaves prakash's 24-byte Rgb on the bump heap when it
-# succeeds (UPSTREAM L21 above). Mirrors `Color::from_wavelength`.
+# The opaque colour of the wavelength nm (f64 bits, nanometres), by prakash's `wavelength_to_rgb_into`, into
+# out: Some(out), or None outside 380–780 nm (a NaN included). Mirrors `Color::from_wavelength`.
 fn SrColor_from_wavelength(nm, out): Option {
-    var err[8];
-    var rgb = wavelength_to_rgb(nm, &err);
-    if (rgb == 0) { return None(); }
-    SrColor_from_prakash(rgb, 0x3F800000, out);
+    var rgb: Rgb;
+    if (wavelength_to_rgb_into(nm, &rgb) != PK_ERR_NONE) { return None(); }
+    SrColor_from_prakash(&rgb, 0x3F800000, out);
     return Some(out);
 }

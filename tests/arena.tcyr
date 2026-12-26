@@ -1,0 +1,148 @@
+# arena.tcyr — src/arena.cyr, the growing arena on the freelist behind the JSON and glTF readers, as a stdlib Allocator:
+# what its blocks promise (alignment, no overlap, contents kept by a growth), its limits, and that its chunks are the
+# freelist's: reused by a reset, given back by a close, and none lost when the freelist refuses one.
+
+include "tests/lib.cyr"
+include "tests/support.cyr"
+
+# n blocks of 1 … 97 bytes from a, each filled with its own byte, then checked: 1 when each is 8-byte aligned and still
+# holds its byte (so no two overlap).
+fn t_blocks(a, n): i64 {
+    var ps = alloc(n * 8);
+    var i = 0;
+    while (i < n) {
+        var size = i * 31 % 97 + 1;
+        var p = alloc_via(a, size);
+        if (p == 0 || (p & 7) != 0) { return 0; }
+        memset(p, i & 0xFF, size);
+        store64(ps + i * 8, p);
+        i = i + 1;
+    }
+    i = 0;
+    while (i < n) {
+        var k = i * 31 % 97 + 1;
+        while (k > 0) {
+            k = k - 1;
+            if (load8(load64(ps + i * 8) + k) != (i & 0xFF)) { return 0; }
+        }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# 1 when the n bytes at p are 0, 1, 2, … (mod 251).
+fn t_counts(p, n): i64 {
+    var i = 0;
+    while (i < n) {
+        if (load8(p + i) != i % 251) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# Runs the arena tests.
+fn main() {
+    alloc_init();
+    var rec: u8[80];
+    memset(&rec, 0, 80);
+
+    test_group("alloc");
+    var a = _sr_ar_open(&rec, 256);
+    assert_eq(a, &rec, "the record is the Allocator");
+    assert_eq(_sr_ar_total(a), 0, "no chunk before the first block");
+    assert_eq(t_blocks(a, 500), 1, "500 blocks of 1 … 97 bytes: aligned, none overlapping, across chunks");
+    assert_eq(alloc_via(a, 0), 0, "0 bytes refused");
+    assert_eq(alloc_via(a, 0 - 8), 0, "a negative size refused");
+    assert_eq(alloc_via(a, 0x7FFFFFFFFFFFFFFF), 0, "the largest i64 refused, not rounded to a negative size");
+    assert_eq(alloc_via(a, 0x400000000000), 0, "past 2^46 - 1 refused");
+    var big = alloc_via(a, 1000000);
+    assert(big != 0, "a block past the next chunk's capacity");
+    memset(big, 1, 1000000);
+    assert(_sr_ar_total(a) >= 1000000, "in a chunk of its own size");
+
+    test_group("realloc");
+    var p = alloc_via(a, 100);
+    var i = 0;
+    while (i < 100) {
+        store8(p + i, i % 251);
+        i = i + 1;
+    }
+    var q = realloc_via(a, p, 100, 5000);
+    assert(q != 0 && t_counts(q, 100) == 1, "grown past its chunk: the contents moved with it");
+    while (i < 5000) {
+        store8(q + i, i % 251);
+        i = i + 1;
+    }
+    var next = alloc_via(a, 8);
+    store64(next, 0x5555555555555555);
+    var r = realloc_via(a, q, 5000, 5008);
+    assert(r != q && t_counts(r, 5000) == 1, "with a block after it, copied");
+    assert_eq(load64(next), 0x5555555555555555, "that block untouched");
+    var s = realloc_via(a, r, 5008, 16);
+    assert(s == r && t_counts(s, 16) == 1, "the last block shrinks in place");
+    assert(realloc_via(a, s, 16, 24) == s, "and grows in place while its chunk has room");
+    var after = alloc_via(a, 8);
+    assert(after == s + 24, "the next block starts at its new end");
+    assert_eq(realloc_via(a, s, 24, 0x7FFFFFFFFFFFFFFF), 0, "a size that would overflow is refused");
+    var fresh = realloc_via(a, 0, 0, 40);
+    assert(fresh != 0, "from nothing: a new block");
+
+    test_group("reset, close and a refused chunk");
+    var total = _sr_ar_total(a);
+    reset_via(a);
+    assert_eq(t_blocks(a, 500), 1, "after a reset the blocks come again");
+    assert_eq(_sr_ar_total(a), total, "from the chunks it had");
+    _sr_ar_close(a);
+    assert_eq(_sr_ar_total(a), 0, "closed: no chunk left");
+    fl_poison_enable();
+    var live = fl_live_count();
+    a = _sr_ar_open(&rec, 64);
+    fl_fail_after(2);
+    var served = 0;
+    while (served < 1000 && alloc_via(a, 48) != 0) { served = served + 1; }
+    assert(served > 0 && served < 1000, "the freelist refusing its third chunk: a block refused");
+    assert_eq(alloc_via(a, 48), 0, "and again");
+    fl_fail_after(0 - 1);
+    assert(alloc_via(a, 48) != 0, "served once the freelist has memory again");
+    _sr_ar_close(a);
+    assert_eq(fl_live_count(), live, "closed: every chunk freed");
+
+    test_group("a chunk's end");
+    a = _sr_ar_open(&rec, 64);                            # chunks of 64, 128 and 256 bytes
+    var c0 = alloc_via(a, 64);
+    var c1 = alloc_via(a, 128);
+    var c2 = alloc_via(a, 256);
+    assert_eq(_sr_ar_total(a), 448, "three chunks, each full");
+    reset_via(a);
+    assert_eq(alloc_via(a, 64), c0, "after a reset, the first chunk");
+    var w = alloc_via(a, 200);
+    assert_eq(w, c2, "200 bytes: the second chunk passed over for the third");
+    memset(w, 7, 200);
+    reset_via(a);
+    var l0 = alloc_via(a, 64);
+    var l1 = alloc_via(a, 1000);
+    assert(l1 != 0 && _sr_ar_total(a) == 1448, "1,000 bytes: a new chunk of that size");
+    memset(l1, 7, 1000);
+    reset_via(a);
+    var g = alloc_via(a, 40);
+    memset(g, 3, 40);
+    var h = realloc_via(a, g, 40, 72);
+    assert(h != g, "growing past the chunk's end moves the block");
+    memset(h, 3, 72);
+    reset_via(a);
+    var t0 = alloc_via(a, 56);
+    memset(t0, 5, 56);
+    var t1 = alloc_via(a, 8);
+    var t2 = alloc_via(a, 992);                           # 8 bytes left in its chunk, the 1,000-byte one
+    var t3 = realloc_via(a, t0, 56, 8);
+    assert(t3 == t2 + 992 && load64(t3) == 0x0505050505050505, "a block shrunk by a copy takes only its new size");
+    _sr_ar_close(a);
+    assert_eq(fl_live_count(), live, "closed: every chunk freed, those past an inserted one too");
+    assert_eq(fl_poison_violations(), 0, "none written past its end or freed twice");
+    fl_poison_disable();
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

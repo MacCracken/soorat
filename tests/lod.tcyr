@@ -1,5 +1,5 @@
 # lod.tcyr — the ported tests of Rust 1.2.0's src/lod.rs (M1 part c), all 7. The golden rows
-# (tests/golden/lod.tsv, 770) are replayed by tests/parity.tcyr.
+# (tests/golden/lod.tsv, 776) are replayed by tests/parity.tcyr.
 
 include "tests/lib.cyr"
 include "tests/support.cyr"

@@ -73,7 +73,7 @@ fn gw_srgb_order(fmt, bgra_out): i64 {
 # presented. 1 when every step succeeds (and the check holds), else 0.
 fn gw_frame(win, p, bg, b, w, h, check): i64 {
     var ctx = _gw_ctx;
-    if (SrSpritePipeline_update_projection(p, ctx, _sr_i64_to_f32(w), _sr_i64_to_f32(h)) != 1) { return 0; }
+    if (SrSpritePipeline_update_projection(p, ctx, f32_from_i64(w), f32_from_i64(h)) != 1) { return 0; }
     var ft, frame = SrWindow_current_texture(win);
     if (is_ok(ft) == 0) { return 0; }
     var ft2, frame2 = SrWindow_current_texture(win);

@@ -4,11 +4,10 @@
 
 **Soorat** (Arabic/Urdu: image/form, Farsi: face) — GPU rendering engine — wgpu, sprites, meshes, shaders, PBR pipeline, window management
 
-- **Type**: Library: Cyrius at the root (the 2.0.0 port in progress); the Rust 1.2.0 source in `rust-old/`, the
-  functionality reference
+- **Type**: Library: Cyrius at the root; the Rust 1.2.0 source in `rust-old/`, the functionality reference
 - **License**: GPL-3.0-only
-- **Toolchains**: Cyrius 6.7.18 (`cyrius.cyml`). No Rust toolchain: nothing builds or runs Rust
-- **Version**: SemVer 2.0.0 (`VERSION`), the Cyrius port; Rust 1.2.0 is frozen in `rust-old/`
+- **Toolchains**: Cyrius 6.7.24 (`cyrius.cyml`). No Rust toolchain: nothing builds or runs Rust
+- **Version**: SemVer (`VERSION`); 2.0.0 was the Cyrius port's first release, and Rust 1.2.0 is frozen in `rust-old/`
 
 ## Consumers
 
@@ -16,11 +15,11 @@ kiran (game rendering), salai (editor viewport), joshua (visualization)
 
 **Note**: Integrates prakash for physically-based optics math.
 
-## Cyrius Port (in progress, 2.0.0)
+## Cyrius Port
 
-soorat is being ported to Cyrius. Plan of record: `docs/development/soorat-port-plan.md`. Measurements:
-`docs/development/port-parity.md`. Decisions: `docs/adr/0001`, `docs/adr/0002`, `docs/adr/0003`. Volatile status:
-`docs/development/state.md`. **Picking the port up? Start with `docs/development/handoff.md`.**
+soorat 2.0.0 (2026-12-04) is the port of the Rust crate to Cyrius. Its plan: `docs/development/soorat-port-plan.md`.
+Measurements: `docs/development/port-parity.md`. Decisions: `docs/adr/0001`, `docs/adr/0002`, `docs/adr/0003`. Volatile
+status: `docs/development/state.md`. The port's working notes: `docs/development/handoff.md`.
 
 **Layout.**
 - The **repository root is the Cyrius project**: `cyrius.cyml`, `src/`, `tests/`, and `shaders/` (Rust's WGSL,
@@ -39,8 +38,10 @@ layout rules) through an independent model.
 
 **Cyrius cleanliness check** (every work-loop step that says "cleanliness check"):
 - `cyrius deps --locked --features optics,physics-debug,acoustics,thermo,fluids,gpu,ranga,screenshot,drm` (the tests use every feature),
-  `cyrius build`, `cyrius distlib --check` (the core bundle and the `optics`, `serde` and `physics-debug` profiles);
-- `cyrius test --bounds`, with **zero warnings**: the f32 and f64 type diagnostics appear only there;
+  `cyrius build`, `cyrius distlib --check` (every bundle);
+- `CYRIUS_DCE=1 cyrius test --bounds`, with **zero warnings**: the f32 and f64 type diagnostics appear only there.
+  `CYRIUS_DCE=1` drops what a test never calls. Without it the tests that include several of the optional libraries pass
+  the 128 KiB static-data advisory, which is a warning (`[build] dce` in the manifest covers `cyrius build` only);
 - `cyrius fmt --check`, `cyrius lint`;
 - `cyrius audit`, run directly and not through a pipe, so its exit status counts.
 - on the dev box, from M6: `sh scripts/gpu_test.sh`, the GPU programs (`tests/gpu_*.cyr`) on the device; it logs first.
@@ -48,32 +49,34 @@ layout rules) through an independent model.
 **Rules learned from the M0 probes** (port-parity §1):
 - **f32 arithmetic goes through helpers with `: f32` parameters.** An operator takes its type from its left
   operand.
-- `fn f(): f32` is refused, so return the bits.
+- soorat's f32 results are returned as their bits in an i64. The language has `fn f(): f32` since 6.7.23; changing the
+  public functions' signatures is for a major version (ledger L8).
 - Write f32 literals as their bits from rustc.
 - Rust's `round` is half away from zero; ganita's is ties to even.
-- Cyrius has no `&s.field`, and no array fields: generate indexed fields.
+- Cyrius has no `&s.field`: write `&s + offsetof(S, field)`. soorat's array fields are generated indexed fields
+  (`matrices_0` …), from before the language had arrays in structs (6.7.22).
 - **Names:** `Sr` types, `sr_` functions, `SR_`/`SR_ERR_*` constants. **Never `soorat_`**, because goonj
   defines those.
-- **Memory:** per-frame data goes in a frame arena. The global `alloc` never frees.
-- Generate vertices straight into the upload buffer; `memcpy` is a byte loop.
-- **Class-E transcendentals are correctly rounded:** f64 `sin`/`cos`/`acos` from `src/crmath.cyr`, and `exp`/`log10`
-  from `src/crmath_ext.cyr` in the `acoustics` profile (kimiya's, vendored by `scripts/vendor_crmath.py`; never edit
-  them). ganita's are up to 2 ulp off, which shows wherever a formula cancels.
+- **Memory:** per-frame data goes in a frame arena. The global `alloc` never frees. A block the library keeps for itself
+  comes from the freelist, never from `alloc`: a caller may have put `alloc` in a scope (`alloc_push`) and take the block
+  back while the library still points at it (tests/alloc_scope.tcyr).
+- Generate vertices straight into the upload buffer.
+- **Class-E transcendentals are correctly rounded:** ganita's `ganita_f64_*_cr` and `ganita_f32_cos_cr`. Its plain
+  `ganita_f64_*` are up to 2 ulp off, which shows wherever a formula cancels.
+  The exact tiers also use ganita's internal steps (`_gcr_two_sum`, `_gcr_two_prod`, its triple-double kernels), which
+  are not its public API: a ganita that renames them stops the build, so check them at a toolchain move.
 - **GPU access goes through mabda only.** No wgpu-native FFI in soorat, and only mabda's `@public` API (`gpu_*`, taking
   the GpuContext), never its `@internal` wgpu layer (`wgpu_*`), so the GPU half runs on every mabda backend (M6).
 - **Optional dependencies are profiles** (M1): the code is a file outside `[lib]`, bundled by `[lib.<feature>]`
-  (`optics`: prakash; `serde` and `gltf`: bayan, whose tables cost every including binary ~372 KB; `physics-debug`:
-  impetus; `acoustics`: goonj and hisab, ~329 KB; `thermo`: ushma, hisab and the bayan ushma reads JSON with, ~712 KB;
-  `fluids`: pravash with its bayan and thread leaves, ~457 KB; `gpu`: mabda 4.5.1, ~600 KB with DCE, and chitra 1.4.1,
-  ~192 KB, ADR 0002 #63; `ranga`: ranga 2.4.0, ~10 KB, over `gpu`, which can't share a compile with `acoustics` or
-  `thermo` until L18, ADR 0002 #66; `gpu-optics` and `gpu-gltf`: `gpu` plus the `optics` or `gltf` modules and a
-  bridge file, for the functions that need two features, `create_brdf_lut_texture` and `load_model`, ADR 0002 #75;
-  `screenshot`: `gpu` plus selah 1.0.2's core bundle, `dist/selah-core.cyr`, and ranga, ~733 KB with DCE, probe P35,
-  ADR 0002 #83, which like `ranga` can't share a compile with `acoustics` or `thermo`; `drm`: the core plus agnodrm
-  1.8.1's core bundle, ~11 KB with DCE, probe P36, ADR 0002 #85, included on Linux only until L38).
-  Each of `acoustics`, `thermo` and `fluids` has its own replay harness, since no two fit under the 128 KiB static-data
-  advisory together. Measure a new stdlib leaf's binary cost before making it a
-  production dependency.
+  (`optics`: prakash; `serde` and `gltf`: bayan; `physics-debug`: impetus; `acoustics`: goonj and hisab; `thermo`:
+  ushma, hisab and bayan; `fluids`: pravash, bayan and thread; `gpu`: mabda and chitra, ADR 0002 #63; `ranga`: ranga,
+  over `gpu`, ADR 0002 #66; `gpu-optics` and `gpu-gltf`: `gpu` plus the `optics` or `gltf` modules and a bridge file, for
+  the functions that need two features, `create_brdf_lut_texture` and `load_model`, ADR 0002 #75; `screenshot`: `gpu`
+  plus ranga and selah's core bundle, `dist/selah-core.cyr`, ADR 0002 #83; `drm`: the core plus agnodrm's core bundle,
+  ADR 0002 #85). Their versions are in `cyrius.cyml`. All but `fluids` compile together (tests/bridges.tcyr); `fluids`
+  with `acoustics` warns of a duplicate `logging_init` (ledger L20).
+  Each of `acoustics`, `thermo` and `fluids` has its own replay harness. Measure a new stdlib leaf's binary cost before
+  making it a production dependency.
 - **A top-level bare `var g[N]` is N i64 slots** (N × 8 bytes); a local one is N bytes. Write `var g: u8[N]` for an
   N-byte static buffer. Static data counts against the compiler's 128 KiB advisory, which is a gate warning.
 

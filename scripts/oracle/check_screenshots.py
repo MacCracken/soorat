@@ -6,7 +6,7 @@ stdlib decoders written from the formats' specifications, independently of the e
     python3 -I -B scripts/oracle/check_screenshots.py . --write   # validate build/screenshot/'s, then make them the fixtures
 
 tests/screenshot.tcyr encodes eight patterns (PATTERNS, its `ss_pattern`) as PNG, BMP and JPEG with soorat's
-`sr_encode_pixels` (selah 1.0.1's encoders, vendored), compares each encoding with its fixture byte for byte, and writes
+`sr_encode_pixels` (selah's encoders, vendored), compares each encoding with its fixture byte for byte, and writes
 each run's encodings to build/screenshot/. The fixtures are therefore the encoders' own output, and this script is what
 makes them correct:
 - **PNG** (ISO/IEC 15948, the W3C PNG specification): the signature; each chunk's length, type and CRC-32 (zlib's

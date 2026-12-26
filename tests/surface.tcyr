@@ -20,14 +20,14 @@ include "src/compute.cyr"
 include "src/surface.cyr"
 include "tests/support.cyr"
 
-# webgpu.h v29: RGBA16Unorm, a format a Wayland surface lists that mabda 4.5.1 has no id for, and RGB10A2Unorm, which
-# 4.5.1 named.
+# webgpu.h v29: RGBA16Unorm, a format a Wayland surface lists that mabda has no id for, and RGB10A2Unorm, which it
+# names.
 const FK_WGPU_RGBA16_UNORM = 0x24;
 const FK_WGPU_RGB10A2_UNORM = 0x1E;
 
 # The fake context and backend, and the records the fakes hand out.
-var _fk_ctx: u8[208];
-var _fk_be: u8[656];
+var _fk_ctx: u8[GPU_CONTEXT_SIZE];
+var _fk_be: u8[BACKEND_SIZE];
 var _fk_recs: u8[256];
 var _fk_frame: u8[64];
 var _fk_fmts: u8[32];
@@ -252,8 +252,6 @@ fn main() {
     var rgba16f = mabda_texfmt_to_wgpu(MABDA_TEXFMT_RGBA16F);
 
     test_group("cyrius: mabda's layouts the test relies on");
-    assert_eq(GPU_CONTEXT_SIZE, 208, "a context is 208 bytes (_fk_ctx)");
-    assert_eq(BACKEND_SIZE, 656, "a backend is 656 bytes (_fk_be; mabda 4.5.1)");
     assert_eq(GPU_SURFACE_CAPS_SIZE, 168, "the capabilities record is 168 bytes (new_with_gpu's)");
     assert_eq(SR_PRESENT_MODE_AUTO_VSYNC, GPU_PRESENT_AUTO_VSYNC, "AutoVsync is mabda's GPU_PRESENT_AUTO_VSYNC");
     assert_eq(SR_PRESENT_MODE_AUTO_NO_VSYNC, GPU_PRESENT_AUTO_NO_VSYNC, "AutoNoVsync is GPU_PRESENT_AUTO_NO_VSYNC");

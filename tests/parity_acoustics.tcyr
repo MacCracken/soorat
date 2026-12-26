@@ -1,10 +1,10 @@
 # parity_acoustics.tcyr — replays the `acoustics` feature's golden module, `acoustic_render` (src/acoustic_render.cyr,
-# goonj 2.3.2; M5 part a).
+# goonj; M5 part a).
 #
-# It compiles what a consumer of dist/soorat-acoustics.cyr compiles: the library, src/crmath_ext.cyr and the renderers
-# on goonj and hisab. It is not part of tests/parity_features.tcyr because a test compile with prakash, impetus and
-# goonj together holds 136,208 bytes of static data (with `cyrius test`'s own leaves and the harness), over the
-# compiler's 128 KiB advisory, which is a warning and fails the gate (port-parity §6.1). CI resolves
+# It compiles what a consumer of dist/soorat-acoustics.cyr compiles: the library and the renderers on
+# goonj and hisab. It is not part of tests/parity_features.tcyr because prakash, impetus and goonj together, without
+# dead-code elimination, hold more static data than the compiler's 128 KiB advisory allows, a warning that fails the
+# gate (port-parity §6.1). CI resolves
 # `cyrius deps --features optics,physics-debug,acoustics,thermo,fluids`. Format and rules: scripts/oracle/README.md; the
 # machinery: tests/parity_core.cyr.
 #
@@ -12,7 +12,6 @@
 # #29). An emitted room-mode row may hold f64 samples (`f:`), taken as they are.
 
 include "tests/lib.cyr"
-include "src/crmath_ext.cyr"
 include "src/acoustic_render.cyr"
 include "tests/ulp.cyr"
 

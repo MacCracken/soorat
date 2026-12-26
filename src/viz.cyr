@@ -182,12 +182,12 @@ fn _sr_viz_t(a: f64, b: f64, c: f64, lo, hi): i64 {
         var qb = load64(&q);
         var qe = (qb >> 52) & 0x7FF;
         var gap = (qb & 0x1FFFFFFF) - 0x10000000;
-        if (qe > 896 && qe < 1151 && (gap > 16 || gap < 0 - 16)) { return _sr_clamp32(r, lo, hi); }
+        if (qe > 896 && qe < 1151 && (gap > 16 || gap < 0 - 16)) { return f32_clamp(r, lo, hi); }
         var e: f64 = _sr_abs64(q);
         e = e * _SR_VIZ_SLACK;
         var ql: f64 = q - e;
         var qh: f64 = q + e;
-        if (f32_from(ql) == r && f32_from(qh) == r) { return _sr_clamp32(r, lo, hi); }
+        if (f32_from(ql) == r && f32_from(qh) == r) { return f32_clamp(r, lo, hi); }
     } else {
         var half: f64 = 0.5;
         var n2: f64 = (a * half) - (b * half);
@@ -195,10 +195,10 @@ fn _sr_viz_t(a: f64, b: f64, c: f64, lo, hi): i64 {
         var q2: f64 = n2 / d2;
         r = f32_from(q2);
     }
-    if ((r & 0x7FFFFFFF) >= 0x40000000) { return _sr_clamp32(r, lo, hi); }
+    if ((r & 0x7FFFFFFF) >= 0x40000000) { return f32_clamp(r, lo, hi); }
     r = _sr_viz_exact(a, b, c, r);
     if ((r & 0x7FFFFFFF) == 0) { r = (load64(&n) >> 32) & 0x80000000; }
-    return _sr_clamp32(r, lo, hi);
+    return f32_clamp(r, lo, hi);
 }
 
 # v's place in [min, max] as f32 bits in [0, 1]: (v − min) / (max − min) at its exact value rounded once, clamped; 0 for
@@ -277,7 +277,7 @@ fn sr_signed_rgba(t, alpha, out) {
 # base's r, g, b with alpha clamped to [0, 1] (0 when not finite), as 4 f32 at out. Mirrors `with_alpha`.
 fn sr_with_alpha(base, alpha, out) {
     var a = 0;
-    if ((alpha & 0x7F800000) != 0x7F800000) { a = _sr_clamp32(alpha, 0, 0x3F800000); }
+    if ((alpha & 0x7F800000) != 0x7F800000) { a = f32_clamp(alpha, 0, 0x3F800000); }
     store32(out, load32(base));
     store32(out + 4, load32(base + 4));
     store32(out + 8, load32(base + 8));
@@ -1256,11 +1256,11 @@ fn _sr_xq_lin_ok(o: f64, e: f64, fk: f64, d: f64, q: f64, p: f64, x: f64): i64 {
     if (ad < _SR_XQ_SMALL || ad > _SR_XQ_BIG || ae < _SR_XQ_SMALL || ae > _SR_XQ_BIG) { return 0; }
     if (aq < _SR_XQ_SMALL || aq > _SR_XQ_BIG || ap < _SR_XQ_SMALL || ap > _SR_XQ_BIG) { return 0; }
     if (_sr_xq_narrow(fk, d) == 0) {
-        var h1, l1 = _sr_km_two_prod(fk, d);
+        var h1, l1 = _gcr_two_prod(fk, d);
         if (l1 != zero) { return 0; }
     }
     if (_sr_xq_narrow(e, q) == 0) {
-        var h2, l2 = _sr_km_two_prod(e, q);
+        var h2, l2 = _gcr_two_prod(e, q);
         if (l2 != zero) { return 0; }
     }
     var bv: f64 = x - o;
@@ -1298,7 +1298,7 @@ fn _sr_xq_quot_ok(a: f64, b: f64, q: f64): i64 {
         if (hn == a) { return 1; }
         return 0;
     }
-    var h, l = _sr_km_two_prod(q, b);
+    var h, l = _gcr_two_prod(q, b);
     var zero: f64 = 0.0;
     if (h == a && l == zero) { return 1; }
     return 0;

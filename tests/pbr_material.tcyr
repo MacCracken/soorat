@@ -57,7 +57,7 @@ fn main() {
     assert(opaque == 1, "alpha 255, blue 0");
 
     # Cyrius-only (ADR 0002 #27): at roughness → 0 the half-vector is the normal and G → 1, so the split sum's
-    # scale + bias → 1 at every n·v. prakash 2.15.2's image-based-lighting k keeps red + green at 247–255 along the
+    # scale + bias → 1 at every n·v. prakash's image-based-lighting k keeps red + green at 247–255 along the
     # lowest-roughness row; 1.2.0's direct-lighting k (Rust's) falls to 9 at the grazing texel.
     test_group("brdf_lut_split_sum_is_one_at_low_roughness");
     reset_via(a);
@@ -88,8 +88,8 @@ fn main() {
     var three: f64 = 3.0;
     var one: f64 = 1.0;
     var zero: f64 = 0.0;
-    var s0, s1 = _sr_km_two_sum(one, zero - three);
-    var d0, d1 = _sr_km_two_sum(one, three);
+    var s0, s1 = _gcr_two_sum(one, zero - three);
+    var d0, d1 = _gcr_two_sum(one, three);
     var qa: f64 = 0.25;
     var qu: f64 = 0.0;
     var qd: f64 = 0.0;

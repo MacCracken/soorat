@@ -8,8 +8,7 @@
 # - a region's record holds the encoding of the region's pixels, computed here from the pattern's formula at the
 #   region's coordinates, its size, and the source the region as selah's Rect from the exact f32 corners;
 # - the whole target as a region encodes as the full capture does; a u32 overflow, a region past an edge, an empty
-#   region and a size that isn't the target's are refused. Its own program: ranga, which selah brings, can't share a
-#   compile with hisab (L18).
+#   region and a size that isn't the target's are refused.
 
 include "tests/lib.cyr"
 include "src/compute.cyr"
@@ -171,6 +170,8 @@ fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
     assert(is_ok(m0) == 0 && m1 == SR_ERR_SCREENSHOT, "capture_screenshot: 16 × 4 for an 8 × 4 target");
     var z0, z1 = sr_capture_screenshot(ctx, t, 0, 4, SR_SCREENSHOT_FORMAT_PNG, a3);
     assert(is_ok(z0) == 0 && z1 == SR_ERR_SCREENSHOT, "capture_screenshot: width 0");
+    var q0, q1 = sr_capture_screenshot_region(ctx, t, 4, 8, 0, 0, 2, 2, SR_SCREENSHOT_FORMAT_PNG, a3);
+    assert(is_ok(q0) == 0 && q1 == SR_ERR_SCREENSHOT, "capture_screenshot_region: 4 × 8 for an 8 × 4 target");
     gpu_error_clear();
     gpu_render_target_release(ctx, t);
     gpu_context_release(ctx);

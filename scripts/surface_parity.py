@@ -101,8 +101,8 @@ NOT_SURFACE_MODULES = {
 # Modules whose milestone waits past 2.0.0: module -> the reason.
 DEFERRED_MODULES = {
     "em_render": "D7, applied at M5's close (2026-11-15): bijli 2.0.0, whose M7 carries the visualization types "
-                 "em_render reads, has not shipped, so 2.0.0 goes without the `em` feature and em_render follows "
-                 "in 2.1.0",
+                 "em_render reads, had not shipped, so soorat went out without the `em` feature. It has shipped "
+                 "since; em_render is open (the roadmap)",
 }
 # The §3.1 splits, item by item: module -> {key: milestone}. A key is a type (its fields, variants, methods, consts
 # and trait impls with it), `Type::member`, or a free fn or const. Fixed here at M0, as §3.1 asks.
@@ -193,12 +193,7 @@ EXCEPTIONS = {
                                         "application sets",
 }
 # Items that wait past 2.0.0: key as EXCEPTIONS -> why, and what brings them.
-DEFERRED = {
-    "drm::list_render_nodes": "agnodrm 1.8.1 has no render-node query: the reduced drm subset (D8, ADR 0002 #11) "
-                              "until L10 lands",
-    "drm::list_connectors": "agnodrm 1.8.1 has no connector query (D8, ADR 0002 #11): until L10 lands",
-    "drm::ConnectorSummary": "the connector query's result type (D8, ADR 0002 #11): until L10 lands",
-}
+DEFERRED = {}
 
 # A variant's constant prefix, where it isn't SR_<SNAKE(enum)>_.
 ENUM_PREFIX = {"RenderError": "SR_ERR_"}

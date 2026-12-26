@@ -1,9 +1,9 @@
-# parity_fluids.tcyr — replays the `fluids` feature's golden module, `fluid_render` (src/fluid_render.cyr, pravash
-# 2.0.1; M5 part d).
+# parity_fluids.tcyr — replays the `fluids` feature's golden module, `fluid_render` (src/fluid_render.cyr, pravash;
+# M5 part d).
 #
 # It compiles what a consumer of dist/soorat-fluids.cyr compiles: the library and the renderers on pravash. It is a
-# harness of its own, as the other features' are: pravash brings 81 KB of static data to a test compile, and this one
-# holds 127,848 bytes, 3.2 KB under the compiler's 128 KiB advisory (port-parity §6.7; ledger L25). CI resolves
+# harness of its own, as the other features' are: together, without dead-code elimination, they hold more static data
+# than the compiler's 128 KiB advisory allows (port-parity §6.7). CI resolves
 # `cyrius deps --features optics,physics-debug,acoustics,thermo,fluids`. Format and rules: scripts/oracle/README.md;
 # the machinery: tests/parity_core.cyr.
 #

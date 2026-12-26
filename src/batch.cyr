@@ -18,7 +18,7 @@
 #   of the corpus's 9,280 positions, by up to 53 ulp where the terms cancel (ADR 0002 #37).
 # - **_sr_quad_pos** rounds correctly in two phases. First an f64 evaluation with a proven error bound, from a
 #   plain-f64 sin and cos within 5·2^-53 (_sr_quad_sincos; probe P17 checked every f32 it serves). Where that bound
-#   spans two f32s, an exact sum with crmath's triple-double sin and cos decides. Probe P16 (port-parity §1.11):
+#   spans two f32s, an exact sum with ganita's triple-double sin and cos decides. Probe P16 (port-parity §1.11):
 #   - the accurate path took 3 of 111,576 random positions, and 9,534 of 48,424 where the terms cancel;
 #   - narrowing the f64 alone would have been wrong on 7,284 of those;
 #   - all 160,000 were correct.
@@ -63,8 +63,8 @@ var _SR_QD_C2 = 0x3FA5555555555555;
 
 # sin and cos of k·π/2 + r, for r = rh + rl (|rh| ≤ π/4 + 2^-30, |rl| ≤ 2^-53·|rh|) and q = k & 3, as f64 at out
 # (sin) and out + 8 (cos), in plain f64 (IEEE + − × only, so the same bits on every target). rh = i/256 + t0
-# exactly, as crmath's fast path splits it, and t = t0 + rl. Then sin r = S·cos t + C·sin t and
-# cos r = C·cos t − S·sin t: S and C are crmath's table values (A + B, to 2^-78) rounded, sin t and cos t two-term
+# exactly, as ganita's fast path splits it, and t = t0 + rl. Then sin r = S·cos t + C·sin t and
+# cos r = C·cos t − S·sin t: S and C are ganita's table values (A + B, to 2^-78) rounded, sin t and cos t two-term
 # Taylor polynomials (the first dropped terms below 2^-66 and 2^-63). Each result is within 11.2·2^-53 of
 # sin(rh + rl) and cos(rh + rl) by analysis (S·cos t + C·sin t cancelling near i = 1 is the worst); probe P17 measured
 # at most 5·2^-53 over every f32 argument (port-parity §1.12). The quadrant is exact: sin, cos, −sin, −cos of r.
@@ -77,10 +77,10 @@ fn _sr_sc_kernel(rh: f64, rl: f64, q, out) {
     var ai = i;
     if (i < 0) { ai = 0 - i; }
     var off = ai * 64;                            # sin(i/256) then cos(i/256), eight words per i
-    var sa: f64 = load64(&_SR_KM_CR_SC_T + off);
-    var sb: f64 = load64(&_SR_KM_CR_SC_T + off + 8);
-    var ca: f64 = load64(&_SR_KM_CR_SC_T + off + 32);
-    var cb: f64 = load64(&_SR_KM_CR_SC_T + off + 40);
+    var sa: f64 = load64(&_GCR_CR_SC_T + off);
+    var sb: f64 = load64(&_GCR_CR_SC_T + off + 8);
+    var ca: f64 = load64(&_GCR_CR_SC_T + off + 32);
+    var cb: f64 = load64(&_GCR_CR_SC_T + off + 40);
     var si: f64 = sa + sb;
     var ci: f64 = ca + cb;
     if (i < 0) { store64(&si, load64(&si) ^ 0x8000000000000000); }
@@ -114,11 +114,11 @@ fn _sr_sc_kernel(rh: f64, rl: f64, q, out) {
 # The fast sin and cos of the finite, nonzero f32 rotation r (bits): sin at tr[8], cos at tr[9], and at tr[7] the
 # absolute part of their error bound. Each is within 2^-50 of its value plus that absolute part:
 # - below 2^-27, sin r = r and cos r = 1, within 2^-56.6 and 2^-55;
-# - below 2^20, crmath's Cody–Waite reduction gives rh + rl, |rl| ≤ 2^-53·|rh|, with absolute error dr = k·2^-119
-#   (crmath's bound), and _sr_sc_kernel evaluates. Probe P17 checked every f32 there against crmath's correctly
+# - below 2^20, ganita's Cody–Waite reduction gives rh + rl, |rl| ≤ 2^-53·|rh|, with absolute error dr = k·2^-119
+#   (ganita's bound), and _sr_sc_kernel evaluates. Probe P17 checked every f32 there against the correctly
 #   rounded sin and cos: at most 3 and 2 ulps, and 4·2^-53 of the value, off them, so within 5·2^-53 of the exact
 #   value (port-parity §1.12);
-# - from 2^20, crmath's Payne–Hanek core: hi + lo rounded, within half an ulp plus its bound err.
+# - from 2^20, ganita's Payne–Hanek core: hi + lo rounded, within half an ulp plus its bound err.
 fn _sr_quad_sincos(r, tr) {
     var x: f64 = f32_to(r & 0xFFFFFFFF);
     var ax = load64(&x) & 0x7FFFFFFFFFFFFFFF;
@@ -127,19 +127,19 @@ fn _sr_quad_sincos(r, tr) {
     var ek: f64 = 0.0;
     if (ax < 0x3E40000000000000) {
         store64(&sv, ax);
-    } elif (ax >= 0x4130000000000000) {          # |r| ≥ 2^20: Payne–Hanek, through crmath's core
-        var ph, pl, pe = _sr_km_sc_core(ax, 0);
-        var qh, ql, qe = _sr_km_sc_core(ax, 1);
+    } elif (ax >= 0x4130000000000000) {          # |r| ≥ 2^20: Payne–Hanek, through ganita's core
+        var ph, pl, pe = _gcr_sc_core(ax, 0);
+        var qh, ql, qe = _gcr_sc_core(ax, 1);
         sv = ph + pl;
         cv = qh + ql;
         ek = pe;
         if (qe > pe) { ek = qe; }
     } else {
-        var a: f64 = ax;                          # crmath's Cody–Waite reduction, as _sr_km_cr_sin inlines it
-        var inv: f64 = _SR_KM_CR_SC_INVPIO2;
-        var p1: f64 = _SR_KM_CR_SC_P1;
-        var p2: f64 = _SR_KM_CR_SC_P2;
-        var p3: f64 = _SR_KM_CR_SC_P3;
+        var a: f64 = ax;                          # ganita's Cody–Waite reduction, as _gcr_cr_sin inlines it
+        var inv: f64 = _GCR_CR_SC_INVPIO2;
+        var p1: f64 = _GCR_CR_SC_P1;
+        var p2: f64 = _GCR_CR_SC_P2;
+        var p3: f64 = _GCR_CR_SC_P3;
         var tt: f64 = (a * inv) + 6755399441055744.0;
         var kd: f64 = tt - 6755399441055744.0;
         var k = load64(&tt) - 0x4338000000000000;
@@ -168,7 +168,7 @@ fn _sr_quad_sincos(r, tr) {
 }
 
 # The accurate sin and cos of the finite, nonzero f32 rotation r (bits), as triple-doubles: sin at tr[0..2], cos at
-# tr[3..5], by crmath's accurate path (to about 2^-150; its reduction needs |r| ≥ 2^-27, and below that the argument
+# tr[3..5], by ganita's accurate path (to about 2^-150; its reduction needs |r| ≥ 2^-27, and below that the argument
 # is already reduced). tr[6] is set to 1.
 fn _sr_quad_trig(r, tr) {
     var xd: f64 = f32_to(r & 0xFFFFFFFF);
@@ -180,9 +180,9 @@ fn _sr_quad_trig(r, tr) {
         rb[1] = 0.0;
         rb[2] = 0.0;
     } else {
-        k = _sr_km_sc_reduce_acc(ax, &rb);
+        k = _gcr_sc_reduce_acc(ax, &rb);
     }
-    _sr_km_sc_acc_td(k & 3, rb[0], rb[1], rb[2], 1, tr);
+    _gcr_sc_acc_td(k & 3, rb[0], rb[1], rb[2], 1, tr);
     if ((r & 0x80000000) != 0) {
         var i = 0;
         while (i < 3) {
@@ -201,7 +201,7 @@ fn _sr_qd_terms(t, n, a: f64, up): i64 {
     var i = 0;
     while (i < 2) {
         var ui: f64 = load64(up + i * 8);
-        var ph, pl = _sr_km_two_prod(a, ui);
+        var ph, pl = _gcr_two_prod(a, ui);
         store64(t + k * 8, ph);
         store64(t + k * 8 + 8, pl);
         k = k + 2;

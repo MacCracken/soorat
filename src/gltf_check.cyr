@@ -2,8 +2,8 @@
 #
 # A document that breaks any MUST of the glTF 2.0 specification decidable exactly from its JSON and binary data is
 # refused (SR_ERR_MODEL): the user's decision of 2026-12-02. The model is scripts/oracle/validate.py's `GlModel`, and
-# this file checks in its order, after src/gltf.cyr's `_sr_gl_load` has read the container and bayan the JSON:
-# - the JSON text: UTF-8 throughout and no raw control byte in a string (RFC 8259; bayan reads both, ledger L23);
+# this file checks in its order, after src/gltf.cyr's `_sr_gl_load` has read the container and bayan the JSON (which
+# refuses text that isn't UTF-8 and a raw control byte in a string, RFC 8259 §7–8):
 # - the schema (the published JSON schemas, each enum closed as the normative Properties Reference lists it): types,
 #   required and dependent properties, ranges, lengths, unique items; `null` is no property's value; an integer MAY
 #   be written `100.0` or `1e2` (JSON Encoding rule 5); `extras` may be anything; every extension an object listed in
@@ -18,9 +18,8 @@
 # Numbers are exact. bayan's tree holds a number with a fraction or an exponent as the binary64 nearest it. Rounding to
 # nearest is monotonic and the schema's bounds (0, ±1) are binary64s, so that binary64 decides a comparison unless it
 # equals the bound (or the other number), and a binary64 that isn't an integer decides integrality. Only then is the
-# node paired with its text (the n-th FLOAT node in document order with the n-th such token, both found on the first
-# such question) and decided on the decimal: `4.0000000000000000001` is no integer, and `1.00000000000000000001` is
-# above 1.
+# number's own text (bayan keeps its place in the document) read as a decimal, which decides: `4.0000000000000000001`
+# is no integer, and `1.00000000000000000001` is above 1.
 #
 # Part of the `[lib.gltf]` profile with src/gltf.cyr, whose state (the root, the collections, the BIN chunk, the decode
 # arena) it reads. Per-document tables live on the decode arena, reset by each load.
@@ -52,15 +51,7 @@ var _sr_gc_vx = 0;
 var _sr_gc_par = 0;      # per node: parent (−1 for none) and root
 var _sr_gc_rt = 0;
 var _sr_gc_mt = 0;       # per mesh: morph targets
-var _sr_gc_ntok = 0;     # the JSON's number tokens with a fraction or an exponent: count, starts and lengths, and the
-var _sr_gc_tks = 0;      # FLOAT nodes bayan built from them, both in document order
-var _sr_gc_tkl = 0;
-var _sr_gc_tkn = 0;
-var _sr_gc_tkk = 0;
-var _sr_gc_tkmono = 0;   # 1 when the nodes' addresses increase with the tokens (bayan allocates in document order)
-var _sr_gc_jp = 0;       # the JSON text, and 1 once its tokens are paired with the nodes
-var _sr_gc_jl = 0;
-var _sr_gc_tkdone = 0;
+var _sr_gc_jp = 0;       # the JSON text, which a number's node points into
 
 enum SrGltfUse {
     _SR_GU_INDEX = 1;
@@ -123,8 +114,7 @@ enum SrGltfRange {
 
 # 1 when v is an integer (an INT, or a FLOAT whose decimal is integral: `100.0`, `1e2`), its exact value in _sr_gc_iv.
 # A FLOAT's value is its decimal's, not its binary64's, which differs past 2^53. An integer outside i64 is refused
-# (0, with the reason set): bayan refuses one written without a fraction (ADR 0002 #62, ledger L23), and soorat reads
-# every integer as an i64.
+# (0, with the reason set), however it is written: soorat reads every integer as an i64 (ADR 0002 #62).
 #must_use
 fn _sr_gc_int(v): i64 {
     var t = _sr_jtag(v);
@@ -132,6 +122,7 @@ fn _sr_gc_int(v): i64 {
         _sr_gc_iv = bayan_json_v_int(v);
         return 1;
     }
+    if (t == JTAG_UINT) { return _sr_gl_fail("an integer is outside i64"); }
     if (t != JTAG_FLOAT) { return 0; }
     var y: f64 = bayan_json_v_float(v);
     var lim: f64 = 0x43D0000000000000;
@@ -176,7 +167,7 @@ fn _sr_gc_int(v): i64 {
 #must_use
 fn _sr_gc_is_num(v): i64 {
     var t = _sr_jtag(v);
-    if (t == JTAG_INT || t == JTAG_FLOAT) { return 1; }
+    if (t == JTAG_INT || t == JTAG_FLOAT || t == JTAG_UINT) { return 1; }
     return 0;
 }
 
@@ -330,228 +321,17 @@ fn _sr_gc_coff(ct, t, k): i64 {
     return (k / n) * (((cs * n + 3) / 4) * 4) + (k % n) * cs;
 }
 
-# ── the JSON text ──────────────────────────────────────────────────────────────────────
-
-# 1 when [p, p + n) is UTF-8 (no overlong form, surrogate, or code point past U+10FFFF) with no raw byte below 0x20
-# inside a string (RFC 8259 §7–8): what bayan, which reads both (L23), leaves to the caller.
-fn _sr_gc_text(p, n): i64 {
-    var i = 0;
-    var in_str = 0;
-    while (i < n) {
-        var c = load8(p + i);
-        if (c < 128) {
-            if (in_str == 1) {
-                if (c < 32) { return _sr_gl_fail("a raw control byte in a JSON string"); }
-                if (c == 92) {
-                    i = i + 1;
-                } elif (c == 34) {
-                    in_str = 0;
-                }
-            } elif (c == 34) {
-                in_str = 1;
-            }
-            i = i + 1;
-            continue;
-        }
-        var need = 0;
-        var cp = 0;
-        var lo = 0;
-        if (c >= 0xC2 && c <= 0xDF) {
-            need = 1;
-            cp = c & 0x1F;
-            lo = 0x80;
-        } elif (c >= 0xE0 && c <= 0xEF) {
-            need = 2;
-            cp = c & 0x0F;
-            lo = 0x800;
-        } elif (c >= 0xF0 && c <= 0xF4) {
-            need = 3;
-            cp = c & 0x07;
-            lo = 0x10000;
-        } else {
-            return _sr_gl_fail("the JSON is not UTF-8");
-        }
-        if (i + need > n - 1) { return _sr_gl_fail("the JSON is not UTF-8"); }
-        var k = 1;
-        while (k <= need) {
-            var d = load8(p + i + k);
-            if ((d & 0xC0) != 0x80) { return _sr_gl_fail("the JSON is not UTF-8"); }
-            cp = (cp << 6) | (d & 0x3F);
-            k = k + 1;
-        }
-        if (cp < lo || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
-            return _sr_gl_fail("the JSON is not UTF-8");
-        }
-        i = i + need + 1;
-    }
-    _sr_gc_jp = p;
-    _sr_gc_jl = n;
-    _sr_gc_tkdone = 0;
-    return 1;
-}
-
-# Pairs the text's fraction-or-exponent tokens with bayan's FLOAT nodes, once per document: 1, or 0 on a failure.
-fn _sr_gc_pair(): i64 {
-    if (_sr_gc_tkdone == 1) { return 1; }
-    _sr_gc_tkdone = 1;
-    if (_sr_gc_tokens(_sr_gc_jp, _sr_gc_jl) == 0) { return 0; }
-    _sr_gc_tkk = 0;
-    _sr_gc_tkmono = 1;
-    if (_sr_gc_walk(_sr_gl_root) == 0) { return 0; }
-    if (_sr_gc_tkk != _sr_gc_ntok) { return _sr_gl_fail("internal: fewer numbers in the tree than in the text"); }
-    return 1;
-}
-
-# Records the start and length of each number token with a fraction or an exponent in [p, p + n) (outside strings),
-# in document order, on the decode arena.
-fn _sr_gc_tokens(p, n): i64 {
-    var pass = 0;
-    while (pass < 2) {
-        var i = 0;
-        var in_str = 0;
-        var k = 0;
-        while (i < n) {
-            var c = load8(p + i);
-            if (in_str == 1) {
-                if (c == 92) {
-                    i = i + 1;
-                } elif (c == 34) {
-                    in_str = 0;
-                }
-                i = i + 1;
-                continue;
-            }
-            if (c == 34) {
-                in_str = 1;
-                i = i + 1;
-                continue;
-            }
-            if (c == 45 || (c >= 48 && c <= 57)) {
-                var st = i;
-                var fl = 0;
-                while (i < n) {
-                    var d = load8(p + i);
-                    if (d == 46 || d == 101 || d == 69) { fl = 1; }
-                    if ((d >= 48 && d <= 57) || d == 46 || d == 101 || d == 69 || d == 43 || d == 45) {
-                        i = i + 1;
-                    } else {
-                        break;
-                    }
-                }
-                if (fl == 1) {
-                    if (pass == 1) {
-                        store64(_sr_gc_tks + k * 8, p + st);
-                        store64(_sr_gc_tkl + k * 8, i - st);
-                    }
-                    k = k + 1;
-                }
-                continue;
-            }
-            i = i + 1;
-        }
-        if (pass == 0) {
-            _sr_gc_ntok = k;
-            _sr_gc_tks = alloc_via(_sr_gl_arena, k * 8 + 8);
-            _sr_gc_tkl = alloc_via(_sr_gl_arena, k * 8 + 8);
-            _sr_gc_tkn = alloc_via(_sr_gl_arena, k * 8 + 8);
-            if (_sr_gc_tks == 0 || _sr_gc_tkl == 0 || _sr_gc_tkn == 0) { return _sr_gl_fail("out of memory"); }
-        }
-        pass = pass + 1;
-    }
-    return 1;
-}
-
-# Pairs the FLOAT nodes under v, in document order (arrays in order, objects' members in order), with the tokens.
-fn _sr_gc_walk(v): i64 {
-    var t = _sr_jtag(v);
-    var i = 0;
-    if (t == JTAG_FLOAT) {
-        if (_sr_gc_tkk >= _sr_gc_ntok) { return _sr_gl_fail("internal: more numbers in the tree than in the text"); }
-        if (_sr_gc_tkk > 0 && v <= load64(_sr_gc_tkn + (_sr_gc_tkk - 1) * 8)) { _sr_gc_tkmono = 0; }
-        store64(_sr_gc_tkn + _sr_gc_tkk * 8, v);
-        _sr_gc_tkk = _sr_gc_tkk + 1;
-    } elif (t == JTAG_ARR) {
-        while (i < _sr_jlen(v)) {
-            if (_sr_gc_walk(_sr_jat(v, i)) == 0) { return 0; }
-            i = i + 1;
-        }
-    } elif (t == JTAG_OBJ) {
-        while (i < bayan_json_v_obj_len(v)) {
-            if (_sr_gc_walk(bayan_json_v_obj_val(v, i)) == 0) { return 0; }
-            i = i + 1;
-        }
-    }
-    return 1;
-}
-
-# The token index of the FLOAT node v, or −1.
-#must_use
-fn _sr_gc_tok_of(v): i64 {
-    if (_sr_gc_tkmono == 1) {
-        var lo = 0;
-        var hi = _sr_gc_ntok - 1;
-        while (lo <= hi) {
-            var mid = (lo + hi) / 2;
-            var x = load64(_sr_gc_tkn + mid * 8);
-            if (x == v) { return mid; }
-            if (x < v) { lo = mid + 1; } else { hi = mid - 1; }
-        }
-        return 0 - 1;
-    }
-    var k = 0;
-    while (k < _sr_gc_ntok) {
-        if (load64(_sr_gc_tkn + k * 8) == v) { return k; }
-        k = k + 1;
-    }
-    return 0 - 1;
-}
-
 # ── exact decimals ─────────────────────────────────────────────────────────────────────
 # A decimal d (32 bytes): +0 sign (1 negative), +8 its significant digits (ASCII, no leading or trailing zero; none
 # for zero), +16 their count, +24 the exponent E, the value being 0.<digits> · 10^E.
 
-# The number node v as a decimal into d: an INT's digits, or a FLOAT's token text.
+# The number node v as a decimal into d, from its text.
 fn _sr_gc_dec(v, d): i64 {
-    var buf = alloc_via(_sr_gl_arena, 32);
-    if (buf == 0) { return _sr_gl_fail("out of memory"); }
     store64(d, 0);
-    if (_sr_jtag(v) == JTAG_INT) {
-        var x = bayan_json_v_int(v);
-        if (x < 0) { store64(d, 1); }
-        var tmp[24];
-        var n = 0;
-        while (x != 0) {
-            var r = x % 10;
-            if (r < 0) { r = 0 - r; }
-            store8(&tmp + n, 48 + r);
-            x = x / 10;
-            n = n + 1;
-        }
-        var i = 0;
-        while (i < n) {
-            store8(buf + i, load8(&tmp + n - 1 - i));
-            i = i + 1;
-        }
-        while (n > 0 && load8(buf + n - 1) == 48) { n = n - 1; }
-        store64(d + 8, buf);
-        store64(d + 16, n);
-        store64(d + 24, 0);
-        if (n > 0) {
-            var e = 0;
-            var y = bayan_json_v_int(v);
-            while (y != 0) {
-                y = y / 10;
-                e = e + 1;
-            }
-            store64(d + 24, e);
-        }
-        return 1;
-    }
-    if (_sr_gc_pair() == 0) { return 0; }
-    var k = _sr_gc_tok_of(v);
-    if (k < 0) { return _sr_gl_fail("internal: a number with no token"); }
-    var p = load64(_sr_gc_tks + k * 8);
-    var l = load64(_sr_gc_tkl + k * 8);
+    var at = bayan_json_v_num_pos(v);
+    if (at < 0) { return _sr_gl_fail("a number past the JSON's first 4 GiB"); }
+    var p = _sr_gc_jp + at;
+    var l = bayan_json_v_num_len(v);
     var dg = alloc_via(_sr_gl_arena, l + 8);
     if (dg == 0) { return _sr_gl_fail("out of memory"); }
     var j = 0;
@@ -1198,25 +978,24 @@ fn _sr_gv_texture(o) {
 }
 
 # The root's 13 arrays by SR_GL_C_*, in key order.
-var _SR_GL_KEYS = 0;
+var _SR_GL_KEYS: i64[13];
 fn _sr_gl_keys(): i64 {
-    if (_SR_GL_KEYS != 0) { return _SR_GL_KEYS; }
-    var k = alloc(13 * 8);
-    store64(k, "accessors");
-    store64(k + 8, "animations");
-    store64(k + 16, "buffers");
-    store64(k + 24, "bufferViews");
-    store64(k + 32, "cameras");
-    store64(k + 40, "images");
-    store64(k + 48, "materials");
-    store64(k + 56, "meshes");
-    store64(k + 64, "nodes");
-    store64(k + 72, "samplers");
-    store64(k + 80, "scenes");
-    store64(k + 88, "skins");
-    store64(k + 96, "textures");
-    _SR_GL_KEYS = k;
-    return k;
+    if (_SR_GL_KEYS[0] == 0) {
+        _SR_GL_KEYS[0] = "accessors";
+        _SR_GL_KEYS[1] = "animations";
+        _SR_GL_KEYS[2] = "buffers";
+        _SR_GL_KEYS[3] = "bufferViews";
+        _SR_GL_KEYS[4] = "cameras";
+        _SR_GL_KEYS[5] = "images";
+        _SR_GL_KEYS[6] = "materials";
+        _SR_GL_KEYS[7] = "meshes";
+        _SR_GL_KEYS[8] = "nodes";
+        _SR_GL_KEYS[9] = "samplers";
+        _SR_GL_KEYS[10] = "scenes";
+        _SR_GL_KEYS[11] = "skins";
+        _SR_GL_KEYS[12] = "textures";
+    }
+    return &_SR_GL_KEYS;
 }
 
 # The validators of the 13 arrays' elements, by SR_GL_C_*.
@@ -1247,11 +1026,11 @@ fn _sr_gc_schema(): i64 {
     var c = 0;
     while (c < 13) {
         var v = _sr_jg(root, load64(keys + c * 8));
-        store64(_sr_gl_coll + c * 8, 0);
-        store64(_sr_gl_clen + c * 8, 0);
+        _sr_gl_coll[c] = 0;
+        _sr_gl_clen[c] = 0;
         if (v != 0 && _sr_jtag(v) == JTAG_ARR) {
-            store64(_sr_gl_coll + c * 8, v);
-            store64(_sr_gl_clen + c * 8, _sr_jlen(v));
+            _sr_gl_coll[c] = v;
+            _sr_gl_clen[c] = _sr_jlen(v);
         }
         c = c + 1;
     }
@@ -1793,7 +1572,7 @@ fn _sr_gc_read(ai): i64 {
 
 # 1 when the f32 bits x are a NaN.
 #must_use
-fn _sr_gc_nan(x): i64 { return _sr_f32_is_nan(x); }
+fn _sr_gc_nan(x): i64 { return f32_is_nan(x); }
 
 # 1 when the f32 bits x are finite.
 #must_use
@@ -2264,7 +2043,7 @@ fn _sr_gc_tp(m, i, j, k, neg, t) {
     var b: f64 = f32_to(load32(m + j * 4) & 0xFFFFFFFF);
     var c: f64 = f32_to(load32(m + k * 4) & 0xFFFFFFFF);
     var ab: f64 = a * b;
-    var hi, lo = _sr_km_two_prod(ab, c);
+    var hi, lo = _gcr_two_prod(ab, c);
     store64(t, hi);
     store64(t + 8, lo);
     if (neg == 1) {

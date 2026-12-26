@@ -58,7 +58,8 @@ struct SrKeyframe { time: f32; _pad0: f32; value; len; in_tangent; out_tangent; 
 struct SrAnimationChannel { joint_index; property; keyframes; keyframe_count; interpolation; }
 struct SrAnimationClip { name; name_len; duration: f32; _pad0: f32; channels; channel_count; }
 
-# The joint-chain scratch, allocated once (25,728 bytes from the global allocator) on first use: the world transforms
+# The joint-chain scratch, allocated once (25,728 bytes of the freelist, whatever allocation scope is open) on first
+# use: the world transforms
 # (128 × 16 f64) at 0, the joint states (128 bytes) at 16384, the ancestor chain (128 indices) at 16512, and each
 # joint's bound record (128 × 64 bytes, _sr_rec_*) at 17536.
 var _sr_anim_scratch = 0;
@@ -66,7 +67,7 @@ var _sr_anim_scratch = 0;
 # The joint-chain scratch, or 0 when its one allocation fails.
 #must_use
 fn _sr_anim_scratch_get(): i64 {
-    if (_sr_anim_scratch == 0) { _sr_anim_scratch = alloc(25728); }
+    if (_sr_anim_scratch == 0) { _sr_anim_scratch = fl_alloc(25728); }
     return _sr_anim_scratch;
 }
 
@@ -116,7 +117,7 @@ fn SrJointUniforms_set_joints(u, matrices, n) {
     var c = n;
     if (c > SR_MAX_JOINTS) { c = SR_MAX_JOINTS; }
     if (c < 0) { c = 0; }
-    store32(u, _sr_i64_to_f32(c));
+    store32(u, f32_from_i64(c));
     _sr_copy_words(u + 16, matrices, c * 64);
     return u;
 }
@@ -510,7 +511,7 @@ fn _sr_dd_mul(a, b, r) {
     var al: f64 = load64(a + 8);
     var bh: f64 = load64(b);
     var bl: f64 = load64(b + 8);
-    var p, e = _sr_km_two_prod(ah, bh);
+    var p, e = _gcr_two_prod(ah, bh);
     var e2: f64 = e + ((ah * bl) + (al * bh));
     var t[16];
     _sr_two_sum(p, e2, &t);
@@ -1316,7 +1317,7 @@ fn SrSkeleton_compute_joint_matrices(sk, out): i64 {
 #   m²·Σ_{k≠j} q_k². A rational output is never an f32 midpoint: x_j = m would need Σ_{k≠j} Q_k² = 4^i·(8l + 7) for
 #   integers Q_k, which Legendre's three-square theorem rules out.
 # - **Transcendental** (elsewhere): q = sin((1 − t)θ)·a + sin(tθ)·b (1/sin θ cancels; len = |q|/√(1 − c²)), in f64 with
-#   correctly rounded acos and sin (src/crmath.cyr) and rigorous bounds, else in src/crsum.cyr's arbitrary precision at
+#   ganita's correctly rounded acos and sin and rigorous bounds, else in src/crsum.cyr's arbitrary precision at
 #   128, 320 and 1100 bits (Ziv). Past 1100 bits an undecided output is taken as its tie: a midpoint's even neighbour;
 #   a zero, signed as an exact cancellation (+0) or, where a weight is within its bound of 0, as that weight's exact
 #   zero (sin(kπ) is +0); the identity for the guard. That is right for exact ties (where sin(tθ)/sin((1 − t)θ) is
@@ -1375,7 +1376,7 @@ fn _sr_sum_b(p, n): (f64, f64) {
         var x: f64 = load64(p + i * 8);
         var ax: f64 = _sr_abs64(x);
         ab = ab + ax;
-        var s2, e = _sr_km_two_sum(s, x);
+        var s2, e = _gcr_two_sum(s, x);
         s = s2;
         ee = ee + e;
         i = i + 1;
@@ -1659,7 +1660,7 @@ fn _sr_slerp_far64(cx, out): i64 {
     var c2: f64 = ch * ch;
     var w2: f64 = one - c2;
     var sq: f64 = f64_sqrt(w2);
-    var th0: f64 = _sr_km_cr_acos(ch);
+    var th0: f64 = ganita_f64_acos_cr(ch);
     var corr: f64 = cl / sq;
     var th: f64 = th0 - corr;
     var k32: f64 = 32.0;
@@ -1707,8 +1708,8 @@ fn _sr_slerp_far64(cx, out): i64 {
     var thp: f64 = th + dth;
     var dau: f64 = ((_SR_SL_U53 * aau) + (awh * dth)) + (dw * thp);
     var dav: f64 = ((_SR_SL_U53 * aav) + (att * dth)) + (dtt * thp);
-    var u: f64 = _sr_km_cr_sin(au);
-    var v: f64 = _sr_km_cr_sin(av);
+    var u: f64 = ganita_f64_sin_cr(au);
+    var v: f64 = ganita_f64_sin_cr(av);
     var aun: f64 = u;
     if (aun < zero) { aun = zero - aun; }
     var avn: f64 = v;
@@ -2243,7 +2244,7 @@ fn _sr_bracket_w(keys, n, h: f64, l: f64, out): i64 {
         var adt: f64 = _sr_abs64(dt);
         if (adt > eps) {
             var q: f64 = (tv - av) / dt;           # ±0 or NaN: a non-finite term
-            t = _sr_clamp32(f32_from(q), 0, 0x3F800000);
+            t = f32_clamp(f32_from(q), 0, 0x3F800000);
         }
         store64(out + 16, t);
         return SR_BRACKET_BETWEEN;
@@ -2266,7 +2267,7 @@ fn _sr_bracket_w(keys, n, h: f64, l: f64, out): i64 {
         if (tv == av && tl == zero) {
             var nz: f64 = tv - av;                 # an exact zero, signed as Rust's subtraction
             var qz: f64 = nz / ds;
-            t = _sr_clamp32(f32_from(qz), 0, 0x3F800000);
+            t = f32_clamp(f32_from(qz), 0, 0x3F800000);
         } elif ((above == 1) != (ds > zero)) {
             t = 0;                                 # below 0: clamped
         } elif ((ds > zero && past == 1) || (ds < zero && _sr_time_le(tv, tl, bv) == 1)) {
@@ -2303,8 +2304,8 @@ fn _sr_rq_cmp(ctx): i64 {
     _sr_copy_words(&t, ctx + 40, n * 8);
     var d1: f64 = load64(ctx + 16);
     var d2: f64 = load64(ctx + 24);
-    var h1, l1 = _sr_km_two_prod(m, d1);
-    var h2, l2 = _sr_km_two_prod(m, d2);
+    var h1, l1 = _gcr_two_prod(m, d1);
+    var h2, l2 = _gcr_two_prod(m, d2);
     var zero: f64 = 0.0;
     var a1: f64 = zero - h1;
     var a2: f64 = zero - l1;
@@ -2381,8 +2382,8 @@ fn _sr_lerp_cmp(ctx): i64 {
     }
     var d1: f64 = load64(ctx + 40);
     var d2: f64 = load64(ctx + 48);
-    var h1, l1 = _sr_km_two_prod(m, d1);
-    var h2, l2 = _sr_km_two_prod(m, d2);
+    var h1, l1 = _gcr_two_prod(m, d1);
+    var h2, l2 = _gcr_two_prod(m, d2);
     t[4] = 0.0 - h1;
     t[5] = 0.0 - l1;
     t[6] = 0.0 - h2;
@@ -2478,10 +2479,10 @@ fn _sr_lerp_w(va: f64, vb: f64, h: f64, l: f64, ta: f64, tb: f64): i64 {
     var n4: f64 = zero - p4;
     store64(&tm, p1);
     store64(&tm + 8, n4);
-    var h1, l1 = _sr_km_two_prod(va, h);
-    var h2, l2 = _sr_km_two_prod(va, l);
-    var h3, l3 = _sr_km_two_prod(vb, h);
-    var h4, l4 = _sr_km_two_prod(vb, l);
+    var h1, l1 = _gcr_two_prod(va, h);
+    var h2, l2 = _gcr_two_prod(va, l);
+    var h3, l3 = _gcr_two_prod(vb, h);
+    var h4, l4 = _gcr_two_prod(vb, l);
     var m1: f64 = zero - h1;
     var m2: f64 = zero - l1;
     var m3: f64 = zero - h2;
@@ -2777,7 +2778,7 @@ fn sr_build_keyframes(ch, times, nt, values, nv, width, mode, a): i64 {
 # an f32), and r + y when r < 0, not rounded (h = RN(r + y), l its TwoSum error: in [0, y), but not always an f32 or an
 # f64). An infinite y gives r + y = ∞, as Rust's operations do.
 fn _sr_wrap_time(x, y, out) {
-    var r = _sr_f32_fmod(x, y);
+    var r = f32_fmod(x, y);
     var rv: f64 = f32_to(r);
     var zero: f64 = 0.0;
     store64(out, rv);

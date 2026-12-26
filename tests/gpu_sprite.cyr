@@ -34,7 +34,7 @@ fn gs_clean(): i64 {
 
 # n as f32 bits (n a small integer, so exact).
 fn gs_f(n): i64 {
-    return _sr_i64_to_f32(n);
+    return f32_from_i64(n);
 }
 
 # The colour with each channel 0 or 1 (the integers r, g, b, a), into out.

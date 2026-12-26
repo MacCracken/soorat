@@ -13,8 +13,8 @@
 # Rust's tracing events are sakshi events (src/log.cyr), without their fields (ADR 0002 #17).
 
 # The post-process pipeline: the plain and bloom pipelines, the input and bloom layouts, the uniforms' buffer, the input
-# and bloom bind groups (0 until set), and the pass descriptor `render` fills (`gpu_pass_desc_new`'s, from the stdlib's
-# alloc, which never frees). Mirrors `PostProcessPipeline`.
+# and bloom bind groups (0 until set), and the pass descriptor `render` fills (`gpu_pass_desc_new`'s). Mirrors
+# `PostProcessPipeline`.
 struct SrPostProcessPipeline {
     pipeline; bloom_pipeline; input_layout; bloom_layout; uniform_buffer; input_bind_group; bloom_bind_group; pass_desc;
 }
@@ -38,6 +38,7 @@ fn _sr_pp_free(ctx, p) {
     if (load64(p + _SR_PP_BLOOM_PIPE) != 0) { gpu_render_pipeline_release(ctx, load64(p + _SR_PP_BLOOM_PIPE)); }
     if (load64(p + _SR_PP_ILAYOUT) != 0) { gpu_bind_group_layout_release(ctx, load64(p + _SR_PP_ILAYOUT)); }
     if (load64(p + _SR_PP_BLAYOUT) != 0) { gpu_bind_group_layout_release(ctx, load64(p + _SR_PP_BLAYOUT)); }
+    gpu_pass_desc_free(load64(p + _SR_PP_PASS));
     fl_free(p);
     return 0;
 }

@@ -1,16 +1,14 @@
 # json.cyr — serde-compatible JSON for soorat's serde types: `Color` (M1 part b2), `UvRect` and `Sprite` (M2 part a),
 # ADR 0002 #19.
 #
-# **OPTIONAL.** Outside `[lib]`, bundled by the `[lib.serde]` profile as dist/soorat-serde.cyr. It needs bayan, which
-# carries ~372 KB of unicode tables into any binary that includes it (49 KB → 421 KB for soorat's smoke program), so
+# **OPTIONAL.** Outside `[lib]`, bundled by the `[lib.serde]` profile as dist/soorat-serde.cyr: it needs bayan, so
 # only a consumer that wants JSON takes it, and adds "bayan" to its own stdlib leaves. Rust derives serde
 # unconditionally.
 #
 # Rust 1.2.0 derives `Serialize` and `Deserialize`, and its tests go through serde_json. The documents serde_json writes
 # decode here to the same bits, and every document written here decodes back to the same bits, here and in serde_json.
-# The text is not serde_json's byte for byte: an f32 is written as bayan's round-trip digits of its exact f64 widening
-# ("0.10000000149011612" where serde_json writes the f32's shortest, "0.1"); both read back to the same f32. NaN and ±∞
-# are written `null`, as serde_json writes them, and like serde_json's such a document doesn't read back. pravash's
+# An f32 is written as serde_json writes one, its shortest digits (`0.1`), by bayan_f32_to_json_serde. NaN and
+# ±∞ are written `null`, as serde_json writes them, and like serde_json's such a document doesn't read back. pravash's
 # src/json.cyr is the precedent (its ADR 0002 #6, #10).
 #
 # **Writers.** `SrColor_to_json(c, sb)` appends to a `str_builder` through its non-aborting `_a` calls and returns 0, or
@@ -18,22 +16,22 @@
 #
 # **Readers.** `SrColor_from_json(buf, len, out)` parses with bayan's value tree and applies serde's derive semantics,
 # as serde_json 1.0.154 (no `float_roundtrip`) reads:
-# - a struct reads from an object, by field name (unknown fields ignored, every field required), or from an array of
-#   exactly its fields, by position;
+# - a struct reads from an object, by field name (every field required and given once; an unknown field ignored, one
+#   given twice too), or from an array of exactly its fields, by position;
 # - an f32 takes a JSON integer (`n as f32`, one rounding) or float (the decimal's f64, then `as f32`); serde_json
-#   refuses a float whose f64 is infinite (`1e400`), and so does this. A finite f64 beyond f32's range is ±∞, as
-#   `as f32` gives;
+#   refuses a float whose f64 is infinite (`1e400`), and so does this, in a field it reads. A finite f64 beyond f32's
+#   range is ±∞, as `as f32` gives. The integer `-0` is the float −0.0, as serde_json reads it;
 # - a u64 (`texture_id`) takes a JSON integer ≥ 0, an i32 (`z_order`) a JSON integer in i32's range; a float is
 #   refused for both, as serde refuses one;
 # - anything else, and trailing text, is Err(SR_ERR_DESERIALIZE), *out untouched.
 # serde_json reads a float as its integer significand times or divided by one power of ten. For the documents it
 # writes (at most 9 digits, small exponents) that is one correctly rounded step, which is bayan's correctly rounded
-# parse. Two bayan policies are stricter than serde_json (pravash found them, filed at bayan): an integer above
-# i64::MAX, and a duplicated unknown field, are refused here and read by serde_json. tests/golden/json.tsv names both
-# rows (ADR 0002 #19).
+# parse. Three limits are this reader's own, all in an ignored field's value, where serde_json reads the document:
+# nesting deeper than _SR_JR_DEPTH, a string with a lone surrogate escape (`\ud800`), and bytes that aren't UTF-8. Each
+# refuses the document.
 #
-# Not thread-safe: the decode arena is module state, reset by each read. A parsed tree takes about 20× its document's
-# size, so cap an untrusted document's size before reading it.
+# Not thread-safe: the decode arena is module state (src/arena.cyr), reset by each read. A parsed tree takes about 20×
+# its document's size, so cap an untrusted document's size before reading it.
 
 # ── writer ──────────────────────────────────────────────────────────────────────────
 
@@ -44,12 +42,11 @@ fn _sr_jw(sb, s): i64 {
     return 0;
 }
 
-# Appends the f32 x (bits) as bayan's round-trip digits of its exact f64, or `null` when x is NaN or ±∞.
+# Appends the f32 x (bits) as serde_json writes it, its shortest digits, or `null` when x is NaN or ±∞.
 #must_use
 fn _sr_jw_f32(sb, x): i64 {
-    var w: f64 = f32_to(x & 0xFFFFFFFF);
-    var buf[40];
-    var n = bayan_f64_to_json(w, &buf);
+    var buf[24];
+    var n = bayan_f32_to_json_serde(x, &buf);
     store8(&buf + n, 0);
     return _sr_jw(sb, &buf);
 }
@@ -135,16 +132,22 @@ fn SrColor_to_json(c, sb): i64 {
 
 # ── reader ──────────────────────────────────────────────────────────────────────────
 
-var _sr_json_arena = 0;
+var _sr_json_arena: u8[80];
+
+# The deepest nesting read: each level takes about 1 KiB of the caller's stack in bayan's descent, so half of a
+# stdlib thread's 2 MiB.
+var _SR_JR_DEPTH = 1024;
 
 # The parsed tree of [buf, buf + len), on the decode arena (reset first), or 0 when the text is not one JSON value
-# (or there is no memory).
+# (or there is no memory). Every pair of a repeated key is kept, and a number past f64's range is ±∞: a field that is
+# read refuses either (_sr_jr_at, _sr_jr_f32), an ignored one doesn't matter.
 #must_use
 fn _sr_jr_parse(buf, len): i64 {
-    if (_sr_json_arena == 0) { _sr_json_arena = arena_allocator_growable(4096); }
-    if (_sr_json_arena == 0) { return 0; }
-    reset_via(_sr_json_arena);
-    return bayan_json_v_parse_buf_a(_sr_json_arena, buf, len);
+    var a = _sr_ar_open(&_sr_json_arena, 4096);
+    reset_via(a);
+    var ps: u8[_JP_STATE_SIZE];
+    return bayan_json_v_parse_opts_a(a, &ps, buf, len, JSON_OPT_KEEP_DUPLICATES | JSON_OPT_KEEP_OUT_OF_RANGE,
+        _SR_JR_DEPTH);
 }
 
 # The form of a struct node with n fields: 1 an object, 2 an array of exactly n elements, 0 anything else.
@@ -157,10 +160,13 @@ fn _sr_jr_form(v, n): i64 {
     return 0;
 }
 
-# Field i, named name, of a struct node in form: its value, or 0 when absent.
+# Field i, named name, of a struct node in form: its value, or 0 when absent or given twice (serde's "duplicate field").
 #must_use
 fn _sr_jr_at(v, form, i, name): i64 {
-    if (form == 1) { return bayan_json_v_obj_get_by_cstr(v, name); }
+    if (form == 1) {
+        if (bayan_json_v_obj_count_by_cstr(v, name) != 1) { return 0; }
+        return bayan_json_v_obj_get_by_cstr(v, name);
+    }
     return bayan_json_v_arr_get(v, i);
 }
 
@@ -170,7 +176,11 @@ fn _sr_jr_f32(v, out): i64 {
     if (v == 0) { return 0; }
     var tag = bayan_json_v_tag(v);
     if (tag == JTAG_INT) {
-        store32(out, _sr_i64_to_f32(bayan_json_v_int(v)));
+        store32(out, f32_from_i64(bayan_json_v_int(v)));
+        return 1;
+    }
+    if (tag == JTAG_UINT) {
+        store32(out, f32_from_u64(bayan_json_v_uint(v)));
         return 1;
     }
     if (tag != JTAG_FLOAT) { return 0; }
@@ -182,12 +192,13 @@ fn _sr_jr_f32(v, out): i64 {
     return 1;
 }
 
-# A JSON integer ≥ 0 (a u64, as bayan's tree holds integers up to i64::MAX) into the word at out: 1, or 0.
+# A JSON integer in u64's range into the word at out (its 64 bits): 1, or 0.
 fn _sr_jr_u64(v, out): i64 {
-    if (v == 0 || bayan_json_v_tag(v) != JTAG_INT) { return 0; }
-    var n = bayan_json_v_int(v);
-    if (n < 0) { return 0; }
-    store64(out, n);
+    if (v == 0) { return 0; }
+    if (bayan_json_v_is_uint(v) == 0) {
+        if (bayan_json_v_tag(v) != JTAG_INT || bayan_json_v_int(v) < 0) { return 0; }
+    }
+    store64(out, bayan_json_v_uint(v));
     return 1;
 }
 
@@ -346,30 +357,21 @@ fn _sr_jr_bool(v, out): i64 {
     return 1;
 }
 
-# A JSON string that is UTF-8 throughout (a Rust String: serde_json refuses one that isn't) into the words at out: its
-# decoded bytes' address (on the decode arena) and length. 1, or 0 for anything else.
+# A JSON string into the words at out: its decoded bytes' address (on the decode arena) and length. bayan has refused a
+# document with a raw control byte in a string, bytes that aren't UTF-8, or a lone surrogate, as serde_json refuses this
+# one. 1, or 0 for anything else.
 fn _sr_jr_str(v, out): i64 {
     if (v == 0 || bayan_json_v_tag(v) != JTAG_STR) { return 0; }
     var s = bayan_json_v_str(v);
-    var p = str_data(s);
-    var n = str_len(s);
-    var i = 0;
-    while (i < n) {
-        var cp = 0;
-        var k = _sr_utf8_next(p, n, i, &cp);
-        if (cp == 0xFFFD && k == 1) { return 0; }
-        i = i + k;
-    }
-    store64(out, p);
-    store64(out + 8, n);
+    store64(out, str_data(s));
+    store64(out + 8, str_len(s));
     return 1;
 }
 
 # Reads a `WindowConfig` document (an object by field name, unknown fields ignored, every field required; or an array
 # of its 6 fields) into out: Ok(out), or Err(SR_ERR_DESERIALIZE) with out untouched. `fullscreen` must be a boolean, as
 # serde requires, and its value isn't carried (§3.2, D5). The title is a new freelist copy (NUL-terminated as well):
-# free it with fl_free. A raw control byte inside the title's string is read as bayan reads it (L23, its issue
-# 2026-11-11-json-strings-accept-raw-control-bytes-and-invalid-utf8.md), where serde_json refuses it.
+# free it with fl_free.
 #must_use
 fn SrWindowConfig_from_json(buf, len, out): Result {
     var v = _sr_jr_parse(buf, len);

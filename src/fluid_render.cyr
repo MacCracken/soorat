@@ -1,7 +1,7 @@
 # fluid_render.cyr — the pravash half of Rust 1.2.0's src/fluid_render.rs (M5 part d): SPH particles as XZ quads or
 # camera-facing billboards, and a shallow-water surface as a height-field mesh.
 #
-# **OPTIONAL**, as Rust gates it behind `fluids`: bundled by the `[lib.fluids]` profile. It includes pravash 2.0.1
+# **OPTIONAL**, as Rust gates it behind `fluids`: bundled by the `[lib.fluids]` profile. It includes pravash
 # itself.
 #
 # **Inputs are pravash's Cyrius types** (plan §2.5, ADR 0002 #31): particles are `n` PvFluidParticle records at a
@@ -91,7 +91,7 @@ fn _sr_fl_mul32(a: f64, b: f64): i64 {
         x = x * _SR_FL_S300;
         y = y * _SR_FL_R300;
     }
-    var h, l = _sr_km_two_prod(x, y);
+    var h, l = _gcr_two_prod(x, y);
     if (l == zero) { return f32_from(h); }
     var t: f64[2];
     t[0] = h;

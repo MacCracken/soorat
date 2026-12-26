@@ -37,50 +37,48 @@ SOURCES = (".cyr", ".tcyr", ".bcyr", ".fcyr")
 
 # Row -> (the milestone that writes its stand-in, the stand-in). Its marker is due once that milestone is done.
 STANDINS = {
-    # crmath arrived at M3 part b with slerp's sin and acos (kimiya 2.0.1, scripts/vendor_crmath.py); M5 part a added
-    # exp and log10 for the acoustic decay curve, in src/crmath_ext.cyr (the `acoustics` profile only); part c moved
-    # cos (the balloon, the thermal network) into src/crmath.cyr, as it reads only sin's tables.
-    "L1": ("M3", "the vendored correctly rounded crmath (kimiya): src/crmath.cyr (slerp's sin and acos, §3.1) and "
-                 "src/crmath_ext.cyr (the decay curve's exp and log10, M5); src/crmath.cyr gained cos at M5"),
-    "L22": ("M3", "Rust's f32 `%` for AnimationClip::sample's time wrap: _sr_f32_fmod in src/mathx.cyr"),
-    "L8": ("M1", "f32 results returned as i64 bits, `var` constants and local f16 code: src/mathx.cyr (§3.1)"),
-    "L9": ("M8", "selah's private PNG/JPEG/BMP encoders, vendored for screenshot (D8)"),
-    "L21": ("M1", "Color's from_temperature / from_wavelength call prakash's allocating forms: src/color_optics.cyr"),
-    "L10": ("M9", "the reduced drm subset (D8, ADR 0002 #11): where connector, mode and render-node queries are missing"),
-    "L28": ("M6", "the device's max_texture_dimension_2d read as MABDA_MAX_TEXTURE_DIM_2D (8192): src/texture.cyr"),
-    "L30": ("M8", "SSAO's occlusion rendered into Rgba8 or Rgba16Float: src/ssao.cyr"),
-    "L31": ("M8", "capture_render_target takes the target's size from its caller: src/screenshot.cyr"),
-    "L38": ("M9", "agnodrm included on Linux only, Rust's non-Linux answers elsewhere: src/drm.cyr"),
+    "L8": ("M1", "f32 results returned as i64 bits and `var` constants: src/mathx.cyr (§3.1); a signature change, so it "
+                 "waits for a major version"),
+    "L9": ("M8", "selah's encoders, vendored for screenshot (D8): calling the public one makes every `gpu` consumer "
+                 "declare selah, so it waits for a major version"),
 }
 # Row -> why no marker is due.
 NO_STANDIN = {
+    "L1": "none since 2.1.0: ganita 1.3.0's correctly rounded functions",
     "L2–L6": "no stand-in is allowed (D3, §0.1): a mabda stand-in would be wgpu FFI in soorat; shipped in mabda 4.3.x",
     "L7": "none: the native shader path follows 2.0 (§13)",
-    "L11": "a pin tidy-up in the science crates (P4: hisab 3.5.0 serves all five); no soorat code",
+    "L10": "none since 2.1.0: agnodrm 1.9.0's render-node and connector queries (src/drm.cyr)",
+    "L11": "a pin tidy-up in the science crates; no soorat code (resolved in ushma 2.1.0)",
     "L12": "mabda's own pin and dependency scope (P5); no soorat code",
-    "L13": "soorat calls memcpy as it is; the frame arena (§9.4) is the design, not a stand-in to remove",
+    "L13": "soorat calls memcpy as it is; the frame arena (§9.4) is the design; resolved in cyrius 6.7.19",
     "L14": "the repairs are docs and the manifest (state.md), not code",
     "L15": "none needed by 2.0 (D5: the application owns the window)",
-    "L16": "D7, applied at M5's close: bijli 2.0 had not shipped, so em_render follows in 2.1.0; no stand-in code",
+    "L16": "D7, applied at M5's close: bijli 2.0 had not shipped. It has since, and em_render is open; no stand-in code",
     "L17": "none: a launcher change in mabda, landed with L2–L6 in 4.3.0",
-    "L23": "bayan's JSON verdicts where serde_json's differ: the glTF rows are named (ADR 0002 #14), no stand-in code",
+    "L23": "bayan's JSON verdicts where serde_json's differ (ADR 0002 #14): resolved in bayan 1.11.2, no stand-in code",
     "L24": "none: resolved in mabda 4.3.0, before soorat's profiler arrives with mabda at M6",
     "L25": "none: pravash's static data only shapes soorat's test layout (the fluids replay is its own harness)",
-    "L29": "none: the optional dependency's implicit `ranga` feature serves (`--features gpu,ranga`); manifest only",
-    "L26": "none: the rows prakash's green exponent changes are named Color::from_temperature_prakash (pending)",
-    "L27": "none: the rows prakash's f64 rounding changes are named Color::from_*_prakash (pending)",
-    "L18": "none possible (a dependency's names): the `ranga` feature excludes `acoustics` and `thermo` until it lands",
+    "L29": "none: resolved in cyrius 6.7.20; the implicit `ranga` feature serves (`--features gpu,ranga`); manifest only",
+    "L26": "none: resolved in prakash 2.16.0; its rows replay",
+    "L27": "none: resolved in prakash 2.16.0; its rows replay",
+    "L18": "none: resolved in hisab 3.6.0 and ranga 2.5.0; tests/bridges.tcyr compiles both",
     "L19": "a manifest arrangement (agnodrm only behind the `drm` feature, cyrius.cyml), not code",
-    "L20": "none: a duplicate-definition warning, last definition wins",
+    "L21": "none since 2.1.0: prakash's allocation-free forms (src/color_optics.cyr)",
+    "L22": "none since 2.1.0: the stdlib's f32_fmod",
+    "L28": "none since 2.1.0: mabda's limits query (src/texture.cyr)",
+    "L30": "none since 2.1.0: SSAO renders into MABDA_TEXFMT_R8 or _R16F",
+    "L31": "none since 2.1.0: src/screenshot.cyr checks the size against mabda's accessors",
+    "L38": "none since 2.1.0: agnodrm's bundle compiles for every target",
+    "L20": "none: a duplicate-definition warning, last definition wins; goonj and pravash drop the names in a major version",
     "L32": "none: shipped in selah 1.0.2; the screenshot profile takes its core bundle (P35); no soorat code",
     "L33": "none: since selah 1.0.2's core bundle (L32), no soorat compile includes sigil",
-    "L34": "none: AGNOS is not among soorat's targets yet; distlib's advisory names the three undefined names",
-    "L35": "none: the PNG encode bench is measured, not gated (port plan §0.1); a data point on selah's sankoch issue",
+    "L34": "none: resolved in cyrius 6.7.22; AGNOS is not among soorat's targets yet",
+    "L35": "none: the PNG encode bench is measured, not gated (port plan §0.1); resolved in sankoch 2.9.0",
     "L36": "none: shipped in mabda 4.5.1 (dist/mabda-wlclient.cyr); M9 part d takes it",
-    "L37": "none: src/drm.cyr copies each result into its caller's allocator; agnodrm's own allocations stay on the heap",
+    "L37": "none: resolved in agnodrm 1.9.0; src/drm.cyr hands it the freelist and frees each record",
     "L39": "none: shipped in mabda 4.5.1; src/surface.cyr makes a surface of its own per window",
     "L40": "none: shipped in mabda 4.5.1; src/surface.cyr configures the first listed alpha mode",
-    "L41": "none: soorat calls the public API as documented; 2.0.1 keeps its draw buffers, mabda's allocations stay",
+    "L41": "none: resolved in mabda 4.5.2; soorat gives its builders and descriptors back (2.1.0)",
 }
 
 

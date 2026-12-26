@@ -308,8 +308,8 @@ fn _sr_trs_one(s: f64, p: f64, q: f64): i64 {
         var eh: f64 = ev + bnd;
         if ((r & 0x7FFFFFFF) != 0 && f32_from(el) == r && f32_from(eh) == r) { return r; }
     }
-    var h1, l1 = _sr_km_two_prod(s, pp);
-    var h2, l2 = _sr_km_two_prod(s, qq);
+    var h1, l1 = _gcr_two_prod(s, pp);
+    var h2, l2 = _gcr_two_prod(s, qq);
     var t: f64[5];
     t[0] = s;
     t[1] = (0.0 - two) * h1;
@@ -352,8 +352,8 @@ fn _sr_trs_two(s: f64, p: f64, q: f64, u: f64, v: f64, sub): i64 {
     var el: f64 = ev - bnd;
     var eh: f64 = ev + bnd;
     if ((r & 0x7FFFFFFF) != 0 && f32_from(el) == r && f32_from(eh) == r) { return r; }
-    var h1, l1 = _sr_km_two_prod(s, pq);
-    var h2, l2 = _sr_km_two_prod(s, uv);
+    var h1, l1 = _gcr_two_prod(s, pq);
+    var h2, l2 = _gcr_two_prod(s, uv);
     var t: f64[4];
     t[0] = two * h1;
     t[1] = two * l1;

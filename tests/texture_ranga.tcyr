@@ -1,7 +1,6 @@
 # texture_ranga.tcyr — Texture::from_pixel_buffer (src/texture_ranga.cyr, the `ranga` profile; M6 part a). Rust 1.2.0
 # has no test for it, so these are soorat's own: every pixel format but RGBA8 is refused before any GPU call (a device
-# of 0 is never touched). tests/gpu_ranga.cyr uploads an RGBA8 buffer on a device (scripts/gpu_test.sh). Its own file,
-# since ranga can't share a compile with hisab (L18).
+# of 0 is never touched). tests/gpu_ranga.cyr uploads an RGBA8 buffer on a device (scripts/gpu_test.sh).
 
 include "tests/lib.cyr"
 include "src/compute.cyr"

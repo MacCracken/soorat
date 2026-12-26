@@ -14,6 +14,12 @@
 >
 > All are fixed, with regression tests. Accessor data is read in place, under a limit of 2^28 components a
 > document; the loader's output comes from the caller's allocator, which should be capped for untrusted assets.
+>
+> **2.1.0.** JSON and glTF documents may nest 1,024 deep (128 before), which took up to 1 MiB of stack when measured. A
+> repeated key or an integer outside i64 in a member the reader ignores no longer refuses a document. A raw control byte
+> or bytes that aren't UTF-8 in any string now refuse a JSON document, as they did a glTF one. What the JSON reader, the
+> glTF loaders and the skeleton functions keep between calls is static or on the freelist, so an application that
+> allocates inside a scope of its own can't take it away.
 
 Soorat runs inside games, editors and visualization tools that load content
 they did not author. The relevant failure modes are crashes (panics, wgpu
@@ -69,4 +75,4 @@ with their data.
 
 - Shader-level denial of service (very large draw counts or resolutions chosen by the host).
 - `screenshot` file paths and clipboard (the caller chooses them).
-- `drm` ioctls (read-only, via agnosys).
+- `drm` ioctls (read-only, via agnodrm).

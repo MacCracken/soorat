@@ -53,7 +53,8 @@ behind them are in [port-parity.md](../development/port-parity.md).
     checking both.
   - The GPU track (M6–M9) waits on mabda's render tier, which is filed in mabda as
     `2026-11-15-render-tier-for-geometry-consumers.md`.
-  - The full bundle doesn't compile until dependency name clashes are resolved upstream (ledger L18–L20).
+  - The full bundle doesn't compile until dependency name clashes are resolved upstream (ledger L18–L20). *(L18, the
+    one that stopped the compile, is resolved since 2.1.0.)*
 - **Neutral.** No Rust 2.0. API-shape fixes land in the Cyrius API only, through
   [ADR 0002](0002-port-api-divergences.md).
 

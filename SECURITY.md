@@ -2,7 +2,7 @@
 
 ## Scope
 
-Soorat 2.0 is a rendering library written in Cyrius: sprites, PBR meshes, shadows, image-based lighting, skeletal
+Soorat 2 is a rendering library written in Cyrius: sprites, PBR meshes, shadows, image-based lighting, skeletal
 animation, post-processing and scientific visualisation, drawn through mabda's GPU layer. It parses untrusted data in a
 few places (glTF models and JSON, encoded images, simulation data handed over by sibling libraries) and drives the GPU
 through mabda, which reports a refused call as an error code rather than aborting the process.
@@ -13,12 +13,12 @@ through mabda, which reports a refused call as an error code rather than abortin
 |------|------|------------|
 | glTF loading (opt-in) | Malformed documents, buffers, accessors and indices; small documents that describe huge data | Checked against the glTF 2.0 specification's validity rules (`src/gltf_check.cyr`); an invalid asset is refused whole, never partly loaded; every buffer-view and accessor range bounds-checked without overflow; accessor data read in place, at most 2^28 components a document; the output from the caller's allocator, which should be capped for untrusted assets |
 | JSON (opt-in) | Malformed or hostile documents | bayan's parser with soorat's field checks; invalid UTF-8 and lone surrogates refused |
-| Image decoding | Decompression bombs, oversized textures | chitra decodes within a budget (at most 16,777,216 pixels) through a freeing allocator; dimensions checked against the device's 8192 before upload |
+| Image decoding | Decompression bombs, oversized textures | chitra decodes within a budget (at most 16,777,216 pixels) through a freeing allocator; dimensions checked against the device's limit (at most 8192) before upload |
 | Visualisation data | Grid headers larger than their data, NaN and infinite samples | Grids must be backed by their data (checked products); non-finite samples map to neutral colours; segment counts clamped |
 | GPU resources | Zero-size textures or buffers, dispatch limits, refused calls | Sizes clamped or refused before mabda is called; mabda's refusals come back as `SR_ERR_*` codes with mabda's reason on its error channel |
 | Windows | The application's Wayland handles | soorat takes the `wl_display` and `wl_surface` the application owns and never dereferences them itself; mabda passes them to wgpu |
 | Screenshot / clipboard (opt-in) | File and clipboard I/O | The `screenshot` profile; the caller supplies paths |
-| DRM queries (opt-in) | Kernel ioctls | The `drm` profile, through agnodrm: read-only queries, Linux only; each device closed before the call returns |
+| DRM queries (opt-in) | Kernel ioctls | The `drm` profile, through agnodrm: read-only queries, on Linux; an empty answer or an error elsewhere; each device closed before the call returns |
 | Dependencies | Supply-chain compromise | Every dependency pinned by tag and commit in `cyrius.lock` (`cyrius deps --locked` in CI) and hashed per file; `cyrius audit` in CI |
 
 See `docs/development/threat-model.md` for details.
@@ -27,6 +27,7 @@ See `docs/development/threat-model.md` for details.
 
 | Version | Supported |
 |---------|-----------|
+| 2.1.x (Cyrius) | Yes |
 | 2.0.x (Cyrius) | Yes |
 | 1.x (Rust) | No: frozen at 1.2.0; migrate with `docs/guides/migration-2.0.md` |
 

@@ -43,7 +43,7 @@ var _gm_nq = 0;
 
 # The f32 bits of n/d (a small exact quotient).
 fn gm_q(n, d): i64 {
-    return _sr_f32_div(_sr_i64_to_f32(n), _sr_i64_to_f32(d));
+    return _sr_f32_div(f32_from_i64(n), f32_from_i64(d));
 }
 
 # Writes vertex k of the 48-byte SrVertex3D array v: NDC position of pixel (px, py) at depth z8/8, normal +Z, uv 0,
@@ -453,7 +453,7 @@ fn gm_scenes() {
     var hs: u8[48];
     var hk = 0;
     while (hk < 12) {
-        store32(&hs + hk * 4, _sr_i64_to_f32(hk % 5));
+        store32(&hs + hk * 4, f32_from_i64(hk % 5));
         hk = hk + 1;
     }
     var tmesh = sr_create_terrain_mesh(ctx, &cfg, &hs, 12, ta);

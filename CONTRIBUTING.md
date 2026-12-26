@@ -7,62 +7,43 @@ Thank you for your interest in contributing to Soorat.
 1. Fork and clone the repository
 2. Create a feature branch from `main`
 3. Make your changes
-4. Run the Cyrius checks (`cyrius test --bounds`, `cyrius audit`; CLAUDE.md lists the whole cleanliness check). `rust-old/` is the frozen functionality reference: it is never edited, and the port's checks never build or run it (ADR 0003)
+4. Run the cleanliness check (CLAUDE.md lists it whole: `cyrius deps`, `cyrius build`, `cyrius distlib --check`,
+   `CYRIUS_DCE=1 cyrius test --bounds`, `cyrius fmt --check`, `cyrius lint`, `cyrius audit`)
 5. Open a pull request
+
+`rust-old/` is the frozen Rust 1.2.0 crate, the functionality reference. It is never edited, and no check builds or runs
+it (ADR 0003).
 
 ## Prerequisites
 
-- Rust stable (MSRV 1.100), edition 2024
-- Components: `rustfmt`, `clippy`
-- Optional: `cargo-audit`, `cargo-deny`, `cargo-llvm-cov`
-- A GPU (Vulkan/Metal/DX12) to run `tests/gpu_smoke.rs` for real — without an
-  adapter those tests print a notice and pass
-
-## Makefile Targets (the frozen Rust 1.2.0, inside `rust-old/`; not part of the port's checks)
-
-| Command | Description |
-|---------|-------------|
-| `make check` | fmt + clippy + test + audit |
-| `make all` | `check` + deny + doc |
-| `make fmt` | Check formatting |
-| `make clippy` | Lint all features/targets with `-D warnings` |
-| `make test` | Run the test suite (all features) |
-| `make audit` | Security audit |
-| `make deny` | Supply-chain checks (all features) |
-| `make bench` | Run benchmarks with history tracking (`bench-history.csv`) |
-| `make coverage` | Generate coverage report |
-| `make doc` | Build documentation with `-D warnings` |
+- The cyrius toolchain that `cyrius.cyml` pins
+- Python 3 for the scripts in `scripts/` (the standard library only)
+- To run the GPU programs (`sh scripts/gpu_test.sh`): a Vulkan device, `gcc`, `objcopy`, and mabda's checkout beside this
+  one with its static wgpu-native. Without an adapter a program prints a notice and is skipped
 
 ## Adding a Module
 
-1. Create `src/module_name.rs` with a module doc comment
-2. Add `pub mod module_name;` to `src/lib.rs`; gate code that needs a new
-   dependency behind a feature flag
-3. Re-export key types from `lib.rs`
-4. Add tests in the module (and GPU coverage in `tests/gpu_smoke.rs` if it
-   creates pipelines)
-5. Add new WGSL files to `tests/shaders.rs` so CI validates them without a GPU
-6. Update the README and `docs/architecture/overview.md`
+1. Create `src/<module>.cyr` with a header comment that says what it does
+2. Add it to `[lib]` and every profile over the core in `cyrius.cyml`, and to `tests/lib.cyr`. Code that needs an optional
+   dependency goes in a file of its own, in that dependency's `[lib.<feature>]` profile only
+3. Add tests in `tests/<module>.tcyr`, and a GPU program in `tests/gpu_<name>.cyr` if it draws
+4. Add a new WGSL file to `[embed]`; wgpu-native validates it when the GPU programs make its pipeline
+5. Run `cyrius distlib --all`, and update the README and `docs/architecture/overview.md`
 
 ## Code Style
 
-- `cargo fmt` — mandatory
-- `cargo clippy --all-features --all-targets -- -D warnings` — zero warnings
-- No `unwrap()`, `expect()` or `panic!()` in library code — return `Result`,
-  or sanitize and log with `tracing`
-- `#[non_exhaustive]` on public enums, `#[must_use]` on pure functions,
-  `#[inline]` on hot paths
-- Meshes wind counter-clockwise around their normals (front faces under
-  back-face culling); `viz::assert_winding_matches_normals` checks this in tests
-- Treat model files, images and simulation data as untrusted input (see
-  `docs/development/threat-model.md`)
+- `cyrius fmt --check` and `cyrius lint` — zero warnings
+- Errors are `SR_ERR_*` codes, returned or in a `Result`; a wrong input is refused or sanitized, never a crash
+- `#must_use` on pure functions; names `Sr`, `sr_` and `SR_`
+- Meshes wind counter-clockwise around their normals (front faces under back-face culling); the tests check it
+- Treat model files, images and simulation data as untrusted input (see `docs/development/threat-model.md`)
 
 ## Testing
 
-- Unit tests colocated in modules (`#[cfg(test)] mod tests`)
-- Integration tests in `tests/` (`integration.rs`, `shaders.rs`, `gpu_smoke.rs`)
-- Feature-gated tests with `#[cfg(feature = "...")]`
-- Target: 80%+ line coverage
+- An expected value comes from the mathematics or the specification, never from Rust's output (ADR 0003)
+- `tests/*.tcyr` run under `cyrius test`; `tests/golden/` is the correctness corpus, written only by
+  `scripts/oracle/validate.py`; `tests/*.bcyr` are the benchmarks
+- A behaviour that differs from Rust 1.2.0 gets a row in ADR 0002
 
 ## Commits
 

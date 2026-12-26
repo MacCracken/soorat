@@ -1,6 +1,8 @@
 # Dependency Watch
 
-Direct dependencies, their pinned ranges, and what to watch for.
+**The frozen Rust 1.2.0 crate's** direct dependencies (`rust-old/`), their pinned ranges, and what to watch for. Nothing
+builds it any more. The Cyrius library's dependencies, their versions and what each is for are in `cyrius.cyml`, and what
+soorat asked of them is in the port plan's §10.
 
 Last reviewed: 2026-11-14 (Rust 1.100, edition 2024 — still the latest stable edition)
 

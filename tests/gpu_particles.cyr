@@ -193,6 +193,28 @@ fn gk_clamps() {
     return 0;
 }
 
+# n systems of 8 particles made and dropped: 1 when each was made.
+fn gk_make(n): i64 {
+    var i = 0;
+    while (i < n) {
+        var s = SrGpuParticleSystem_new(_gk_ctx, 8);
+        if (s == 0) { return 0; }
+        SrGpuParticleSystem_drop(_gk_ctx, s);
+        i = i + 1;
+    }
+    return 1;
+}
+
+# Systems made and dropped after the first 20 take nothing more from the bump heap.
+fn gk_no_growth(): i64 {
+    test_group("cyrius: a system made and dropped leaves nothing on the bump heap");
+    assert_eq(gk_make(20), 1, "20 systems");
+    var used = alloc_used();
+    assert_eq(gk_make(10), 1, "10 more");
+    assert_eq(alloc_used() - used, 0, "no bump-heap growth");
+    return 0;
+}
+
 # The launcher's entry. Exit code: failed assertions, or 77 without an adapter.
 fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
     wgpu_ffi_init_table(fn_table_ptr);
@@ -211,6 +233,7 @@ fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
     gk_rust_damping();
     gk_scene();
     gk_clamps();
+    gk_no_growth();
     gpu_context_release(ctx);
     return assert_summary();
 }

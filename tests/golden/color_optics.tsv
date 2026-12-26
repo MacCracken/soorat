@@ -1,5 +1,5 @@
 # soorat golden corpus, format 1: color_optics
-# expected: the correct value (ADR 0003): Color::from_prakash of prakash's correct Rgb: each channel's exact value (Tanner Helland's fit with his published coefficients; prakash's piecewise-linear wavelength approximation) rounded once to f64, clamped and narrowed to f32 (ties to even); `_prakash` rows wait on prakash (ledger L26). By scripts/oracle/validate.py's color_optics_reference
+# expected: the correct value (ADR 0003): Color::from_prakash of prakash's correct Rgb: each channel's exact value (Tanner Helland's fit with his published coefficients; prakash's piecewise-linear wavelength approximation) rounded once to f64, clamped and narrowed to f32 (ties to even), by scripts/oracle/validate.py's color_optics_reference
 # regenerate: python3 -I -B scripts/oracle/validate.py . --write (never patch a row)
 # columns: fn<TAB>class<TAB>inputs<TAB>outputs<TAB>note (tokens: scripts/oracle/README.md)
 # rows: 1762
@@ -384,7 +384,7 @@ Color::from_temperature	A	f:40c9c80000000000	v:4 g:3f3b3edd g:3f516bc8 g:3f80000
 Color::from_temperature	A	f:40c9fa0000000000	v:4 g:3f3ae6df g:3f5133f8 g:3f800000 g:3f800000	13300.0 K (case 133)
 Color::from_temperature	A	f:40ca2c0000000000	v:4 g:3f3a903c g:3f50fcf9 g:3f800000 g:3f800000	13400.0 K (case 134)
 Color::from_temperature	A	f:40ca5e0000000000	v:4 g:3f3a3aeb g:3f50c6c5 g:3f800000 g:3f800000	13500.0 K (case 135)
-Color::from_temperature_prakash	A	f:40ca900000000000	v:4 g:3f39e6e0 g:3f509157 g:3f800000 g:3f800000	13600.0 K (case 136)
+Color::from_temperature	A	f:40ca900000000000	v:4 g:3f39e6e0 g:3f509157 g:3f800000 g:3f800000	13600.0 K (case 136)
 Color::from_temperature	A	f:40cac20000000000	v:4 g:3f399414 g:3f505ca8 g:3f800000 g:3f800000	13700.0 K (case 137)
 Color::from_temperature	A	f:40caf40000000000	v:4 g:3f39427e g:3f5028b5 g:3f800000 g:3f800000	13800.0 K (case 138)
 Color::from_temperature	A	f:40cb260000000000	v:4 g:3f38f215 g:3f4ff578 g:3f800000 g:3f800000	13900.0 K (case 139)
@@ -444,7 +444,7 @@ Color::from_temperature	A	f:40d2c00000000000	v:4 g:3f2cb8b7 g:3f480d2a g:3f80000
 Color::from_temperature	A	f:40d2d90000000000	v:4 g:3f2c8c49 g:3f47effc g:3f800000 g:3f800000	19300.0 K (case 193)
 Color::from_temperature	A	f:40d2f20000000000	v:4 g:3f2c603c g:3f47d30a g:3f800000 g:3f800000	19400.0 K (case 194)
 Color::from_temperature	A	f:40d30b0000000000	v:4 g:3f2c348d g:3f47b654 g:3f800000 g:3f800000	19500.0 K (case 195)
-Color::from_temperature_prakash	A	f:40d3240000000000	v:4 g:3f2c093c g:3f4799d8 g:3f800000 g:3f800000	19600.0 K (case 196)
+Color::from_temperature	A	f:40d3240000000000	v:4 g:3f2c093c g:3f4799d8 g:3f800000 g:3f800000	19600.0 K (case 196)
 Color::from_temperature	A	f:40d33d0000000000	v:4 g:3f2bde47 g:3f477d95 g:3f800000 g:3f800000	19700.0 K (case 197)
 Color::from_temperature	A	f:40d3560000000000	v:4 g:3f2bb3ad g:3f47618b g:3f800000 g:3f800000	19800.0 K (case 198)
 Color::from_temperature	A	f:40d36f0000000000	v:4 g:3f2b896b g:3f4745b8 g:3f800000 g:3f800000	19900.0 K (case 199)
@@ -595,7 +595,7 @@ Color::from_temperature	A	f:40e0bf8000000000	v:4 g:3f1c0975 g:3f3cdb11 g:3f80000
 Color::from_temperature	A	f:40e0cc0000000000	v:4 g:3f1bf6b1 g:3f3cce31 g:3f800000 g:3f800000	34400.0 K (case 344)
 Color::from_temperature	A	f:40e0d88000000000	v:4 g:3f1be401 g:3f3cc15d g:3f800000 g:3f800000	34500.0 K (case 345)
 Color::from_temperature	A	f:40e0e50000000000	v:4 g:3f1bd163 g:3f3cb496 g:3f800000 g:3f800000	34600.0 K (case 346)
-Color::from_temperature_prakash	A	f:40e0f18000000000	v:4 g:3f1bbed9 g:3f3ca7db g:3f800000 g:3f800000	34700.0 K (case 347)
+Color::from_temperature	A	f:40e0f18000000000	v:4 g:3f1bbed9 g:3f3ca7db g:3f800000 g:3f800000	34700.0 K (case 347)
 Color::from_temperature	A	f:40e0fe0000000000	v:4 g:3f1bac61 g:3f3c9b2b g:3f800000 g:3f800000	34800.0 K (case 348)
 Color::from_temperature	A	f:40e10a8000000000	v:4 g:3f1b99fb g:3f3c8e89 g:3f800000 g:3f800000	34900.0 K (case 349)
 Color::from_temperature	A	f:40e1170000000000	v:4 g:3f1b87a8 g:3f3c81f2 g:3f800000 g:3f800000	35000.0 K (case 350)
@@ -1736,15 +1736,15 @@ Color::from_wavelength	A	f:4085dfffffffffff	v:4 g:3f800000 g:00000000 g:00000000
 Color::from_wavelength	A	f:4085e00000000001	v:4 g:3f800000 g:00000000 g:00000000 g:3f800000	ADR 0003: 700.0000000000001 nm: next to 700 nm
 Color::from_wavelength	A	f:40885fffffffffff	v:4 g:3e99999a g:00000000 g:00000000 g:3f800000	ADR 0003: 779.9999999999999 nm: next to 780 nm
 Color::from_wavelength	A	f:4088600000000001	n:	ADR 0003: 780.0000000000001 nm: next to 780 nm
-Color::from_temperature_prakash	A	f:40ddce7bc7a11390	v:4 g:3f1f0b3c g:3f3ee910 g:3f800000 g:3f800000	ADR 0003: 30521.934059399704 K: r within half an f64 ulp of an f32 midpoint, the even f32 below it
+Color::from_temperature	A	f:40ddce7bc7a11390	v:4 g:3f1f0b3c g:3f3ee910 g:3f800000 g:3f800000	ADR 0003: 30521.934059399704 K: r within half an f64 ulp of an f32 midpoint, the even f32 below it
 Color::from_temperature	A	f:40e0317b5cf8eada	v:4 g:3f1ce414 g:3f3d70e5 g:3f800000 g:3f800000	ADR 0003: 33163.85509916181 K: r within half an f64 ulp of an f32 midpoint, the even f32 above it
 Color::from_temperature	A	f:40e0317b5cf8ead4	v:4 g:3f1ce414 g:3f3d70e5 g:3f800000 g:3f800000	ADR 0003: 33163.85509916177 K: r between 1/2 and 3/2 f64 ulp from an f32 midpoint
 Color::from_temperature	A	f:40b1043fdbf19df6	v:4 g:3f800000 g:3f5724a8 g:3f365641 g:3f800000	ADR 0003: 4356.249449826302 K: g_lo within half an f64 ulp of an f32 midpoint, the even f32 below it
 Color::from_temperature	A	f:40b8e122c135bebf	v:4 g:3f800000 g:3f7d135a g:3f77ac79 g:3f800000	ADR 0003: 6369.135760649747 K: g_lo within half an f64 ulp of an f32 midpoint, the even f32 above it
 Color::from_temperature	A	f:40b1043fdbf19df5	v:4 g:3f800000 g:3f5724a8 g:3f365641 g:3f800000	ADR 0003: 4356.249449826301 K: g_lo between 1/2 and 3/2 f64 ulp from an f32 midpoint
 Color::from_temperature	A	f:40e10273247a2368	v:4 g:3f1ba5d2 g:3f3c96aa g:3f800000 g:3f800000	ADR 0003: 34835.59820277133 K: g_hi within half an f64 ulp of an f32 midpoint, the even f32 below it
-Color::from_temperature_prakash	A	f:40cd9a24d50fef8e	v:4 g:3f355870 g:3f4da778 g:3f800000 g:3f800000	ADR 0003: 15156.287752143831 K: g_hi within half an f64 ulp of an f32 midpoint, the even f32 above it
-Color::from_temperature_prakash	A	f:40e10273247a235d	v:4 g:3f1ba5d2 g:3f3c96ab g:3f800000 g:3f800000	ADR 0003: 34835.59820277125 K: g_hi between 1/2 and 3/2 f64 ulp from an f32 midpoint
+Color::from_temperature	A	f:40cd9a24d50fef8e	v:4 g:3f355870 g:3f4da778 g:3f800000 g:3f800000	ADR 0003: 15156.287752143831 K: g_hi within half an f64 ulp of an f32 midpoint, the even f32 above it
+Color::from_temperature	A	f:40e10273247a235d	v:4 g:3f1ba5d2 g:3f3c96ab g:3f800000 g:3f800000	ADR 0003: 34835.59820277125 K: g_hi between 1/2 and 3/2 f64 ulp from an f32 midpoint
 Color::from_temperature	A	f:40b94db2a741b40b	v:4 g:3f800000 g:3f7ec36c g:3f7a751a g:3f800000	ADR 0003: 6477.697864633995 K: b within half an f64 ulp of an f32 midpoint, the even f32 below it
 Color::from_temperature	A	f:40a94956fc8b912c	v:4 g:3f800000 g:3f397a56 g:3efbcd50 g:3f800000	ADR 0003: 3236.669895516845 K: b within half an f64 ulp of an f32 midpoint, the even f32 above it
 Color::from_temperature	A	f:40b94db2a741b409	v:4 g:3f800000 g:3f7ec36c g:3f7a751a g:3f800000	ADR 0003: 6477.697864633993 K: b between 1/2 and 3/2 f64 ulp from an f32 midpoint
@@ -1763,5 +1763,5 @@ Color::from_wavelength	A	f:407946b740800000	v:4 g:3edcd5d8 g:00000000 g:3f3a3350
 Color::from_wavelength	A	f:4086e1c968800000	v:4 g:3f37d1d8 g:00000000 g:00000000 g:3f800000	ADR 0003: 732.2233438491821 nm: channel 0 at an f32 midpoint, the even f32 below it
 Color::from_wavelength	A	f:4087cbcb31c00000	v:4 g:3eec9874 g:00000000 g:00000000 g:3f800000	ADR 0003: 761.4742159843445 nm: channel 0 at an f32 midpoint, the even f32 above it
 Color::from_wavelength	A	f:4079447130000d3d	v:4 g:3edcf592 g:00000000 g:3f399055 g:3f800000	ADR 0003: 404.27763366718483 nm: r within half an f64 ulp of an f32 midpoint, the even f32 below it
-Color::from_wavelength_prakash	A	f:407909d3127f4fb7	v:4 g:3ede1286 g:00000000 g:3f29269f g:3f800000	ADR 0003: 400.61403131228457 nm: r within half an f64 ulp of an f32 midpoint, the even f32 above it
+Color::from_wavelength	A	f:407909d3127f4fb7	v:4 g:3ede1286 g:00000000 g:3f29269f g:3f800000	ADR 0003: 400.61403131228457 nm: r within half an f64 ulp of an f32 midpoint, the even f32 above it
 Color::from_wavelength	A	f:407a3e1c0e3c9a7f	v:4 g:3eab51e6 g:00000000 g:3f7f787f g:3f800000	ADR 0003: 419.88184951470606 nm: r between 1/2 and 3/2 f64 ulp from an f32 midpoint

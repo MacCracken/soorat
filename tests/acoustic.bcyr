@@ -4,7 +4,6 @@
 # directivity balloon.
 
 include "tests/lib.cyr"
-include "src/crmath_ext.cyr"
 include "src/acoustic_render.cyr"
 
 var _sink = 0;

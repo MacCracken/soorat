@@ -1,4 +1,4 @@
-# Agent hand-over — soorat (2026-12-04)
+# Agent hand-over — soorat
 
 For the next agent picking this repository up. Read this first, then `CLAUDE.md` (the rules) and
 [ADR 0003](../adr/0003-correctness-is-the-oracle.md) (the oracle). The [port plan](soorat-port-plan.md) is still the
@@ -25,8 +25,11 @@ We are porting **away from Rust to Cyrius**.
 - **Now (2026-12-04):** 2.0.0 is released (tag `2.0.0`; CI green on `9cc4e7c`). **2.0.1** is the first P(-1) audit
   of the port and its repairs: [the audit](../audit/2026-12-04-2.0.1-audit.md) (H1–H4, M1–M8, L1–L10, each fixed
   with a regression test), CHANGELOG `[2.0.1]`, ADR 0002 #88 and notes on #7, #15, #25, #62, #69, #70 and #81,
-  ledger L41 (mabda, filed). Open work is [the roadmap](roadmap.md): 2.0.x patches, 2.1.0 (`em_render`), the 2.x
-  backlog. The milestone record below is the port's history.
+  ledger L41 (mabda, filed).
+- **2.1.0 (2026-12-26):** cyrius 6.7.24 and the dependencies that answered soorat's requests (CHANGELOG `[2.1.0]`, the
+  plan's §10). Every golden row replays, none pending; the `drm` surface is complete; the only stand-ins left are L8 and
+  L9, which need a major version. Open work is [the roadmap](roadmap.md). The milestone record below is the port's
+  history, in the words of its day: a version, a count or a "waits on" there is of that date.
 - **Rust 1.2.0** (tag `1.2.0`) is frozen in `rust-old/` as the functionality reference.
 - **The Cyrius port (2.0.0) has M0–M8 ported: the CPU track, the GPU core, shadows with image-based lighting, and
   post-processing, particles and screenshots. Part 0 is complete** (2026-12-03). M9 is complete too. The
@@ -44,7 +47,7 @@ We are porting **away from Rust to Cyrius**.
     and it stays.
   - Surface: 768 of 912 public items ported (every M1–M9 item), 119 n/a, 25 deferred. Benches: all 35 Rust benches
     twinned, plus the extras. The Rust column is recorded data; no Rust runs.
-- **`em_render` follows in 2.1.0 (D7).** Its tests and items are `deferred` in both ledgers.
+- **`em_render` is not ported (D7).** bijli ships what it needs since its 2.0.0. Its tests and items are `deferred` in both ledgers.
 - **mabda: 4.4.0 and 4.5.0 have shipped** (tag 4.5.0 is `506c2cf`; mabda's main is at `d90d61b` "handoff
   clearout"). On 2026-11-18 soorat's GPU probes passed against 4.5.0 (the logs are in
   `scripts/probes/gpu/build/logs/`):
@@ -745,17 +748,17 @@ Break none of them.
   track it, and say so. A dependency update is that update, not a rework.
 - **Gates run by the maintainer must log first.** A gate only they can run (a Wayland session, DRM master) must
   write `build/logs/<gate>-<timestamp>.log` before you ask.
-- **Expected toolchain notices aren't bugs.** With `[deps.mabda]` at 4.5.0, every command prints
-  "./lib/ shadows version-pinned … mabda 4.5.0 (pinned: 4.2.0)". That is intended. Never run
-  `cyrius lib sync --full`, which would downgrade it.
+- **Expected toolchain notices aren't bugs.** With `[deps.mabda]` ahead of the mabda in the toolchain, every command
+  prints "./lib/ shadows version-pinned … mabda". That is intended. `cyrius lib sync --full` puts the toolchain's copy
+  into `lib/`; `cyrius deps` with the gate's features brings the pinned one back.
 
 ## How to verify (the gate)
 
 ```bash
 cyrius deps --locked --features optics,physics-debug,acoustics,thermo,fluids,gpu,ranga,screenshot,drm
 cyrius build
-cyrius distlib --check                       # 13 bundles: the core and 12 profiles
-cyrius test --bounds                         # zero warnings, every file passed
+cyrius distlib --check                       # 14 bundles: the core and 13 profiles
+CYRIUS_DCE=1 cyrius test --bounds            # zero warnings, every file passed
 cyrius fmt --check src/*.cyr tests/*.cyr tests/*.tcyr tests/*.bcyr
 cyrius audit                                 # directly, not through a pipe
 cyrius vet src/main.cyr
@@ -768,7 +771,7 @@ python3 -I -B scripts/rust_test_ledger.py . --check     # --write after a test o
 python3 -I -B scripts/bench_record.py . --check         # regenerate with no flag after recording
 python3 -I -B scripts/upstream_ledger.py . --check
 python3 -I -B scripts/doc_examples.py . --check
-python3 -I -B scripts/vendor_crmath.py --check
+python3 -I -B scripts/vendor_selah_enc.py . --check     # src/selah_enc.cyr is selah's, renamed
 ```
 
 - **Lint per file:** `cyrius lint f` must report 0 warnings for every `src/*.cyr` and `tests/*` file. Lines may be at
@@ -787,11 +790,10 @@ python3 -I -B scripts/vendor_crmath.py --check
 
 - **Static data.**
   - A top-level bare `var g[N]` is N i64 slots, so write `var g: u8[N]`.
-  - Each optional feature has its own replay harness, because no two fit under the 128 KiB advisory together:
-    acoustics adds 46.9 KB, thermo 60 KB and fluids (pravash) 81.5 KB. The fluids replay is 3.2 KB under (L25).
+  - Each optional feature has its own replay harness: without dead-code elimination no two fit under the 128 KiB
+    advisory together. `CYRIUS_DCE=1` drops the data of what a test never calls, for `cyrius test` too.
 - **`cyrius build --features X` resolves only X**, and it rewrites `lib/` and `cyrius.lock` unless you pass
   `--locked`.
-  - `thermo` alone picks ushma's hisab 3.4.1 pin (L11).
   - Building with every feature compiles every dependency, and goonj's and pravash's `logging_init` collide (L20).
   - To repair the lock, run `cyrius deps --features optics,physics-debug,acoustics,thermo,fluids`, drop any stale
     commit pins, then confirm with `--locked`.
@@ -808,21 +810,9 @@ python3 -I -B scripts/vendor_crmath.py --check
 
 ## Open, and where it is tracked
 
-All of these are rows in plan §10:
-- **Open in upstream repositories:**
-  - ganita's correctly rounded tier, with `src/crmath*.cyr` standing in (L1), and an fmod (L22);
-  - cyrius f32 returns and consts (L8);
-  - selah's raw-RGBA encoders (L9);
-  - agnodrm's display queries (L10);
-  - ushma's hisab pin (L11);
-  - the name clashes L18, L19 and L20;
-  - prakash's allocation-free colours (L21);
-  - bayan's glTF verdicts (L23);
-  - pravash's static data (L25).
-- **After 2.0:** mabda's native render path (L7, mabda v5.0), and bijli's visualization surfaces with `em_render`
-  (L16, 2.1.0).
-- **soorat's numbers on open cyrius issues:** `memcpy` word copies (L13), and `cyrius port`'s doc clobbering (L14).
-- **A new project:** a shared Wayland window and input library (L15).
+The [roadmap](roadmap.md), and plan §10 for what was asked of other repositories: L7 (mabda's native render path), L15 (a
+shared Wayland library), L19 and L20 (name clashes that end with a dependency's next major), and L8 and L9, shipped
+upstream and waiting for soorat's own next major.
 
 ## M10: the 2.0.0 release (done 2026-12-04)
 

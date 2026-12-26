@@ -1,7 +1,6 @@
 # gpu_ranga.cyr — Texture::from_pixel_buffer on a real device (scripts/gpu_test.sh ranga; the `ranga` profile, M6 part
 # a), on mabda's @public API: an RGBA8 ranga PixelBuffer becomes a texture of its size holding its bytes (read back),
-# with mabda's error channel clear, and an RGB8 one is refused. Its own program, as ranga can't share a compile with
-# hisab (L18).
+# with mabda's error channel clear, and an RGB8 one is refused.
 
 include "tests/lib.cyr"
 include "src/compute.cyr"

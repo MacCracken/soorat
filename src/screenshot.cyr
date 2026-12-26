@@ -5,8 +5,8 @@
 # **OPTIONAL**: the `[lib.gpu]` profile (ADR 0002 #63; the maintainer's M8 decision), after src/selah_enc.cyr, on
 # mabda's @public API (#65, #69; ADR 0002 #82).
 #
-# **Encoding.** Rust encodes through the `image` crate; here through selah 1.0.1's PNG, BMP and JPEG encoders, vendored
-# in src/selah_enc.cyr as D8's stand-in for L9 (selah's public raw-RGBA encoder):
+# **Encoding.** Rust encodes through the `image` crate; here through selah's PNG, BMP and JPEG encoders, vendored in
+# src/selah_enc.cyr (its header says why):
 # - PNG: 8-bit RGBA, each row's filter the least sum of absolute values, one zlib stream (sankoch, level 6);
 # - BMP: a BITMAPV4HEADER, BI_BITFIELDS with the alpha declared, bottom-up rows of B, G, R, A;
 # - JPEG: baseline, JFIF YCbCr 4:4:4, the quality `image` defaults to (75); the alpha ignored, as Rust strips it.
@@ -66,12 +66,19 @@ fn sr_encode_pixels(width, height, rgba, len, format, len_out): Result {
     return Ok(out);
 }
 
+# 1 when the target target is width × height, or its backend can't say.
+#must_use
+fn _sr_target_is(ctx, target, width, height): i64 {
+    var w = gpu_texture_width(ctx, target);
+    if (w == 0) { return 1; }
+    return w == width && gpu_texture_height(ctx, target) == height;
+}
+
 # The width × height RGBA8 render target target (a mabda colour target) read back and encoded as format, as
-# sr_encode_pixels: Ok(the bytes), their length at len_out, or Err(SR_ERR_SCREENSHOT) when the readback or the encoding
-# fails. Rust reads the size from its RenderTarget; mabda's public API has no accessor for a target's size, so the
-# caller passes it (L31). The pixels are read into a buffer from the allocator a (the caller's frame arena; ADR 0002
+# sr_encode_pixels: Ok(the bytes), their length at len_out, or Err(SR_ERR_SCREENSHOT) when that isn't the target's size,
+# or the readback or the encoding fails. Rust reads the size from its RenderTarget (`gpu_texture_width` and
+# `gpu_texture_height` here). The pixels are read into a buffer from the allocator a (the caller's frame arena; ADR 0002
 # #74). Mirrors `capture_render_target`.
-# UPSTREAM(L31): mabda:docs/development/issues/2026-12-03-texture-size-and-format-accessors.md
 fn sr_capture_render_target(ctx, target, width, height, format, a, len_out): Result {
     _sr_debug("soorat::screenshot: capturing render target");
     store64(len_out, 0);
@@ -80,6 +87,7 @@ fn sr_capture_render_target(ctx, target, width, height, format, a, len_out): Res
     if (w == 0 || h == 0 || w > MABDA_MAX_TEXTURE_DIM_2D || h > MABDA_MAX_TEXTURE_DIM_2D) {
         return Err(SR_ERR_SCREENSHOT);
     }
+    if (_sr_target_is(ctx, target, w, h) == 0) { return Err(SR_ERR_SCREENSHOT); }
     var n = w * h * 4;
     var px = alloc_via(a, n);
     if (px == 0) { return Err(SR_ERR_SCREENSHOT); }

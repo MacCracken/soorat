@@ -50,10 +50,10 @@ fn sr_face_decode(enc, bytes, len, out): i64 {
         var p = bytes + k * bpt;
         var q = out + k * 16;
         if (enc == SR_FACE_F16) {
-            store32(q, _sr_f16_to_f32(load16(p)));
-            store32(q + 4, _sr_f16_to_f32(load16(p + 2)));
-            store32(q + 8, _sr_f16_to_f32(load16(p + 4)));
-            store32(q + 12, _sr_f16_to_f32(load16(p + 6)));
+            store32(q, f16_to(load16(p)));
+            store32(q + 4, f16_to(load16(p + 2)));
+            store32(q + 8, f16_to(load16(p + 4)));
+            store32(q + 12, f16_to(load16(p + 6)));
         } else {
             store32(q, _sr_srgb8_decode(load8(p)));
             store32(q + 4, _sr_srgb8_decode(load8(p + 1)));
@@ -99,7 +99,7 @@ fn sr_face_encode(enc, texels, n, out): i64 {
         if (enc == SR_FACE_F16) {
             var c = 0;
             while (c < 4) {
-                var h = _sr_f32_to_f16(load32(t + c * 4));
+                var h = f16_from(load32(t + c * 4));
                 store8(q + c * 2, h & 0xFF);
                 store8(q + c * 2 + 1, (h >> 8) & 0xFF);
                 c = c + 1;

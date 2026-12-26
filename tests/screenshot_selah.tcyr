@@ -1,6 +1,6 @@
 # screenshot_selah.tcyr — Rust 1.2.0's three selah-typed src/screenshot.rs tests (the `screenshot` profile, M8 part e),
 # and soorat's own checks of the bridge (src/screenshot_selah.cyr) that need no device; tests/gpu_screenshot_selah.cyr
-# captures on one. Its own file: ranga, which selah brings, can't share a compile with hisab (L18).
+# captures on one.
 #
 # **The oracle.** The bridge hands soorat's encodings to selah and selah's results back, and what passes through must
 # survive exactly:
@@ -104,7 +104,7 @@ fn main() {
     var one = 1;
     var two = 2;
     var nought = 0;
-    var box = SlRect_new(_sr_i64_to_f32(one), _sr_i64_to_f32(nought), _sr_i64_to_f32(two), _sr_i64_to_f32(two));
+    var box = SlRect_new(f32_from_i64(one), f32_from_i64(nought), f32_from_i64(two), f32_from_i64(two));
     vec_push(anns, SlAnnotation_new(SL_KIND_REDACTION, box, SL_COLOR_BLACK));
     var want: u8[32];
     memcpy(&want, &px, n);

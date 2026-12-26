@@ -109,16 +109,16 @@ needs no GPU.
 | `acoustics`, `thermo`, `fluids` | `soorat-acoustics.cyr`, `soorat-thermo.cyr`, `soorat-fluids.cyr` | goonj, ushma, pravash visualisations |
 | the GPU half | `soorat-gpu.cyr` | mabda and chitra: pipelines, textures, shadows, IBL, post-processing, particles, screenshots, `SrWindow` |
 | | `soorat-ranga.cyr`, `soorat-gpu-optics.cyr`, `soorat-gpu-gltf.cyr`, `soorat-screenshot.cyr` | the GPU half with ranga, with optics (the BRDF LUT), with glTF (`load_model`), with selah (screenshot capture and annotation) |
-| `drm` | `soorat-drm.cyr` | agnodrm: card list, driver version, PRIME (Linux) |
+| `drm` | `soorat-drm.cyr` | agnodrm: card and render-node lists, driver version, connectors, PRIME (off Linux the card and node lists are empty, PRIME is unsupported, and the others are an error) |
 
-`ranga` and `screenshot` can't share a compile with `acoustics` or `thermo` yet (ranga's colour functions clash with
-hisab's).
+Since 2.1.0 `ranga` and `screenshot` share a compile with `acoustics` and `thermo`; in 2.0 ranga's colour functions
+clashed with hisab's. `acoustics` with `fluids` compiles with a warning (both dependencies define `logging_init`).
 
 ## 5. What is not carried, or comes later
 
 - **`egui_bridge`**: Cyrius has no egui.
-- **`em_render`** (bijli's visualisations) follows in 2.1.0.
-- **drm's connector and render-node queries** wait on agnodrm; 2.0 has the card list, driver version and PRIME.
+- **`em_render`** (bijli's visualisations) is not ported yet; bijli ships what it needs since its 2.0.0.
+- **drm's connector and render-node queries** came in 2.1.0 (`sr_list_connectors`, `sr_list_render_nodes`).
 - **The `oracle` module**: 1.2's internal test hooks.
 
 ## 6. Values that differ from 1.2, on purpose

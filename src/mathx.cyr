@@ -1,26 +1,19 @@
-# mathx.cyr — Rust's f32 std semantics on top of the Cyrius builtins (M1 part b), and checked size products (2.0.1).
+# mathx.cyr — f32 comparisons and arithmetic on bits, the sort, UTF-8 and checked size products (M1 part b; 2.0.1).
 #
-# Port plan §9.1. An f32 is its bits in the low 32 bits of an i64 (ganita's convention). Each helper mirrors one std
-# f32 operation exactly as rustc 1.100 compiles it, where the stdlib or ganita's f32 tier differs:
-# - `clamp` keeps a −0 input (ganita_f32_clamp turns it into +0, so `heat_map(−0)` would lose its sign bit) and lets
-#   a NaN through;
-# - `round` rounds half away from zero (ganita_f32_round and f64_round round ties to even: 0.5 → 0, Rust 1);
-# - `as u8` saturates, NaN → 0.
+# Port plan §9.1. An f32 is its bits in the low 32 bits of an i64 (ganita's convention). Rust's f32 std semantics are
+# the stdlib's (lib/math.cyr), and soorat calls them where ganita's f32 tier differs:
+# - `f32_clamp` keeps a −0 input (ganita_f32_clamp turns it into +0, so `heat_map(−0)` would lose its sign bit) and
+#   lets a NaN through;
+# - `f32_round_ties_away` rounds half away from zero (ganita_f32_round and f64_round round ties to even: 0.5 → 0,
+#   Rust 1);
+# - `f32_to_u8_sat` saturates, NaN → 0; `f32_from_i64` rounds once; `f32_fmod` is exact.
 #
-# UPSTREAM(L8): cyrius:docs/development/issues/2026-11-15-f32-returns-consts-and-f16.md
-#   return f32 values (not their bits) and use f32 `const`s once the language allows them; parity: every f32 row of
-#   tests/golden/*.tsv.
+# UPSTREAM(L8): cyrius:docs/development/issues/archived/2026-11-15-f32-returns-consts-and-f16.md
+#   the language allows an f32 result and an f32 `const` since cyrius 6.7.23. The public functions return an f32's bits
+#   as an i64, so a typed result waits for a major version.
 #
 # Arithmetic stays on ganita's native f32 tier (ganita_f32_add, _sub, _mul, _div: one f32 rounding each), which is
 # Rust's sequence under D4 rule a.
-
-# 1 when the f32 bits x are a NaN.
-#must_use
-fn _sr_f32_is_nan(x): i64 {
-    var b = x & 0xFFFFFFFF;
-    if ((b & 0x7F800000) == 0x7F800000 && (b & 0x007FFFFF) != 0) { return 1; }
-    return 0;
-}
 
 # 1 when a < b as f32 values (0 when either is NaN). Widening is exact, so the f64 comparison is the f32 one.
 #must_use
@@ -52,76 +45,6 @@ fn _sr_f32_mul(a: f32, b: f32): i64 {
 fn _sr_f32_div(a: f32, b: f32): i64 {
     var r: f32 = a / b;
     return r;
-}
-
-# x restricted to [lo, hi], as Rust's `f32::clamp`: lo when x < lo, hi when x > hi, else x itself, bits kept (−0
-# stays −0, a NaN stays NaN). Every caller passes lo ≤ hi, neither NaN (Rust panics otherwise).
-#must_use
-fn _sr_clamp32(x, lo, hi): i64 {
-    var v: f64 = f32_to(x & 0xFFFFFFFF);
-    var l: f64 = f32_to(lo & 0xFFFFFFFF);
-    var h: f64 = f32_to(hi & 0xFFFFFFFF);
-    if (v < l) { return lo & 0xFFFFFFFF; }
-    if (v > h) { return hi & 0xFFFFFFFF; }
-    return x & 0xFFFFFFFF;
-}
-
-# x rounded to the nearest integer, halfway cases away from zero, as Rust's `f32::round`: NaN, ±∞ and every |x| ≥ 2²³
-# (already an integer) come back unchanged, and the sign is kept (round(−0.4) is −0). |x| + 0.5 is exact in f64 for
-# |x| < 2²³, so floor(|x| + 0.5) is the rounded magnitude.
-#must_use
-fn _sr_round32(x): i64 {
-    var b = x & 0xFFFFFFFF;
-    var mag = b & 0x7FFFFFFF;
-    if (mag >= 0x4B000000) { return b; }
-    var v: f64 = f32_to(mag);
-    var half: f64 = 0.5;
-    var r: f64 = f64_floor(v + half);
-    return f32_from(r) | (b & 0x80000000);
-}
-
-# x as u8, as Rust's saturating `as`: NaN → 0, below 0 → 0, above 255 → 255, else truncated toward zero.
-#must_use
-fn _sr_f32_to_u8(x): i64 {
-    if (_sr_f32_is_nan(x) == 1) { return 0; }
-    var v: f64 = f32_to(x & 0xFFFFFFFF);
-    var zero: f64 = 0.0;
-    var top: f64 = 255.0;
-    if (v <= zero) { return 0; }
-    if (v >= top) { return 255; }
-    return f64_to(v);
-}
-
-# n (an i64) as f32 bits, rounded once to nearest with ties to even, as Rust's `n as f32` (serde reads a JSON integer
-# into an f32 this way). Going through f64 would round twice above 2⁵³.
-#must_use
-fn _sr_i64_to_f32(n): i64 {
-    if (n == 0) { return 0; }
-    var sign = 0;
-    var m = n;
-    if (n < 0) {
-        sign = 0x80000000;
-        if (n == (0 - 9223372036854775807 - 1)) { return 0xDF000000; }
-        m = 0 - n;
-    }
-    if (m < 16777216) { return f32_from(f64_from(m)) | sign; }
-    var bl = 0;
-    var t = m;
-    while (t > 0) {
-        bl = bl + 1;
-        t = t >> 1;
-    }
-    var sh = bl - 24;
-    var mant = m >> sh;
-    var rem = m & ((1 << sh) - 1);
-    var half = 1 << (sh - 1);
-    if (rem > half || (rem == half && (mant & 1) == 1)) { mant = mant + 1; }
-    var e = bl - 1;
-    if (mant == 16777216) {
-        mant = 8388608;
-        e = e + 1;
-    }
-    return sign | ((e + 127) << 23) | (mant & 0x7FFFFF);
 }
 
 # Sorts the n i64 at a ascending, in place (heapsort: O(n log n), no recursion, no allocation). Not stable on its
@@ -200,39 +123,6 @@ fn _sr_utf8_next(p, n, at, out): i64 {
     if (cp < lo || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) { return 1; }
     store64(out, cp);
     return need + 1;
-}
-
-# x mod y for the f32 x and y (bits), as Rust's f32 `%` (C's fmodf): x − n·y for the integer n that truncates x / y,
-# exact, with x's sign. NaN when x is NaN or ±∞, or y is NaN or ±0; x when y is ±∞ or |x| < |y|. Computed on the
-# integer significands (mx·2^k mod my, one doubling a step), so no rounding can occur.
-#
-# UPSTREAM(L22): ganita:docs/development/issues/2026-11-11-no-fmod.md
-#   call ganita's f32 fmod once it ships; parity: the AnimationClip::sample rows of tests/golden/animation.tsv (the
-#   time wrap) and tests/animation.tcyr's f32_fmod_is_exact.
-#must_use
-fn _sr_f32_fmod(x, y): i64 {
-    var xb = x & 0xFFFFFFFF;
-    var ax = xb & 0x7FFFFFFF;
-    var ay = y & 0x7FFFFFFF;
-    if (ax >= 0x7F800000 || ay > 0x7F800000 || ay == 0) { return 0x7FC00000; }
-    if (ay == 0x7F800000 || ax < ay) { return xb; }
-    var ex = ax >> 23;
-    var ey = ay >> 23;
-    var mx = ax & 0x7FFFFF;
-    var my = ay & 0x7FFFFF;
-    if (ex == 0) { ex = 1; } else { mx = mx | 0x800000; }
-    if (ey == 0) { ey = 1; } else { my = my | 0x800000; }
-    var r = mx % my;
-    var k = ex - ey;
-    while (k > 0) {
-        r = (r * 2) % my;
-        k = k - 1;
-    }
-    var rv: f64 = f64_from(r);
-    var pb = (ey + 873) << 52;
-    var p2: f64 = pb;
-    var v: f64 = rv * p2;
-    return f32_from(v) | (xb & 0x80000000);
 }
 
 # ── sizes ────────────────────────────────────────────────────────────────────────────

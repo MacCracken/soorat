@@ -9,7 +9,8 @@
   reference, frozen in `rust-old/`: never edited, and never deleted until the port is finished. The oracle is
   correctness (ADR 0003), not Rust's outputs.
 - **The Cyrius port** shipped as **2.0.0** (2026-12-04). **2.0.1** is its first P(-1) audit and the repairs
-  ([the audit](../audit/2026-12-04-2.0.1-audit.md), CHANGELOG `[2.0.1]`). `VERSION` is the single source;
+  ([the audit](../audit/2026-12-04-2.0.1-audit.md), CHANGELOG `[2.0.1]`). **2.1.0** (2026-12-26) is on cyrius 6.7.24 and
+  takes what the dependencies shipped for soorat (CHANGELOG `[2.1.0]`). `VERSION` is the single source;
   `cyrius.cyml` reads it through `${file:VERSION}`. Open work: [roadmap.md](roadmap.md).
 
 ## Port progress
@@ -49,6 +50,9 @@ Decisions: [ADR 0001](../adr/0001-cyrius-port-with-rust-oracle.md),
 | M9: integration | ✅ 2026-12-03: **M9 complete**. The sRGB bound, mabda's Wayland client and the drm profile decided (ADR 0003 #7); part a, WindowConfig (port-parity §10.1; ADR 0002 #84); part b, drm (§10.2; #85; P36; L37, L38 filed); part c, the surface glue (§10.3; #86), then on mabda 4.5.1, which shipped L36, L39 and L40 (§10.4); part d, the end-to-end frame and the example (§10.5; #87; the example's grid checked offscreen and presented, 27 / 27 from Hyprland; ADR 0003 #7 corrected: the corpus `sprite_grid` pending); closed on three targets (§10.6) |
 | M10: the 2.0.0 release | ✅ 2026-12-04: **M10 complete, 2.0.0 ready to tag.** Decided (CHANGELOG summary and port log, sprite_grid pending, doc examples, ADR 0002 #7 and #8 built); #7 and #8 built with class G; the docs, the migration guide, the CHANGELOG and VERSION 2.0.0; every test file identical on three targets; the gate, 18 GPU programs (591), the bench recorded (port-parity §11) |
 | 2.0.1: the P(-1) audit and repairs | ✅ 2026-12-04. Four reviews; H1–H4, M1–M8, L1–L10 fixed with regression tests (the glTF bounds, decode leak, memory amplification and quadratic walks; size products; kept draw buffers; the decay curve's overflow; the portal's allocation failures; the rest); mabda's leaks filed (L41, ADR 0002 #88 new); the roadmap rewritten to open work |
+| 2.1.0: cyrius 6.7.24 and the upstream fixes | ✅ 2026-12-26. ganita's correctly rounded functions, prakash's allocation-free colours, mabda's R8 and R16F targets, limits and size queries, agnodrm's connector and render-node queries, bayan's options: each in place of its stand-in; the 25 pending golden rows replay; `sr_list_render_nodes` and `sr_list_connectors` are new; module state moved off the bump heap |
+
+The milestone notes below are as they were written: a version, a count or a "waits on" is of that date.
 
 **M1.** 13,793 golden rows over nine modules pass:
 - the 1,436 `math` rows hold the correct value since ADR 0003 (Part 0b, 2026-11-18), all bit-identical; Rust 1.2.0
@@ -161,8 +165,8 @@ filed with pravash). pravash costs a binary ~457 KB. All 15 `fluid_render.rs` te
 
 **M5's close.** The five parity harnesses and the three renderer test files gave the same outcome for every row on
 x86_64 ELF, aarch64 (qemu) and x86_64 PE (wine) (port-parity §6.9). D7 applied: bijli 2.0.0 has not shipped, so
-2.0.0 goes without the `em` feature and `em_render` follows in 2.1.0; its 37 tests and 15 items are deferred in the
-ledgers. A PE build with `--features thermo` alone re-resolves hisab to ushma's 3.4.1 pin (L11) and rewrites `lib/`,
+2.0.0 goes without the `em` feature and `em_render` follows (2.2.0, roadmap); its 37 tests and 15 items are deferred
+in the ledgers. A PE build with `--features thermo` alone re-resolves hisab to ushma's 3.4.1 pin (L11) and rewrites `lib/`,
 so the cross-target builds use `--locked`.
 
 **Optional features.**
@@ -185,24 +189,21 @@ so the cross-target builds use `--locked`.
 
 ## Toolchain
 
-- **Cyrius:** `6.7.18`, the `cyrius.cyml` `[package].cyrius` pin.
+- **Cyrius:** `6.7.24`, the `cyrius.cyml` `[package].cyrius` pin.
 - **Rust:** none. Nothing builds or runs Rust (ADR 0003); `rust-old/rust-toolchain.toml` (1.100) is the frozen
   reference's own pin.
 
 ## Source
 
 - **Rust reference:** `rust-old/`. 7,649 code lines in 44 modules, plus 9 WGSL shaders, 15,767 lines in all.
-- **Cyrius:** the library is `[lib]` in `cyrius.cyml`, bundled as `dist/soorat.cyr` (`cyrius distlib --all`):
-  `src/{error,log,mathx,crmath,tables_data,tables,math,layout,color,lights,lod,sprite,batch,text,ui,debug_geom}.cyr`
-  and `src/{viz,primitives,terrain,animation,shadow_math,env_cpu,pbr_material,render_graph,acoustic,thermo,fluid}.cyr`.
-  The profiles add `src/color_optics.cyr` and `src/pbr_optics.cyr` (`[lib.optics]`), `src/crmath_ext.cyr` and
-  `src/acoustic_render.cyr` (`[lib.acoustics]`), `src/thermo_render.cyr` (`[lib.thermo]`), `src/fluid_render.cyr`
-  (`[lib.fluids]`), `src/debug_collider.cyr` (`[lib.physics-debug]`), `src/json.cyr` (`[lib.serde]`), and `src/json.cyr` with `src/gltf.cyr` (`[lib.gltf]`). `src/layout.cyr` and
-  `src/tables_data.cyr` are generated (`scripts/oracle/gen_layout.py`, `gen_tables.py`), and `src/crmath.cyr` and
-  `src/crmath_ext.cyr` are vendored (`scripts/vendor_crmath.py`). `src/main.cyr` is still the scaffold's smoke program.
+- **Cyrius:** the library is `[lib]` in `cyrius.cyml` (32 modules), bundled as `dist/soorat.cyr`
+  (`cyrius distlib --all`). Each `[lib.<profile>]` adds the files that need its dependency:
+  [the overview](../architecture/overview.md) lists both. `src/layout.cyr` and `src/tables_data.cyr` are generated
+  (`scripts/oracle/gen_layout.py`, `gen_tables.py`), and `src/selah_enc.cyr` is vendored
+  (`scripts/vendor_selah_enc.py`). `src/main.cyr` is the smoke program.
 - **Port machinery (M0):**
   - `scripts/oracle/`: `validate.py` (the correctness reference, ADR 0003), `gen_layout.py` and `gen_tables.py`. The
-    Rust generator that first recorded the corpus is deleted. `tests/golden/` holds 32 modules and 28,551 rows (`mesh` joined at M6, `post` at M8, `window` at M9),
+    Rust generator that first recorded the corpus is deleted. `tests/golden/` holds 32 modules and 28,588 rows (`mesh` joined at M6, `post` at M8, `window` at M9),
     every one class A against the correct value and every header naming its reference, no side table, and the glTF
     fixtures in `tests/golden/gltf/`. Re-derived from correctness: `constants` (18, from its declarations), `math`
     (1,436 rows), `color` (3,439, 42 of them emitted), `lights` (1,077, 11 emitted), `tables` (5,259, 44 emitted),
@@ -210,10 +211,10 @@ so the cross-target builds use `--locked`.
     emitted), `debug_collider` (60), `primitives` (35, 7 emitted), `viz` (654, 55 emitted), `terrain` (17, 7
     emitted), `animation` (1,844, 67 emitted), `pbr_material` (69), `env` (218, 21 emitted), `shadow` (7,027, 55
     emitted), `acoustic` (82, 1 emitted), `thermo` (24, 12 emitted), `fluid` (22, 14 emitted), `fluid_render` (169,
-    26 emitted), `thermo_render` (309, 73 emitted), `acoustic_render` (875, 123 emitted), `pbr_optics` (132, 18
+    26 emitted), `thermo_render` (309, 73 emitted), `acoustic_render` (879, 127 emitted), `pbr_optics` (132, 18
     emitted), `layout` (19, from WGSL's layout rules), `render_graph` (435, from its contract), `lod` (776, 6
-    emitted), `json` (299, 2 emitted) and `gltf` (888 from the glTF 2.0 specification, 596 emitted): 1,278 emitted
-    in all; `mesh` (142, all emitted) joined at M6;
+    emitted), `json` (331, 34 emitted) and `gltf` (914 from the glTF 2.0 specification, 622 emitted); `mesh` (142, all
+    emitted) joined at M6;
   - `tests/parity.tcyr` with `parity_core.cyr`, `ulp.cyr` and the generated `layout_probe.cyr`: the replay;
   - `scripts/render_ref/`: the class-G scene definitions. The Rust renderer is deleted, and its renders in
     `tests/golden/render/` are not an oracle (ADR 0003);
@@ -223,68 +224,47 @@ so the cross-target builds use `--locked`.
 
 - **Rust 1.2.0:** not built or run (ADR 0003). Its 502 tests are the functionality the Rust-test ledger tracks.
 - **Cyrius:**
-  - `cyrius test` and `cyrius test --bounds` pass with zero warnings: 56 test files, holding the 430 ported Rust
-    tests, the port's own unit tests, the smoke test, and the five parity replays (core, features, acoustics, thermo,
-    fluids). All 28,551 rows are class A against the correct value: 28,526 pass bit for bit, and 25 are pending (18
-    bayan rows and 7 prakash rows) (2026-12-03, M9 part c);
-  - `sh scripts/gpu_test.sh` (the dev box, at M8's close): sixteen GPU programs pass on the Radeon, on mabda's public
-    API, with 539 assertions: sprite 76, post 71, lit 58, shadow 55, mesh 42, environment 38, particles 38, texture
-    37, line 28, model 20, screenshot_selah 19, pbr 18, material 12, optics 12, ranga 8, screenshot 7. Every upload is
+  - `CYRIUS_DCE=1 cyrius test`, with `--bounds` and without, passes with zero warnings: 59 test files, holding the 433
+    ported Rust tests, the port's own unit tests, the smoke test, and the five parity replays (core, features,
+    acoustics, thermo, fluids). All 28,588 rows are class A against the correct value and pass bit for bit; none is
+    pending (2026-12-26);
+  - `sh scripts/gpu_test.sh` (the dev box): eighteen GPU programs pass on the Radeon, on mabda's public API, with
+    620 assertions (2026-12-26; without a Wayland session `gpu_window` skips its end-to-end frame). Every upload is
     read back, class G's analytic scenes are compared bit for bit, its lit, shadowed, IBL and post scenes lie within
-    derived ranges, and the shadow pass's depths within WebGPU's biased depth. M9's surface glue has no GPU program
-    yet: its end-to-end frame waits on L36;
+    derived ranges, and the shadow pass's depths within WebGPU's biased depth;
   - `cyrius audit` exits 0; `cyrius distlib --check` is current (14 bundles: the core and 13 profiles, `screenshot`
     and `drm` the newest); `cyrius vet` is clean;
-  - at M6's close, the five parity replays, every M6 CPU test file and tests/env_cpu.tcyr gave identical per-function
-    results on x86_64 ELF, aarch64 (qemu) and x86_64 PE (wine) (port-parity §7.12; M5's close, §6.9).
+  - all 59 test files gave the same results and the same per-function rows on x86_64 ELF, aarch64 (qemu) and x86_64 PE
+    (wine) on 2026-12-26, but for `drm`'s kernel queries, which run on Linux only (the earlier passes: port-parity
+    §11.2, §7.12, §6.9).
 - **Ledgers:**
-  - surface: 912 public items, 768 ported (every M1–M9 item), 119 n/a, 25 deferred, `em_render`'s among them (D7)
+  - surface: 912 public items, 776 ported, 119 n/a, 17 deferred, all `em_render`'s (D7)
     (`scripts/surface_parity.py`);
-  - Rust tests: 502, 430 ported, 32 n/a, 40 deferred (`em_render`'s 37 among them, D7), none pending
+  - Rust tests: 502, 433 ported, 32 n/a, 37 deferred (`em_render`'s, D7), none pending
     (`docs/development/rust-test-ledger.md`);
   - benches: all 35 Rust benches twinned, plus the extras (`docs/benchmarks-rust-v-cyrius.md`);
-  - upstream: 36 rows (40 ids), 10 with a stand-in marked `UPSTREAM(Ln)` (`scripts/upstream_ledger.py`).
+  - upstream: 37 rows (41 ids), 2 with a stand-in marked `UPSTREAM(Ln)` (`scripts/upstream_ledger.py`).
 
 ## Dependencies
 
-Declared in `cyrius.cyml` today: the stdlib (`string`, `fmt`, `alloc`, `vec`, `str`, `syscalls`, `io`, `args`,
-`math`, `ganita`, `tagged`, `result`, `freelist`, `sakshi`, `fnptr`; test: `assert`, `bench`, `overflow`, `bayan`),
-prakash 2.15.2 (optional, `optics`), impetus 2.0.0 (optional, `physics-debug`), goonj 2.3.2 (optional, `acoustics`)
-and ushma 2.0.0 (optional, `thermo`), both with hisab 3.5.0 (goonj declared first, D9), and pravash 2.0.1
-(optional, `fluids`). The `serde` and `gltf` bundles need
-bayan, which their consumers add to their own stdlib leaves. mabda 4.5.1 and chitra 1.4.1 (optional, `gpu`, since M6; mabda 4.5.1 since M9) are the `[lib.gpu]` profile's dependencies, which its sources include (mabda after `mmap`, `dynlib` and `sakshi`; ADR 0002 #63), and ranga 2.4.0 (optional, `ranga`) the `[lib.ranga]` profile's (#66). Each bundle's sidecar (`dist/*.deps`) names the stdlib leaves it needs. Each milestone adds its own; the full list and its order
-are in the plan's §4 step 3.
+Declared in `cyrius.cyml`, each with what it is for: the stdlib leaves, and the optional libraries, each behind its
+feature: prakash 2.16.0 (`optics`), impetus 2.1.0 (`physics-debug`), goonj 2.4.0 (`acoustics`) and ushma 2.1.0
+(`thermo`), both with hisab 3.6.0, pravash 2.1.0 (`fluids`), mabda 4.5.4 and chitra 1.4.2 (`gpu`), ranga 2.5.0
+(`ranga`), selah 1.1.0 (`screenshot`) and agnodrm 1.9.0 (`drm`). The `serde` and `gltf` bundles need bayan, which their
+consumers add to their own stdlib leaves. Each bundle's sidecar (`dist/*.deps`) names the stdlib leaves it needs.
 
-**Open upstream requests** (ledger, plan §10):
-- mabda: the native render path after 2.0 (L7, mabda v5.0); L2–L6, L12, L17 and L24 shipped in mabda 4.3.x;
-- name clashes: hisab/ranga (L18), agnodrm/sigil (L19), goonj/pravash (L20);
-- cyrius: f32 types (L8);
-- selah: raw-RGBA encoders (L9);
-- agnodrm: display queries (L10);
-- ushma: the hisab pin (L11);
-- pravash: the static data every including compile carries (L25);
-- prakash: allocation-free `Rgb` results (L21);
-- ganita: an fmod (L22); bayan: glTF verdicts that differ from serde_json's (L23);
-- soorat's numbers added to the open ganita and cyrius issues (L1, L13);
-- mabda: device limits (L28), single-channel render targets (L30), texture size and format accessors (L31); L36,
-  L39 and L40 shipped in mabda 4.5.1;
-- agnodrm: queries that leak onto the bump heap (L37), a core bundle that compiles only on Linux and AGNOS (L38);
-- sigil (L33), cyrius (L34) and sankoch (L35): data points from the screenshot profile; selah's L32 shipped in 1.0.2.
+**Open upstream requests** (ledger, plan §10): mabda's native render path (L7, its v5.0); a shared Wayland library (L15);
+and two name clashes that end with the dependencies' next major versions, agnodrm/sigil (L19) and goonj/pravash (L20).
+L8 (cyrius's f32 returns) and L9 (selah's public encoder) have shipped and wait for soorat's own next major.
 
 ## Consumers
 
-kiran (rendering), salai (editor viewport), joshua (visualization): all still Rust, and they stay on soorat
-1.2.0 until 2.0.0.
+kiran (rendering) and salai (editor viewport), both still Rust and on soorat 1.2, and joshua (visualization).
 
 ## Next
 
-**M9 (integration) is complete (2026-12-03):** WindowConfig in the core, drm in `[lib.drm]` over agnodrm, the surface
-glue on mabda 4.5.1's window surfaces, and the end-to-end frame: Rust's `basic.rs` grid checked offscreen and presented
-to a Wayland window, and the example ported. Every public item and every Rust test through M9 is ported or accounted
-for; nothing is pending. The corpus `sprite_grid` scene waits on two undecided bounds (sRGB decode, blend arithmetic).
-Next is **M10**, the 2.0.0 release (plan §14). **The next
-agent starts from [handoff.md](handoff.md).** The `ranga` and `screenshot` profiles cannot be combined with
-`acoustics` or `thermo` until L18 lands, and `acoustics` with `fluids` warns on `logging_init` until L20 does.
+The open work is in the [roadmap](roadmap.md). `acoustics` with `fluids` compiles with a warning, a duplicate
+`logging_init`, until goonj or pravash drops its old name (L20); every other pair of features compiles clean.
 
 **Performance items carried forward:** `mul_mat4` at about 120 ns (M4's shadow matrices call it). The correctly
 rounded sRGB `pow` (200–285 ns a call) no longer runs per texel: M4 part b encodes faces by threshold search.

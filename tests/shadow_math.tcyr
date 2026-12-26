@@ -1,6 +1,6 @@
 # shadow_math.tcyr — the ported tests of Rust 1.2.0's src/shadow.rs (M4 part a), all 23. Then soorat's own (ADR 0003):
 # the directional matrices' and the splits' exact paths agree with their fast paths on seeded inputs. The golden rows
-# (tests/golden/shadow.tsv, its .e.tsv) are replayed by tests/parity.tcyr.
+# (tests/golden/shadow.tsv) are replayed by tests/parity.tcyr.
 
 include "tests/lib.cyr"
 include "tests/support.cyr"
@@ -431,7 +431,7 @@ fn main() {
 
     test_group("perspective_90_valid");
     sr_perspective_90(0x3DCCCCCD, 0x42C80000, M);
-    assert(load32(M) == one && load32(M + 20) == one && _sr_f32_is_nan(load32(M + 40)) == 0, "f = 1, finite depth");
+    assert(load32(M) == one && load32(M + 20) == one && f32_is_nan(load32(M + 40)) == 0, "f = 1, finite depth");
 
     test_group("cascade_splits_zero_near");
     assert_eq(sr_compute_practical_splits(0, 0x42C80000, 4, 0x3F000000, out), 5, "5 splits");

@@ -842,14 +842,14 @@ def lights_reference(fn, ins, outs):
 
 
 # The f32 arguments whose correctly rounded f64 cosine is exactly an f32 midpoint (probe P13, every non-negative
-# finite f32): src/crf32.cyr's _sr_cr_cosf takes crmath's accurate path for them.
+# finite f32): a narrowed f64 cosine can round them the wrong way.
 P13_COS_MIDPOINTS = [0x59443C0A, 0x5F18B878, 0x6115CB11, 0x7A4B1A27]
 
 
 def lights_extra_rows():
     """Emitted `lights` rows (ADR 0003): spot cones at the arguments the recorded grid misses. These are probe P13's
-    midpoint arguments (and their negatives), the largest f32, -1e30, 2^30 and -10^9, 2^20 (crmath's Payne–Hanek
-    switch) and its neighbours, the least subnormal, 2^-27 and its neighbours (crmath's cos = 1 cut-off),
+    midpoint arguments (and their negatives), the largest f32, -1e30, 2^30 and -10^9, 2^20 (ganita's Payne–Hanek
+    switch) and its neighbours, the least subnormal, 2^-27 and its neighbours (its cos = 1 cut-off),
     and the f32 nearest π/2 and 3π/2 (cosines near 0)."""
     cones = [from_bits(b) for b in P13_COS_MIDPOINTS]
     cones += [-v for v in cones]
@@ -1551,10 +1551,11 @@ def f16_round_q(q, sign):
 
 def tables_reference(fn, ins, outs):
     if fn == "f16_to_f32":
-        # A NaN keeps its sign and payload bit for bit (the function re-encodes it; IEEE 754 widens a NaN that way).
+        # A NaN keeps its sign and payload, and a signalling one comes back quiet (IEEE 754-2019 §6.2: a conversion
+        # delivers a quiet NaN).
         hs = i_values(ins)
         vals = iter([f16_to_f32_ref_exact(h) for h in hs])
-        nan_bits = iter([((h >> 15) << 31) | 0x7F800000 | ((h & 0x3FF) << 13) for h in hs])
+        nan_bits = iter([((h >> 15) << 31) | 0x7FC00000 | ((h & 0x3FF) << 13) for h in hs])
         out = []
         for tok in outs.split(" "):
             if tok.startswith("g:"):
@@ -1564,8 +1565,11 @@ def tables_reference(fn, ins, outs):
                 out.append(tok)
         return " ".join(out)
     if fn == "f32_to_f16":
-        return "v:64 " + " ".join(f"i:{f32_to_f16_ref_exact(v)}" for v in g_values(ins)) if outs.startswith("v:64") \
-            else " ".join(f"i:{f32_to_f16_ref_exact(v)}" for v in g_values(ins))
+        # A NaN comes back quiet, with its sign and as much of its payload as binary16 holds (IEEE 754-2019 §6.2.3).
+        words = [int(t[2:], 16) for t in ins.split(" ") if t.startswith("g:")]
+        hs = [((w >> 16) & 0x8000) | 0x7E00 | ((w >> 13) & 0x3FF) if w & 0x7FFFFFFF > 0x7F800000
+              else f32_to_f16_ref_exact(v) for w, v in zip(words, g_values(ins))]
+        return ("v:64 " if outs.startswith("v:64") else "") + " ".join(f"i:{h}" for h in hs)
     if fn == "srgb_to_linear":
         return g_tokens(outs, [srgb_to_linear_ref(v) for v in g_values(ins)])
     if fn == "linear_to_srgb":
@@ -1622,29 +1626,16 @@ def check_tables_ref():
 # clamped and narrowed (ties to even). Rounding the exact value once to f32 gives the same output on every recorded
 # row; the two differ only within half an f64 ulp of an f32 midpoint, where emitted rows test the rule.
 # - color_temperature_to_rgb is Tanner Helland's fit with his published coefficients, as exact decimals, at
-#   t = kelvin / 100 exactly, clamped to [10, 400] (prakash's range). prakash 2.15.2, like Rust prakash 1.2.0, writes
-#   the green exponent above t = 66 as -0.07551484937, where the fit has -0.0755148492 (ledger L26).
+#   t = kelvin / 100 exactly, clamped to [10, 400] (prakash's range). Rust prakash 1.2.0 writes the green exponent
+#   above t = 66 as -0.07551484937, where the fit has -0.0755148492, as prakash has since 2.16.0.
 # - wavelength_to_rgb is prakash's piecewise-linear approximation, with its intensity fall-off below 420 nm and above
 #   700 nm, evaluated exactly (0.3 and 0.7 as exact decimals); None outside 380-780 nm, NaN included.
 # - The fit's pow and ln are evaluated in decimal, at a precision raised until both roundings are decided.
-# Rows soorat can't pass until prakash changes are named `<fn>_prakash`, which tests/parity_features.tcyr leaves
-# pending (json's bayan rows are the precedent): the inputs whose f32 green the exponent changes, and
-# PRAKASH_ROUNDING_PENDING's, where prakash's f64 is not the correctly rounded one and narrowing it gives the other f32.
 
 TH_RED = ("329.698727446", "-0.1332047592")
 TH_GREEN_LO = ("99.4708025861", "161.1195681661")
 TH_GREEN_HI = ("288.1221695283", "-0.0755148492")
 TH_BLUE = ("138.5177312231", "305.0447927307")
-PRAKASH_GREEN_EXP = "-0.07551484937"     # prakash's green exponent (L26): it only names the rows it changes
-
-# (fn, f64 input bits) of the emitted rows where prakash 2.15.2's f64 narrows to the other f32 (ledger L26), measured
-# by replaying the rows through the port (tests/parity_features.tcyr): pending until prakash's results are correctly
-# rounded there. At both, the correctly rounded f64 is the f32 midpoint itself, and prakash's is 1 ulp off it:
-# - 30521.934059399704 K, red: the exact value is 0.042 f64 ulp above the midpoint, prakash's f64 1 ulp above, so it
-#   narrows to 0x3f1f0b3d where the midpoint ties to the even 0x3f1f0b3c;
-# - 400.61403131228457 nm, red: 0.142 ulp below, prakash's 1 ulp below: 0x3ede1285 where the tie gives 0x3ede1286.
-PRAKASH_ROUNDING_PENDING = {("Color::from_temperature", 0x40DDCE7BC7A11390),
-                            ("Color::from_wavelength", 0x407909D3127F4FB7)}
 
 
 def clamp64(x, lo, hi):
@@ -1774,7 +1765,7 @@ def _co_rgba(vals):
 
 
 def color_optics_reference(fn, ins):
-    """The correct outputs of a color_optics row, as tokens (fn without a pending row's `_prakash` suffix)."""
+    """The correct outputs of a color_optics row, as tokens."""
     if fn == "Color::from_prakash":
         return _co_rgba([r32(clamp64(c, 0.0, 1.0)) for c in f64_tok_values(ins)] + g_values(ins))
     if fn == "Color::to_prakash":
@@ -1787,30 +1778,6 @@ def color_optics_reference(fn, ins):
         e = wavelength_exact(x)
         return "n:" if e is None else _co_rgba([r32(float(c)) for c in e] + [1.0])
     raise KeyError(fn)
-
-
-def _co_exponent_changes(kelvin):
-    """True when prakash's green exponent (L26), correctly evaluated, gives another f32 green than the fit's."""
-    t = _th_t(kelvin)
-    if t is None or t <= 66:
-        return False
-    return r32(float(_th_channel("g_hi", t, TH_GREEN_HI[1]))) != r32(float(_th_channel("g_hi", t, PRAKASH_GREEN_EXP)))
-
-
-_CO_PENDING = {"Color::from_temperature_prakash": "Color::from_temperature",
-               "Color::from_wavelength_prakash": "Color::from_wavelength"}
-
-
-def _co_name(fn, ins):
-    """A row's name: `<fn>_prakash` while it waits on prakash (L26), else fn."""
-    base = _CO_PENDING.get(fn, fn)
-    if base in ("Color::from_temperature", "Color::from_wavelength"):
-        x = f64_tok_values(ins)[0]
-        if base == "Color::from_temperature" and _co_exponent_changes(x):
-            return base + "_prakash"
-        if (base, _bits64(x)) in PRAKASH_ROUNDING_PENDING:
-            return base + "_prakash"
-    return base
 
 
 _TH_RANGES = {"r": (68, 400), "g_lo": (10, 65), "g_hi": (67, 400), "b": (20, 65)}
@@ -1956,31 +1923,29 @@ def color_optics_extra_rows():
 
 
 def _co_derive(fn, ins, _outs):
-    return color_optics_reference(_CO_PENDING.get(fn, fn), ins)
+    return color_optics_reference(fn, ins)
 
 
 def check_color_optics():
-    """tests/golden/color_optics.tsv against color_optics_reference (rederive_module), with its `_prakash` rows named
-    by _co_name. Also reports where rounding the exact value once to f32 differs from the composition rule."""
+    """tests/golden/color_optics.tsv against color_optics_reference (rederive_module). Also reports where rounding the
+    exact value once to f32 differs from the composition rule."""
     failures = rederive_module(
         "color_optics", "Color::from_prakash of prakash's correct Rgb: each channel's exact value (Tanner Helland's "
         "fit with his published coefficients; prakash's piecewise-linear wavelength approximation) rounded once to "
-        "f64, clamped and narrowed to f32 (ties to even); `_prakash` rows wait on prakash (ledger L26). By "
-        "scripts/oracle/validate.py's color_optics_reference", _co_derive, color_optics_extra_rows(), _co_name)
+        "f64, clamped and narrowed to f32 (ties to even), by scripts/oracle/validate.py's color_optics_reference",
+        _co_derive, color_optics_extra_rows())
     _, body = rows(os.path.join(GOLDEN, "color_optics.tsv"))
-    once, rec_once, pend = 0, 0, 0
+    once, rec_once = 0, 0
     for fn, _cls, ins, _outs, note in body:
-        base = _CO_PENDING.get(fn, fn)
-        pend += base != fn
-        if base not in ("Color::from_temperature", "Color::from_wavelength"):
+        if fn not in ("Color::from_temperature", "Color::from_wavelength"):
             continue
         x = f64_tok_values(ins)[0]
-        e = temperature_exact(x) if base == "Color::from_temperature" else wavelength_exact(x)
+        e = temperature_exact(x) if fn == "Color::from_temperature" else wavelength_exact(x)
         if e is not None and any(r32(float(c)) != _rn32_q(c) for c in e):
             once += 1
             rec_once += not note.startswith(EMITTED)
-    print(f"color_optics: {len(body)} rows, {pend} pending on prakash; rounding the exact value once to f32 differs "
-          f"from the composition rule on {once} ({rec_once} recorded)")
+    print(f"color_optics: {len(body)} rows; rounding the exact value once to f32 differs from the composition rule on "
+          f"{once} ({rec_once} recorded)")
     return failures
 
 
@@ -2117,17 +2082,31 @@ def json_extra():
     binary64 is that midpoint, so the f32 is even (1), where rounding the decimal once would give 1 + 2^-23; an integer,
     2^60 + 2^36 + 1, read exactly and rounded once, up to 2^60 + 2^37, where its binary64 (the midpoint) would go down."""
     big = 2 ** 60 + 2 ** 36 + 1
+    sprite = (b'{"x":1,"y":2,"width":3,"height":4,"rotation":0.5,"color":[1,0,0,1],"texture_id":%d,"z_order":0,'
+              b'"uv":[0,0,1,1]}')
     return [
         ("Color::from_json", s_token(b'{"r":1.0000000596046447753906258,"g":0,"b":0,"a":1}'), "v:4",
          f"{EMITTED}a float 8e-25 above the f32 midpoint 1 + 2^-24: its binary64 is the midpoint, narrowed to even, 1"),
         ("Color::from_json", s_token(b'{"r":%d,"g":0,"b":0,"a":1}' % big), "v:4",
          f"{EMITTED}the integer 2^60 + 2^36 + 1, read exactly and rounded once: up, 2^60 + 2^37"),
+        ("Color::from_json", s_token(b'{"r":%d,"g":%d,"b":%d,"a":-0}' % (2 ** 63, 2 ** 63 + 2 ** 39 + 1, 2 ** 64)), "v:4",
+         f"{EMITTED}integers above i64::MAX, the second just above an f32 midpoint, and 2^64, above u64's (a float)"),
+        ("Color::from_json", s_token(b'{"r":0,"x":1e400,"g":0,"b":0,"a":1}'), "v:4",
+         f"{EMITTED}a number past f64's range in an unknown field: skipped"),
+        ("Color::from_json", s_token(b'{"r":0,"g":0,"b":-1e400,"a":1}'), "v:4",
+         f"{EMITTED}a number past f64's range in a field: refused"),
+        ("Color::from_json", s_token(b'{"x":{"r":1,"r":2,"y":[{"a":1,"a":1}]},"r":0,"g":0,"b":0,"a":1}'), "v:4",
+         f"{EMITTED}repeated keys inside an unknown field: skipped"),
+        ("Color::from_json", s_token(b'{"r":0,"r":0,"g":0,"b":0,"a":1}'), "v:4",
+         f"{EMITTED}a repeated field, its value the same: refused"),
+        ("Sprite::from_json", s_token(sprite % 2 ** 64), "v:13", f"{EMITTED}texture_id 2^64: past u64, refused"),
+        ("Sprite::from_json", s_token(sprite % 2 ** 63), "v:13", f"{EMITTED}texture_id 2^63"),
     ] + window_json_rows()
 
 
 def window_json_rows():
     """Emitted `json` rows for WindowConfig (M9 part a): serde's derive on the six fields, the u32 and bool types, the
-    title's escapes and UTF-8, and the bayan reading that waits on bayan (`_bayan_`)."""
+    title's escapes and UTF-8, and what serde_json refuses in a document (a raw control byte, the integer -0)."""
     out = []
 
     def doc(d, what, fn="WindowConfig::from_json"):
@@ -2168,37 +2147,35 @@ def window_json_rows():
     doc(b'{"width":1,"height":2,"title":"a\xffb","vsync":true,"fullscreen":false,"resizable":true}',
         "a byte that is no UTF-8 in the title: refused")
     doc(b'{"width":1,"height":2,"title":"a\x01b","vsync":true,"fullscreen":false,"resizable":true}',
-        "a raw control byte in the title: serde_json refuses it, bayan reads it (L23)", "WindowConfig::from_json_bayan_control")
+        "a raw control byte in the title: refused")
     doc(b'{"width":-0,"height":2,"title":"","vsync":true,"fullscreen":false,"resizable":true}',
-        "-0: serde_json reads -0.0, a float, refused; bayan reads 0 (L23)", "WindowConfig::from_json_bayan_neg_zero")
+        "-0: serde_json reads -0.0, a float, refused")
     return out
 
 
 def json_reference(fn, ins, outs):
-    """The correct outputs of one `json` row (a `_bayan_…` row is its base function's, waiting on bayan): serde's derive
-    semantics on the RFC 8259 document (Color, UvRect: an object by field name, unknown fields ignored, a duplicated
-    field refused, or an array of exactly the fields; Sprite the same, with u64 and i32 integers), and each number as
-    the composition rule reads bayan's typed result: an integer exactly, then `as f32` once; a float as the binary64
-    nearest the decimal (RFC 8259 §6's interoperable reading; Python's float() rounds once), then narrowed, refused when
-    that f64 is infinite."""
-    base = fn.split("_bayan")[0]
+    """The correct outputs of one `json` row: serde's derive semantics on the RFC 8259 document (Color, UvRect: an
+    object by field name, unknown fields ignored, a duplicated field refused, or an array of exactly the fields; Sprite
+    the same, with u64 and i32 integers), and each number as the composition rule reads bayan's typed result: an integer
+    exactly, then `as f32` once; a float as the binary64 nearest the decimal (RFC 8259 §6's interoperable reading;
+    Python's float() rounds once), then narrowed, refused when that f64 is infinite."""
     raw = re.sub(r"%([0-9A-F]{2})", lambda m: chr(int(m.group(1), 16)), ins[2:]).encode("latin-1")
     try:
         doc = raw.decode("utf-8")
     except UnicodeDecodeError:
-        return "E:Deserialize"   # serde_json refuses a document that isn't UTF-8
-    if base == "WindowConfig::from_json":
+        return "E:Deserialize"   # RFC 8259 §8.1: UTF-8 (serde_json reads other bytes in an ignored member's value)
+    if fn == "WindowConfig::from_json":
         got = serde_window(doc)
         if got is None:
             return "E:Deserialize"
         return _wc_tokens(*got)
-    if base == "Sprite::from_json":
+    if fn == "Sprite::from_json":
         got = serde_sprite(doc)
         if got is None:
             return "E:Deserialize"
         return " ".join(["v:13"] + ["g:%08x" % bits(v) for v in got[0]] + [f"i:{got[1][0]}", f"i:{got[1][1]}"])
-    if base in ("Color::from_json", "UvRect::from_json"):
-        got = serde_color(doc) if base == "Color::from_json" else serde_uv(doc)
+    if fn in ("Color::from_json", "UvRect::from_json"):
+        got = serde_color(doc) if fn == "Color::from_json" else serde_uv(doc)
         if got is None:
             return "E:Deserialize"
         return " ".join(["v:4"] + ["g:%08x" % bits(v) for v in got])
@@ -2211,8 +2188,7 @@ def check_json():
         return 0
     return rederive_module("json", "each struct as serde's derive reads the RFC 8259 document, each number as bayan's "
                            "typed result (an integer exact, a float the binary64 nearest it) then `as f32` "
-                           "(scripts/oracle/validate.py's json_reference); `_bayan_` rows wait on bayan", json_reference,
-                           json_extra())
+                           "(scripts/oracle/validate.py's json_reference)", json_reference, json_extra())
 
 
 # ── sprite (ADR 0003): UvRect, Sprite, sort_by_z and the quads, each output its exact value rounded once ─────────
@@ -2483,9 +2459,9 @@ def sprite_extra_rows():
     - `center` at odd subnormal widths (where Rust rounds w/2 first), signed zeros and overflow; `bounds` likewise;
     - quads at rotation 0 whose exact sums Rust rounds twice: a width far above x, ties, overflow, signed zeros,
       subnormals;
-    - quads whose corners cancel (x = −w or y = −h at tiny rotations, down to crmath's 2^-27 cut-offs and a subnormal
+    - quads whose corners cancel (x = −w or y = −h at tiny rotations, down to ganita's 2^-27 cut-offs and a subnormal
       rotation), so the f64 corner has few correct bits;
-    - huge rotations (crmath's 2^20 Payne–Hanek switch, 1e30, the largest f32) and those nearest π/2 and π;
+    - huge rotations (ganita's 2^20 Payne–Hanek switch, 1e30, the largest f32) and those nearest π/2 and π;
     - special values; subnormal and overflowing sizes;
     - probe P16a's near-ties (P16_QUAD_TIES)."""
     rnd = __import__("random").Random(20261120)
@@ -3826,7 +3802,7 @@ def sin64(x):
 
 def slerp64(a, b, t):
     """Rust's slerp in f64 from the f32 inputs (constants widened), with correctly rounded acos and sin (cr_acos,
-    cr_sin: src/crmath.cyr's), rounded once (D4 rule b; src/animation.cyr)."""
+    cr_sin: ganita's), rounded once (D4 rule b; src/animation.cyr)."""
     c = ((a[0] * b[0] + a[1] * b[1]) + a[2] * b[2]) + a[3] * b[3]
     if c < 0.0:
         b = [-x for x in b]
@@ -5871,34 +5847,18 @@ def gltf_verdict(fn, name):
     return _GL_CACHE[key]
 
 
-def _gl_base(fn):
-    return fn.split("_bayan")[0]
-
-
 def _gl_name(ins):
     return s_bytes(ins).decode("utf-8")
 
 
-GLTF_BAYAN = {"dup_key_extras.glb": "duplicate_key", "dup_key_unknown.glb": "duplicate_key",
-              "dup_key_known.glb": "duplicate_key", "spec_ok_duplicate_keys.glb": "duplicate_key",
-              "huge_int.glb": "above_i64", "deep_nesting.glb": "nesting"}
-
-
-def gltf_rename(fn, ins):
-    """A row bayan can't load yet (ADR 0002 #14, L23): a valid document with a duplicate key (the later value wins,
-    JSON Encoding rule 4), an integer above i64::MAX, or nesting deeper than bayan's 128."""
-    why = GLTF_BAYAN.get(_gl_name(ins))
-    return f"{_gl_base(fn)}_bayan_{why}" if why else _gl_base(fn)
-
-
 def gltf_reference(fn, ins, outs):
-    return gltf_verdict(_gl_base(fn), _gl_name(ins))[0]
+    return gltf_verdict(fn, _gl_name(ins))[0]
 
 
 def gltf_note(fn, ins, note):
     name = _gl_name(ins)
     lead = EMITTED if note.startswith(EMITTED) else ""
-    return f"{lead}{name}: {gltf_verdict(_gl_base(fn), name)[1]}"
+    return f"{lead}{name}: {gltf_verdict(fn, name)[1]}"
 
 
 def gltf_extra():
@@ -5928,12 +5888,11 @@ def check_gltf():
         "gltf", "each verdict and output from the glTF 2.0 specification (scripts/oracle/validate.py's GlModel): a "
         "document breaking a MUST decidable from its JSON and binary data is refused (E:Model), as is one beyond the "
         "loaders (external buffer data, a joint under a non-joint under a joint); numbers exact, rounded once (a "
-        "normalized integer c/k, a JSON decimal's binary64 narrowed, a matrix's decomposition, flat normals); "
-        "`_bayan_` rows wait on bayan", gltf_reference, gltf_extra(), rename=gltf_rename, renote=gltf_note)
+        "normalized integer c/k, a JSON decimal's binary64 narrowed, a matrix's decomposition, flat normals)",
+        gltf_reference, gltf_extra(), renote=gltf_note)
     _, body = rows(os.path.join(GOLDEN, "gltf.tsv"))
     loads = sum(1 for r in body if not r[3].startswith("E:"))
-    print(f"gltf: {len(body)} rows from the glTF 2.0 model, {loads} loading and {len(body) - loads} refused; "
-          f"{sum(1 for r in body if '_bayan_' in r[0])} wait on bayan")
+    print(f"gltf: {len(body)} rows from the glTF 2.0 model, {loads} loading and {len(body) - loads} refused")
     return failures
 
 
@@ -6810,7 +6769,7 @@ def f64_div(a, b):
 # ── pbr_optics (ADR 0003, Part 0c): F0 and the BRDF LUT at their correct values ─────────────────────────────────────
 # Both pass prakash's typed f64 results through soorat's own steps (ADR 0003's composition rule): each is prakash's
 # formula evaluated exactly, rounded once to f64, then soorat's step applied exactly (narrowing F0 to f32; the LUT's
-# byte, (v.clamp(0, 1)·255).round()). The LUT's formula is Cyrius prakash 2.15.2's pbr_integrate_brdf_lut (ADR 0002
+# byte, (v.clamp(0, 1)·255).round()). The LUT's formula is Cyrius prakash's pbr_integrate_brdf_lut (ADR 0002
 # #27): Hammersley points, GGX half-vectors at φ = 2π·ξ₂ (τ exact: the constants rule), Smith with the image-based-
 # lighting k = α/2, and the declared f64 guards (1e-15, the n·v floor 1/1000) as they are.
 
@@ -6896,7 +6855,7 @@ def _brdf_row(rough, n, P):
 
 
 def _brdf_iv(ndv0, rough, n, P):
-    """prakash 2.15.2's pbr_integrate_brdf_lut(ndv0, rough, n) (f64 arguments) as intervals of (scale, bias) at P
+    """prakash's pbr_integrate_brdf_lut(ndv0, rough, n) (f64 arguments) as intervals of (scale, bias) at P
     digits, every operation rounded outward; None where a branch (n·l > 0) isn't decided at P."""
     dn, up, samples, k, omk, eps = _brdf_row(rough, n, P)
     nv = _PBR_NDV_MIN if ndv0 < _PBR_NDV_MIN else 1.0 if ndv0 > 1.0 else ndv0   # f64_clamp
@@ -6948,7 +6907,7 @@ def _brdf_iv(ndv0, rough, n, P):
 def brdf_lut_ref(size, n):
     """generate_brdf_lut(size, n)'s bytes at their correct values: each texel's (scale, bias) from _brdf_iv at rising
     precision until both ends of each interval, rounded to f64 (float() of a Decimal is correctly rounded), quantize
-    to one byte; blue 0, alpha 255. n = 0 gives (0, 0) (prakash 2.15.2 writes zeros)."""
+    to one byte; blue 0, alpha 255. n = 0 gives (0, 0) (prakash writes zeros)."""
     out = []
     for y in range(size):
         rough = (y + 0.5) / size

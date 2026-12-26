@@ -8,13 +8,14 @@ from the Rust crate, [the migration guide](migration-2.0.md). This page is for w
 ```sh
 cyrius deps --features optics,physics-debug,acoustics,thermo,fluids,gpu,ranga,screenshot,drm
 cyrius build                       # the smoke program, src/main.cyr
-cyrius test --bounds               # every tests/*.tcyr, with bounds checks; zero warnings expected
+CYRIUS_DCE=1 cyrius test --bounds  # every tests/*.tcyr, with bounds checks; zero warnings expected
 cyrius distlib --all               # dist/soorat.cyr and every profile's bundle
 sh scripts/gpu_test.sh             # the GPU programs (tests/gpu_*.cyr) on a device
 sh scripts/gpu_test.sh --example basic   # the ported example, from a Wayland session
 ```
 
-The tests use every feature, so `cyrius deps` names them all. The GPU programs need mabda's checkout beside this one
+The tests use every feature, so `cyrius deps` names them all. `CYRIUS_DCE=1` drops the code a test never calls; without
+it the tests that include several of the optional libraries warn about their static data. The GPU programs need mabda's checkout beside this one
 (`../mabda`, or `$MABDA`) with its static wgpu-native (mabda's `deps/fetch-wgpu.sh`).
 
 ## Layout

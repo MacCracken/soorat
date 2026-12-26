@@ -2,8 +2,7 @@
 # from a ranga PixelBuffer.
 #
 # **OPTIONAL**, as Rust gates it behind `ranga`: bundled by the `[lib.ranga]` profile, which is the `gpu` profile plus
-# this file (ADR 0002 #66). It includes ranga 2.4.0 itself. ranga's four colour functions clash with hisab's (L18), so
-# this profile can't share a compile with `acoustics` or `thermo`; its tests are their own files.
+# this file (ADR 0002 #66). It includes ranga itself.
 #
 # **The buffer is ranga's Cyrius type** (plan §2.5): `pixel_buffer_format`, `_data`, `_len`, `_width`, `_height`, its
 # format one of ranga's PF_* ids. Only PF_RGBA8 is taken, as in Rust; another format is Err(SR_ERR_TEXTURE) before any

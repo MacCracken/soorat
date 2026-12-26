@@ -1,6 +1,6 @@
 # color.tcyr — the ported tests of Rust 1.2.0's src/color.rs (M1 parts b and b2): 19 of its 23, with
 # `color_serde_roundtrip` through src/json.cyr. The four `optics` tests need prakash and are tests/color_optics.tcyr.
-# The golden rows (tests/golden/color.tsv, 3,397; tests/golden/json.tsv, 180) are replayed by tests/parity.tcyr.
+# The golden rows (tests/golden/color.tsv, 3,439; tests/golden/json.tsv, 331) are replayed by tests/parity.tcyr.
 
 include "tests/lib.cyr"
 include "src/json.cyr"
@@ -29,6 +29,33 @@ var F255 = 0x437F0000;
 fn bytes_are(p, a, b, c, d): i64 {
     if (load8(p) == a && load8(p + 1) == b && load8(p + 2) == c && load8(p + 3) == d) { return 1; }
     return 0;
+}
+
+# 1 when a colour with a further field of k nested arrays is read, else 0.
+fn t_nested_field(k, out): i64 {
+    var doc = alloc(2 * k + 64);
+    var head = "{\"r\":1,\"g\":0,\"b\":0,\"a\":1,\"x\":";
+    var h = strlen(head);
+    memcpy(doc, head, h);
+    memset(doc + h, '[', k);
+    memset(doc + h + k, ']', k);
+    store8(doc + h + 2 * k, '}');
+    var t, v = SrColor_from_json(doc, h + 2 * k + 1, out);
+    return is_ok(t);
+}
+
+# 1 when the C string text is read as a colour (into out), else 0.
+fn t_reads(text, out): i64 {
+    var t, v = SrColor_from_json(text, strlen(text), out);
+    return is_ok(t);
+}
+
+# 1 when the colour c is written as the C string text.
+#must_use
+fn t_json_is(c, text): i64 {
+    var sb = str_builder_new();
+    if (SrColor_to_json(c, sb) != 0) { return 0; }
+    return str_eq_cstr(str_builder_build(sb), text);
 }
 
 # Runs the ported colour tests.
@@ -166,7 +193,7 @@ fn main() {
         SrColor_from_rgba8(v, v, v, v, c);
         var j = 0;
         while (j < 4) {
-            var back = _sr_f32_to_u8(_sr_round32(ganita_f32_mul(load32(c + j * 4), F255)));
+            var back = f32_to_u8_sat(f32_round_ties_away(ganita_f32_mul(load32(c + j * 4), F255)));
             assert_eq(back, v, "u8 -> f32 -> u8");
             j = j + 1;
         }
@@ -206,6 +233,29 @@ fn main() {
         assert(load64(c) == load64(d) && load64(c + 8) == load64(d + 8), "bit-identical");
         jk = jk + 1;
     }
+    # serde_json 1.0.154's text, which writes an f32's shortest digits (zmij's: an exponent from 1e13 up and below
+    # 1e-6).
+    SrColor_new(F01, F1, 0x7F7FFFFF, 0x80000000, c);
+    assert(t_json_is(c, "{\"r\":0.1,\"g\":1.0,\"b\":3.4028235e+38,\"a\":-0.0}") == 1, "0.1, 1.0, f32::MAX, -0.0");
+    SrColor_new(1, 0x3EAAAAAB, 0xB727C5AC, 0x501502F9, c);
+    assert(t_json_is(c, "{\"r\":1e-45,\"g\":0.33333334,\"b\":-0.00001,\"a\":10000000000.0}") == 1, "and four more");
+    SrColor_new(0x358637BD, 0x33D6BF95, 0x5368D4A5, 0x551184E7, c);
+    assert(t_json_is(c, "{\"r\":0.000001,\"g\":1e-7,\"b\":1000000000000.0,\"a\":1e+13}") == 1,
+      "each side of both bounds");
+    # An ignored field may nest as deep as the reader goes (_SR_JR_DEPTH levels, the document's own included).
+    assert_eq(t_nested_field(1023, d), 1, "an ignored field 1,023 arrays deep: read");
+    assert_eq(t_nested_field(1024, d), 0, "a level more: refused");
+    # An ignored field's string or key holds what a read one may: no raw control byte (RFC 8259 §7) and only UTF-8.
+    assert_eq(t_reads("{\"r\":1,\"g\":0,\"b\":0,\"a\":1,\"x\":\"\xC3\xA9\"}", d), 1, "an ignored string: read");
+    assert_eq(t_reads("{\"r\":1,\"g\":0,\"b\":0,\"a\":1,\"x\":\"\x1F\"}", d), 0, "with a raw control byte: refused");
+    assert_eq(t_reads("{\"r\":1,\"g\":0,\"b\":0,\"a\":1,\"\n\":1}", d), 0, "in its key: refused");
+    assert_eq(t_reads("{\"r\":1,\"g\":0,\"b\":0,\"a\":1,\"x\":\"\xFF\"}", d), 0,
+      "a byte that isn't UTF-8: refused (serde_json skips it)");
+    assert_eq(t_reads("{\"r\":1,\"g\":0,\"b\":0,\"a\":1,\"x\":\"\\ud800\"}", d), 0,
+      "a lone surrogate: refused (serde_json skips it)");
+    # An integer below i64::MIN: −2^63 − 1 is nearest the f32 −2^63.
+    assert_eq(t_reads("{\"r\":-9223372036854775809,\"g\":0,\"b\":0,\"a\":1}", d), 1, "-2^63 - 1: read");
+    assert_eq(load32(d), 0xDF000000, "as -2^63");
     SrColor_new(FNAN, F0, F0, F1, c);
     var sb3 = str_builder_new();
     var rc3 = SrColor_to_json(c, sb3);

@@ -1,9 +1,9 @@
-# tables.cyr — Rust 1.2.0's f16 and sRGB conversions (M1 part d), crate-private in its `environment` module.
+# tables.cyr — Rust 1.2.0's sRGB conversions (M1 part d), crate-private in its `environment` module.
 #
 # HDR cube faces upload as f16 and LDR faces decode through sRGB (M4's src/env_cpu.cyr). These are soorat-internal,
 # as they are in Rust.
-# - **f16 ⇄ f32** is bit manipulation, IEEE 754 binary16 with round to nearest even: class A
-#   (tests/golden/tables.tsv).
+# - **f16 ⇄ f32** is the stdlib's `f16_to` and `f16_from`, IEEE 754 binary16 with round to nearest even: class A
+#   (tests/golden/tables.tsv). A signalling NaN comes back quiet, as IEEE 754 converts one.
 # - **sRGB** (IEC 61966-2-1) is the standard's curve with its exact constants, correctly rounded to f32 (ADR 0003,
 #   ADR 0002 #35). The constants are knees 0.04045 and 0.0031308, slope 12.92, offset 0.055, scale 1.055, and
 #   exponents 12/5 and 5/12.
@@ -14,63 +14,9 @@
 #     is ganita's f64 `pow`, narrowed once.
 #   - Probe P14 checks the narrowing for every f32 argument, and `_SR_SRGB_EXC` corrects the arguments where narrowing
 #     the f64 is wrong.
-#   UPSTREAM(L8): cyrius:docs/development/issues/2026-11-15-f32-returns-consts-and-f16.md
-#     call the stdlib's f16 pair once it ships, and drop _sr_f16_to_f32 / _sr_f32_to_f16; parity: the
-#     `f16_to_f32` and `f32_to_f16` rows of tests/golden/tables.tsv (class A).
 # - **The sRGB-byte decode table** (`_SR_SRGB8_DECODE`, 256 f32) is the decode of each byte's exact value b / 255,
 #   correctly rounded. scripts/oracle/gen_tables.py generates it from tests/golden/tables.tsv's row into
 #   src/tables_data.cyr (port plan §6.2). Rust rounds b / 255 to f32 first, so 214 of its 256 entries were wrong.
-
-# 2⁻²⁴ as f32 bits: the smallest subnormal half.
-var _SR_F16_SUB_UNIT = 0x33800000;
-
-# IEEE 754 binary16 h (its 16 bits) → binary32 bits: a subnormal is mant × 2⁻²⁴ (exact), an infinity or NaN keeps
-# its sign and payload, a normal half rebiases its exponent. Mirrors `environment::f16_to_f32`.
-#must_use
-fn _sr_f16_to_f32(h): i64 {
-    var sign = ((h >> 15) & 1) << 31;
-    var exp = (h >> 10) & 0x1F;
-    var mant = h & 0x3FF;
-    if (exp == 0) {
-        var v = _sr_f32_mul(f32_from(f64_from(mant)), _SR_F16_SUB_UNIT);
-        if (sign != 0) { return v ^ 0x80000000; }
-        return v;
-    }
-    if (exp == 31) { return sign | 0x7F800000 | (mant << 13); }
-    return sign | ((exp + 112) << 23) | (mant << 13);
-}
-
-# value >> shift, rounded to nearest with ties to even (the half's rounding).
-#must_use
-fn _sr_f16_round(value, shift): i64 {
-    var half = 1 << (shift - 1);
-    var rem = value & ((1 << shift) - 1);
-    var r = value >> shift;
-    if (rem > half || (rem == half && (r & 1) == 1)) { return r + 1; }
-    return r;
-}
-
-# IEEE 754 binary32 bits → binary16 bits, round to nearest even: overflow → ±inf, below half the smallest subnormal
-# → ±0, a NaN → the quiet NaN (sign kept). A carry out of the mantissa bumps the exponent, up to inf. Mirrors
-# `environment::f32_to_f16`.
-#must_use
-fn _sr_f32_to_f16(v): i64 {
-    var x = v & 0xFFFFFFFF;
-    var sign = (x >> 16) & 0x8000;
-    var exp = (x >> 23) & 0xFF;
-    var mant = x & 0x7FFFFF;
-    if (exp == 0xFF) {
-        if (mant != 0) { return sign | 0x7E00; }
-        return sign | 0x7C00;
-    }
-    var e = exp - 127 + 15;
-    if (e >= 0x1F) { return sign | 0x7C00; }
-    if (e <= 0) {
-        if (e < 0 - 10) { return sign; }
-        return sign | _sr_f16_round(mant | 0x800000, 14 - e);
-    }
-    return sign | _sr_f16_round((e << 23) | mant, 13);
-}
 
 # The sRGB standard's constants as f64. Only the knees need to be the nearest f64 to their decimals: they decide a
 # branch, and no f32 lies between a knee and that f64. The rest of the arithmetic uses the exact integers.

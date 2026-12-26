@@ -63,8 +63,7 @@ fn SrShadowMap_drop(ctx, m) {
 # ── ShadowPipeline ───────────────────────────────────────────────────────────────────
 
 # The depth-only shadow pipeline: the render pipeline, its bind group layout, the shadow uniforms' buffer and its bind
-# group, and the pass descriptor `render` fills (`gpu_pass_desc_new`'s, from the stdlib's alloc, which never frees:
-# SrShadowPipeline_drop leaves it, once per pipeline). Mirrors `ShadowPipeline`.
+# group, and the pass descriptor `render` fills (`gpu_pass_desc_new`'s). Mirrors `ShadowPipeline`.
 struct SrShadowPipeline { pipeline; uniform_layout; uniform_buffer; uniform_bind_group; pass_desc; }
 
 # SrShadowPipeline field offsets.
@@ -85,6 +84,7 @@ fn _sr_shp_free(ctx, p) {
     if (load64(p + _SR_SHP_UBUF) != 0) { gpu_buffer_release(ctx, load64(p + _SR_SHP_UBUF)); }
     if (load64(p + _SR_SHP_PIPELINE) != 0) { gpu_render_pipeline_release(ctx, load64(p + _SR_SHP_PIPELINE)); }
     if (load64(p + _SR_SHP_LAYOUT) != 0) { gpu_bind_group_layout_release(ctx, load64(p + _SR_SHP_LAYOUT)); }
+    gpu_pass_desc_free(load64(p + _SR_SHP_PASS));
     fl_free(p);
     return 0;
 }
@@ -100,7 +100,7 @@ fn _sr_shp_build(ctx, p, m): i64 {
     var l0 = gpu_bind_group_layout_new();
     if (l0 == 0) { return 0; }
     gpu_bgl_uniform(l0, 0, GPU_STAGE_VERTEX, 1, 128);   # a per-draw slot, by dynamic offset (ADR 0002 #7)
-    store64(p + _SR_SHP_LAYOUT, gpu_bind_group_layout_create(ctx, l0));
+    store64(p + _SR_SHP_LAYOUT, _sr_layout_create(ctx, l0));
     if (load64(p + _SR_SHP_LAYOUT) == 0) { return 0; }
     var d = gpu_pipeline_desc_new(m, "vs_main");
     if (d == 0) { return 0; }
@@ -109,8 +109,7 @@ fn _sr_shp_build(ctx, p, m): i64 {
     if (rc == 0) { rc = gpu_pipeline_desc_depth(d, SR_DEPTH_BUFFER_FORMAT, 1, GPU_COMPARE_LESS_EQUAL); }
     if (rc == 0) { rc = gpu_pipeline_desc_depth_bias(d, _SR_SHP_BIAS, _SR_SHP_SLOPE, _SR_SHP_CLAMP); }
     if (rc == 0) { rc = gpu_pipeline_desc_bind_group_layout(d, 0, load64(p + _SR_SHP_LAYOUT)); }
-    if (rc != 0) { return 0; }
-    store64(p + _SR_SHP_PIPELINE, gpu_render_pipeline_create_desc(ctx, d));
+    store64(p + _SR_SHP_PIPELINE, _sr_render_pipeline_create(ctx, d, rc));
     if (load64(p + _SR_SHP_PIPELINE) == 0) { return 0; }
     return 1;
 }
@@ -124,7 +123,7 @@ fn _sr_shp_uniforms(ctx, p): i64 {
     var g = gpu_bind_group_new(load64(p + _SR_SHP_LAYOUT));
     if (g == 0) { return 0; }
     gpu_bg_buffer(g, 0, load64(p + _SR_SHP_UBUF), 0, 128);
-    store64(p + _SR_SHP_UBG, gpu_bind_group_create(ctx, g));
+    store64(p + _SR_SHP_UBG, _sr_group_create(ctx, g));
     if (load64(p + _SR_SHP_UBG) == 0) { return 0; }
     return 1;
 }
@@ -403,7 +402,7 @@ fn SrMeshPipeline_create_shadow_bind_group(p, ctx, shadow_map): Result {
     if (g == 0) { return Err(SR_ERR_OTHER); }
     gpu_bg_texture(g, 0, load64(shadow_map));
     gpu_bg_sampler(g, 1, load64(shadow_map + 8));
-    var bg = gpu_bind_group_create(ctx, g);
+    var bg = _sr_group_create(ctx, g);
     if (bg == 0) { return Err(SR_ERR_OTHER); }
     return Ok(bg);
 }

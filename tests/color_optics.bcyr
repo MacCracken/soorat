@@ -1,6 +1,5 @@
 # color_optics.bcyr — src/color_optics.cyr's benchmarks (M1 part b2; the `optics` feature). Rust 1.2.0 has no bench
-# for these, so they are EXTRA rows. `from_temperature` and `from_wavelength` each leave prakash's 24-byte Rgb on the
-# bump heap (ledger L21), so they run 100,000 times (2.4 MB), not 1,000,000.
+# for these, so they are EXTRA rows of 100,000 calls each.
 
 include "tests/lib.cyr"
 include "src/color_optics.cyr"

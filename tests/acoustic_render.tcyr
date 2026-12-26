@@ -6,7 +6,6 @@
 # (tests/golden/acoustic.tsv, acoustic_render.tsv) are replayed by tests/parity.tcyr and tests/parity_acoustics.tcyr.
 
 include "tests/lib.cyr"
-include "src/crmath_ext.cyr"
 include "src/acoustic_render.cyr"
 include "tests/support.cyr"
 
@@ -382,7 +381,7 @@ fn test_ac_balloon() {
                             o = 0;
                         }
                         if ((fi & 1) == 0 && ej == 0) {
-                            var q0, q1, q2 = _sr_km_td_mul(tb[0], tb[1], tb[2], pb[o], pb[o + 1], pb[o + 2]);
+                            var q0, q1, q2 = _gcr_td_mul(tb[0], tb[1], tb[2], pb[o], pb[o + 1], pb[o + 2]);
                             var four: f64 = 4.0;
                             var half: f64 = 0.5;
                             var x4: f64 = q0 * four;

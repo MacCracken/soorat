@@ -1,5 +1,5 @@
 # primitives.tcyr — the ported tests of Rust 1.2.0's src/primitives.rs (M3 part a), all 12. The golden rows
-# (tests/golden/primitives.tsv, its .e.tsv) are replayed by tests/parity.tcyr.
+# (tests/golden/primitives.tsv) are replayed by tests/parity.tcyr.
 
 include "tests/lib.cyr"
 include "tests/support.cyr"

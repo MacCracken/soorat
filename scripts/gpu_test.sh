@@ -26,7 +26,7 @@
 #
 # Usage, from anywhere:  sh scripts/gpu_test.sh [name ...]      (default: every tests/gpu_*.cyr)
 #                        sh scripts/gpu_test.sh --example NAME ...
-# Needs: cyrius 6.7.18 (cycc), gcc, objcopy, git, python3, and mabda's checkout beside this one ($MABDA, default
+# Needs: the pinned cyrius (cycc), gcc, objcopy, git, python3, and mabda's checkout beside this one ($MABDA, default
 # ../mabda) with its static wgpu-native in deps/wgpu-native (mabda's deps/fetch-wgpu.sh). Logs:
 # build/logs/gpu-<name>-<UTC timestamp>.log, written before the result is printed.
 set -eu

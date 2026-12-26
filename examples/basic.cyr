@@ -26,7 +26,7 @@ fn say(s) {
 # over a CORNFLOWER_BLUE clear and presented. A frame the surface doesn't give is skipped, as Rust's `return true`.
 fn frame(ctx, win, pipeline, bind_group) {
     var w, h = SrWindow_size(win);
-    SrSpritePipeline_update_projection(pipeline, ctx, _sr_i64_to_f32(w), _sr_i64_to_f32(h));
+    SrSpritePipeline_update_projection(pipeline, ctx, f32_from_i64(w), f32_from_i64(h));
     # Build a grid of colored sprites
     var batch = SrSpriteBatch_with_capacity(25);
     var sprite: u8[68];
@@ -35,10 +35,10 @@ fn frame(ctx, win, pipeline, bind_group) {
     while (row < 5) {
         var col = 0;
         while (col < 5) {
-            var t = _sr_f32_div(_sr_i64_to_f32(row * 5 + col), _sr_i64_to_f32(24));
+            var t = _sr_f32_div(f32_from_i64(row * 5 + col), f32_from_i64(24));
             SrColor_lerp(SR_COLOR_RED, SR_COLOR_BLUE, t, &color);
-            SrSprite_new(_sr_i64_to_f32(100 + col * 80), _sr_i64_to_f32(100 + row * 80), _sr_i64_to_f32(64),
-              _sr_i64_to_f32(64), &sprite);
+            SrSprite_new(f32_from_i64(100 + col * 80), f32_from_i64(100 + row * 80), f32_from_i64(64),
+              f32_from_i64(64), &sprite);
             SrSprite_with_color(&sprite, &color);
             SrSprite_with_z_order(&sprite, row);
             SrSpriteBatch_push(batch, &sprite);

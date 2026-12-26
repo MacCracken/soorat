@@ -108,7 +108,7 @@ fn sr_cube(a, out) {
 var _SR_PR_ERR = 0x3D10000000000000;
 
 # The triple-double of factor (fast value v, exact flag ex) of angle i of n, sin (which 0) or cos (which 1), at out:
-# (v, 0, 0) when exact, else crmath's accurate path (src/debug_geom.cyr).
+# (v, 0, 0) when exact, else ganita's accurate path (src/debug_geom.cyr).
 fn _sr_trig_td(v: f64, ex, i, n, which, out) {
     if (ex == 1) {
         store64(out, load64(&v));
@@ -132,7 +132,7 @@ fn _sr_trig_td(v: f64, ex, i, n, which, out) {
 #   multiply exactly in f64.
 # - **Fast.** Each factor is within 2^-49 of its value (debug_geom), so the f64 product is within 33·2^-53 of itself;
 #   the bound is 2^-46 of it. When p − err and p + err narrow to one f32, that f32 is the answer.
-# - **Accurate.** The triple-double product of crmath's accurate factors (to 2^-148), plus and minus 2^-130 of it,
+# - **Accurate.** The triple-double product of ganita's accurate factors (to 2^-148), plus and minus 2^-130 of it,
 #   summed exactly by crsum. A product of sines and cosines of rational multiples of π that is rational is a short
 #   dyadic (sin 18°·cos 36° = 1/4), never an f32 midpoint, so this decides it too. The 2^-130 gap is plan §5's.
 fn _sr_trig_prod(a: f64, ea, ia, na, wa, b: f64, eb, ib, nb, wb, k: f64): i64 {
@@ -148,7 +148,7 @@ fn _sr_trig_prod(a: f64, ea, ia, na, wa, b: f64, eb, ib, nb, wb, k: f64): i64 {
     var tb: f64[3];
     _sr_trig_td(a, ea, ia, na, wa, &ta);
     _sr_trig_td(b, eb, ib, nb, wb, &tb);
-    var p0, p1, p2 = _sr_km_td_mul(ta[0], ta[1], ta[2], tb[0], tb[1], tb[2]);
+    var p0, p1, p2 = _gcr_td_mul(ta[0], ta[1], ta[2], tb[0], tb[1], tb[2]);
     var ts: f64[4];
     var q0: f64 = p0 * k;
     var q1: f64 = p1 * k;

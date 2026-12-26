@@ -8,8 +8,7 @@
 # Every row is class A since Part 0, and is one of:
 # - ok: every output matched bit for bit (NaN matching any NaN);
 # - FAILED: an output differs; the first 10 per module are printed with the row's note and both bit patterns;
-# - pending: its function isn't ported yet (no dispatcher entry), or the row waits on a dependency (`_bayan_`,
-#   `_prakash`).
+# - pending: its function has no dispatcher entry (none is, since cyrius 6.7.24's bayan and prakash 2.16.0).
 # A row of another class fails as malformed, and a retired side table (.e.tsv, .cr.tsv, .r.tsv) fails its module.
 #
 # Each milestone adds its modules' dispatchers here (`_par_<module>`); the library comes in through tests/lib.cyr,
@@ -21,9 +20,8 @@
 # - M1 part c: `lights` and `lod`; `constants`' MAX_LIGHTS. Class A against the correct value since ADR 0003
 #   (lights.cr.tsv is folded in).
 # - M1 part d: `tables` (f16 and the sRGB transfer functions), class A since ADR 0003 (tables.cr.tsv is folded in).
-# - M1 part b2: `json` (`Color::from_json`), against RFC 8259 and serde's derive since Part 0e. Its four `_bayan_`
-#   rows, documents bayan's tree reads otherwise, stay pending until bayan changes (ADR 0002 #19). `color_optics`
-#   needs the `optics` feature's prakash and is replayed by tests/parity_features.tcyr.
+# - M1 part b2: `json` (`Color::from_json`), against RFC 8259 and serde's derive since Part 0e (ADR 0002 #19).
+#   `color_optics` needs the `optics` feature's prakash and is replayed by tests/parity_features.tcyr.
 # - M2 part a: `sprite` (UvRect, Sprite, sort_by_z, batch_to_vertices; the limit batches as FNV-1a digests), class
 #   A against the correct value since ADR 0003 (Part 0c); sprite.cr.tsv is folded in.
 # - M2 part b: `text` (glyph rectangles, text and UI batches) and `debug` (the line batch and wire shapes), both class
@@ -33,8 +31,7 @@
 #   MAX_QUADS, MAX_SEGMENTS, XZ_QUAD_INDICES.
 # - M3 part b: `animation`, every function class A against the correct value since ADR 0003 (animation.e.tsv is
 #   retired).
-# - M3 part c: `gltf`, both loaders, class A against the glTF 2.0 specification since Part 0e (ADR 0002 #62); the
-#   `_bayan_` rows wait on bayan.
+# - M3 part c: `gltf`, both loaders, class A against the glTF 2.0 specification since Part 0e (ADR 0002 #62).
 # - M4: `shadow` (part a), `env` and `pbr_material` (part b), every function class A against the correct value since
 #   ADR 0003 (shadow.e.tsv and env.cr.tsv are retired); `render_graph` (part c).
 
@@ -262,9 +259,9 @@ fn _par_tables(fp, fl): i64 {
         var j = 0;
         while (j < n) {
             if (to32 == 1) {
-                _par_got_g(_sr_f16_to_f32(_par_in(1 + j)));
+                _par_got_g(f16_to(_par_in(1 + j)));
             } else {
-                _par_got_i(_sr_f32_to_f16(_par_in(1 + j)));
+                _par_got_i(f16_from(_par_in(1 + j)));
             }
             j = j + 1;
         }

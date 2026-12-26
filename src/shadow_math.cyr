@@ -83,7 +83,7 @@ var _SR_DL_C2: f64 = _SR_0_99 * _SR_0_99;       # 0.99f32², exact in f64
 # translation ±∞ or NaN, which the f64 operations on the exact numerators give. Mirrors `directional_light_matrix_at`.
 fn sr_directional_light_matrix_at(direction, center, extent, near, far, out) {
     var eb = extent & 0xFFFFFFFF;
-    if (_sr_f32_is_nan(eb) == 1 || _sr_f32_le(eb, 0) == 1) {
+    if (f32_is_nan(eb) == 1 || _sr_f32_le(eb, 0) == 1) {
         _sr_warn("soorat::shadow: directional_light_matrix: extent <= 0 — returning identity matrix");
         return _sr_mat4_set_identity(out);
     }
@@ -433,9 +433,9 @@ fn _sr_dl_switch(x: f64, y: f64, z: f64): i64 {
     var cz: f64 = _SR_0_99 * z;
     var w: f64[7];
     w[0] = yy;
-    var hx, lx = _sr_km_two_prod(cx, cx);
-    var hy, ly = _sr_km_two_prod(cy, cy);
-    var hz, lz = _sr_km_two_prod(cz, cz);
+    var hx, lx = _gcr_two_prod(cx, cx);
+    var hy, ly = _gcr_two_prod(cy, cy);
+    var hz, lz = _gcr_two_prod(cz, cz);
     w[1] = zero - hx;
     w[2] = zero - lx;
     w[3] = zero - hy;
@@ -647,8 +647,8 @@ fn _sr_dl_ty(dv, du: f64, einf): i64 {
         var dd2: f64 = load64(dv + k2 * 8);
         var pa: f64 = e1 * dd2;
         var pb: f64 = e2 * dd1;
-        var ha, la = _sr_km_two_prod(pa, ck);
-        var hb, lb = _sr_km_two_prod(pb, ck);
+        var ha, la = _gcr_two_prod(pa, ck);
+        var hb, lb = _gcr_two_prod(pb, ck);
         w[k * 4] = ha;
         w[k * 4 + 1] = la;
         w[k * 4 + 2] = zero - hb;
@@ -922,10 +922,10 @@ fn sr_compute_practical_splits(near, far, count, lambda, out): i64 {
         fb = nb;
     }
     var lb = lambda & 0xFFFFFFFF;
-    if (_sr_f32_is_nan(lb) == 1) {
+    if (f32_is_nan(lb) == 1) {
         lb = 0x3F000000;
     } else {
-        lb = _sr_clamp32(lb, 0, 0x3F800000);
+        lb = f32_clamp(lb, 0, 0x3F800000);
     }
     var cnt = count;
     if (cnt < 1) { cnt = 1; }
@@ -1806,11 +1806,11 @@ fn sr_tile_uv_in(columns, tile_size, size, index, out) {
     var scale = _sr_rq32(&tm, 1, sv, zero);
     var colv: f64 = f64_from(i % c);
     var rowv: f64 = f64_from(i / c);
-    var h1, l1 = _sr_km_two_prod(colv, tv);
+    var h1, l1 = _gcr_two_prod(colv, tv);
     store64(&tm, h1);
     store64(&tm + 8, l1);
     store32(out, _sr_rq32(&tm, 2, sv, zero));
-    var h2, l2 = _sr_km_two_prod(rowv, tv);
+    var h2, l2 = _gcr_two_prod(rowv, tv);
     store64(&tm, h2);
     store64(&tm + 8, l2);
     store32(out + 4, _sr_rq32(&tm, 2, sv, zero));

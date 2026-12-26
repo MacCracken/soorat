@@ -41,7 +41,7 @@ fn gl_clean(): i64 {
 
 # n/2 as f32 bits (n a small integer, so exact).
 fn gl_half(n): i64 {
-    return _sr_f32_mul(_sr_i64_to_f32(n), _GL_HALF);
+    return _sr_f32_mul(f32_from_i64(n), _GL_HALF);
 }
 
 # ── The model ────────────────────────────────────────────────────────────────────────
@@ -63,16 +63,16 @@ fn gl_line(b, vertical, idx, z8, r, g, bl, a) {
     _gl_nrows = _gl_nrows + 1;
     var pa: u8[12];
     var pb: u8[12];
-    var z = _sr_f32_div(_sr_i64_to_f32(z8), _sr_i64_to_f32(8));
+    var z = _sr_f32_div(f32_from_i64(z8), f32_from_i64(8));
     if (vertical == 1) {
         store32(&pa, gl_half(2 * idx + 1));
-        store32(&pa + 4, _sr_i64_to_f32(0 - 8));
+        store32(&pa + 4, f32_from_i64(0 - 8));
         store32(&pb, gl_half(2 * idx + 1));
-        store32(&pb + 4, _sr_i64_to_f32(_GL_H + 8));
+        store32(&pb + 4, f32_from_i64(_GL_H + 8));
     } else {
-        store32(&pa, _sr_i64_to_f32(0 - 8));
+        store32(&pa, f32_from_i64(0 - 8));
         store32(&pa + 4, gl_half(2 * idx + 1));
-        store32(&pb, _sr_i64_to_f32(_GL_W + 8));
+        store32(&pb, f32_from_i64(_GL_W + 8));
         store32(&pb + 4, gl_half(2 * idx + 1));
     }
     store32(&pa + 8, z);

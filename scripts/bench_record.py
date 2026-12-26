@@ -82,7 +82,7 @@ REASONS = {}
 EXTRA = {
     # environment's CPU half and the BRDF LUT (M4 part b) have no Rust bench; M7's image-based lighting runs them at load.
     "env/face_mip_chain_128_srgb": "M4: a 128 × 128 sRGB face's CPU mip chain (decode, 7 box filters, encodes); no Rust bench",
-    "pbr/brdf_lut_32x32_256": "M4 (`optics`): a 32 × 32 BRDF LUT at 256 samples a texel (prakash 2.15.2's integration); no Rust bench",
+    "pbr/brdf_lut_32x32_256": "M4 (`optics`): a 32 × 32 BRDF LUT at 256 samples a texel (prakash's integration); no Rust bench",
     "pbr/from_ior_256": "M4 (`optics`): 256 materials from an index of refraction, 1 to 4 (F0 at its correct f64, narrowed); no Rust bench",
     "lod/select_from_positions_1000": "M1: a 4-level chain, 1,000 objects selected from their positions (the exact squared distance); no Rust bench",
     "mesh/set_model_1000": "M6: 1,000 compose_trs models through CameraUniforms::set_model (the normal matrix exactly rounded); no Rust bench",
@@ -139,7 +139,7 @@ EXTRA = {
     "tables/linear_to_srgb": "M1: sRGB encode, f32 with a correctly rounded pow; no Rust bench (environment, M4)",
     "tables/srgb8_decode": "M1: a decode-table lookup (the generated table); no Rust bench (environment, M4)",
     # Color's serde and optics halves (M1 part b2) have no Rust bench.
-    "json/color_to_json": "M1: Color's serde document, written (bayan's round-trip digits); no Rust bench",
+    "json/color_to_json": "M1: Color's serde document, written (each f32's shortest digits since 2.1.0); no Rust bench",
     "json/color_from_json": "M1: a serde_json Color document, read (bayan's value tree); no Rust bench",
     "color_optics/from_prakash": "M1 (`optics`): a prakash Rgb clamped and narrowed to a Color; no Rust bench",
     "color_optics/from_temperature": "M1 (`optics`): a blackbody colour through prakash's fit; no Rust bench",

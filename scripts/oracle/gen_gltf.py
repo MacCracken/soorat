@@ -1181,11 +1181,35 @@ ISOLATED = {
                                    False),
     "view_offset_decimal_past": (base_ok, lambda d, bn: _external_view(d, Raw("9007199254740993.0")), False),
     "view_offset_decimal_fits": (base_ok, lambda d, bn: _external_view(d, Raw("9007199254740992.0")), True),
+    # numbers JSON allows that an i64 or a binary64 can't hold, the integer -0 (-0.0 to a binary64), and decimals after
+    # them that only their text decides
+    "numbers_past_i64_and_f64": (anim, lambda d, bn: _past_ranges(d), True),
+    "view_offset_past_i64": (base_ok, lambda d, bn: _external_view(d, 2 ** 64 - 1), False),
+    "view_offset_past_u64": (base_ok, lambda d, bn: _external_view(d, 2 ** 64), False),
+    "zfar_past_u64_below": (base_ok, lambda d, bn: (_set(["cameras", 1, "orthographic", "zfar"], 2 ** 64)(d),
+                                                    _set(["cameras", 1, "orthographic", "znear"], 2 ** 64 + 1)(d)), False),
+    "zfar_past_u64_above": (base_ok, lambda d, bn: (_set(["cameras", 1, "orthographic", "zfar"], 2 ** 64 + 1)(d),
+                                                    _set(["cameras", 1, "orthographic", "znear"], 2 ** 64)(d)), True),
+    "duplicate_later_invalid": (base_ok, lambda d, bn: _duplicate_count(d, 4, 99), False),
+    "duplicate_later_valid": (base_ok, lambda d, bn: _duplicate_count(d, 99, 4), True),
     "children_oob": (base_ok, lambda d, bn: _set(["nodes", 1, "children"], [3])(d), False),
     "node_skin_no_mesh": (mesh_morph_skin, lambda d, bn: _set(["nodes", 1, "mesh"], _DEL)(d), False),
     "normal_infinite": (base_ok, lambda d, bn: _patch_f32(d, bn, 1, 0, float("inf")), False),
     "morph_infinite": (mesh_morph_skin, lambda d, bn: _morph_normal_inf(d, bn), False),
 }
+
+
+def _past_ranges(d):
+    d["asset"]["extras"] = [Raw("-0"), Raw("1e400"), Raw("-1e400"), 2 ** 63, 2 ** 64 - 1, -2 ** 63 - 1, 10 ** 40]
+    d["nodes"][1]["translation"] = [Raw("-0"), 2 ** 63, 2 ** 64]
+    d["nodes"][2]["scale"] = [2 ** 64 - 1, Raw("1e400"), Raw("-1e400")]
+    d["scene"] = Raw("0.00e1")
+
+
+def _duplicate_count(d, first, later):
+    a = d["accessors"][2]
+    rest = [(k, v) for k, v in a.items() if k != "count"]
+    d["accessors"][2] = Pairs([("count", first)] + rest + [("count", later)])
 
 
 def _morph_normal_inf(d, bn):

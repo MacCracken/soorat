@@ -46,7 +46,7 @@ var _gs_n = 16;
 
 # The f32 bits of n/d (a small exact quotient).
 fn gs_q(n, d): i64 {
-    return _sr_f32_div(_sr_i64_to_f32(n), _sr_i64_to_f32(d));
+    return _sr_f32_div(f32_from_i64(n), f32_from_i64(d));
 }
 
 # Writes vertex k of the 48-byte SrVertex3D array v: the NDC position of texel corner (px, py) at depth z8/8, normal

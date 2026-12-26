@@ -1,7 +1,7 @@
 # animation.tcyr — the ported tests of Rust 1.2.0's src/animation.rs, all 21 (M3 part b; its 2 loader tests with the
 # GLB loader, part c, through the `gltf` profile's src/gltf.cyr). Then the Cyrius-only
 # tests: CUBICSPLINE playback (ADR 0002 #13, class R against the glTF formula evaluated here independently), the exact
-# f32 fmod, the correctly rounded acos and sin (src/crmath.cyr), the layouts, and the exact tiers (ADR 0003): joint
+# f32 fmod, ganita's correctly rounded acos and sin, the layouts, and the exact tiers (ADR 0003): joint
 # chains and dyadics, slerp's arbitrary precision and its tiers' agreement and bounds. The golden rows
 # (tests/golden/animation.tsv) are replayed by tests/parity.tcyr.
 
@@ -307,7 +307,7 @@ fn mp_arg(k): f64 {
 }
 
 # soorat's own (ADR 0003): src/crsum.cyr's arbitrary precision (slerp's last tier) against identities and the correctly
-# rounded f64 functions (src/crmath.cyr's).
+# rounded f64 functions (ganita's).
 fn test_mp() {
     test_group("arbitrary_precision");
     var h3 = _sr_mp_pi2(0 - 300);
@@ -326,8 +326,8 @@ fn test_mp() {
         var cs = _sr_mp_sc(xb, 0 - 300, 1);
         var ss = _sr_bn_add(_sr_bn_mul(sn, sn), _sr_bn_mul(cs, cs), 0);
         if (bn_within(ss, one, p2(0 - 297)) == 0) { bad = bad + 1; }
-        var crs: f64 = _sr_km_cr_sin(x);
-        var crc: f64 = _sr_km_cr_cos(x);
+        var crs: f64 = ganita_f64_sin_cr(x);
+        var crc: f64 = ganita_f64_cos_cr(x);
         if (bn_within(sn, _sr_bn_f64(crs), _sr_bn_add(half_ulp(crs), p2(0 - 300), 0)) == 0) { bad = bad + 1; }
         if (bn_within(cs, _sr_bn_f64(crc), _sr_bn_add(half_ulp(crc), p2(0 - 300), 0)) == 0) { bad = bad + 1; }
         k = k + 1;
@@ -344,7 +344,7 @@ fn test_mp() {
         var th = _sr_mp_acos(cb, 0 - 300);
         var co = _sr_mp_sc(th, 0 - 310, 1);
         if (bn_within(co, cb, p2(0 - 299)) == 0) { bad = bad + 1; }
-        var cra: f64 = _sr_km_cr_acos(c);
+        var cra: f64 = ganita_f64_acos_cr(c);
         if (bn_within(th, _sr_bn_f64(cra), _sr_bn_add(half_ulp(cra), p2(0 - 300), 0)) == 0) { bad = bad + 1; }
         k = k + 1;
     }
@@ -506,8 +506,8 @@ fn test_slerp_tiers() {
             var tv: f64 = f32_to(f32_from(ta + ((tb - ta) * tm)));
             var tb32: f64 = f32_to(f32_from(tb));
             var nta: f64 = zero - ta;
-            var s1, e1 = _sr_km_two_sum(tv, nta);
-            var s2, e2 = _sr_km_two_sum(tb32, nta);
+            var s1, e1 = _gcr_two_sum(tv, nta);
+            var s2, e2 = _gcr_two_sum(tb32, nta);
             n0 = s1;
             n1 = e1;
             d0 = s2;
@@ -930,28 +930,28 @@ fn main() {
     var qc = sr_slerp(id, c05, 0x3FC00000, alloc_via(A, 16));
     assert_eq(load32(qc + 12), 0, "w = 0");
 
-    test_group("crmath_is_correctly_rounded");
+    test_group("ganita_is_correctly_rounded");
     var half: f64 = 0.5;
-    var ac: f64 = _sr_km_cr_acos(half);
+    var ac: f64 = ganita_f64_acos_cr(half);
     var acb = alloc_via(A, 8);
     store64(acb, ac);
     assert_eq(load64(acb), 0x3FF0C152382D7366, "acos(0.5) = π/3 rounded to nearest");
-    var sn6: f64 = _sr_km_cr_sin(ac);
+    var sn6: f64 = ganita_f64_sin_cr(ac);
     store64(acb, sn6);
     assert_eq(load64(acb), 0x3FEBB67AE8584CAB, "sin(acos(0.5)) as glibc's correctly rounded sin");
 
     test_group("f32_fmod_is_exact");
-    assert_eq(_sr_f32_fmod(0x40E00000, 0x40000000), 0x3F800000, "7 % 2 = 1");
-    assert_eq(_sr_f32_fmod(0xC0E00000, 0x40000000), 0xBF800000, "-7 % 2 = -1");
-    assert_eq(_sr_f32_fmod(0x40B00000, 0xC0000000), 0x3FC00000, "5.5 % -2 = 1.5");
-    assert_eq(_sr_f32_fmod(0x7149F2CA, 0x3DCCCCCD), 0x3D49F2CA, "1e30 % 0.1");
-    assert_eq(_sr_f32_fmod(0x3F800000, 0x3DCCCCCD), 0x3DCCCCCB, "1 % 0.1 = 0.09999999");
-    assert_eq(_sr_f32_fmod(0x00000003, 0x00000002), 0x00000001, "subnormals");
-    assert_eq(_sr_f32_fmod(0x7F7FC99E, 0x00000001), 0, "huge % the least subnormal");
-    assert_eq(_sr_f32_fmod(0x80000000, 0x40000000), 0x80000000, "-0 kept");
-    assert_eq(_sr_f32_fmod(0x7F800000, 0x40000000), 0x7FC00000, "inf % y = NaN");
-    assert_eq(_sr_f32_fmod(0x40000000, 0), 0x7FC00000, "x % 0 = NaN");
-    assert_eq(_sr_f32_fmod(0x40000000, 0x7F800000), 0x40000000, "x % inf = x");
+    assert_eq(f32_fmod(0x40E00000, 0x40000000), 0x3F800000, "7 % 2 = 1");
+    assert_eq(f32_fmod(0xC0E00000, 0x40000000), 0xBF800000, "-7 % 2 = -1");
+    assert_eq(f32_fmod(0x40B00000, 0xC0000000), 0x3FC00000, "5.5 % -2 = 1.5");
+    assert_eq(f32_fmod(0x7149F2CA, 0x3DCCCCCD), 0x3D49F2CA, "1e30 % 0.1");
+    assert_eq(f32_fmod(0x3F800000, 0x3DCCCCCD), 0x3DCCCCCB, "1 % 0.1 = 0.09999999");
+    assert_eq(f32_fmod(0x00000003, 0x00000002), 0x00000001, "subnormals");
+    assert_eq(f32_fmod(0x7F7FC99E, 0x00000001), 0, "huge % the least subnormal");
+    assert_eq(f32_fmod(0x80000000, 0x40000000), 0x80000000, "-0 kept");
+    assert_eq(f32_is_nan(f32_fmod(0x7F800000, 0x40000000)), 1, "inf % y = NaN");
+    assert_eq(f32_is_nan(f32_fmod(0x40000000, 0)), 1, "x % 0 = NaN");
+    assert_eq(f32_fmod(0x40000000, 0x7F800000), 0x40000000, "x % inf = x");
     var tw = alloc(16);
     _sr_wrap_time(0xBF000000, 0x40000000, tw);
     var w15: f64 = 1.5;

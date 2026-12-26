@@ -1,6 +1,5 @@
-# soorat — the Cyrius port (2.0.0 in progress). The Rust 1.2.0 oracle is frozen in rust-old/.
-# Plan of record: docs/development/soorat-port-plan.md. Dependencies are added milestone by
-# milestone (§4 step 3 lists the full set and its order: goonj before ushma, agnodrm behind `drm`).
+# soorat — the Cyrius port of the Rust 1.2.0 crate, whose source is frozen in rust-old/ as the functionality reference.
+# The port's plan and decisions: docs/development/soorat-port-plan.md (§4 step 3: the dependencies and their order).
 
 [package]
 name = "soorat"
@@ -9,7 +8,7 @@ description = "Soorat — GPU rendering engine for AGNOS (Cyrius port of the Rus
 license = "GPL-3.0-only"
 repository = "https://github.com/MacCracken/soorat"
 language = "cyrius"
-cyrius = "6.7.18"
+cyrius = "6.7.24"
 
 [build]
 entry = "src/main.cyr"
@@ -57,113 +56,105 @@ thermo = ["ushma"]
 fluids = ["pravash"]
 gpu = ["mabda", "chitra"]
 # `screenshot` (M8 part e) is the six selah-typed functions of Rust's `screenshot` feature, over `gpu`:
-# `--features gpu,screenshot`. selah brings ranga (its blend_row), so like `ranga` this profile can't share a compile
-# with `acoustics` or `thermo` until L18 lands.
+# `--features gpu,screenshot`. selah brings ranga (its blend_row).
 screenshot = ["selah"]
-# `drm` (M9 part b) is drm.rs's reduced subset (D8) over agnodrm's core bundle, a profile over the core: no GPU.
+# `drm` (M9 part b) is drm.rs over agnodrm's core bundle, a profile over the core: no GPU.
 drm = ["agnodrm"]
 # `ranga` is ranga's own implicit feature (an optional dependency names one, as Cargo's does), enabled with `gpu`:
-# `--features gpu,ranga`. An explicit `ranga = ["ranga", …]` would never activate it: cyrius 6.7.18 expands a feature's
-# members and reads the same name inside it as a cycle (L29).
+# `--features gpu,ranga`.
 
-# prakash 2.15.2 (`optics`): Color's spectral conversions (src/color_optics.cyr), and the BRDF LUT's split-sum
-# integration (src/pbr_optics.cyr). Its bundle is 1.19 MB, which is why it is optional.
+# prakash 2.16.0 (`optics`): Color's spectral conversions (src/color_optics.cyr), and the BRDF LUT's split-sum
+# integration (src/pbr_optics.cyr). Its bundle is 1.20 MB, which is why it is optional.
 [deps.prakash]
 git = "https://github.com/MacCracken/prakash.git"
-tag = "2.15.2"
+tag = "2.16.0"
 modules = ["dist/prakash.cyr"]
 optional = true
 
-# impetus 2.0.0 (`physics-debug`): LineBatch::collider draws its collider shapes (src/debug_collider.cyr). The 3D
-# bundle, as soorat's colliders are 3D; 647 KB, which is why it is optional.
+# impetus 2.1.0 (`physics-debug`): LineBatch::collider draws its collider shapes (src/debug_collider.cyr). The 3D
+# bundle, as soorat's colliders are 3D; 544 KB, which is why it is optional.
 [deps.impetus]
 git = "https://github.com/MacCracken/impetus.git"
-tag = "2.0.0"
+tag = "2.1.0"
 modules = ["dist/impetus-3d.cyr"]
 optional = true
 
-# goonj 2.3.2 (`acoustics`): the acoustic renderers draw its ray paths, pressure maps, room modes, portals, directivity
-# balloons and coupled decays (src/acoustic_render.cyr). It brings hisab 3.5.0 (HVec3).
+# goonj 2.4.0 (`acoustics`): the acoustic renderers draw its ray paths, pressure maps, room modes, portals, directivity
+# balloons and coupled decays (src/acoustic_render.cyr). It brings hisab 3.6.0 (HVec3).
 [deps.goonj]
 git = "https://github.com/MacCracken/goonj.git"
-tag = "2.3.2"
+tag = "2.4.0"
 modules = ["dist/goonj.cyr"]
 optional = true
 
-# ushma 2.0.0 (`thermo`): the thermal renderers draw its grids, profiles, cycle diagrams, networks and flux fields
-# (src/thermo_render.cyr). Declared after goonj: with no root hisab pin, that order resolves hisab 3.5.0, which both
-# need (plan D9, probe P4; ushma pins 3.4.1, ledger L11).
+# ushma 2.1.0 (`thermo`): the thermal renderers draw its grids, profiles, cycle diagrams, networks and flux fields
+# (src/thermo_render.cyr). It brings hisab 3.6.0, as goonj does, so soorat pins no hisab of its own (plan D9).
 [deps.ushma]
 git = "https://github.com/MacCracken/ushma.git"
-tag = "2.0.0"
+tag = "2.1.0"
 modules = ["dist/ushma.cyr"]
 optional = true
 
-# pravash 2.0.1 (`fluids`): the fluid renderers draw its SPH particles and shallow-water fields (src/fluid_render.cyr).
+# pravash 2.1.0 (`fluids`): the fluid renderers draw its SPH particles and shallow-water fields (src/fluid_render.cyr).
 [deps.pravash]
 git = "https://github.com/MacCracken/pravash.git"
-tag = "2.0.1"
+tag = "2.1.0"
 modules = ["dist/pravash.cyr"]
 optional = true
 
-# mabda 4.5.0 (`gpu`): soorat's only route to the GPU (D3). The GPU half is a profile, `[lib.gpu]` (ADR 0002 #63): a
-# plain dependency is prepended to every compile, and mabda with its leaves would put the fluids replay 256 B over the
-# 128 KiB static-data advisory (probe P12, port-parity §1.25); mabda's README asks for it opt-in. The GPU sources
+# mabda 4.5.4 (`gpu`): soorat's only route to the GPU (D3). The GPU half is a profile, `[lib.gpu]` (ADR 0002 #63): a
+# plain dependency is prepended to every compile, and mabda's README asks for it opt-in. The GPU sources
 # include lib/mmap.cyr, lib/dynlib.cyr and lib/sakshi.cyr, then lib/mabda.cyr, in the order mabda's README gives.
 [deps.mabda]
 git = "https://github.com/MacCracken/mabda.git"
-tag = "4.5.1"
+tag = "4.5.4"
 modules = ["dist/mabda.cyr"]
 optional = true
 
-# chitra 1.4.1 (`gpu`): Texture::from_bytes decodes PNG, JPEG, BMP and GIF to RGBA8 (src/texture.cyr), as Rust's image
-# crate did. It brings sankoch 2.8.9's zlib bundle. Probe P31 (port-parity §1.26): +14,504 B of static data, about
-# 192 KB with DCE, no name clashes; the maintainer put it in the gpu profile (2026-12-03, ADR 0002 #63).
+# chitra 1.4.2 (`gpu`): Texture::from_bytes decodes PNG, JPEG, BMP and GIF to RGBA8 (src/texture.cyr), as Rust's image
+# crate did. It brings sankoch 2.10.2's zlib bundle. The maintainer put it
+# in the gpu profile (2026-12-03, ADR 0002 #63; probe P31, port-parity §1.26).
 [deps.chitra]
 git = "https://github.com/MacCracken/chitra.git"
-tag = "1.4.1"
+tag = "1.4.2"
 modules = ["dist/chitra.cyr"]
 optional = true
 
-# ranga 2.4.0 (`ranga`, with `gpu`): Texture::from_pixel_buffer reads a ranga PixelBuffer
-# (src/texture_ranga.cyr), the one item behind Rust's `ranga` feature. Probe P32 (port-parity §1.27): +1,112 B of static
-# data, about 10 KB with DCE. Its four colour functions clash with hisab's (L18), so the `ranga` profile can't share a
-# compile with `acoustics` or `thermo` until L18 lands; its tests are their own files (ADR 0002 #66).
+# ranga 2.5.0 (`ranga`, with `gpu`): Texture::from_pixel_buffer reads a ranga PixelBuffer
+# (src/texture_ranga.cyr), the one item behind Rust's `ranga` feature (ADR 0002 #66; probe P32, port-parity §1.27).
+# tests/bridges.tcyr compiles it, and selah, with goonj, ushma and hisab.
 [deps.ranga]
 git = "https://github.com/MacCracken/ranga.git"
-tag = "2.4.0"
+tag = "2.5.0"
 modules = ["dist/ranga.cyr"]
 optional = true
 
-# selah 1.0.2 (`screenshot`): to_selah_format, capture_screenshot, capture_screenshot_region, annotate_capture,
+# selah 1.1.0 (`screenshot`): to_selah_format, capture_screenshot, capture_screenshot_region, annotate_capture,
 # redact_capture and copy_to_clipboard (src/screenshot_selah.cyr), Rust's `screenshot` feature. Its core bundle,
-# without the HTTP and daimon clients: selah 1.0.1's full bundle put every including compile over the 128 KiB static-data
-# advisory (probe P33, L32), and 1.0.2 added dist/selah-core.cyr for soorat. Probe P35 (port-parity §1.30): +54,776 B of
-# static data, a gpu,ranga compile 116,728 B, about 733 KB with DCE, no name shared with mabda or src/. It brings chitra
-# 1.4.1 and ranga 2.4.0, soorat's own pins.
+# without the HTTP and daimon clients, which soorat's bridge doesn't call (probes P33 and P35, port-parity §1.30). It
+# brings chitra 1.4.2 and ranga 2.5.0, soorat's own pins.
 [deps.selah]
 git = "https://github.com/MacCracken/selah.git"
-tag = "1.0.2"
+tag = "1.1.0"
 modules = ["dist/selah-core.cyr"]
 optional = true
 
-# agnodrm 1.8.1 (`drm`): list_cards, driver_version and supports_prime (src/drm.cyr), drm.rs's reduced subset (D8;
-# its connector and render-node queries wait on L10). Its core bundle, the enumeration, version and capability queries.
-# Probe P36 (port-parity §1.31): +1,464 B of static data, about 11 KB with DCE, no name shared with src/ (one constant
-# with mabda, the same value). Its queries leak 376 B a round onto the bump heap (L37). Behind `drm` only (L19).
+# agnodrm 1.9.0 (`drm`): list_cards, list_render_nodes, driver_version, list_connectors and supports_prime
+# (src/drm.cyr). Its core bundle has the node lists and the version, capability and connector queries (probe P36,
+# port-parity §1.31).
 [deps.agnodrm]
 git = "https://github.com/MacCracken/agnodrm.git"
-tag = "1.8.1"
+tag = "1.9.0"
 modules = ["dist/agnodrm-core.cyr"]
 optional = true
 
 [test]
 # `bench` too: the port template omits it, so tests/soorat.bcyr and `cyrius audit` failed
 # (cyrius issue 2026-11-08-cyrius-port-clobbers-project-docs-and-omits-bench.md, item 3).
-# bayan: src/json.cyr (the `serde` profile) for the tests that read and write JSON. It is no production leaf: bayan
-# carries ~372 KB of unicode tables into every binary that includes it (bayan's open issue
-# 2026-10-31-bundle-carries-unicode-tables-into-every-binary.md), so only the serde bundle's consumers take it.
-stdlib = ["assert", "bench", "overflow", "bayan"]
+# bayan: src/json.cyr (the `serde` profile) for the tests that read and write JSON. It is no production leaf: only the
+# `serde` and `gltf` bundles call it, so only their consumers take it.
+# dynlib: src/compute.cyr (the `gpu` profile) includes it before mabda, as mabda's README asks.
+stdlib = ["assert", "bench", "overflow", "bayan", "dynlib"]
 
 # `[lib]` is the bundle `cyrius distlib` writes to dist/soorat.cyr. The list IS the concatenation order and it is
 # load-bearing: no src/ file includes another, so each module resolves at file scope against what precedes it (port
@@ -174,12 +165,11 @@ modules = [
     "src/error.cyr",
     "src/log.cyr",
     "src/mathx.cyr",
-    "src/crmath.cyr",
+    "src/arena.cyr",
     "src/tables_data.cyr",
     "src/tables.cyr",
     "src/math.cyr",
     "src/crsum.cyr",
-    "src/crf32.cyr",
     "src/layout.cyr",
     "src/color.cyr",
     "src/lights.cyr",
@@ -213,12 +203,11 @@ modules = [
     "src/error.cyr",
     "src/log.cyr",
     "src/mathx.cyr",
-    "src/crmath.cyr",
+    "src/arena.cyr",
     "src/tables_data.cyr",
     "src/tables.cyr",
     "src/math.cyr",
     "src/crsum.cyr",
-    "src/crf32.cyr",
     "src/layout.cyr",
     "src/color.cyr",
     "src/lights.cyr",
@@ -247,21 +236,18 @@ modules = [
     "src/pbr_optics.cyr",
 ]
 
-# The `acoustics` feature's bundle, dist/soorat-acoustics.cyr: the library plus the acoustic renderers on goonj 2.3.2
-# (src/acoustic_render.cyr, which includes hisab and goonj), and the correctly rounded exp and log10 they need
-# (src/crmath_ext.cyr, ~33 KB of tables, which is why it is here and not in `[lib]`). goonj and hisab cost a binary
-# ~329 KB. A consumer takes this bundle and declares goonj.
+# The `acoustics` feature's bundle, dist/soorat-acoustics.cyr: the library plus the acoustic renderers on goonj 2.4.0
+# (src/acoustic_render.cyr, which includes hisab and goonj). A consumer takes this bundle and declares goonj.
 [lib.acoustics]
 modules = [
     "src/error.cyr",
     "src/log.cyr",
     "src/mathx.cyr",
-    "src/crmath.cyr",
+    "src/arena.cyr",
     "src/tables_data.cyr",
     "src/tables.cyr",
     "src/math.cyr",
     "src/crsum.cyr",
-    "src/crf32.cyr",
     "src/layout.cyr",
     "src/color.cyr",
     "src/lights.cyr",
@@ -286,25 +272,22 @@ modules = [
     "src/acoustic.cyr",
     "src/thermo.cyr",
     "src/fluid.cyr",
-    "src/crmath_ext.cyr",
     "src/acoustic_render.cyr",
 ]
 
 
-# The `thermo` feature's bundle, dist/soorat-thermo.cyr: the library plus the thermal renderers on ushma 2.0.0
-# (src/thermo_render.cyr, which includes hisab and ushma). ushma, with the bayan it reads JSON with, costs a binary
-# ~712 KB. A consumer takes this bundle and declares ushma.
+# The `thermo` feature's bundle, dist/soorat-thermo.cyr: the library plus the thermal renderers on ushma 2.1.0
+# (src/thermo_render.cyr, which includes hisab and ushma). A consumer takes this bundle and declares ushma.
 [lib.thermo]
 modules = [
     "src/error.cyr",
     "src/log.cyr",
     "src/mathx.cyr",
-    "src/crmath.cyr",
+    "src/arena.cyr",
     "src/tables_data.cyr",
     "src/tables.cyr",
     "src/math.cyr",
     "src/crsum.cyr",
-    "src/crf32.cyr",
     "src/layout.cyr",
     "src/color.cyr",
     "src/lights.cyr",
@@ -333,20 +316,18 @@ modules = [
 ]
 
 
-# The `fluids` feature's bundle, dist/soorat-fluids.cyr: the library plus the fluid renderers on pravash 2.0.1
-# (src/fluid_render.cyr, which includes pravash). pravash, with the bayan and thread leaves it uses, costs a binary
-# ~457 KB. A consumer takes this bundle and declares pravash.
+# The `fluids` feature's bundle, dist/soorat-fluids.cyr: the library plus the fluid renderers on pravash 2.1.0
+# (src/fluid_render.cyr, which includes pravash). A consumer takes this bundle and declares pravash.
 [lib.fluids]
 modules = [
     "src/error.cyr",
     "src/log.cyr",
     "src/mathx.cyr",
-    "src/crmath.cyr",
+    "src/arena.cyr",
     "src/tables_data.cyr",
     "src/tables.cyr",
     "src/math.cyr",
     "src/crsum.cyr",
-    "src/crf32.cyr",
     "src/layout.cyr",
     "src/color.cyr",
     "src/lights.cyr",
@@ -376,19 +357,18 @@ modules = [
 
 
 # The `serde` bundle, dist/soorat-serde.cyr: the library plus Color's serde_json documents (src/json.cyr, on bayan).
-# Rust derives serde unconditionally; here it is opt-in because bayan costs every binary ~372 KB (ADR 0002 #19). A
+# Rust derives serde unconditionally; here it is opt-in, as it needs bayan, which the core does not (ADR 0002 #19). A
 # consumer takes this bundle and adds "bayan" to its own `[deps] stdlib`.
 [lib.serde]
 modules = [
     "src/error.cyr",
     "src/log.cyr",
     "src/mathx.cyr",
-    "src/crmath.cyr",
+    "src/arena.cyr",
     "src/tables_data.cyr",
     "src/tables.cyr",
     "src/math.cyr",
     "src/crsum.cyr",
-    "src/crf32.cyr",
     "src/layout.cyr",
     "src/color.cyr",
     "src/lights.cyr",
@@ -417,18 +397,17 @@ modules = [
 ]
 
 # The glTF loader's bundle, dist/soorat-gltf.cyr: the library plus load_gltf_meshes / load_gltf_animations on bayan
-# (ADR 0002 #25). Opt-in for bayan's ~372 KB, as serde is; a consumer adds "bayan" to its stdlib leaves.
+# (ADR 0002 #25). Opt-in for bayan, as serde is; a consumer adds "bayan" to its stdlib leaves.
 [lib.gltf]
 modules = [
     "src/error.cyr",
     "src/log.cyr",
     "src/mathx.cyr",
-    "src/crmath.cyr",
+    "src/arena.cyr",
     "src/tables_data.cyr",
     "src/tables.cyr",
     "src/math.cyr",
     "src/crsum.cyr",
-    "src/crf32.cyr",
     "src/layout.cyr",
     "src/color.cyr",
     "src/lights.cyr",
@@ -463,12 +442,11 @@ modules = [
     "src/error.cyr",
     "src/log.cyr",
     "src/mathx.cyr",
-    "src/crmath.cyr",
+    "src/arena.cyr",
     "src/tables_data.cyr",
     "src/tables.cyr",
     "src/math.cyr",
     "src/crsum.cyr",
-    "src/crf32.cyr",
     "src/layout.cyr",
     "src/color.cyr",
     "src/lights.cyr",
@@ -496,19 +474,19 @@ modules = [
     "src/debug_collider.cyr",
 ]
 
-# `gpu` (ADR 0002 #63): the GPU half, on mabda 4.5.0, which src/compute.cyr includes (after mmap, dynlib and sakshi,
-# mabda's README order), and chitra 1.4.1, which src/texture.cyr includes for Texture::from_bytes. A consumer takes dist/soorat-gpu.cyr and declares mabda. M6 adds its modules part by part.
+# `gpu` (ADR 0002 #63): the GPU half, on mabda 4.5.4, which src/compute.cyr includes (after mmap, dynlib and sakshi,
+# mabda's README order), and chitra 1.4.2, which src/texture.cyr includes for Texture::from_bytes. A consumer takes
+# dist/soorat-gpu.cyr and declares mabda and chitra.
 [lib.gpu]
 modules = [
     "src/error.cyr",
     "src/log.cyr",
     "src/mathx.cyr",
-    "src/crmath.cyr",
+    "src/arena.cyr",
     "src/tables_data.cyr",
     "src/tables.cyr",
     "src/math.cyr",
     "src/crsum.cyr",
-    "src/crf32.cyr",
     "src/layout.cyr",
     "src/color.cyr",
     "src/lights.cyr",
@@ -562,12 +540,11 @@ modules = [
     "src/error.cyr",
     "src/log.cyr",
     "src/mathx.cyr",
-    "src/crmath.cyr",
+    "src/arena.cyr",
     "src/tables_data.cyr",
     "src/tables.cyr",
     "src/math.cyr",
     "src/crsum.cyr",
-    "src/crf32.cyr",
     "src/layout.cyr",
     "src/color.cyr",
     "src/lights.cyr",
@@ -623,12 +600,11 @@ modules = [
     "src/error.cyr",
     "src/log.cyr",
     "src/mathx.cyr",
-    "src/crmath.cyr",
+    "src/arena.cyr",
     "src/tables_data.cyr",
     "src/tables.cyr",
     "src/math.cyr",
     "src/crsum.cyr",
-    "src/crf32.cyr",
     "src/layout.cyr",
     "src/color.cyr",
     "src/lights.cyr",
@@ -686,12 +662,11 @@ modules = [
     "src/error.cyr",
     "src/log.cyr",
     "src/mathx.cyr",
-    "src/crmath.cyr",
+    "src/arena.cyr",
     "src/tables_data.cyr",
     "src/tables.cyr",
     "src/math.cyr",
     "src/crsum.cyr",
-    "src/crf32.cyr",
     "src/layout.cyr",
     "src/color.cyr",
     "src/lights.cyr",
@@ -743,19 +718,18 @@ embed = [
 ]
 
 # `screenshot` (M8 part e; ADR 0003 #7's M8 decision, probes P33 and P35): the `gpu` profile plus the six selah-typed
-# functions, src/screenshot_selah.cyr, which includes ranga and selah 1.0.2's core bundle. A consumer takes
+# functions, src/screenshot_selah.cyr, which includes ranga and selah 1.1.0's core bundle. A consumer takes
 # dist/soorat-screenshot.cyr and declares mabda and selah (`modules = ["dist/selah-core.cyr"]`).
 [lib.screenshot]
 modules = [
     "src/error.cyr",
     "src/log.cyr",
     "src/mathx.cyr",
-    "src/crmath.cyr",
+    "src/arena.cyr",
     "src/tables_data.cyr",
     "src/tables.cyr",
     "src/math.cyr",
     "src/crsum.cyr",
-    "src/crf32.cyr",
     "src/layout.cyr",
     "src/color.cyr",
     "src/lights.cyr",
@@ -804,20 +778,19 @@ embed = [
     "SR_WGSL_GPU_PARTICLES",
 ]
 
-# `drm` (M9 part b; D8, ADR 0002 #85, probe P36): the core plus drm.rs's reduced subset, src/drm.cyr, which includes
-# agnodrm 1.8.1's core bundle. No GPU. A consumer takes dist/soorat-drm.cyr and declares agnodrm (`modules =
+# `drm` (M9 part b; ADR 0002 #85, probe P36): the core plus drm.rs, src/drm.cyr, which includes agnodrm 1.9.0's
+# core bundle. No GPU. A consumer takes dist/soorat-drm.cyr and declares agnodrm (`modules =
 # ["dist/agnodrm-core.cyr"]`).
 [lib.drm]
 modules = [
     "src/error.cyr",
     "src/log.cyr",
     "src/mathx.cyr",
-    "src/crmath.cyr",
+    "src/arena.cyr",
     "src/tables_data.cyr",
     "src/tables.cyr",
     "src/math.cyr",
     "src/crsum.cyr",
-    "src/crf32.cyr",
     "src/layout.cyr",
     "src/color.cyr",
     "src/lights.cyr",

@@ -5,6 +5,114 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.0] - 2026-12-26
+
+soorat moves to cyrius 6.7.24 and to the releases of its dependencies that answered its requests. The local copies and
+work-arounds those had needed are gone, but for two that wait for a major version: f32 results returned as their bits,
+and the vendored copy of selah's image encoders (the port plan's §10 says which release answered what). The `drm`
+surface is complete, and the 25 golden rows that waited on a dependency now replay. No public function is removed and no
+signature changes.
+
+Two items that earlier notes planned for 2.1.0 are not in it and are planned for 2.2.0: `em_render`, and per-draw slots
+for the material, lights and shadow-pass uniforms.
+
+### Added
+- **`sr_list_render_nodes(a, out)` and `sr_list_connectors(card_path, a, out)`**, with the records `SrRenderNode` and
+  `SrConnectorSummary`: Rust 1.2.0's last two `drm` queries, on agnodrm 1.9.0. Three answers differ from Rust's
+  (ADR 0002 #85): a card without modesetting has no connectors where Rust gives an error, a connector unplugged during
+  the call is left out, and another error on one connector fails the call where Rust skips that connector.
+- **`ranga` and `screenshot` share a compile with `acoustics` and `thermo`.** hisab 3.6.0 renamed the colour functions
+  that clashed with ranga's. `tests/bridges.tcyr` compiles eight of the optional features in one program. `acoustics` with
+  `fluids` still warns: goonj and pravash both keep the name `logging_init` until a major version.
+- **SSAO renders into R8 and R16F** (`MABDA_TEXFMT_R8`, `MABDA_TEXFMT_R16F`, new in mabda 4.5.2), the formats Rust
+  documents. The four-channel formats still work.
+
+### Changed
+- **Dependencies:** cyrius 6.7.18 → 6.7.24, mabda 4.5.1 → 4.5.4, chitra 1.4.1 → 1.4.2, prakash 2.15.2 → 2.16.0, impetus
+  2.0.0 → 2.1.0, goonj 2.3.2 → 2.4.0, ushma 2.0.0 → 2.1.0, pravash 2.0.1 → 2.1.0 and hisab 3.5.0 → 3.6.0, ranga 2.4.0 →
+  2.5.0, selah 1.0.2 → 1.1.0, agnodrm 1.8.1 → 1.9.0. A consumer builds with cyrius 6.7.24, as the bundles call stdlib
+  functions that 6.7.18 doesn't have, and vendors a profile's libraries at these versions; ushma 2.0.x crashes when
+  cyrius 6.7.24 compiles it. pravash 2.1.0 changed its own shallow-water scheme and `is_breaking`, so a simulation's
+  values may move; soorat draws what it is given, as before.
+- **The JSON writer prints an f32 as serde_json does,** in its shortest digits (`0.1`, where 2.0 printed the f32's exact
+  value to 17 digits), and `null` for NaN and ±∞. Both texts read back to the same bits.
+- **`Color::from_temperature` and `from_wavelength` are the correct f32 everywhere the corpus looks:** prakash 2.16.0 has
+  Tanner Helland's published exponent and correctly rounded results. 7 of the 1,762 rows change, by one unit in the last
+  place each. A temperature costs more for it (*Performance*, below); a wavelength does not. Neither leaves 24 bytes on
+  the bump heap per call any more.
+- **The `drm` lists are sorted by path,** as Rust's; 2.0 kept the directory's order. The `drm` profile now compiles for
+  every target, with empty lists and errors where there is no DRM.
+- **A texture is checked against the device's own size limit** (mabda's limits query), at most 8192 a side as before.
+- **A NaN's payload through the f16 conversions** (HDR cube maps) is kept and the NaN is quiet, as IEEE 754-2019 §6.2
+  asks. 2.0 passed a signalling half NaN on as it was and gave every f32 NaN the same half. 6 rows of
+  `tests/golden/tables.tsv` moved for it (ADR 0002 #89); every number converts as before.
+- **`src/crmath.cyr`, `src/crmath_ext.cyr` and `src/crf32.cyr` are gone:** the correctly rounded functions soorat had
+  vendored are ganita's now (`ganita_f64_*_cr`, `ganita_f32_cos_cr`), and the f32 `%` is the stdlib's `f32_fmod`. The f32
+  cosine was compared on every non-negative f32 and on one in 4,096 of the negative ones, and gives the same bits. The
+  core bundle is 581 KB, from 682 KB, and the smallest program over it (one colour set, built with dead-code elimination)
+  is 46 KB, from 192 KB.
+- **`CYRIUS_DCE=1` for the tests, in CI and in the documented commands.** `[build] dce` covers `cyrius build` only, and
+  without dead-code elimination the tests that include several large libraries pass the compiler's static-data advisory,
+  which the gate counts as a warning.
+- **The LICENSE notice now says version 3 only,** as the manifest always did.
+
+### Fixed
+- **Module state taken back by the caller's allocation scope.** Since cyrius 6.7.19 a program can put every allocation in
+  a scope of its own (`alloc_push`). The JSON reader, the glTF loaders and the skeleton functions made their working
+  memory with `alloc` at the first call and kept it, so when that call was inside a scope, a later one read or wrote
+  memory that had other owners; 2.0.1's code crashes that way. It is on the freelist now (`src/arena.cyr`,
+  `tests/alloc_scope.tcyr`).
+- **JSON documents that serde_json reads and soorat refused are read,** for `Color`, `UvRect`, `Sprite` and
+  `WindowConfig`:
+  - a repeated key that isn't the record's own, or anywhere inside such a member;
+  - an integer above 2^63 − 1 or below −2^63 in such a member, in any f32 field, and (up to 2^64 − 1) in a sprite's
+    `texture_id`;
+  - nesting past 128 levels. The reader now goes 1,024 deep, which took up to 1 MiB of stack when measured.
+
+  The glTF loaders read the same: the last of a repeated key wins, and such an integer is allowed wherever a number need
+  not be an integer.
+- **JSON documents that 2.0 read and should have refused are refused,** for the same four records:
+  - a raw control byte in any string or key, those of a member the record doesn't have included, as serde_json refuses
+    one;
+  - bytes that aren't UTF-8 in any string or key, likewise. serde_json refuses them too, but for one place: it reads
+    them inside the value of a member the record doesn't have. A window title that isn't UTF-8 was refused already, and
+    the glTF loaders refused both kinds already;
+  - the integer `-0` for a sprite's `texture_id` or `z_order`, or a window's `width` or `height`, as serde_json refuses
+    it.
+- **The integer `-0` in an f32 field is −0.0,** as in serde_json, where 2.0 read +0.0. So it is for a number in glTF.
+- **PNG encoding of a noisy image failed.** selah's encoder, which soorat carries, gave the compressor a buffer that
+  incompressible pixels overflow: random images of 65, 200 and 512 pixels a side were refused, 1 and 64 not. The copy is
+  now selah 1.1.0's, which sizes it by the compressor's own bound. The encodings of the eight fixtures are byte-identical.
+- **A capture with a wrong size gave a garbled image.** `sr_capture_render_target` and the two `sr_capture_screenshot*`
+  functions take the target's size from the caller, and a 4 × 8 capture of an 8 × 4 target succeeded. A size that is not
+  the target's is now `SR_ERR_SCREENSHOT`.
+- **Leaks on the bump heap** (ledger L37 and L41): each bind group, layout and pipeline soorat makes left mabda's builder
+  or descriptor behind (656, 776 and 4,112 bytes), each pass its 576-byte descriptor, and each `drm` query agnodrm's
+  records. soorat now gives them back; `tests/gpu_post.cyr` and `tests/gpu_particles.cyr` hold the bump heap level over
+  repeated pipelines.
+- **CI and the release workflow download cyrius's installer before they run it.** Piped into `sh`, a failed download ran
+  an empty script and passed.
+
+### Performance
+2.0.1 on cyrius 6.7.18 → 2.1.0 on 6.7.24, whole suites in turn on one core, the least of 7 and 6 runs. The machine was
+busy (2.0.1 ran at about twice its recorded times), so read the ratios. 80 of the 81 benches are faster, half of them by
+36% or more; one is slower.
+- `screenshot/encode_png_256`: 18.3 → 6.6 ms (−64%), on sankoch 2.10.2's deflate;
+- `json/color_to_json`: 8.10 → 1.99 µs (−75%), and `json/color_from_json`: 4.61 → 3.33 µs (−28%);
+- `animation/compute_joints_64`: 92.2 → 48.8 µs (−47%);
+- `shadow/cascade_splits_4`: 1.71 → 0.97 µs (−43%);
+- `color/lerp`: 143 → 129 ns (−10%), the least gain;
+- `color_optics/from_temperature`: 0.75 → 1.63 µs (+117%), prakash's correct rounding.
+
+`bench-history.csv` has no run of 2.1.0 yet: it needs an idle machine.
+
+### Internal
+- `scripts/upstream_ledger.py`, `surface_parity.py` and `rust_test_ledger.py` follow: 2 stand-ins left (both wait for a
+  major version), 776 of 912 public items and 433 of 502 Rust tests ported.
+- New tests: `tests/alloc_scope.tcyr`, `tests/arena.tcyr` and `tests/bridges.tcyr`; 14 golden rows on 7 new glTF fixtures
+  and 7 JSON rows. The three `drm` tests that waited are ported, and the DRM queries are also tested against a kernel of
+  the test's own. `tests/color.tcyr` and `tests/sprite.tcyr` check what the JSON reader newly refuses.
+
 ## [2.0.1] - 2026-12-04
 
 The first P(-1) audit of the Cyrius port, and its repairs: four independent reviews of the parsers, the GPU half, the

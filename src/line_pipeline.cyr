@@ -24,9 +24,8 @@
 # Rust's tracing events are sakshi events (src/log.cyr), without their fields (ADR 0002 #17).
 
 # The line pipeline: the render pipeline, its bind group layout, the view-projection's uniform buffer and its bind
-# group, the pass descriptor `draw` fills (`gpu_pass_desc_new`'s, 576 bytes from the stdlib's alloc, which never
-# frees: SrLinePipeline_drop leaves it, once per pipeline), and `draw`'s vertex buffer with its capacity in vertices (0
-# until the first draw). Mirrors `LinePipeline`.
+# group, the pass descriptor `draw` fills (`gpu_pass_desc_new`'s), and `draw`'s vertex buffer with its capacity in
+# vertices (0 until the first draw). Mirrors `LinePipeline`.
 struct SrLinePipeline {
     pipeline; uniform_layout; uniform_buffer; uniform_bind_group; pass_desc; draw_buffer; draw_capacity;
 }
@@ -58,6 +57,7 @@ fn _sr_lp_free(ctx, p) {
     if (load64(p + _SR_LP_UBUF) != 0) { gpu_buffer_release(ctx, load64(p + _SR_LP_UBUF)); }
     if (load64(p + _SR_LP_PIPELINE) != 0) { gpu_render_pipeline_release(ctx, load64(p + _SR_LP_PIPELINE)); }
     if (load64(p + _SR_LP_LAYOUT) != 0) { gpu_bind_group_layout_release(ctx, load64(p + _SR_LP_LAYOUT)); }
+    gpu_pass_desc_free(load64(p + _SR_LP_PASS));
     fl_free(p);
     return 0;
 }
@@ -73,7 +73,7 @@ fn _sr_lp_build(ctx, p, m, fmt): i64 {
     var l0 = gpu_bind_group_layout_new();
     if (l0 == 0) { return 0; }
     gpu_bgl_uniform(l0, 0, GPU_STAGE_VERTEX, 0, 0);
-    store64(p + _SR_LP_LAYOUT, gpu_bind_group_layout_create(ctx, l0));
+    store64(p + _SR_LP_LAYOUT, _sr_layout_create(ctx, l0));
     if (load64(p + _SR_LP_LAYOUT) == 0) { return 0; }
     var d = gpu_pipeline_desc_new(m, "vs_main");
     if (d == 0) { return 0; }
@@ -83,8 +83,7 @@ fn _sr_lp_build(ctx, p, m, fmt): i64 {
     if (rc == 0) { rc = gpu_pipeline_desc_target(d, fmt, GPU_BLEND_ALPHA, GPU_WRITE_ALL); }
     if (rc == 0) { rc = gpu_pipeline_desc_depth(d, SR_DEPTH_BUFFER_FORMAT, 0, GPU_COMPARE_LESS_EQUAL); }
     if (rc == 0) { rc = gpu_pipeline_desc_bind_group_layout(d, 0, load64(p + _SR_LP_LAYOUT)); }
-    if (rc != 0) { return 0; }
-    store64(p + _SR_LP_PIPELINE, gpu_render_pipeline_create_desc(ctx, d));
+    store64(p + _SR_LP_PIPELINE, _sr_render_pipeline_create(ctx, d, rc));
     if (load64(p + _SR_LP_PIPELINE) == 0) { return 0; }
     return 1;
 }
@@ -97,7 +96,7 @@ fn _sr_lp_uniform(ctx, p): i64 {
     var g = gpu_bind_group_new(load64(p + _SR_LP_LAYOUT));
     if (g == 0) { return 0; }
     gpu_bg_buffer(g, 0, ub, 0, 0);
-    store64(p + _SR_LP_UBG, gpu_bind_group_create(ctx, g));
+    store64(p + _SR_LP_UBG, _sr_group_create(ctx, g));
     if (load64(p + _SR_LP_UBG) == 0) { return 0; }
     return 1;
 }

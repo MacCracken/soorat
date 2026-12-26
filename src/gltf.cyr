@@ -2,8 +2,8 @@
 # c, D6): binary glTF (GLB) and JSON-text glTF on bayan's JSON tree.
 #
 # **OPTIONAL** (ADR 0002 #25). Rust's `gltf` dependency is unconditional; here the loader is the `[lib.gltf]` profile
-# (dist/soorat-gltf.cyr), outside `[lib]`, because bayan carries ~372 KB of tables into any binary that includes it
-# (#19). A consumer that loads glTF takes the bundle and adds "bayan" to its stdlib leaves.
+# (dist/soorat-gltf.cyr), outside `[lib]`, because it needs bayan: a consumer that loads glTF takes the bundle and adds
+# "bayan" to its stdlib leaves.
 #
 # **The verdict is the glTF 2.0 specification's** (Part 0e, ADR 0002 #62; the user's decision, 2026-12-02): a document
 # that breaks any MUST decidable exactly from its JSON and binary data is refused, and src/gltf_check.cyr makes every
@@ -18,8 +18,8 @@
 # c · f32(1/k), an integer rounded straight to f32, the kept channels, an empty image and `Transform::decomposed`'s f32
 # chain.
 #
-# **bayan's limits** (L23): it refuses three valid documents, with a duplicate key (the later value wins, JSON Encoding
-# rule 4), an integer above i64::MAX, or nesting deeper than 128 (the `_bayan_` rows, pending).
+# **Its own limits**: a document nested deeper than _SR_GL_DEPTH is refused, and one with an integer property outside
+# i64 or a string with a lone surrogate escape (`\ud800`), which has no UTF-8 form.
 #
 # **API.** `sr_load_gltf_meshes(bytes, len, a, out)` and `sr_load_gltf_animations(bytes, len, a, out)` return 0, or
 # SR_ERR_MODEL with the reason in `sr_gltf_last_error()`. Their results (`SrGltfMeshes`, `SrGltfAnimations`) and
@@ -32,15 +32,16 @@ struct SrGltfAnimations { skeletons; skeleton_count; clips; clip_count; }
 
 # ── state ────────────────────────────────────────────────────────────────────────────
 
-var _sr_gl_arena = 0;
+var _sr_gl_arec: u8[80];
+var _sr_gl_arena = _sr_ar_open(&_sr_gl_arec, 65536);     # src/arena.cyr
 var _sr_gl_err = 0;
 var _sr_gl_root = 0;
 var _sr_gl_bin = 0;
 var _sr_gl_bin_len = 0;
 var _sr_gl_glb = 0;
 # The 13 top-level arrays (tree nodes, 0 when absent) and their lengths, by SR_GL_C_*.
-var _sr_gl_coll = 0;
-var _sr_gl_clen = 0;
+var _sr_gl_coll: i64[13];
+var _sr_gl_clen: i64[13];
 
 enum SrGltfCollection {
     SR_GL_C_ACCESSORS = 0;
@@ -130,29 +131,149 @@ fn _sr_jstr_is(s, lit): i64 {
 
 # Collection c's array node (0 when absent) and length.
 #must_use
-fn _sr_gl_arr(c): i64 { return load64(_sr_gl_coll + c * 8); }
+fn _sr_gl_arr(c): i64 { return _sr_gl_coll[c]; }
 #must_use
-fn _sr_gl_n(c): i64 { return load64(_sr_gl_clen + c * 8); }
+fn _sr_gl_n(c): i64 { return _sr_gl_clen[c]; }
 #must_use
 fn _sr_gl_item(c, i): i64 { return _sr_jat(_sr_gl_arr(c), i); }
 
+# ── the JSON text ──────────────────────────────────────────────────────────────────────
+
+# The deepest nesting read: each level takes about 1 KiB of the caller's stack in bayan's descent, so half of a
+# stdlib thread's 2 MiB.
+var _SR_GL_DEPTH = 1024;
+
+# The order of members x and y of the object obj by their keys' bytes: below 0, 0 when the keys are equal, or above.
+fn _sr_gl_key_cmp(obj, x, y): i64 {
+    var s = bayan_json_v_obj_key(obj, x);
+    var t = bayan_json_v_obj_key(obj, y);
+    var n = str_len(s);
+    if (str_len(t) < n) { n = str_len(t); }
+    var i = 0;
+    while (i < n) {
+        var c = load8(str_data(s) + i) - load8(str_data(t) + i);
+        if (c != 0) { return c; }
+        i = i + 1;
+    }
+    return str_len(s) - str_len(t);
+}
+
+# Moves ord[i] down the heap of ord's first n words, the greatest first (by key, then by place).
+fn _sr_gl_key_sift(obj, ord, i, n) {
+    var x = load64(ord + i * 8);
+    while (2 * i + 1 < n) {
+        var k = 2 * i + 1;
+        if (k + 1 < n) {
+            var c = _sr_gl_key_cmp(obj, load64(ord + k * 8), load64(ord + k * 8 + 8));
+            if (c < 0 || (c == 0 && load64(ord + k * 8) < load64(ord + k * 8 + 8))) { k = k + 1; }
+        }
+        var y = load64(ord + k * 8);
+        var d = _sr_gl_key_cmp(obj, x, y);
+        if (d > 0 || (d == 0 && x > y)) { break; }
+        store64(ord + i * 8, y);
+        i = k;
+    }
+    store64(ord + i * 8, x);
+    return 0;
+}
+
+# Sorts ord's n member indices of the object obj by key, a key's members in document order (a heap sort: lib/sort.cyr
+# would be one more stdlib leaf for every consumer).
+fn _sr_gl_key_sort(obj, ord, n) {
+    var i = n / 2;
+    while (i > 0) {
+        i = i - 1;
+        _sr_gl_key_sift(obj, ord, i, n);
+    }
+    var m = n - 1;
+    while (m > 0) {
+        var x = load64(ord);
+        store64(ord, load64(ord + m * 8));
+        store64(ord + m * 8, x);
+        _sr_gl_key_sift(obj, ord, 0, m);
+        m = m - 1;
+    }
+    return 0;
+}
+
+# The tree v with each object's repeated keys reduced to their last member (JSON Encoding rule 4), its containers new
+# on the decode arena: the tree, or 0 when there is no memory. n log n in an object's members.
+fn _sr_gl_last_wins(v): i64 {
+    var a = _sr_gl_arena;
+    var t = _sr_jtag(v);
+    var i = 0;
+    if (t == JTAG_ARR) {
+        var arr = bayan_json_v_arr_new_a(a);
+        if (arr == 0) { return 0; }
+        while (i < _sr_jlen(v)) {
+            var e = _sr_gl_last_wins(_sr_jat(v, i));
+            if (e == 0) { return 0; }
+            if (bayan_json_v_arr_push_a(a, arr, e) != 0) { return 0; }
+            i = i + 1;
+        }
+        return arr;
+    }
+    if (t != JTAG_OBJ) { return v; }
+    var n = bayan_json_v_obj_len(v);
+    var obj = bayan_json_v_obj_new_a(a);
+    var ord = alloc_via(a, n * 9 + 8);                   # the members by key, and a byte each: 1 when repeated later
+    if (obj == 0 || ord == 0) { return 0; }
+    var gone = ord + n * 8;
+    while (i < n) {
+        store64(ord + i * 8, i);
+        store8(gone + i, 0);
+        i = i + 1;
+    }
+    _sr_gl_key_sort(v, ord, n);
+    i = 1;
+    while (i < n) {
+        var before = load64(ord + i * 8 - 8);
+        if (_sr_gl_key_cmp(v, before, load64(ord + i * 8)) == 0) { store8(gone + before, 1); }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < n) {
+        if (load8(gone + i) == 0) {
+            var m = _sr_gl_last_wins(bayan_json_v_obj_val(v, i));
+            if (m == 0) { return 0; }
+            if (bayan_json_v_obj_set_a(a, obj, bayan_json_v_obj_key(v, i), m) != 0) { return 0; }
+        }
+        i = i + 1;
+    }
+    return obj;
+}
+
+# Parses the JSON text [p, p + n) into _sr_gl_root on the decode arena: 1, or 0 with the reason. bayan refuses a
+# repeated key unless told to keep it, so a text refused once is read again with every pair kept. A number past f64's
+# range is ±∞, the binary64 nearest it.
+fn _sr_gl_parse(p, n): i64 {
+    _sr_gc_jp = p;
+    var ps: u8[_JP_STATE_SIZE];
+    var r = bayan_json_v_parse_opts_a(_sr_gl_arena, &ps, p, n, JSON_OPT_KEEP_OUT_OF_RANGE, _SR_GL_DEPTH);
+    if (r == 0) {
+        reset_via(_sr_gl_arena);
+        r = bayan_json_v_parse_opts_a(_sr_gl_arena, &ps, p, n, JSON_OPT_KEEP_OUT_OF_RANGE | JSON_OPT_KEEP_DUPLICATES,
+            _SR_GL_DEPTH);
+        if (r == 0) { return _sr_gl_fail("the JSON does not parse (bayan)"); }
+        r = _sr_gl_last_wins(r);
+        if (r == 0) { return _sr_gl_fail("out of memory"); }
+    }
+    _sr_gl_root = r;
+    return 1;
+}
+
 # ── the container ────────────────────────────────────────────────────────────────────
 
-# Reads [buf, buf + n) as a GLB 2 container when it starts with "glTF", else as JSON text, checks the text (UTF-8, no
-# raw control byte in a string), parses it into _sr_gl_root on the decode arena, then checks the document against the
-# specification (src/gltf_check.cyr): 1, or 0 with the reason. A GLB (§4.4): version 2; its header's length the
-# data's; chunks whole and 4-byte aligned; the first chunk JSON, no second JSON chunk, a BIN chunk only second, and
-# any other chunk ignored.
+# Reads [buf, buf + n) as a GLB 2 container when it starts with "glTF", else as JSON text, parses that into _sr_gl_root
+# on the decode arena, then checks the document against the specification (src/gltf_check.cyr): 1, or 0 with the
+# reason. A GLB (§4.4): version 2; its header's length the data's; chunks whole and 4-byte aligned; the first chunk
+# JSON, no second JSON chunk, a BIN chunk only second, and any other chunk ignored.
 fn _sr_gl_load(buf, n): i64 {
     _sr_gl_err = 0;
     _sr_gl_root = 0;
     _sr_gl_bin = 0;
     _sr_gl_bin_len = 0;
     _sr_gl_glb = 0;
-    if (_sr_gl_arena == 0) { _sr_gl_arena = arena_allocator_growable(65536); }
-    if (_sr_gl_coll == 0) { _sr_gl_coll = alloc(13 * 8); }
-    if (_sr_gl_clen == 0) { _sr_gl_clen = alloc(13 * 8); }
-    if (_sr_gl_arena == 0 || _sr_gl_coll == 0 || _sr_gl_clen == 0) { return _sr_gl_fail("out of memory"); }
     reset_via(_sr_gl_arena);
     var jp = buf;
     var jl = n;
@@ -185,9 +306,7 @@ fn _sr_gl_load(buf, n): i64 {
         }
         if (k == 0) { return _sr_gl_fail("the first chunk is not JSON"); }
     }
-    if (_sr_gc_text(jp, jl) == 0) { return 0; }
-    _sr_gl_root = bayan_json_v_parse_buf_a(_sr_gl_arena, jp, jl);
-    if (_sr_gl_root == 0) { return _sr_gl_fail("the JSON does not parse (bayan)"); }
+    if (_sr_gl_parse(jp, jl) == 0) { return 0; }
     return _sr_gl_validate();
 }
 
@@ -300,8 +419,8 @@ fn _sr_gl_ctype(ai): i64 {
 # Rust's f32::max(a, b): a NaN operand gives the other.
 #must_use
 fn _sr_gl_max32(a, b): i64 {
-    if (_sr_f32_is_nan(a) == 1) { return b; }
-    if (_sr_f32_is_nan(b) == 1) { return a; }
+    if (f32_is_nan(a) == 1) { return b; }
+    if (f32_is_nan(b) == 1) { return a; }
     if (_sr_f32_lt(a, b) == 1) { return b; }
     return a;
 }
@@ -755,7 +874,7 @@ var _SR_GL_DC_EPS: f64 = f32_to(0x27000000);             # 2^-49
 var _SR_GL_DC_OVER: f64 = 0.0;                           # 2^128 − 2^103: from here a value rounds to an f32 ∞
 var _sr_gl_dc_over_ok = _sr_gl_dc_over_init();
 var _sr_gl_dc_slack: f64 = 1.0;                          # every fast bound's factor (tests widen it to go exact)
-var _sr_gl_dc_bb = 0;                                    # the exact path's bigs (25 slots), built once per matrix
+var _sr_gl_dc_bb: i64[25];                               # the exact path's bigs, built once per matrix
 var _sr_gl_dc_built = 0;
 
 fn _sr_gl_dc_over_init(): i64 {
@@ -896,8 +1015,8 @@ fn _sr_gl_dc_cmp2(m, sig, ia, sa, ib, sb): i64 {
         var fi: f64 = f32_to(load32(m + ci * 16 + r * 4) & 0xFFFFFFFF);
         var sj: f64 = fj * fj;
         var si: f64 = fi * fi;
-        var h1, l1 = _sr_km_two_prod(p2, sj);
-        var h2, l2 = _sr_km_two_prod(q2, si);
+        var h1, l1 = _gcr_two_prod(p2, sj);
+        var h2, l2 = _gcr_two_prod(q2, si);
         t[r * 4] = h1;
         t[r * 4 + 1] = l1;
         t[r * 4 + 2] = zero - h2;
@@ -1045,9 +1164,7 @@ fn _sr_gq_sign(e, n): i64 {
 fn _sr_gl_dc_bigs(m, sig): i64 {
     if (_sr_gl_dc_built == 1) { return 1 - _sr_gq_oom; }
     _sr_gl_dc_built = 1;
-    if (_sr_gl_dc_bb == 0) { _sr_gl_dc_bb = alloc(25 * 8); }
-    if (_sr_gl_dc_bb == 0) { return 0; }
-    var bb = _sr_gl_dc_bb;
+    var bb = &_sr_gl_dc_bb;
     var i = 0;
     while (i < 25) {
         store64(bb + i * 8, 0);
@@ -1103,11 +1220,11 @@ fn _sr_gl_dc_bigs(m, sig): i64 {
 
 # Frees the exact path's bigs.
 fn _sr_gl_dc_unbuild() {
-    if (_sr_gl_dc_built == 1 && _sr_gl_dc_bb != 0) {
+    if (_sr_gl_dc_built == 1) {
         var i = 0;
         while (i < 25) {
-            _sr_bn_free(load64(_sr_gl_dc_bb + i * 8));
-            store64(_sr_gl_dc_bb + i * 8, 0);
+            _sr_bn_free(_sr_gl_dc_bb[i]);
+            _sr_gl_dc_bb[i] = 0;
             i = i + 1;
         }
     }
@@ -1258,9 +1375,9 @@ fn _sr_gl_dc_branch(m, sig, x): i64 {
                 store64(&v + k * 8, 0);
                 k = k + 1;
             }
-            store64(&v + 8, load64(_sr_gl_dc_bb + 16 * 8));
-            store64(&v + 16, load64(_sr_gl_dc_bb + 20 * 8));
-            store64(&v + 32, load64(_sr_gl_dc_bb + 24 * 8));
+            store64(&v + 8, _sr_gl_dc_bb[16]);
+            store64(&v + 16, _sr_gl_dc_bb[20]);
+            store64(&v + 32, _sr_gl_dc_bb[24]);
             s = _sr_gq_sign(&v, 3);
         }
     }
@@ -1277,12 +1394,12 @@ fn _sr_gl_dc_tt(p, e) {
         store64(e + s * 8, 0);
         s = s + 1;
     }
-    _sr_gq_acc(e, 0, load64(_sr_gl_dc_bb + 15 * 8), 0);
+    _sr_gq_acc(e, 0, _sr_gl_dc_bb[15], 0);
     var c = 0;
     while (c < 3) {
         var neg = 0;
         if (load64(p + 8 + c * 8) < 0) { neg = 1; }
-        _sr_gq_acc(e, 1 << c, load64(_sr_gl_dc_bb + (16 + 4 * c) * 8), neg);
+        _sr_gq_acc(e, 1 << c, _sr_gl_dc_bb[16 + 4 * c], neg);
         c = c + 1;
     }
     return e;
@@ -1302,8 +1419,8 @@ fn _sr_gl_dc_nn(p, k, e) {
     if (load64(q + 16) < 0) { na = 1; }
     var nb = 0;
     if (load64(q + 32) < 0) { nb = 1; }
-    _sr_gq_acc(e, 1 << (a / 3), load64(_sr_gl_dc_bb + (16 + a) * 8), na);
-    _sr_gq_acc(e, 1 << (b / 3), load64(_sr_gl_dc_bb + (16 + b) * 8), nb);
+    _sr_gq_acc(e, 1 << (a / 3), _sr_gl_dc_bb[16 + a], na);
+    _sr_gq_acc(e, 1 << (b / 3), _sr_gl_dc_bb[16 + b], nb);
     return e;
 }
 
@@ -1366,7 +1483,7 @@ fn _sr_gl_decompose(m, j): i64 {
             _sr_gl_dc_tt(&p, &tt);
             tbuilt = 1;
             store64(&ctx + 8, &tt);
-            store64(&ctx + 16, load64(_sr_gl_dc_bb + 15 * 8));
+            store64(&ctx + 16, _sr_gl_dc_bb[15]);
             res = _sr_gl_dc_round(load64(&bd), load64(&bd + 8), &_sr_gl_dc_kcmp, &ctx);
         }
     }
@@ -1406,7 +1523,7 @@ fn _sr_gl_decompose(m, j): i64 {
                     _sr_gl_dc_nn(&p, k, &nn);
                     store64(&ctx + 8, &tt);
                     store64(&ctx + 16, &nn);
-                    store64(&ctx + 24, load64(_sr_gl_dc_bb + 15 * 8));
+                    store64(&ctx + 24, _sr_gl_dc_bb[15]);
                     res = _sr_gl_dc_round(load64(&bd), load64(&bd + 8), &_sr_gl_dc_ncmp, &ctx);
                     _sr_gq_free(&nn);
                 }

@@ -29,9 +29,10 @@ are 1.2.0's; the API is a Cyrius library's, and the application now owns the win
 - **glTF 2.0**: models and animations, assets checked against the specification and refused when invalid
 - **Screenshots**: PNG, BMP and JPEG encoding; capture, annotation, redaction and the clipboard (selah)
 - **Windows**: a Wayland surface per window, any number sharing one GPU context
-- **DRM**: card list, driver version and PRIME support (Linux)
+- **DRM**: card and render-node lists, driver version, connectors and PRIME support (Linux; elsewhere the card and node
+  lists are empty, PRIME is unsupported, and the driver version and connectors are an error)
 - **Correct to the last bit**: maths and colour conversions are computed exactly and rounded once, checked against a
-  28,551-row corpus derived from the mathematics and the specifications, not from 1.2.0's outputs
+  28,588-row corpus derived from the mathematics and the specifications, not from 1.2.0's outputs
 
 ## Getting soorat
 
@@ -41,7 +42,7 @@ names the one it wants in its `cyrius.cyml` and runs `cyrius deps`:
 ```toml
 [deps.soorat]
 git = "https://github.com/MacCracken/soorat.git"
-tag = "2.0.1"
+tag = "2.1.0"
 modules = ["dist/soorat.cyr"]          # or dist/soorat-gpu.cyr, dist/soorat-optics.cyr, …
 ```
 
@@ -50,17 +51,17 @@ A profile that includes another library expects the consumer to vendor that libr
 | Bundle | Adds | Also vendor |
 |---|---|---|
 | `soorat.cyr` | the CPU half | — |
-| `soorat-optics.cyr` | colour from temperature and wavelength | prakash 2.15.2 |
+| `soorat-optics.cyr` | colour from temperature and wavelength | prakash 2.16.0 |
 | `soorat-serde.cyr` | JSON for `Color` and `WindowConfig` | the stdlib's bayan |
 | `soorat-gltf.cyr` | the glTF 2.0 loaders | the stdlib's bayan |
-| `soorat-physics-debug.cyr` | collider wireframes | impetus 2.0.0 |
-| `soorat-acoustics.cyr`, `-thermo.cyr`, `-fluids.cyr` | the visualisations | goonj 2.3.2 / ushma 2.0.0 (both with hisab 3.5.0) / pravash 2.0.1 |
-| `soorat-gpu.cyr` | the GPU half and `SrWindow` | mabda 4.5.1, chitra 1.4.1 |
-| `soorat-ranga.cyr`, `-gpu-optics.cyr`, `-gpu-gltf.cyr`, `-screenshot.cyr` | the GPU half with ranga, optics, glTF or selah | as above, plus ranga 2.4.0 / prakash / bayan / selah 1.0.2 |
-| `soorat-drm.cyr` | drm queries (Linux) | agnodrm 1.8.1 |
+| `soorat-physics-debug.cyr` | collider wireframes | impetus 2.1.0 |
+| `soorat-acoustics.cyr`, `-thermo.cyr`, `-fluids.cyr` | the visualisations | goonj 2.4.0 / ushma 2.1.0 (both with hisab 3.6.0) / pravash 2.1.0 |
+| `soorat-gpu.cyr` | the GPU half and `SrWindow` | mabda 4.5.4, chitra 1.4.2 |
+| `soorat-ranga.cyr`, `-gpu-optics.cyr`, `-gpu-gltf.cyr`, `-screenshot.cyr` | the GPU half with ranga, optics, glTF or selah | as above, plus ranga 2.5.0 / prakash / bayan / selah 1.1.0 (with ranga) |
+| `soorat-drm.cyr` | drm queries | agnodrm 1.9.0 |
 
-`ranga` and `screenshot` can't share a compile with `acoustics` or `thermo` yet. Each bundle's sidecar
-(`dist/*.deps`) names the stdlib leaves it needs.
+`acoustics` with `fluids` warns of a duplicate `logging_init`, which goonj and pravash both keep as an alias; soorat
+calls neither. Each bundle's sidecar (`dist/*.deps`) names the stdlib leaves it needs.
 
 ## Quick start
 
@@ -109,7 +110,7 @@ run it from a Wayland session with `sh scripts/gpu_test.sh --example basic`.
 ```sh
 cyrius deps --features optics,physics-debug,acoustics,thermo,fluids,gpu,ranga,screenshot,drm
 cyrius build
-cyrius test --bounds                     # 56 test files, the 28,551-row corpus replay among them
+CYRIUS_DCE=1 cyrius test --bounds        # 59 test files, the 28,588-row corpus replay among them
 cyrius distlib --all                     # dist/soorat.cyr and the profiles
 sh scripts/gpu_test.sh                   # the GPU programs, on a device (mabda's checkout beside this one)
 ```
@@ -121,8 +122,8 @@ runs Rust.
 
 ## Stats
 
-768 of 1.2.0's 912 public items ported (the rest not carried or deferred, each with its reason); 430 of its 502 tests
-ported; all 35 of its benchmarks twinned; 66 modules; 9 WGSL shaders; 18 GPU test programs.
+776 of 1.2.0's 912 public items ported (the rest not carried or deferred, each with its reason); 433 of its 502 tests
+ported; all 35 of its benchmarks twinned; 64 source files; 9 WGSL shaders; 18 GPU test programs.
 
 ## License
 

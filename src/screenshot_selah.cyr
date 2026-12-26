@@ -2,11 +2,10 @@
 # capture_screenshot, capture_screenshot_region, annotate_capture, redact_capture and copy_to_clipboard.
 #
 # **OPTIONAL**, as Rust gates them behind `screenshot`: the `[lib.screenshot]` profile, which is the `gpu` profile plus
-# this file (ADR 0003 #7's M8 decision; ADR 0002 #83). It includes ranga 2.4.0 and selah 1.0.2's core bundle
-# (dist/selah-core.cyr: no HTTP client, probes P33 and P35, L32). ranga's four colour functions clash with hisab's
-# (L18), so this profile can't share a compile with `acoustics` or `thermo`; its tests are their own files.
+# this file (ADR 0003 #7's M8 decision; ADR 0002 #83). It includes ranga and selah's core bundle
+# (dist/selah-core.cyr: no HTTP client, probes P33 and P35).
 #
-# **selah's types are its Cyrius ones** (selah 1.0.2): an SlScreenshot record, a vec of *SlAnnotation, a vec of
+# **selah's types are its Cyrius ones**: an SlScreenshot record, a vec of *SlAnnotation, a vec of
 # *SlRedactionTarget, a vec of *SlRedactionSuggestion, an SlImageFormat. Rust's Err(RenderError::Screenshot("…
 # failed: {e}")) is Err(SR_ERR_SCREENSHOT) or SR_ERR_SCREENSHOT, without its message (ADR 0002 #1). Rust's tracing
 # events are sakshi events without their fields (ADR 0002 #17).
@@ -79,9 +78,8 @@ fn sr_screenshot_free(s): i64 {
 # The width × height RGBA8 render target target captured as an SlScreenshot: its bytes encoded as format
 # (sr_capture_render_target, the pixels read into a buffer from the allocator a), its size, a random v4 id, the time
 # now, the source full screen, and selah's format. Ok(the record on the freelist: free it with sr_screenshot_free), or
-# Err(SR_ERR_SCREENSHOT) when the readback or the encoding fails or memory or entropy runs out. The caller passes the
-# target's size (L31). Mirrors `capture_screenshot`.
-# UPSTREAM(L31): mabda:docs/development/issues/2026-12-03-texture-size-and-format-accessors.md
+# Err(SR_ERR_SCREENSHOT) when that isn't the target's size, the readback or the encoding fails, or memory or entropy
+# runs out. Mirrors `capture_screenshot`.
 fn sr_capture_screenshot(ctx, target, width, height, format, a): Result {
     _sr_debug("soorat::screenshot: capturing screenshot");
     var len = 0;
@@ -99,12 +97,11 @@ fn sr_capture_screenshot(ctx, target, width, height, format, a): Result {
 # The region (rx, ry) of rw × rh pixels of the width × height RGBA8 render target target captured as an SlScreenshot:
 # the target read back into a buffer from the allocator a, the region's rows copied out (to another buffer from a) and
 # encoded as format; its size rw × rh, the source the region as selah's Rect (each u32 rounded once to f32, as Rust's
-# `as f32`), and as sr_capture_screenshot otherwise. Ok(the record) or Err(SR_ERR_SCREENSHOT) when rx + rw or ry + rh
-# overflows a u32, the region passes the target's edge or is empty (rw or rh 0: the encoder refuses a zero side, as
-# sr_encode_pixels does), the readback or the encoding fails, or memory or entropy runs out. The region is checked
-# before the readback, which Rust does first: the outcome is the same. All six numbers are u32. Mirrors
-# `capture_screenshot_region`.
-# UPSTREAM(L31): mabda:docs/development/issues/2026-12-03-texture-size-and-format-accessors.md
+# `as f32`), and as sr_capture_screenshot otherwise. Ok(the record) or Err(SR_ERR_SCREENSHOT) when width × height isn't
+# the target's size, rx + rw or ry + rh overflows a u32, the region passes the target's edge or is empty (rw or rh 0:
+# the encoder refuses a zero side, as sr_encode_pixels does), the readback or the encoding fails, or memory or entropy
+# runs out. The region is checked before the readback, which Rust does first: the outcome is the same. All six numbers
+# are u32. Mirrors `capture_screenshot_region`.
 fn sr_capture_screenshot_region(ctx, target, width, height, rx, ry, rw, rh, format, a): Result {
     _sr_debug("soorat::screenshot: capturing screenshot region");
     var w = width & 0xFFFFFFFF;
@@ -120,6 +117,7 @@ fn sr_capture_screenshot_region(ctx, target, width, height, rx, ry, rw, rh, form
     if (w > MABDA_MAX_TEXTURE_DIM_2D || h > MABDA_MAX_TEXTURE_DIM_2D) {
         return Err(SR_ERR_SCREENSHOT);
     }
+    if (_sr_target_is(ctx, target, w, h) == 0) { return Err(SR_ERR_SCREENSHOT); }
     var n = w * h * 4;
     var px = alloc_via(a, n);
     if (px == 0) { return Err(SR_ERR_SCREENSHOT); }
@@ -137,7 +135,7 @@ fn sr_capture_screenshot_region(ctx, target, width, height, rx, ry, rw, rh, form
     if (is_ok(t) != 1) { return Err(SR_ERR_SCREENSHOT); }
     var src: SlCaptureSource;
     src.kind = SL_SOURCE_REGION;
-    src.region = SlRect_new(_sr_i64_to_f32(x0), _sr_i64_to_f32(y0), _sr_i64_to_f32(cw), _sr_i64_to_f32(ch));
+    src.region = SlRect_new(f32_from_i64(x0), f32_from_i64(y0), f32_from_i64(cw), f32_from_i64(ch));
     src.window = 0;
     var s = _sr_screenshot_new(data, len, cw, ch, src, format);
     if (s == 0) { return Err(SR_ERR_SCREENSHOT); }

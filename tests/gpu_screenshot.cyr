@@ -95,8 +95,12 @@ fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
     var z0, z1 = sr_capture_render_target(ctx, t, 0, 4, SR_SCREENSHOT_FORMAT_PNG, a, &len);
     assert(is_ok(z0) == 0 && z1 == SR_ERR_SCREENSHOT, "width 0");
     var w0, w1 = sr_capture_render_target(ctx, t, 16, 4, SR_SCREENSHOT_FORMAT_PNG, a, &len);
-    assert(is_ok(w0) == 0 && w1 == SR_ERR_SCREENSHOT && len == 0, "16 × 4 for an 8 × 4 target: the readback refused");
-    gpu_error_clear();
+    assert(is_ok(w0) == 0 && w1 == SR_ERR_SCREENSHOT && len == 0, "16 × 4 for an 8 × 4 target");
+    var v0, v1 = sr_capture_render_target(ctx, t, 4, 8, SR_SCREENSHOT_FORMAT_PNG, a, &len);
+    assert(is_ok(v0) == 0 && v1 == SR_ERR_SCREENSHOT && len == 0, "4 × 8 for it, as many bytes");
+    var u0, u1 = sr_capture_render_target(ctx, t, 8, 3, SR_SCREENSHOT_FORMAT_PNG, a, &len);
+    assert(is_ok(u0) == 0 && u1 == SR_ERR_SCREENSHOT && len == 0, "8 × 3 for it, one row short");
+    assert(gss_clean() == 1, "refused before the readback: no error");
     gpu_render_target_release(ctx, t);
     gpu_render_target_release(ctx, s);
     gpu_context_release(ctx);

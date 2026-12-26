@@ -30,7 +30,7 @@ fn main(): i64 {
             store32(lo, p);
             store32(lo + 4, 0);
             store32(lo + 8, 0);
-            store32(hi, _sr_f32_add(p, 0x3F800000));
+            store32(hi, _sr_f32_add(p, _SR_D1));
             store32(hi + 4, 0x3F800000);
             store32(hi + 8, 0x3F800000);
             SrLineBatch_wire_box(b, lo, hi, SR_COLOR_GREEN);

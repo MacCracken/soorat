@@ -1,5 +1,5 @@
 # lights.tcyr — the ported tests of Rust 1.2.0's src/lights.rs (M1 part c), all 8. The golden rows
-# (tests/golden/lights.tsv, 1,066) are replayed by tests/parity.tcyr.
+# (tests/golden/lights.tsv, 1,077) are replayed by tests/parity.tcyr.
 
 include "tests/lib.cyr"
 include "tests/support.cyr"

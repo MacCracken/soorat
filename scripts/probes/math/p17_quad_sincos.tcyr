@@ -1,10 +1,10 @@
-# P17 (Part 0c, ADR 0003): src/batch.cyr's fast sin and cos (_sr_quad_sincos) against crmath's correctly rounded f64
-# sin and cos, on every f32 rotation its plain-f64 table kernel serves: 2^-27 ≤ |x| < 2^20 (crmath's Cody–Waite
-# reduction, then S·cos t + C·sin t from crmath's sin/cos(i/256) table). Below that the fast path takes sin x = x and
-# cos x = 1, and from 2^20 crmath's own Payne–Hanek core. Both functions are odd or even, and the kernel reduces |x|,
+# P17 (Part 0c, ADR 0003): src/batch.cyr's fast sin and cos (_sr_quad_sincos) against ganita's correctly rounded f64
+# sin and cos, on every f32 rotation its plain-f64 table kernel serves: 2^-27 ≤ |x| < 2^20 (ganita's Cody–Waite
+# reduction, then S·cos t + C·sin t from its sin/cos(i/256) table). Below that the fast path takes sin x = x and
+# cos x = 1, and from 2^20 ganita's own Payne–Hanek core. Both functions are odd or even, and the kernel reduces |x|,
 # so the non-negative arguments cover the negatives.
 #
-# For each argument it measures the kernel's distance from crmath's value in f64 ulps and as a relative error in units
+# For each argument it measures the kernel's distance from ganita's value in f64 ulps and as a relative error in units
 # of u = 2^-53. A correctly rounded value is within u of the exact one, so the kernel is within (worst + 1)·u of it,
 # plus its absolute part k·2^-119, which the measurement already includes. src/batch.cyr's _sr_quad_pos assumes 8·u.
 #   cyrius test --bounds --timeout 0 scripts/probes/math/p17_quad_sincos.tcyr > build/logs/p17-quad-sincos.log
@@ -55,8 +55,8 @@ fn main() {
     while (b < 0x49800000) {             # 2^20
         _sr_quad_sincos(b, &tr);
         var xd: f64 = f32_to(b);
-        var cs: f64 = _sr_km_cr_sin(xd);
-        var cc: f64 = _sr_km_cr_cos(xd);
+        var cs: f64 = ganita_f64_sin_cr(xd);
+        var cc: f64 = ganita_f64_cos_cr(xd);
         var ks = load64(&tr + 64);
         var kc = load64(&tr + 72);
         var ds = p17_dist(ks, load64(&cs));

@@ -6,7 +6,7 @@
 > milestone (plan §3.1; done = ✅ in the plan's §14). The golden corpus checks every ported function on its
 > grid besides; this ledger is about the oracle's own assertions.
 
-**502 Rust tests** (460 unit, 12 integration, 9 GPU smoke, 18 oracle-hook, 2 shader-validation, 1 doc): 430 ported, 32 not applicable, 40 deferred, 0 pending, 0 unaccounted. Milestones done: M0, M1, M2, M3, M4, M5, M6, M7, M8, M9, M10.
+**502 Rust tests** (460 unit, 12 integration, 9 GPU smoke, 18 oracle-hook, 2 shader-validation, 1 doc): 433 ported, 32 not applicable, 37 deferred, 0 pending, 0 unaccounted. Milestones done: M0, M1, M2, M3, M4, M5, M6, M7, M8, M9, M10.
 
 | Rust file | Kind | Milestone | Cyrius tests | Rust tests | Ported | N/A | Deferred | Pending |
 |---|---|---|---|---:|---:|---:|---:|---:|
@@ -49,13 +49,13 @@
 | `src/gpu_particles.rs` | unit | M8 | `tests/gpu_particles.tcyr` | 5 | 5 | 0 | 0 | 0 |
 | `src/screenshot.rs` | unit | M8 | `tests/screenshot.tcyr`<br>`tests/screenshot_selah.tcyr` | 10 | 10 | 0 | 0 | 0 |
 | `src/window.rs` | unit | M9 | `tests/window_config.tcyr` | 8 | 8 | 0 | 0 | 0 |
-| `src/drm.rs` | unit | M9 | `tests/drm.tcyr` | 9 | 6 | 0 | 3 | 0 |
+| `src/drm.rs` | unit | M9 | `tests/drm.tcyr` | 9 | 9 | 0 | 0 | 0 |
 | `src/egui_bridge.rs` | doc, unit | — | — | 4 | 0 | 4 | 0 | 0 |
 | `tests/integration.rs` | integration | M1+M2+M6+M9 | `tests/integration.tcyr`<br>`tests/texture.tcyr`<br>`tests/window_config.tcyr` | 12 | 12 | 0 | 0 | 0 |
 | `tests/gpu_smoke.rs` | gpu smoke | M6+M7+M8 | `tests/gpu_sprite.cyr`<br>`tests/gpu_pbr.cyr`<br>`tests/gpu_post.cyr`<br>`tests/gpu_particles.cyr` | 9 | 9 | 0 | 0 | 0 |
 | `tests/oracle.rs` | oracle hooks | — | — | 18 | 0 | 18 | 0 | 0 |
 | `tests/shaders.rs` | shader validation | — | — | 2 | 0 | 2 | 0 | 0 |
-| **Total** | | | | **502** | **430** | **32** | **40** | **0** |
+| **Total** | | | | **502** | **433** | **32** | **37** | **0** |
 
 ## Pending by milestone
 
@@ -77,10 +77,7 @@ None.
 | `src/compute.rs` | `compute_pipeline_types` | n/a: `size_of` of soorat's re-export of mabda's ComputePipeline; Cyrius has one namespace, so soorat re-exports nothing (ADR 0002 #3) |
 | `src/compute.rs` | `ping_pong_types` | n/a: `size_of` of the re-exported mabda PingPongBuffer; one namespace (ADR 0002 #3) |
 | `src/gpu.rs` | `gpu_context_types` | n/a: checks soorat's re-export of mabda's GpuContext; 2.0 takes the application's mabda context and re-exports nothing (ADR 0002 #2, #3) |
-| `src/drm.rs` | `list_render_nodes_returns_vec` | deferred: agnodrm 1.8.1 has no render-node or connector query, so 2.0 carries the reduced drm subset (D8, ADR 0002 #11) until L10 lands |
-| `src/drm.rs` | `list_connectors_nonexistent_path` | deferred: agnodrm 1.8.1 has no render-node or connector query, so 2.0 carries the reduced drm subset (D8, ADR 0002 #11) until L10 lands |
-| `src/drm.rs` | `connector_summary_debug` | deferred: agnodrm 1.8.1 has no render-node or connector query, so 2.0 carries the reduced drm subset (D8, ADR 0002 #11) until L10 lands |
 | `src/egui_bridge.rs` | all 4 | n/a: `egui_bridge` is not carried: Cyrius has no egui (D8, §3.2, ADR 0002 #10) |
-| `src/em_render.rs` | all 37 | deferred: D7, applied at M5's close (2026-11-15): bijli 2.0.0, whose M7 carries the visualization types em_render reads, has not shipped, so 2.0.0 goes without the `em` feature and em_render follows in 2.1.0 |
+| `src/em_render.rs` | all 37 | deferred: D7, applied at M5's close (2026-11-15): bijli 2.0.0, whose M7 carries the visualization types em_render reads, had not shipped, so soorat went out without the `em` feature. It has shipped since; em_render is open (the roadmap) |
 | `tests/oracle.rs` | all 18 | n/a: the tests of the `oracle` hooks added to the frozen crate for this port (D1, port plan §4 step 0), not of soorat 1.2.0's API; scripts/golden/ drives the hooks, and the golden corpus checks what they give |
 | `tests/shaders.rs` | all 2 | n/a: naga's offline WGSL validation. Cyrius has no offline validator; wgpu-native validates each shader at pipeline creation, and the GPU smoke tests create every pipeline (port plan §1.1, §3.2) |

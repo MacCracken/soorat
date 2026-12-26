@@ -80,7 +80,7 @@ FILES = {
     "src/acoustic_render.rs": ("M5", ["tests/acoustic_render.tcyr"]),
     "src/thermo_render.rs": ("M5", ["tests/thermo_render.tcyr"]),
     "src/fluid_render.rs": ("M5", ["tests/fluid_render.tcyr"]),
-    # em_render: D7 deferred it to 2.1.0 at M5's close (bijli 2.0 had not shipped): WHOLE_FILE, EM.
+    # em_render: D7 deferred it at M5's close (bijli 2.0 had not shipped), and it is planned for 2.2.0: WHOLE_FILE, EM.
     "src/em_render.rs": ("—", []),
     "src/texture.rs": ("M6", ["tests/texture.tcyr"]),
     "src/render_target.rs": ("M6", ["tests/render_target.tcyr"]),
@@ -170,8 +170,6 @@ ORACLE = ("n/a: the tests of the `oracle` hooks added to the frozen crate for th
 EGUI = "n/a: `egui_bridge` is not carried: Cyrius has no egui (D8, §3.2, ADR 0002 #10)"
 NAGA = ("n/a: naga's offline WGSL validation. Cyrius has no offline validator; wgpu-native validates each shader at "
         "pipeline creation, and the GPU smoke tests create every pipeline (port plan §1.1, §3.2)")
-L10 = ("deferred: agnodrm 1.8.1 has no render-node or connector query, so 2.0 carries the reduced drm subset (D8, "
-       "ADR 0002 #11) until L10 lands")
 # (Rust file, test) -> why it has no port: `n/a: …` (never ported) or `deferred: …` (after 2.0.0).
 REASONS = {
     ("src/error.rs", "error_display"): "n/a: thiserror's message text is not carried; errors are SR_ERR_* codes "
@@ -189,13 +187,11 @@ REASONS = {
                                                     "namespace (ADR 0002 #3)",
     ("src/render_target.rs", "builder_type_exists"): "n/a: `size_of` of the re-exported mabda RenderTargetBuilder; one "
                                                      "namespace (ADR 0002 #3)",
-    ("src/drm.rs", "list_render_nodes_returns_vec"): L10,
-    ("src/drm.rs", "list_connectors_nonexistent_path"): L10,
-    ("src/drm.rs", "connector_summary_debug"): L10,
 }
 # Rust file -> the reason for each of its tests (the whole file has no port).
 EM = ("deferred: D7, applied at M5's close (2026-11-15): bijli 2.0.0, whose M7 carries the visualization types "
-      "em_render reads, has not shipped, so 2.0.0 goes without the `em` feature and em_render follows in 2.1.0")
+      "em_render reads, had not shipped, so soorat went out without the `em` feature. It has shipped since; em_render "
+      "is open (the roadmap)")
 WHOLE_FILE = {"src/egui_bridge.rs": EGUI, "src/em_render.rs": EM, "tests/oracle.rs": ORACLE, "tests/shaders.rs": NAGA}
 
 # Code fence info strings rustdoc compiles or lists as a test; any other tag is another language.

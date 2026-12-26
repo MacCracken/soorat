@@ -1,5 +1,5 @@
 # compute.tcyr — the ported tests of Rust 1.2.0's src/compute.rs (M6 part a), 9 of its 11: the workgroup counts and
-# the dispatch limit, on mabda 4.5.0's own functions (Cyrius has one namespace; src/compute.cyr's header). The two
+# the dispatch limit, on mabda's own functions (Cyrius has one namespace; src/compute.cyr's header). The two
 # `size_of` checks of re-exported types have no port (scripts/rust_test_ledger.py). Each expected count is
 # ⌈n / size⌉. Then soorat's own: the storage buffers' usage and padded size, and mabda's answer to a workgroup size of
 # 0, where Rust's `div_ceil` panics.

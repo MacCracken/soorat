@@ -1051,7 +1051,7 @@ fn _sr_mp_recip(d, q): i64 {
 # |θ − acos c| < 0.001, sin lies above 0.0305 between them, so |θ − acos c| ≤ 33·|cos θ − c|, and cos θ is within 2^w.
 # Or 0.
 fn _sr_mp_acos(c, q): i64 {
-    var th = _sr_bn_f64(_sr_km_cr_acos(_sr_bn_to64(c)));
+    var th = _sr_bn_f64(ganita_f64_acos_cr(_sr_bn_to64(c)));
     if (th == 0) { return 0; }
     var e = 0 - 40;
     var it = 0;

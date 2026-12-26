@@ -1,9 +1,9 @@
 # texture.cyr — Rust 1.2.0's src/texture.rs (M6 part a): Texture, an RGBA8 GPU texture with its sampler; TextureCache,
-# textures and their bind groups by id; and create_default_sampler, which Rust re-exports from mabda 1.0 and mabda 4.5.1
-# has no function of that name for.
+# textures and their bind groups by id; and create_default_sampler, which Rust re-exports from mabda 1.0 and the Cyrius
+# mabda has no function of that name for.
 #
 # **OPTIONAL**: the `[lib.gpu]` profile (ADR 0002 #63). It includes mabda after mmap, dynlib and sakshi (mabda's README
-# order; src/compute.cyr includes the same four, which compile once), then the sankoch zlib bundle and chitra 1.4.1 for
+# order; src/compute.cyr includes the same four, which compile once), then the sankoch zlib bundle and chitra for
 # from_bytes (probe P31; the maintainer put chitra in the profile).
 #
 # **mabda's @public API only** (ADR 0002 #2, #3, #65): a function takes mabda's GpuContext where Rust took a device
@@ -15,13 +15,11 @@
 # RENDER_ATTACHMENT to Rust's TEXTURE_BINDING | COPY_DST, so a texture's bytes can be read back (`gpu_texture_read`).
 # A constructor given a sampler owns it, as Rust's moves it in: on an error the sampler is released.
 #
-# The checks are Rust's, in its order: a zero size, the device's max_texture_dimension_2d, then the byte count w·h·4.
-# mabda's launcher creates the device with WebGPU's default limits, so that limit is 8192, MABDA_MAX_TEXTURE_DIM_2D;
-# mabda has no device-limits query to read it from.
-# UPSTREAM(L28): mabda:docs/development/issues/2026-12-03-device-limits-query.md
+# The checks are Rust's, in its order: a zero size, the device's max_texture_dimension_2d (_sr_max_texture_side), then
+# the byte count w·h·4.
 #
 # from_bytes decodes PNG, JPEG, BMP or GIF with chitra into RGBA8 (Rust: the image crate's to_rgba8; probe P10, ADR
-# 0002 #15), budgeted at the largest texture the device accepts (8192·8192·4 bytes): a decompression bomb is refused
+# 0002 #15), budgeted at the largest texture the device accepts (4 bytes a texel): a decompression bomb is refused
 # before it allocates, and any image past the budget would fail the dimension check anyway.
 #
 # Rust's copy_texture_to_texture is mabda's own `gpu_texture_copy_rect(ctx, src, 0, 0, dst, 0, 0, w, h)` (one
@@ -53,13 +51,59 @@ fn sr_create_default_sampler(ctx): i64 {
     return gpu_sampler_object_create(ctx, GPU_FILTER_NEAREST, GPU_ADDRESS_CLAMP, GPU_COMPARE_NONE);
 }
 
+# ── mabda's builders and limits ──────────────────────────────────────────────────────
+# A layout, group or pipeline descriptor (`gpu_*_new`) is needed until the object it describes is made; each of these
+# makes the object and gives the descriptor back, whatever mabda answers.
+
+# The bind group layout the builder l (0: none) describes, or 0; l is given back.
+fn _sr_layout_create(ctx, l): i64 {
+    if (l == 0) { return 0; }
+    var h = gpu_bind_group_layout_create(ctx, l);
+    gpu_bind_group_layout_free(l);
+    return h;
+}
+
+# The bind group the builder g (0: none) describes, or 0; g is given back.
+fn _sr_group_create(ctx, g): i64 {
+    if (g == 0) { return 0; }
+    var h = gpu_bind_group_create(ctx, g);
+    gpu_bind_group_free(g);
+    return h;
+}
+
+# The render pipeline the descriptor d describes, or 0, at once when rc (the first failure while d was filled) isn't 0;
+# d is given back.
+fn _sr_render_pipeline_create(ctx, d, rc): i64 {
+    var h = 0;
+    if (rc == 0) { h = gpu_render_pipeline_create_desc(ctx, d); }
+    gpu_pipeline_desc_free(d);
+    return h;
+}
+
+# The longest side of a 2D texture on ctx's device: its max_texture_dimension_2d, at most mabda's own bound
+# (MABDA_MAX_TEXTURE_DIM_2D, 8192, WebGPU's default limit), which is the answer when the backend reports no limits:
+# mabda records that as an error, which is cleared again, as no call of the caller's failed.
+#must_use
+fn _sr_max_texture_side(ctx): i64 {
+    var caps: u8[136];                                   # mabda's capabilities record (gpu_caps_new's size)
+    memset(&caps, 0, 136);
+    var before = gpu_last_error();
+    if (gpu_caps_from_device(ctx, &caps) != 0) {
+        if (before == GPU_ERR_NONE) { gpu_error_clear(); }
+        return MABDA_MAX_TEXTURE_DIM_2D;
+    }
+    var side = gpu_caps_max_texture_2d(&caps);
+    if (side <= 0 || side > MABDA_MAX_TEXTURE_DIM_2D) { return MABDA_MAX_TEXTURE_DIM_2D; }
+    return side;
+}
+
 # ── Texture ─────────────────────────────────────────────────────────────────────────
 
 # The shared RGBA8 upload (Rust's from_rgba8_format): Ok(an SrTexture of format fmt holding the len bytes at rgba as
 # width × height texels, with sampler) or Err(SR_ERR_TEXTURE) for a zero or negative size, a dimension past the device's
 # limit, a byte count other than width·height·4, or a refusal; on an Err the sampler is released.
 fn _sr_tex_rgba8(ctx, rgba, len, width, height, sampler, fmt): Result {
-    if (width <= 0 || height <= 0 || validate_dimensions(width, height, MABDA_MAX_TEXTURE_DIM_2D) != 0
+    if (width <= 0 || height <= 0 || validate_dimensions(width, height, _sr_max_texture_side(ctx)) != 0
       || len != width * height * 4) {
         if (sampler != 0) { gpu_sampler_object_release(ctx, sampler); }
         return Err(SR_ERR_TEXTURE);
@@ -114,70 +158,23 @@ fn SrTexture_white_pixel(ctx): Result {
     return SrTexture_from_color(ctx, SR_COLOR_WHITE);
 }
 
-# ── chitra's allocator ──────────────────────────────────────────────────────────────
-#
-# chitra's `_via` decode takes a stdlib Allocator (lib/alloc.cyr's 40-byte vtable) for every allocation of a decode.
-# soorat's is the freelist, so each decode's pixels and working buffers come back (ADR 0002 #15): chitra's own default,
-# allocator 0, is the global bump, which chitra_image_free can't free (the 2.0.1 audit's H2). chitra zeroes every block
-# it takes, and never reallocates or resets.
+# ── The decoder ──────────────────────────────────────────────────────────────────────
 
-# The vtable, written on every call with the same values, so two threads filling it at once leave no slot different.
-var _sr_chitra_vt: i64[5];
-
-# alloc_fn: a freelist block.
-fn _sr_chitra_alloc(st, size): i64 {
-    return fl_alloc(size);
-}
-
-# realloc_fn: a new block with the old contents, the old one freed.
-fn _sr_chitra_realloc(st, old, old_size, new_size): i64 {
-    var p = fl_alloc(new_size);
-    if (p == 0) { return 0; }
-    if (old != 0) {
-        var m = old_size;
-        if (new_size < m) { m = new_size; }
-        if (m > 0) { memcpy(p, old, m); }
-        fl_free(old);
-    }
-    return p;
-}
-
-# free_fn: back to the freelist.
-fn _sr_chitra_free(st, ptr): i64 {
-    return fl_free(ptr);
-}
-
-# reset_fn: nothing to rewind.
-fn _sr_chitra_reset(st): i64 {
-    return 0;
-}
-
-# The freelist as a stdlib Allocator, for chitra.
-fn _sr_chitra_allocator(): i64 {
-    var a = &_sr_chitra_vt;
-    store64(a, &_sr_chitra_alloc);
-    store64(a + 8, &_sr_chitra_realloc);
-    store64(a + 16, &_sr_chitra_free);
-    store64(a + 24, &_sr_chitra_reset);
-    store64(a + 32, 0);
-    return a;
-}
-
-# The len encoded bytes at bytes (PNG, JPEG, BMP or GIF) decoded to RGBA8 by chitra within the largest texture's budget,
-# through the freelist: chitra's image (free it with chitra_image_free, which returns every byte of the decode), or 0
-# when chitra refuses it.
-fn _sr_texture_decode(bytes, len): i64 {
+# The len encoded bytes at bytes (PNG, JPEG, BMP or GIF) decoded to RGBA8 by chitra within the budget of a side × side
+# texture, through the freelist: chitra's image (free it with chitra_image_free, which returns every byte of the
+# decode, ADR 0002 #15: from chitra's own default allocator, the global bump, nothing comes back), or 0 when chitra
+# refuses it.
+fn _sr_texture_decode(bytes, len, side): i64 {
     var err[8];
     store64(&err, 0);
-    var budget = MABDA_MAX_TEXTURE_DIM_2D * MABDA_MAX_TEXTURE_DIM_2D * 4;
-    return chitra_image_decode_budget_via(_sr_chitra_allocator(), bytes, len, budget, &err);
+    return chitra_image_decode_budget_via(fl_allocator(), bytes, len, side * side * 4, &err);
 }
 
 # A texture from the len encoded bytes at bytes (_sr_texture_decode's formats and budget), then SrTexture_from_rgba:
 # Ok(an SrTexture) or Err(SR_ERR_TEXTURE), a refused decode included. Mirrors `Texture::from_bytes`.
 fn SrTexture_from_bytes(ctx, bytes, len): Result {
     _sr_debug("soorat::texture: loading texture from bytes");
-    var img = _sr_texture_decode(bytes, len);
+    var img = _sr_texture_decode(bytes, len, _sr_max_texture_side(ctx));
     if (img == 0) { return Err(SR_ERR_TEXTURE); }
     var w = chitra_image_width(img);
     var h = chitra_image_height(img);
@@ -194,7 +191,7 @@ fn SrTexture_bind_group(t, ctx, layout): i64 {
     if (g == 0) { return 0; }
     gpu_bg_texture(g, 0, load64(t));
     gpu_bg_sampler(g, 1, load64(t + 8));
-    return gpu_bind_group_create(ctx, g);
+    return _sr_group_create(ctx, g);
 }
 
 # t's size in texels, (width, height). Mirrors `Texture::size`.

@@ -45,7 +45,7 @@ fn gg_grid(fmt, bgra) {
     var pt, p = SrSpritePipeline_new(ctx, fmt);
     assert(rt != 0 && is_ok(pt) == 1, "a 1280 x 720 target and a sprite pipeline in its format");
     if (rt == 0 || is_ok(pt) != 1) { return 0; }
-    assert_eq(SrSpritePipeline_update_projection(p, ctx, _sr_i64_to_f32(w), _sr_i64_to_f32(h)), 1,
+    assert_eq(SrSpritePipeline_update_projection(p, ctx, f32_from_i64(w), f32_from_i64(h)), 1,
       "projection 1280 x 720");
     var wt, white = SrTexture_white_pixel(ctx);
     var lt, layout = SrSpritePipeline_texture_bind_group_layout(p);

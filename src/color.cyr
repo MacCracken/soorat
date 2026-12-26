@@ -164,8 +164,8 @@ fn SrColor_to_array(c, out) {
 # rounded half away from zero (Rust's documented `round`), so the byte is the correct one.
 #must_use
 fn _sr_color_q8(x): i64 {
-    if (_sr_f32_is_nan(x) == 1) { return 0; }
-    var v: f64 = f32_to(_sr_clamp32(x, _SR_C0, _SR_C1));
+    if (f32_is_nan(x) == 1) { return 0; }
+    var v: f64 = f32_to(f32_clamp(x, _SR_C0, _SR_C1));
     var p: f64 = v * _SR_COL_255;
     var fl: f64 = f64_floor(p);
     var k = f64_to(fl);
@@ -237,7 +237,7 @@ fn SrColor_luminance(c): i64 {
 # The colour a + (b − a)·t per component, with t (f32 bits) clamped to [0, 1] first (a NaN t gives NaN
 # components, as Rust's does), into out. Mirrors `Color::lerp`.
 fn SrColor_lerp(a, b, t, out) {
-    var tc = _sr_clamp32(t, _SR_C0, _SR_C1);
+    var tc = f32_clamp(t, _SR_C0, _SR_C1);
     var r = _sr_color_lerp1(load32(a), load32(b), tc);
     var g = _sr_color_lerp1(load32(a + 4), load32(b + 4), tc);
     var bl = _sr_color_lerp1(load32(a + 8), load32(b + 8), tc);
@@ -249,7 +249,7 @@ fn SrColor_lerp(a, b, t, out) {
 # correct value (ADR 0002 #33), into out. src/acoustic_render.cyr's ray and decay colours keep it until Part 0c
 # re-derives the `acoustic_render` rows, recorded from Rust (ADR 0003).
 fn _sr_color_lerp_f32seq(a, b, t, out) {
-    var tc = _sr_clamp32(t, _SR_C0, _SR_C1);
+    var tc = f32_clamp(t, _SR_C0, _SR_C1);
     var r = _sr_f32_lerp(load32(a), load32(b), tc);
     var g = _sr_f32_lerp(load32(a + 4), load32(b + 4), tc);
     var bl = _sr_f32_lerp(load32(a + 8), load32(b + 8), tc);
@@ -279,7 +279,7 @@ fn SrColor_from_array3(arr, out) {
 # `visualization_heat_map`.
 fn sr_visualization_heat_map(t, out) {
     var v = _SR_C0;
-    if (_sr_f32_is_nan(t) == 0) { v = _sr_clamp32(t, _SR_C0, _SR_C1); }
+    if (f32_is_nan(t) == 0) { v = f32_clamp(t, _SR_C0, _SR_C1); }
     if (_sr_f32_lt(v, _SR_C025) == 1) {
         var s0 = ganita_f32_div(v, _SR_C025);
         return _sr_color_set(out, _SR_C0, s0, _SR_C1, _SR_C1);
@@ -300,7 +300,7 @@ fn sr_visualization_heat_map(t, out) {
 # included), blue (0, 0, −v) below. Mirrors `signed_value_color`.
 fn sr_signed_value_color(v, out) {
     var c = _SR_C0;
-    if (_sr_f32_is_nan(v) == 0) { c = _sr_clamp32(v, _SR_CM1, _SR_C1); }
+    if (f32_is_nan(v) == 0) { c = f32_clamp(v, _SR_CM1, _SR_C1); }
     if (_sr_f32_lt(c, _SR_C0) == 0) {
         return _sr_color_set(out, c, _SR_C0, _SR_C0, _SR_C1);
     }

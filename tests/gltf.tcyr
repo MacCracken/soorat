@@ -1,7 +1,7 @@
 # gltf.tcyr — the ported tests of Rust 1.2.0's src/gltf_loader.rs (M3 part c), all 5, then the Cyrius-only tests of
 # src/gltf.cyr and src/gltf_check.cyr: the glTF 2.0 specification's verdicts (Part 0e, ADR 0002 #62: an invalid asset
-# is refused, a valid one loads), exact JSON numbers, the JSON text check, what the loaders can't read, bayan's three
-# limits (L23), the CUBICSPLINE tangents the loader keeps (#13), images, materials, the readers (exact flat normals,
+# is refused, a valid one loads), exact JSON numbers, the JSON text's rules, what the loaders can't read, repeated keys
+# and nesting, the CUBICSPLINE tangents the loader keeps (#13), images, materials, the readers (exact flat normals,
 # normalized integers, COLOR_0, data URL images, a clip's duration, an integer read as its binary64) and memory. The
 # fixtures are the golden corpus's (tests/golden/gltf/: the recorded ones and scripts/oracle/gen_gltf.py's spec_*);
 # tests/parity.tcyr replays their rows.
@@ -130,11 +130,62 @@ fn t_many(d) {
     return d;
 }
 
+# The decode arena with no chunk yet.
+fn fresh_arena() {
+    _sr_ar_close(_sr_gl_arena);
+    return _sr_ar_open(_sr_gl_arena, 65536);
+}
+
 # text_doc(a, b, out) on a fresh decode arena: the bytes of the arena's chunks afterwards (its high-water mark).
 fn fresh_arena_bytes(a, b, out): i64 {
-    _sr_gl_arena = 0;
+    fresh_arena();
     text_doc(a, b, out);
-    return arena_capacity_total(allocator_state(_sr_gl_arena));
+    return _sr_ar_total(_sr_gl_arena);
+}
+
+# Writes at d a document whose asset's extras nest k arrays: its length.
+fn t_nested(d, k): i64 {
+    var head = "{\"asset\":{\"version\":\"2.0\",\"extras\":";
+    var h = strlen(head);
+    memcpy(d, head, h);
+    memset(d + h, '[', k);
+    memset(d + h + k, ']', k);
+    memcpy(d + h + 2 * k, "}}", 2);
+    return h + 2 * k + 2;
+}
+
+# Writes at d a document with n members in its extras, member i's key the digits of i mod m, and its asset's version
+# given first as v0 and again, after the extras, as v1: its length.
+fn t_repeated(d, n, m, v0, v1): i64 {
+    store8(d, 0);
+    t_cat(d, "{\"asset\":{\"version\":\"", 1);
+    t_cat(d, v0, 1);
+    t_cat(d, "\"},\"extras\":{", 1);
+    var p = d + strlen(d);
+    var i = 0;
+    while (i < n) {
+        store8(p, '"');
+        p = t_digits(p + 1, i % m);
+        memcpy(p, "\":0,", 4);
+        p = p + 4;
+        i = i + 1;
+    }
+    store8(p - 1, 0);
+    t_cat(p - 1, "},\"asset\":{\"version\":\"", 1);
+    t_cat(p - 1, v1, 1);
+    t_cat(p - 1, "\"}}", 1);
+    return p - 1 + strlen(p - 1) - d;
+}
+
+# Loads a document of two scenes whose `scene` is the JSON text num, extras after it (JSON members, or ""): the
+# meshes loader's answer.
+fn scene_is(num, extras, out): i64 {
+    store8(BUF, 0);
+    t_cat(BUF, "{\"asset\":{\"version\":\"2.0\"},\"scenes\":[{},{}],\"scene\":", 1);
+    t_cat(BUF, num, 1);
+    t_cat(BUF, extras, 1);
+    t_cat(BUF, "}", 1);
+    return sr_load_gltf_meshes(BUF, strlen(BUF), A, out);
 }
 
 # Appends the decimal digits of k ≥ 0 at p: the address after them.
@@ -340,17 +391,17 @@ fn main() {
     # of nodes quadratic (30,000 took 900 MB).
     test_group("hierarchy_linear_in_nodes");
     var cl = t_chain(BUF, 20000, 0);
-    _sr_gl_arena = 0;
+    fresh_arena();
     reset_via(A);
     assert_eq(sr_load_gltf_meshes(BUF, cl, A, out), 0, "a chain of 20,000 nodes loads");
-    assert(arena_capacity_total(allocator_state(_sr_gl_arena)) < 33554432, "in under 32 MiB (it took 400 MB)");
+    assert(_sr_ar_total(_sr_gl_arena) < 33554432, "in under 32 MiB (it took 400 MB)");
     cl = t_chain(BUF, 20000, 1);
     reset_via(A);
     assert_eq(sr_load_gltf_meshes(BUF, cl, A, out), SR_ERR_MODEL, "node 0 below the last: a cycle");
 
     test_group("json_text_check");
-    assert(refused("raw_control.glb", out) == 1, "a raw control byte in a string (bayan reads it)");
-    assert(refused("bad_utf8.glb", out) == 1, "bytes that aren't UTF-8 (bayan reads them)");
+    assert(refused("raw_control.glb", out) == 1, "a raw control byte in a string");
+    assert(refused("bad_utf8.glb", out) == 1, "bytes that aren't UTF-8");
     assert(refused("spec_text_root_array.gltf", out) == 1, "a root that isn't an object");
 
     test_group("what_the_loaders_cannot_read");
@@ -358,16 +409,38 @@ fn main() {
     assert_eq(anims("spec_text_external_indices.gltf", out), 0, "which the animations don't need");
     assert_eq(anims("spec_text_external_input.gltf", out), SR_ERR_MODEL, "an animation input in an external file");
     assert(loads("spec_text_external_unused.gltf", out) == 1, "an external buffer nothing reads");
+    assert_eq(scene_is("1", ",\"extras\":\"\\ud83d\\ude00\"", out), 0, "an escaped surrogate pair loads");
+    assert_eq(scene_is("1", ",\"extras\":\"\\ud83d\"", out), SR_ERR_MODEL, "half of one, which has no UTF-8 form");
     assert_eq(anims("spec_joint_intermediate.glb", out), SR_ERR_MODEL, "a joint below a non-joint below a joint");
     assert_eq(meshes("spec_joint_intermediate.glb", out), 0, "whose meshes load");
     assert_eq(meshes("spec_ok_image_uri.glb", out), 0, "an external image loads");
     assert(load64(out + 24) == 1 && load64(load64(out + 16) + 8) == 0, "as an empty image");
 
-    test_group("bayan_limits");
-    assert_eq(meshes("dup_key_extras.glb", out), SR_ERR_MODEL, "a duplicate key (valid: the later value wins)");
-    assert_eq(meshes("huge_int.glb", out), SR_ERR_MODEL, "an integer above i64::MAX (valid)");
-    assert_eq(meshes("deep_nesting.glb", out), SR_ERR_MODEL, "nesting deeper than 128 (valid)");
-    assert_eq(meshes("nesting_100.glb", out), 0, "nesting 100 deep is fine");
+    test_group("json_a_reader_must_take");
+    assert_eq(meshes("dup_key_extras.glb", out), 0, "a duplicate key: the later value wins (JSON Encoding rule 4)");
+    assert_eq(meshes("huge_int.glb", out), 0, "an integer above i64::MAX in extras");
+    assert_eq(meshes("deep_nesting.glb", out), 0, "nesting 201 deep");
+    assert_eq(sr_load_gltf_meshes(BUF, t_nested(BUF, 1022), A, out), 0, "nesting 1,024 deep, _SR_GL_DEPTH");
+    assert_eq(sr_load_gltf_meshes(BUF, t_nested(BUF, 1023), A, out), SR_ERR_MODEL, "a level more is refused");
+    assert_eq(sr_load_gltf_meshes(BUF, t_repeated(BUF, 1, 1, "1.0", "2.0"), A, out), 0, "the later version, 2.0");
+    assert_eq(sr_load_gltf_meshes(BUF, t_repeated(BUF, 1, 1, "2.0", "1.0"), A, out), SR_ERR_MODEL, "the later, 1.0");
+    assert_eq(sr_load_gltf_meshes(BUF, t_repeated(BUF, 100000, 50000, "1.0", "2.0"), A, out), 0,
+      "among 100,000 members, each key twice");
+    var ext = _sr_jg(_sr_gl_root, "extras");
+    assert_eq(bayan_json_v_obj_len(ext), 50000, "which leaves each once");
+    assert(str_eq_cstr(bayan_json_v_obj_key(ext, 7), "7") == 1, "in the order of their last members");
+    assert_eq(scene_is("1", ",\"extras\":{\"k\":1e400,\"k\":-1e400}", out), 0, "a repeated key past f64's range");
+
+    # §3.1: a number that is an integer may be written with a fraction or an exponent; two scenes, so 0 and 1 are valid.
+    test_group("an_integer_however_it_is_written");
+    assert_eq(scene_is("1", "", out), 0, "1");
+    assert_eq(scene_is("1.0", "", out), 0, "1.0");
+    assert_eq(scene_is("10e-1", "", out), 0, "10e-1, which is 1");
+    assert_eq(scene_is("0.01E+2", "", out), 0, "0.01E+2, which is 1");
+    assert_eq(scene_is("20e-1", "", out), SR_ERR_MODEL, "20e-1, which is 2: no such scene");
+    assert_eq(scene_is("11e-1", "", out), SR_ERR_MODEL, "11e-1, which is no integer");
+    assert_eq(scene_is("18446744073709551615", "", out), SR_ERR_MODEL, "u64::MAX, past i64");
+    assert_streq(sr_gltf_last_error(), "an integer is outside i64", "with its reason");
 
     test_group("cubicspline_keeps_its_tangents");
     assert_eq(anims("skinned_animation.glb", out), 0, "loads");

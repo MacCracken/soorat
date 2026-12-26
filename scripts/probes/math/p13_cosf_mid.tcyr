@@ -1,25 +1,33 @@
-# P13 (Part 0c, ADR 0003): the f32 arguments whose correctly rounded f64 cosine (src/crmath.cyr) is exactly an f32
-# midpoint. There, src/crf32.cyr's _sr_cr_cosf can't narrow and needs crmath's accurate path. Every non-negative
-# finite f32 (cos is even, so the negatives mirror them). Each hit prints the argument's bits, the f64 midpoint
-# narrowed by ties to even, and _sr_cr_cosf's answer.
+# P13 (Part 0c, ADR 0003): the f32 arguments whose correctly rounded f64 cosine is exactly an f32 midpoint. There a
+# correctly rounded f32 cosine (ganita_f32_cos_cr) can't narrow the f64 one. Every non-negative finite f32 (cos is
+# even, so the negatives mirror them). Each hit prints the argument's bits, the f64 midpoint narrowed by ties to even,
+# and ganita_f32_cos_cr's answer. (The probe ran on soorat's own copy of these functions until ganita had them.)
 #   cyrius test --bounds --timeout 0 scripts/probes/math/p13_cosf_mid.tcyr    (from the repository root; about 15
 #   minutes: a progress line every 2^26 arguments)
 
 include "tests/lib.cyr"
+
+# 1 when the f64 y is exactly halfway between two normal f32 values.
+fn p13_is_mid(y: f64): i64 {
+    var b = load64(&y);
+    var e = (b >> 52) & 0x7FF;
+    if (e < 897 || e > 1150) { return 0; }       # 2^-126 … 2^127
+    return (b & 0x1FFFFFFF) == 0x10000000;
+}
 
 fn main() {
     var b = 0;
     var hits = 0;
     while (b < 0x7F800000) {
         var xd: f64 = f32_to(b);
-        var y: f64 = _sr_km_cr_cos(xd);
-        if (_sr_f32_is_mid(y) == 1) {
+        var y: f64 = ganita_f64_cos_cr(xd);
+        if (p13_is_mid(y) == 1) {
             println("hit");
             fmt_hex0x(b);
             println("");
             fmt_hex0x(f32_from(y));
             println("");
-            fmt_hex0x(_sr_cr_cosf(b));
+            fmt_hex0x(ganita_f32_cos_cr(b));
             println("");
             hits = hits + 1;
         }

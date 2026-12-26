@@ -1,8 +1,8 @@
 # thermo_render.cyr — the ushma half of Rust 1.2.0's src/thermo_render.rs (M5 part c): thermal grids as heat-map
 # meshes; temperature profiles, cycle diagrams, thermal networks and heat-flux arrows as lines.
 #
-# **OPTIONAL**, as Rust gates it behind `thermo`: bundled by the `[lib.thermo]` profile. It includes ushma 2.0.0 itself,
-# and hisab before it (ushma's bundle calls it).
+# **OPTIONAL**, as Rust gates it behind `thermo`: bundled by the `[lib.thermo]` profile. It includes ushma itself, and
+# hisab before it (ushma's bundle calls it).
 #
 # **Inputs are ushma's Cyrius types** (plan §2.5, ADR 0002 #30), read at their documented layouts: a
 # UsGridVisualization (values vec, nx, ny, origin_x/y, dx/dy, min_temp/max_temp), a UsTemperatureProfile
@@ -834,18 +834,18 @@ fn _sr_fx_sqx(kind, a: f64, b: f64, k: f64, out): i64 {
     var ab: f64 = b;
     if (ab < zero) { ab = zero - ab; }
     if (aa > hi || ab > hi || (aa != zero && aa < lo) || (ab != zero && ab < lo)) { return 0; }
-    var ah, al = _sr_km_two_prod(a, a);
+    var ah, al = _gcr_two_prod(a, a);
     if (al != zero) { return 0; }
     var sm: f64 = ah;
     if (kind == 0) {
-        var bh, bl = _sr_km_two_prod(b, b);
+        var bh, bl = _gcr_two_prod(b, b);
         if (bl != zero) { return 0; }
         sm = ah + bh;
         var bv: f64 = sm - ah;
         var er: f64 = (ah - (sm - bv)) + (bh - bv);
         if (er != zero) { return 0; }
     }
-    var kh, kl = _sr_km_two_prod(sm, k);
+    var kh, kl = _gcr_two_prod(sm, k);
     if (kl != zero) { return 0; }
     store64(out, kh);
     return 1;

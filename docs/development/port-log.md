@@ -5,7 +5,7 @@ moved here verbatim at the 2.0.0 release (the maintainer's M10 decision); `CHANG
 summary. Each milestone's measurements are in `port-parity.md`, its decisions in `docs/adr/`.
 
 ### Changed
-- **The oracle is correctness, not Rust** ([ADR 0003](docs/adr/0003-correctness-is-the-oracle.md), 2026-11-18).
+- **The oracle is correctness, not Rust** ([ADR 0003](../adr/0003-correctness-is-the-oracle.md), 2026-11-18).
   `rust-old/` stays the functionality reference: never edited, kept until the port is finished. Its outputs are
   never the expected value, and a disagreement with the correct value is a Rust defect (an ADR 0002 row). This
   supersedes the oracle wording of the entries below.

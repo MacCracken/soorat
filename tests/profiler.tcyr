@@ -1,5 +1,5 @@
 # profiler.tcyr — the ported tests of Rust 1.2.0's src/profiler.rs (M6), all 8. Rust re-exports mabda 1.0's profiler;
-# here it is mabda's own (src/capabilities.cyr's header, ADR 0002 #3), so these exercise mabda 4.5.0's `profiler_*` and
+# here it is mabda's own (src/capabilities.cyr's header, ADR 0002 #3), so these exercise mabda's `profiler_*` and
 # `pass_timing_*`. Times are f64 bits. Rust's ProfileScope is mabda's explicit `profile_begin` / `profile_end`.
 
 include "tests/lib.cyr"

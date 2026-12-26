@@ -26,19 +26,18 @@
 # indices) through staging from fl_alloc that is freed once uploaded. draw and draw_batched upload into a vertex and an
 # index buffer the pipeline keeps, grown when a batch needs more (×1.5, as SrSpriteBuffers): each draw's pass has its
 # own encoder, submitted when it ends, so the next draw's write is queued after the work that read the last one (the
-# 2.0.1 audit's M2: a pair made and released per call churned the driver, and mabda 4.5.1 leaks 48 bytes a buffer,
-# ledger L41). draw_into_pass records into its caller's pass, which another draw may follow before it is submitted, so
-# its buffers are made for the call and released once the pass has recorded its draw: on wgpu a release drops a
-# reference, and a buffer that recorded or submitted work uses lives until that work retires (WebGPU's object model;
-# tests/gpu_sprite.cyr checks draw_into_pass's pixels after its caller ends the pass). mabda's native backends have no
-# render tier for these draws yet (L7). SrSpriteBuffers keeps its buffers and staging between frames.
+# 2.0.1 audit's M2: a pair made and released per call churned the driver). draw_into_pass records into its caller's
+# pass, which another draw may follow before it is submitted, so its buffers are made for the call and released once
+# the pass has recorded its draw: on wgpu a release drops a reference, and a buffer that recorded or submitted work uses
+# lives until that work retires (WebGPU's object model; tests/gpu_sprite.cyr checks draw_into_pass's pixels after its
+# caller ends the pass). mabda's native backends have no render tier for these draws yet (L7). SrSpriteBuffers keeps its
+# buffers and staging between frames.
 #
 # Rust's tracing events are sakshi events (src/log.cyr), without their fields (ADR 0002 #17).
 
 # The sprite pipeline: the render pipeline, its two bind group layouts, the projection's uniform buffer and its bind
-# group, the pass descriptor each draw fills (`gpu_pass_desc_new`'s, 576 bytes from the stdlib's alloc, which never
-# frees: SrSpritePipeline_drop leaves it, once per pipeline), and draw and draw_batched's vertex and index buffers with
-# their capacity in sprites (0 until the first draw). Mirrors `SpritePipeline`.
+# group, the pass descriptor each draw fills (`gpu_pass_desc_new`'s), and draw and draw_batched's vertex and index
+# buffers with their capacity in sprites (0 until the first draw). Mirrors `SpritePipeline`.
 struct SrSpritePipeline {
     pipeline; uniform_layout; texture_layout; uniform_buffer; uniform_bind_group; pass_desc;
     draw_vertex_buffer; draw_index_buffer; draw_capacity;
@@ -168,6 +167,7 @@ fn _sr_spp_free(ctx, p) {
     if (load64(p + _SR_SPP_PIPELINE) != 0) { gpu_render_pipeline_release(ctx, load64(p + _SR_SPP_PIPELINE)); }
     if (load64(p + _SR_SPP_TLAYOUT) != 0) { gpu_bind_group_layout_release(ctx, load64(p + _SR_SPP_TLAYOUT)); }
     if (load64(p + _SR_SPP_ULAYOUT) != 0) { gpu_bind_group_layout_release(ctx, load64(p + _SR_SPP_ULAYOUT)); }
+    gpu_pass_desc_free(load64(p + _SR_SPP_PASS));
     fl_free(p);
     return 0;
 }
@@ -183,12 +183,12 @@ fn _sr_spp_build(ctx, p, m, fmt): i64 {
     var l0 = gpu_bind_group_layout_new();
     if (l0 == 0) { return 0; }
     gpu_bgl_uniform(l0, 0, GPU_STAGE_VERTEX, 0, 0);
-    store64(p + _SR_SPP_ULAYOUT, gpu_bind_group_layout_create(ctx, l0));
+    store64(p + _SR_SPP_ULAYOUT, _sr_layout_create(ctx, l0));
     var l1 = gpu_bind_group_layout_new();
     if (l1 == 0) { return 0; }
     gpu_bgl_texture(l1, 0, GPU_STAGE_FRAGMENT, GPU_SAMPLE_FLOAT, GPU_VIEW_2D, 0);
     gpu_bgl_sampler(l1, 1, GPU_STAGE_FRAGMENT, GPU_SAMPLER_FILTERING);
-    store64(p + _SR_SPP_TLAYOUT, gpu_bind_group_layout_create(ctx, l1));
+    store64(p + _SR_SPP_TLAYOUT, _sr_layout_create(ctx, l1));
     if (load64(p + _SR_SPP_ULAYOUT) == 0 || load64(p + _SR_SPP_TLAYOUT) == 0) { return 0; }
     var d = gpu_pipeline_desc_new(m, "vs_main");
     if (d == 0) { return 0; }
@@ -197,8 +197,7 @@ fn _sr_spp_build(ctx, p, m, fmt): i64 {
     if (rc == 0) { rc = gpu_pipeline_desc_target(d, fmt, GPU_BLEND_ALPHA, GPU_WRITE_ALL); }
     if (rc == 0) { rc = gpu_pipeline_desc_bind_group_layout(d, 0, load64(p + _SR_SPP_ULAYOUT)); }
     if (rc == 0) { rc = gpu_pipeline_desc_bind_group_layout(d, 1, load64(p + _SR_SPP_TLAYOUT)); }
-    if (rc != 0) { return 0; }
-    store64(p + _SR_SPP_PIPELINE, gpu_render_pipeline_create_desc(ctx, d));
+    store64(p + _SR_SPP_PIPELINE, _sr_render_pipeline_create(ctx, d, rc));
     if (load64(p + _SR_SPP_PIPELINE) == 0) { return 0; }
     return 1;
 }
@@ -211,7 +210,7 @@ fn _sr_spp_uniform(ctx, p): i64 {
     var g = gpu_bind_group_new(load64(p + _SR_SPP_ULAYOUT));
     if (g == 0) { return 0; }
     gpu_bg_buffer(g, 0, ub, 0, 0);
-    store64(p + _SR_SPP_UBG, gpu_bind_group_create(ctx, g));
+    store64(p + _SR_SPP_UBG, _sr_group_create(ctx, g));
     if (load64(p + _SR_SPP_UBG) == 0) { return 0; }
     return 1;
 }

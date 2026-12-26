@@ -9,6 +9,7 @@
 include "tests/lib.cyr"
 
 var _sink = 0;
+var _tenth = 0x3DCCCCCD;                                  # 0.1
 
 # The f32 bits of the integer k.
 fn f(k): i64 { return f32_from(f64_from(k)); }
@@ -194,7 +195,7 @@ fn main(): i64 {
         if (k < 100) {
             SrSpriteBatch_push(b100, SrSprite_with_z_order(s, 100 - k));
             SrSprite_with_z_order(s, 0);
-            SrSprite_with_rotation(s, _sr_f32_mul(f(k), 0x3DCCCCCD));
+            SrSprite_with_rotation(s, _sr_f32_mul(f(k), _tenth));
             SrSpriteBatch_push(brot, s);
         }
         k = k + 1;

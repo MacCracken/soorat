@@ -12,6 +12,19 @@ fn f(k): i64 { return f32_from(f64_from(k)); }
 # The z-order of sprite i of b.
 fn z_at(b, i): i64 { return load64(SrSpriteBatch_get(b, i) + _SR_SP_Z); }
 
+# 1 when a sprite's document with the texture_id and z_order written tex and z (C strings) is read into out, else 0.
+fn t_reads_ids(tex, z, out): i64 {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "[1,2,3,4,0.5,[1,0,0,1],");
+    str_builder_add_cstr(sb, tex);
+    str_builder_add_cstr(sb, ",");
+    str_builder_add_cstr(sb, z);
+    str_builder_add_cstr(sb, ",[0,0,1,1]]");
+    var doc = str_builder_build(sb);
+    var t, v = SrSprite_from_json(str_data(doc), str_len(doc), out);
+    return is_ok(t);
+}
+
 # Runs the ported sprite tests.
 fn main() {
     alloc_init();
@@ -144,6 +157,14 @@ fn main() {
     assert(t_arr_eq(SrUvRect_from_pixel_rect(0, 0, 10, 10, 256, 0, uv), SR_UV_RECT_FULL, 4) == 1, "0 high");
 
     # Cyrius-only: the offsets the module uses are the compiled struct's, and a sort of sorted input is a no-op.
+    # serde_json reads the integer `-0` as a float, which neither integer field takes.
+    test_group("cyrius: the integer fields' JSON");
+    assert_eq(t_reads_ids("0", "-1", s2), 1, "0 and -1: read");
+    assert_eq(load64(s2 + _SR_SP_TEX), 0, "texture 0");
+    assert_eq(load64(s2 + _SR_SP_Z), 0 - 1, "z -1");
+    assert_eq(t_reads_ids("-0", "-1", s2), 0, "a texture_id of -0: refused");
+    assert_eq(t_reads_ids("0", "-0", s2), 0, "a z_order of -0: refused");
+
     test_group("cyrius: SrSprite offsets, and sorting what is sorted");
     var t: SrSprite;
     assert_eq(sizeof(SrSprite), _SR_SPRITE_SIZE, "68 bytes");

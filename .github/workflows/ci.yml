@@ -18,6 +18,10 @@ jobs:
   cyrius:
     name: Cyrius — build, test, audit
     runs-on: ubuntu-latest
+    env:
+      # Dead-code elimination for the tests too ([build] dce covers `cyrius build` only): without it a test that includes
+      # several large libraries warns about the static data of what it never calls, and the gate is zero warnings.
+      CYRIUS_DCE: "1"
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4 (pinned — the release-integrity hardening item)
 
@@ -27,8 +31,9 @@ jobs:
           set -e
           CYRIUS_VERSION="$(grep '^cyrius = ' cyrius.cyml | head -1 | sed 's/cyrius = "\(.*\)"/\1/')"
           echo "Installing Cyrius $CYRIUS_VERSION"
-          curl -sSf https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh | \
-            CYRIUS_VERSION="$CYRIUS_VERSION" sh
+          curl -sSf --retry 5 --retry-all-errors -o "$RUNNER_TEMP/install.sh" \
+            https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh
+          CYRIUS_VERSION="$CYRIUS_VERSION" sh "$RUNNER_TEMP/install.sh"
           echo "$HOME/.cyrius/bin" >> "$GITHUB_PATH"
 
       - name: "Resolve dependencies (every feature: the repository tests them all)"
@@ -107,5 +112,4 @@ jobs:
       - run: python3 -I -B scripts/rust_test_ledger.py . --check
       - run: python3 -I -B scripts/bench_record.py . --check
       - run: python3 -I -B scripts/upstream_ledger.py . --check   # sibling repos aren't checked out on CI: filed paths report "unverified"
-      - run: python3 -I -B scripts/vendor_crmath.py . --check   # ../kimiya isn't checked out on CI: reports "unverified"
       - run: python3 -I -B scripts/vendor_selah_enc.py . --check   # ../selah isn't checked out on CI: reports "unverified"

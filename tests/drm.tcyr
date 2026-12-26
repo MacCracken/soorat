@@ -1,5 +1,4 @@
-# drm.tcyr — Rust 1.2.0's six portable src/drm.rs tests (the `drm` profile, M9 part b; its three connector and
-# render-node tests wait on L10), and soorat's own checks against the kernel.
+# drm.tcyr — Rust 1.2.0's nine src/drm.rs tests (the `drm` profile), and soorat's own checks against the kernel.
 #
 # **The oracle** is the kernel's sysfs, an independent route to the same facts. agnodrm reads `/dev/dri` and asks each
 # device by ioctl; sysfs states the same things in `/sys/class/drm`. So on a box with DRM:
@@ -11,8 +10,15 @@
 # - driver_version reports exactly what list_cards did for the same card;
 # - supports_prime is what DRM_IOCTL_GET_CAP(DRM_CAP_PRIME) returns when the test issues it from the uapi (false when
 #   it doesn't answer, Rust's contract), and an amdgpu card that answers has PRIME: amdgpu implements import and
-#   export.
-# Without DRM (CI, wine), no card is listed and the per-card checks pass vacuously. The sysfs reading is Linux's only.
+#   export;
+# - the render nodes listed are sysfs's `renderD` entries;
+# - a card's connectors are as many as its sysfs entries (`cardN-<type>-<k>`, less the writeback ones, which the kernel
+#   hides from a client that hasn't asked for them), and each one's id and state are those of the entry named for its
+#   type (the names of the kernel's drm_connector_enum_list), its size what DRM_IOCTL_MODE_GETCONNECTOR returns when the
+#   test issues it from the uapi.
+# Without DRM (CI, wine), nothing is listed and those checks pass vacuously. The sysfs reading is Linux's only. So the
+# last groups run against a kernel of the test's own (dk_ioctl), through the two seams agnodrm keeps for its tests: a
+# directory in place of /dev/dri and a function in place of ioctl. What it answers is written here, from the uapi.
 
 include "tests/lib.cyr"
 include "src/drm.cyr"
@@ -27,6 +33,16 @@ fn card(p): *SrCardInfo {
 
 # A driver version as a typed pointer.
 fn ver(p): *SrDriverVersion {
+    return p;
+}
+
+# A render node and a connector record as typed pointers.
+fn node(p): *SrRenderNode {
+    return p;
+}
+
+# p as a connector summary.
+fn conn(p): *SrConnectorSummary {
     return p;
 }
 
@@ -68,6 +84,298 @@ fn drm_sys_cards(): i64 {
     sys_close(fd);
     #endif
     return count;
+}
+
+# The entries of /sys/class/drm whose names start with prefix, their names stored at out (up to max, NUL-terminated, 64
+# bytes apart): their count (0 off Linux, or without it).
+fn drm_sys_list(prefix, out, max): i64 {
+    var count = 0;
+    #ifdef CYRIUS_TARGET_LINUX
+    var fd = sys_open("/sys/class/drm", O_DIRECTORY | O_CLOEXEC, 0);
+    if (fd < 0) { return 0; }
+    var pl = strlen(prefix);
+    var buf: u8[4096];
+    var nread = sys_getdents64(fd, &buf, 4096);
+    while (nread > 0) {
+        var pos = 0;
+        while (pos < nread) {
+            var reclen = load16(&buf + pos + 16);
+            if (reclen < 20) { break; }
+            var name = &buf + pos + 19;
+            var len = strlen(name);
+            if (len >= pl && len < 63 && memeq(name, prefix, pl) == 1 && count < max) {
+                memcpy(out + count * 64, name, len + 1);
+                count = count + 1;
+            }
+            pos = pos + reclen;
+        }
+        nread = sys_getdents64(fd, &buf, 4096);
+    }
+    sys_close(fd);
+    #endif
+    return count;
+}
+
+# The first bytes of the sysfs file /sys/class/drm/<name>/<file> into out (63 at most, NUL-terminated, without its line
+# break): their count, or -1 (off Linux, or no such file).
+fn drm_sys_read(name, file, out): i64 {
+    #ifdef CYRIUS_TARGET_LINUX
+    var path: u8[160];
+    var nl = strlen(name);
+    var fl = strlen(file);
+    memcpy(&path, "/sys/class/drm/", 15);
+    memcpy(&path + 15, name, nl);
+    store8(&path + 15 + nl, 47);
+    memcpy(&path + 16 + nl, file, fl + 1);
+    var fd = sys_open(&path, O_CLOEXEC, 0);
+    if (fd < 0) { return 0 - 1; }
+    var n = sys_read(fd, out, 63);
+    sys_close(fd);
+    if (n < 0) { return 0 - 1; }
+    if (n > 0 && load8(out + n - 1) == 10) { n = n - 1; }
+    store8(out + n, 0);
+    return n;
+    #endif
+    return 0 - 1;
+}
+
+# The kernel's name (drm_connector_enum_list, drivers/gpu/drm/drm_connector.c) for the connector type that Rust's
+# agnosys names type, or 0.
+fn drm_kernel_type(type): i64 {
+    if (streq(type, "VGA") == 1) { return "VGA"; }
+    if (streq(type, "DVII") == 1) { return "DVI-I"; }
+    if (streq(type, "DVID") == 1) { return "DVI-D"; }
+    if (streq(type, "DisplayPort") == 1) { return "DP"; }
+    if (streq(type, "HDMIA") == 1) { return "HDMI-A"; }
+    if (streq(type, "HDMIB") == 1) { return "HDMI-B"; }
+    if (streq(type, "EDP") == 1) { return "eDP"; }
+    if (streq(type, "LVDS") == 1) { return "LVDS"; }
+    if (streq(type, "DSI") == 1) { return "DSI"; }
+    if (streq(type, "DPI") == 1) { return "DPI"; }
+    if (streq(type, "Virtual") == 1) { return "Virtual"; }
+    if (streq(type, "USB") == 1) { return "USB"; }
+    return 0;
+}
+
+# The size in millimetres of the connector id of the card at path, read by the test itself from the kernel's uapi
+# (include/uapi/drm/drm_mode.h): DRM_IOCTL_MODE_GETCONNECTOR = _IOWR('d', 0xA7, struct drm_mode_get_connector) =
+# 0xC05064A7 for the 80-byte struct, with modes_ptr at 8, count_modes at 32, connector_id at 48, mm_width at 64 and
+# mm_height at 68. Room for one mode is given, since a count of 0 asks for a probe. (width, height), or (-1, -1).
+fn drm_uapi_size(path, id): (i64, i64) {
+    #ifdef CYRIUS_TARGET_LINUX
+    var fd = sys_open(path, O_RDWR | O_CLOEXEC, 0);
+    if (fd < 0) { return (0 - 1, 0 - 1); }
+    var mode: u8[72];
+    var gc: u8[80];
+    memset(&gc, 0, 80);
+    store64(&gc + 8, &mode);
+    store32(&gc + 32, 1);
+    store32(&gc + 48, id);
+    var rc = sys_ioctl(fd, 0xC05064A7, &gc);
+    sys_close(fd);
+    if (rc < 0) { return (0 - 1, 0 - 1); }
+    return (load32(&gc + 64), load32(&gc + 68));
+    #endif
+    return (0 - 1, 0 - 1);
+}
+
+# 1 when the connector c is one of the n sysfs entries at names (64 bytes apart) of the card at path: the entry whose
+# connector_id is c's (every kernel since 6.5; the only entry of its type and state when the file is missing), named for
+# c's type, with c's state, its size the uapi's.
+fn drm_conn_in_sys(c: *SrConnectorSummary, path, names, n): i64 {
+    var kt = drm_kernel_type(c.connector_type);
+    if (kt == 0 || strlen(c.connector_type) != c.connector_type_len) { return 0; }
+    var base = strlen(path + 9) + 1;                      # past "cardN-"
+    var buf: u8[64];
+    var k = 0;
+    while (k < n) {
+        var name = names + k * 64;
+        k = k + 1;
+        var idn = drm_sys_read(name, "connector_id", &buf);
+        if (idn > 0 && atoi(&buf) != c.id) { continue; }
+        var tl = strlen(kt);
+        if (memeq(name + base, kt, tl) != 1 || load8(name + base + tl) != 45) { continue; }
+        if (drm_sys_read(name, "status", &buf) < 0) { continue; }
+        if (streq(&buf, "connected") != c.connected) { continue; }
+        var w, h = drm_uapi_size(path, c.id);
+        return w == c.mm_width && h == c.mm_height;
+    }
+    return 0;
+}
+
+# ── The test's own kernel ─────────────────────────────────────────────────────────────
+# Four connectors: 77 an unknown type 21 (disconnected), 31 HDMI-A (connected, 530 × 300 mm, 70 modes, past the 64
+# agnodrm asks for first), 90 gone since the listing, 12 eDP in the unknown state.
+var _dk_fail = 0;                                         # an ioctl request to refuse with EACCES, or 0
+
+# DRM_IOCTL_MODE_GETCONNECTOR for the connector whose id is at req + 48: 0, or a negative errno.
+fn dk_connector(req): i64 {
+    var id = load32(req + 48);
+    var type = 21;
+    var state = 2;
+    var modes = 0;
+    if (id == 90) { return 0 - ENOENT; }
+    if (id == 31) {
+        type = 11;
+        state = 1;
+        modes = 70;
+        store32(req + 64, 530);
+        store32(req + 68, 300);
+    }
+    if (id == 12) {
+        type = 14;
+        state = 3;
+    }
+    if (load32(req + 32) >= modes) { memset(load64(req + 8), 0x41, modes * 68); }
+    store32(req + 32, modes);
+    store32(req + 52, type);
+    store32(req + 60, state);
+    return 0;
+}
+
+# The test kernel's ioctl: 0, or a negative errno. A request other than these three is EINVAL.
+fn dk_ioctl(fd, request, arg): i64 {
+    if (request == _dk_fail) { return 0 - EACCES; }
+    if (request == 0xC0406400) {                          # DRM_IOCTL_VERSION: 3.61.0, "amdgpu", no date, no description
+        store32(arg, 3);
+        store32(arg + 4, 61);
+        store32(arg + 8, 0);
+        if (load64(arg + 16) >= 6) { memcpy(load64(arg + 24), "amdgpu", 6); }
+        store64(arg + 16, 6);
+        store64(arg + 32, 0);
+        store64(arg + 48, 0);
+        return 0;
+    }
+    if (request == 0xC04064A0) {                          # DRM_IOCTL_MODE_GETRESOURCES: the ids, u32 each
+        var ids = load64(arg + 16);
+        store32(ids, 77);
+        store32(ids + 4, 31);
+        store32(ids + 8, 90);
+        store32(ids + 12, 12);
+        store32(arg + 40, 4);
+        return 0;
+    }
+    if (request == 0xC05064A7) { return dk_connector(arg); }
+    return 0 - EINVAL;
+}
+
+#ifdef CYRIUS_TARGET_LINUX
+# Every query of src/drm.cyr against the test's kernel and directory, with the freelist refusing after n more blocks:
+# how many of the five answered in full.
+fn dk_all(n, a): i64 {
+    var out = 0;
+    var dv: u8[72];
+    fl_fail_after(n);
+    var cards = sr_list_cards(a, &out);
+    fl_fail_after(n);
+    var nodes = sr_list_render_nodes(a, &out);
+    fl_fail_after(n);
+    var ct, c = sr_list_connectors("/dev/null", a, &out);
+    fl_fail_after(n);
+    var vt, v = sr_driver_version("/dev/null", a, &dv);
+    fl_fail_after(n);
+    var pt, p = sr_list_connectors("/dev/zero/none", a, &out);
+    fl_fail_after(0 - 1);
+    return (cards == 4) + (nodes == 2) + (is_ok(ct) == 1 && c == 3) + is_ok(vt) + (is_ok(pt) == 0);
+}
+#endif
+
+# The checks against that kernel, on Linux: agnodrm opens a character device, /dev/null here, before it asks.
+fn drm_fake(a) {
+    #ifdef CYRIUS_TARGET_LINUX
+    test_group("cyrius: list_connectors, against the test's own kernel");
+    _drm_ioctl_fn = &dk_ioctl;
+    var cs = 0;
+    var used = alloc_used();
+    var t, n = sr_list_connectors("/dev/null", fl_allocator(), &cs);
+    assert(is_ok(t) == 1 && n == 3, "Ok(3): the connector that went is left out");
+    assert_eq(alloc_used() - used, 0, "nothing on the bump heap");
+    if (is_ok(t) == 1 && n == 3) {
+        var c0: *SrConnectorSummary = conn(cs);
+        var c1: *SrConnectorSummary = conn(cs + 48);
+        var c2: *SrConnectorSummary = conn(cs + 96);
+        assert(c0.id == 77 && c1.id == 31 && c2.id == 12, "the ids in the kernel's order");
+        assert_streq(c0.connector_type, "Other(21)", "type 21: Other(21)");
+        assert_eq(c0.connector_type_len, 9, "its length 9");
+        assert_streq(c1.connector_type, "HDMIA", "type 11: HDMIA");
+        assert_streq(c2.connector_type, "EDP", "type 14: EDP");
+        assert(c0.connected == 0 && c1.connected == 1 && c2.connected == 0, "connected: only state 1");
+        assert(c1.mm_width == 530 && c1.mm_height == 300, "530 × 300 mm");
+        assert(c0.mm_width == 0 && c0.mm_height == 0, "0 × 0 when the display gives none");
+    }
+    _dk_fail = 0xC04064A0;
+    var ft, fv = sr_list_connectors("/dev/null", a, &cs);
+    assert(is_ok(ft) == 0 && fv == SR_ERR_DEVICE_REQUEST && cs == 0, "the resources refused: Err(DeviceRequest)");
+    _dk_fail = 0xC05064A7;
+    var gt, gv = sr_list_connectors("/dev/null", a, &cs);
+    assert(is_ok(gt) == 0 && gv == SR_ERR_DEVICE_REQUEST, "a connector refused: Err(DeviceRequest)");
+    _dk_fail = 0xC0406400;
+    var ht, hv = sr_list_connectors("/dev/null", a, &cs);
+    assert(is_ok(ht) == 0 && hv == SR_ERR_DEVICE_REQUEST, "no DRM device: Err(DeviceRequest)");
+    assert_eq(sr_supports_prime("/dev/null"), 0, "supports_prime: false for it");
+    _dk_fail = 0;
+    var dv: u8[72];
+    var vt, vv = sr_driver_version("/dev/null", a, &dv);
+    assert(is_ok(vt) == 1 && ver(&dv).major == 3 && ver(&dv).minor == 61 && ver(&dv).patchlevel == 0, "driver 3.61.0");
+    assert_streq(ver(&dv).name, "amdgpu", "amdgpu");
+    assert(ver(&dv).date_len == 0 && load8(ver(&dv).date) == 0, "an empty date");
+    _drm_ioctl_fn = 0;
+
+    test_group("cyrius: the lists are sorted by path, as Rust's");
+    sys_mkdir("build", 0x1ED);
+    sys_mkdir("build/dri", 0x1ED);
+    file_write_all("build/dri/card2", "x", 1);
+    file_write_all("build/dri/renderD129", "x", 1);
+    file_write_all("build/dri/card10", "x", 1);
+    file_write_all("build/dri/card0", "x", 1);
+    file_write_all("build/dri/renderD128", "x", 1);
+    file_write_all("build/dri/by-path", "x", 1);
+    file_write_all("build/dri/card1", "x", 1);
+    _drm_dri_dir = "build/dri/";
+    used = alloc_used();
+    var cards = 0;
+    var nodes = 0;
+    var nc = sr_list_cards(fl_allocator(), &cards);
+    var nn = sr_list_render_nodes(fl_allocator(), &nodes);
+    assert(nc == 4 && nn == 2, "four cards and two render nodes");
+    assert_eq(alloc_used() - used, 0, "nothing on the bump heap");
+    if (nc == 4 && nn == 2) {
+        assert_streq(card(cards).path, "build/dri/card0", "card0");
+        assert_streq(card(cards + 24).path, "build/dri/card1", "card1");
+        assert_streq(card(cards + 48).path, "build/dri/card10", "card10, before card2 in byte order");
+        assert_streq(card(cards + 72).path, "build/dri/card2", "card2");
+        assert_eq(card(cards).driver, 0, "a file that is no DRM device has no driver");
+        assert_streq(node(nodes).path, "build/dri/renderD128", "renderD128");
+        assert_streq(node(nodes + 16).path, "build/dri/renderD129", "renderD129");
+        assert_eq(node(nodes).path_len, 20, "its length 20");
+    }
+
+    test_group("cyrius: agnodrm's blocks are freed, also when the freelist runs out part of the way");
+    _drm_ioctl_fn = &dk_ioctl;
+    fl_poison_enable();
+    var live = fl_live_count();
+    var kept = 1;
+    var most = 0;
+    var i = 0;
+    while (i < 12) {
+        most = dk_all(i, a);
+        if (fl_live_count() != live) { kept = 0; }
+        i = i + 1;
+    }
+    assert_eq(kept, 1, "no block left behind, the freelist refusing after 0 … 11 of them");
+    assert_eq(most, 5, "with 11 blocks each query answers in full");
+    assert(dk_all(0, a) < 5, "with none it doesn't");
+    assert_eq(fl_poison_violations(), 0, "nothing freed twice or written past its end");
+    fl_poison_disable();
+    _drm_ioctl_fn = 0;
+
+    test_group("cyrius: a missing /dev/dri");
+    _drm_dri_dir = "build/no/such/dri/";
+    assert(sr_list_cards(a, &cards) == 0 && cards == 0, "no such directory: no cards");
+    assert(sr_list_render_nodes(a, &nodes) == 0 && nodes == 0, "and no render nodes");
+    _drm_dri_dir = 0;
+    #endif
+    return 0;
 }
 
 # The driver sysfs names for the card named name (its `device/driver` link's last component) into out, NUL-terminated:
@@ -188,6 +496,26 @@ fn main() {
     test_group("supports_prime_nonexistent_path");
     assert_eq(sr_supports_prime("/dev/dri/card999"), 0, "false");
 
+    test_group("list_render_nodes_returns_vec");
+    var nodes = 0;
+    var nn = sr_list_render_nodes(a, &nodes);
+    assert(nn >= 0 && (nn == 0) == (nodes == 0), "a list (maybe empty: no GPU, CI, wine)");
+
+    test_group("list_connectors_nonexistent_path");
+    var conns = 1;
+    var l0, l1 = sr_list_connectors("/dev/dri/card999", a, &conns);
+    assert(is_ok(l0) == 0 && l1 == SR_ERR_DEVICE_REQUEST && conns == 0, "Err(DeviceRequest)");
+
+    test_group("connector_summary_debug");
+    var sum: SrConnectorSummary;
+    sum.id = 42;
+    sum.connector_type = "HDMIA";
+    sum.connector_type_len = 5;
+    sum.connected = 1;
+    sum.mm_width = 530;
+    sum.mm_height = 300;
+    assert(streq(conn(&sum).connector_type, "HDMIA") == 1 && conn(&sum).id == 42, "HDMIA and 42 (Debug: the fields)");
+
     test_group("card_info_debug");
     var info: u8[24];
     var v: u8[72];
@@ -277,6 +605,56 @@ fn main() {
     assert_eq(agrees, 1, "driver_version reports what list_cards did");
     assert_eq(prime, 1, "PRIME is the kernel's DRM_CAP_PRIME (false when it doesn't answer); amdgpu has it");
     assert(opened <= n, "cards that opened: their drivers read");
+
+    test_group("cyrius: the render nodes and connectors are the kernel's (sysfs, uapi)");
+    var names: u8[4096];                                  # 64 names of 64 bytes
+    var ns = drm_sys_list("renderD", &names, 64);
+    var nodes_ok = nn == ns;
+    k = 0;
+    while (k < nn) {
+        var r: *SrRenderNode = node(nodes + k * 16);
+        var found = 0;
+        var j = 0;
+        while (j < ns) {
+            if (streq(&names + j * 64, r.path + 9) == 1) { found = 1; }
+            j = j + 1;
+        }
+        if (found == 0 || r.path_len != strlen(r.path) || memeq(r.path, "/dev/dri/renderD", 16) != 1) { nodes_ok = 0; }
+        k = k + 1;
+    }
+    assert_eq(nodes_ok, 1, "each render node is sysfs's, and as many");
+    var counts = 1;
+    var matched = 1;
+    k = 0;
+    while (k < n) {
+        var c3: *SrCardInfo = card(cards + k * 24);
+        var lt, nl = sr_list_connectors(c3.path, a, &conns);
+        k = k + 1;
+        if (is_ok(lt) != 1) {
+            # Refused only where no mode or capability ioctl is answered: a card that doesn't open, or qemu-user.
+            if (drm_opens(c3.path) == 1 && c3.driver != 0 && drm_uapi_prime(c3.path, &names) == 1) { counts = 0; }
+            continue;
+        }
+        var prefix: u8[64];
+        memcpy(&prefix, c3.path + 9, c3.path_len - 9);
+        store16(&prefix + c3.path_len - 9, 45);           # "cardN-"
+        var total = drm_sys_list(&prefix, &names, 64);
+        var hidden = 0;
+        var i = 0;
+        while (i < total) {
+            if (memeq(&names + i * 64 + c3.path_len - 8, "Writeback", 9) == 1) { hidden = hidden + 1; }
+            i = i + 1;
+        }
+        if (nl != total - hidden) { counts = 0; }
+        i = 0;
+        while (i < nl) {
+            if (drm_conn_in_sys(conn(conns + i * 48), c3.path, &names, total) != 1) { matched = 0; }
+            i = i + 1;
+        }
+    }
+    assert_eq(counts, 1, "each card that opens has as many connectors as its sysfs entries");
+    assert_eq(matched, 1, "each connector's id, type and state are its entry's, its size the uapi's");
+    drm_fake(a);
     return assert_summary();
 }
 

@@ -1,0 +1,135 @@
+# arena.cyr — the decode arenas of the JSON and glTF readers (src/json.cyr, src/gltf.cyr): a growing bump arena on the
+# freelist, seen as a stdlib Allocator.
+#
+# A reader keeps its arena between calls, in module state. The stdlib's arenas take their blocks from `alloc()`, so one
+# made while a consumer has an allocation scope open (`alloc_push`, cyrius 6.7.19), or grown inside one, dies with that
+# scope while the module still points at it, and `alloc_reset()` takes every one back. A freelist block is the module's
+# until fl_free, whatever scope is open.
+#
+# The record (80 bytes, static storage of the reader's): the Allocator's five words, then the first chunk, the current
+# one, its next free byte and its end, and the next chunk's capacity. A chunk is a freelist block: the next chunk, its
+# capacity, then its bytes. Not thread-safe, as the readers aren't.
+
+const _SR_AR_FIRST = 40;
+const _SR_AR_CUR = 48;
+const _SR_AR_PTR = 56;
+const _SR_AR_END = 64;
+const _SR_AR_CAP = 72;
+const _SR_AR_CAP_MAX = 67108864;        # chunks double in capacity up to 64 MiB (a larger request gets its own size)
+const _SR_AR_SIZE_MAX = 0x3FFFFFFFFFFF; # a larger request is refused: no sum below overflows
+
+# Makes the chunk c the current one of ar.
+fn _sr_ar_use(ar, c) {
+    store64(ar + _SR_AR_CUR, c);
+    store64(ar + _SR_AR_PTR, c + 16);
+    store64(ar + _SR_AR_END, c + 16 + load64(c + 8));
+    return ar;
+}
+
+# Moves ar on to a chunk of at least size bytes: the first later one that has them, else a new one after the current.
+# 1, or 0 when the freelist refuses it.
+fn _sr_ar_grow(ar, size): i64 {
+    var cur = load64(ar + _SR_AR_CUR);
+    if (cur != 0) {
+        var c = load64(cur);
+        while (c != 0) {
+            if (load64(c + 8) >= size) {
+                _sr_ar_use(ar, c);
+                return 1;
+            }
+            c = load64(c);
+        }
+    }
+    var cap = load64(ar + _SR_AR_CAP);
+    if (cap < _SR_AR_CAP_MAX) { store64(ar + _SR_AR_CAP, cap * 2); }
+    if (cap < size) { cap = size; }
+    var n = fl_alloc(cap + 16);
+    if (n == 0) { return 0; }
+    store64(n, 0);
+    store64(n + 8, cap);
+    if (cur == 0) {
+        store64(ar + _SR_AR_FIRST, n);
+    } else {
+        store64(n, load64(cur));
+        store64(cur, n);
+    }
+    _sr_ar_use(ar, n);
+    return 1;
+}
+
+# alloc_fn: size bytes of ar, 8-byte aligned, or 0.
+fn _sr_ar_alloc(ar, size): i64 {
+    if (size <= 0 || size > _SR_AR_SIZE_MAX) { return 0; }
+    var s = (size + 7) & (0 - 8);
+    var p = load64(ar + _SR_AR_PTR);
+    if (p + s > load64(ar + _SR_AR_END)) {
+        if (_sr_ar_grow(ar, s) == 0) { return 0; }
+        p = load64(ar + _SR_AR_PTR);
+    }
+    store64(ar + _SR_AR_PTR, p + s);
+    return p;
+}
+
+# realloc_fn: the last block grows in place while its chunk has room; any other is copied to a new one.
+fn _sr_ar_realloc(ar, old, old_size, new_size): i64 {
+    if (new_size <= 0 || new_size > _SR_AR_SIZE_MAX) { return 0; }
+    if (old != 0 && old + ((old_size + 7) & (0 - 8)) == load64(ar + _SR_AR_PTR)) {
+        var e = old + ((new_size + 7) & (0 - 8));
+        if (e <= load64(ar + _SR_AR_END)) {
+            store64(ar + _SR_AR_PTR, e);
+            return old;
+        }
+    }
+    var p = _sr_ar_alloc(ar, new_size);
+    if (p == 0 || old == 0) { return p; }
+    var n = old_size;
+    if (new_size < n) { n = new_size; }
+    if (n > 0) { memcpy(p, old, n); }
+    return p;
+}
+
+# free_fn: nothing: the arena's blocks go together.
+fn _sr_ar_free(ar, p): i64 {
+    return 0;
+}
+
+# reset_fn: every block of ar given up, its chunks kept for the next document.
+fn _sr_ar_reset(ar): i64 {
+    if (load64(ar + _SR_AR_FIRST) != 0) { _sr_ar_use(ar, load64(ar + _SR_AR_FIRST)); }
+    return 0;
+}
+
+# The record at ar (80 bytes, zero at first) as an Allocator, its first chunk to be cap bytes: ar.
+fn _sr_ar_open(ar, cap) {
+    if (load64(ar + _SR_AR_CAP) == 0) { store64(ar + _SR_AR_CAP, cap); }
+    store64(ar, &_sr_ar_alloc);
+    store64(ar + 8, &_sr_ar_realloc);
+    store64(ar + 16, &_sr_ar_free);
+    store64(ar + 24, &_sr_ar_reset);
+    store64(ar + 32, ar);
+    return ar;
+}
+
+# The bytes ar's chunks hold.
+#must_use
+fn _sr_ar_total(ar): i64 {
+    var c = load64(ar + _SR_AR_FIRST);
+    var t = 0;
+    while (c != 0) {
+        t = t + load64(c + 8);
+        c = load64(c);
+    }
+    return t;
+}
+
+# Gives ar's chunks back to the freelist and clears its record.
+fn _sr_ar_close(ar) {
+    var c = load64(ar + _SR_AR_FIRST);
+    while (c != 0) {
+        var n = load64(c);
+        fl_free(c);
+        c = n;
+    }
+    memset(ar, 0, 80);
+    return 0;
+}

@@ -4,14 +4,14 @@
 # **OPTIONAL**, as Rust gates them behind `optics`: bundled by the `[lib.optics]` profile after src/color_optics.cyr,
 # which includes prakash.
 #
-# Rust calls prakash 1.2.0's `ior_to_f0` and `integrate_brdf_lut`; Cyrius prakash 2.15.2 changed both (ADR 0002 #27).
-# - **The LUT is prakash 2.15.2's** (`pbr_integrate_brdf_lut`, adopted): the split sum is image-based lighting, and
-#   2.15.2 uses its geometry remap (k = α/2), where 1.2.0 used the direct-lighting one (k = (r + 1)²/8). The bytes
-#   differ from Rust 1.2.0's on about 3 in 4, by up to 229; those rows are class R, checked against an independent
-#   evaluation of 2.15.2's formula (tests/golden/pbr_optics.r.tsv).
-# - **F0 stays 1.2.0's formula** (`_sr_ior_to_f0`): 2.15.2's `pbr_ior_to_f0` returns NaN for an index of refraction
-#   that is not finite and positive, where 1.2.0 (and Rust's `from_ior`) compute ((1 − n)/(1 + n))² for any n.
-#   Otherwise the two agree.
+# Rust calls prakash 1.2.0's `ior_to_f0` and `integrate_brdf_lut`; Cyrius prakash changed both (ADR 0002 #27).
+# - **The LUT is prakash's** (`pbr_integrate_brdf_lut`, adopted): the split sum is image-based lighting, and Cyrius
+#   prakash uses its geometry remap (k = α/2), where Rust's 1.2.0 used the direct-lighting one (k = (r + 1)²/8).
+#   About 3 bytes in 4 differ from Rust soorat's, by up to 229. The corpus holds each byte of prakash's formula at
+#   its exact value, evaluated independently (class A, ADR 0002 #60; tests/golden/pbr_optics.tsv).
+# - **F0 stays 1.2.0's formula** (`_sr_ior_to_f0`): Cyrius prakash's `pbr_ior_to_f0` returns NaN for an index of
+#   refraction that is not finite and positive, where 1.2.0 (and Rust's `from_ior`) compute ((1 − n)/(1 + n))² for
+#   any n. Otherwise the two are the same formula; soorat's rounds once.
 #
 # Both are prakash's typed f64 results passed through soorat's own step, so each is correct at prakash's correct value
 # (ADR 0003's composition rule): F0 rounded once to f64, then narrowed; a LUT byte the exact quantization of the f64.
@@ -127,8 +127,8 @@ fn _sr_ior_to_f0(ior): i64 {
     var fl: f64 = f - eb;
     var fh: f64 = f + eb;
     if (f32_from(fl) == f32_from(fh)) { return f; }
-    var s, se = _sr_km_two_sum(one, zero - x);    # 1 − n and 1 + n exactly (their f64s are sv and dv)
-    var d, de = _sr_km_two_sum(one, x);
+    var s, se = _gcr_two_sum(one, zero - x);    # 1 − n and 1 + n exactly (their f64s are sv and dv)
+    var d, de = _gcr_two_sum(one, x);
     return _sr_f0_exact(s, se, d, de, f);
 }
 
@@ -155,7 +155,7 @@ fn _sr_lut_q8(v: f64): i64 {
     if (x > one) { x = one; }
     var k: f64 = 255.0;
     var h: f64 = 0.5;
-    var y, e = _sr_km_two_prod(x, k);
+    var y, e = _gcr_two_prod(x, k);
     var fl: f64 = f64_floor(y);
     var r = f64_to(fl);
     var frac: f64 = y - fl;
@@ -165,7 +165,7 @@ fn _sr_lut_q8(v: f64): i64 {
 
 # The size × size BRDF integration LUT (RGBA8: red the scale, green the bias, blue 0, alpha 255), samples samples a
 # texel, row y at roughness (y + 0.5)/size and column x at n·v (x + 0.5)/size: size²·4 bytes from the allocator a, or
-# 0 when the allocation fails. Mirrors `generate_brdf_lut`, with prakash 2.15.2's integration (samples 0 gives
+# 0 when the allocation fails. Mirrors `generate_brdf_lut`, with prakash's integration (samples 0 gives
 # (0, 0, 0, 255) texels, as Rust's NaN did).
 fn sr_generate_brdf_lut(size, samples, a): i64 {
     var s = size & 0xFFFFFFFF;

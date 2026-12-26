@@ -11,8 +11,8 @@
 # - HdrFramebuffer's clamp and resize, and the bloom pipeline's and post pipeline's objects.
 # - **SSAO** (M8 part b): class G's flat plane (ADR 0003 #7's M8 decision): a depth of ½ and the normal (0, 0, 1) give
 #   an occlusion of exactly 0 whatever the sample hash returns (gen_post.py's docstring), so every pixel holds 1 within
-#   an f16 step. And Rust's `post_processing_and_debug_pipelines_build_and_run`, its R8Unorm SSAO target Rgba8 here:
-#   mabda has no single-channel format (L30).
+#   an f16 step, into Rgba16Float, R16Float and R8Unorm targets. And Rust's
+#   `post_processing_and_debug_pipelines_build_and_run`, with its R8Unorm SSAO target.
 
 include "tests/lib.cyr"
 include "src/compute.cyr"
@@ -309,6 +309,39 @@ fn gpp_uniform16(h): i64 {
     return fb;
 }
 
+# The flat plane's occlusion (gpp_ssao_scene's inputs) rendered into a 16 × 16 target of the single-channel format fmt,
+# size bytes a texel (R8Unorm 1, R16Float 2): the number of pixels that don't hold 1 (R8Unorm: 255, as 1 less an f16
+# step still rounds to it; R16Float: within the scene's range), or −1 when a call is refused.
+fn gpp_ssao_single(fmt, size, depth, normals, ds, ns, u): i64 {
+    var ctx = _gpp_ctx;
+    var target = gpu_render_target_create(ctx, 16, 16, fmt, 1);
+    var st, sp = SrSsaoPipeline_new(ctx, fmt);
+    if (target == 0 || is_ok(st) != 1) { return 0 - 1; }
+    var bt, bg = SrSsaoPipeline_create_bind_group(sp, ctx, load64(depth), ds, load64(normals), ns);
+    if (is_ok(bt) != 1 || SrSsaoPipeline_update_uniforms(sp, ctx, u) != 0) { return 0 - 1; }
+    if (SrSsaoPipeline_render(sp, ctx, target, bg) != 0) { return 0 - 1; }
+    var got: u8[512];
+    memset(&got, 0x55, 512);
+    if (gpu_render_target_read(ctx, target, &got, 256 * size) != 0) { return 0 - 1; }
+    var r: u8[64];
+    gpo_range(6, 1, &r);
+    var bad = 0;
+    var i = 0;
+    while (i < 256) {
+        if (size == 1) {
+            if (load8(&got + i) != 255) { bad = bad + 1; }
+        } else {
+            var k = gpp_key(load16(&got + i * 2));
+            if (k < gpp_key(load64(&r)) || k > gpp_key(load64(&r + 8))) { bad = bad + 1; }
+        }
+        i = i + 1;
+    }
+    gpu_bind_group_release(ctx, bg);
+    SrSsaoPipeline_drop(ctx, sp);
+    gpu_render_target_release(ctx, target);
+    return bad;
+}
+
 # Class G: SSAO's flat plane (the header).
 fn gpp_ssao_scene() {
     var ctx = _gpp_ctx;
@@ -348,6 +381,10 @@ fn gpp_ssao_scene() {
     }
     assert_eq(bad, 0, "all 256 pixels, all four channels");
     assert(gpp_clean() == 1, "no error");
+    assert_eq(gpp_ssao_single(MABDA_TEXFMT_R8, 1, depth, normals, ds, ns, &u), 0, "R8Unorm: all 256 pixels 255");
+    assert_eq(gpp_ssao_single(MABDA_TEXFMT_R16F, 2, depth, normals, ds, ns, &u), 0,
+      "R16Float: all 256 pixels 1 within an f16 step");
+    assert(gpp_clean() == 1, "no error");
     gpu_bind_group_release(ctx, bg);
     SrSsaoPipeline_drop(ctx, sp);
     SrDepthBuffer_drop(ctx, depth);
@@ -356,7 +393,7 @@ fn gpp_ssao_scene() {
     return 0;
 }
 
-# Rust's `post_processing_and_debug_pipelines_build_and_run` (the header: its R8Unorm target Rgba8 here, L30).
+# Rust's `post_processing_and_debug_pipelines_build_and_run`.
 fn gpp_rust_pipelines() {
     var ctx = _gpp_ctx;
     test_group("post_processing_and_debug_pipelines_build_and_run");
@@ -396,7 +433,7 @@ fn gpp_rust_pipelines() {
     assert_eq(SrBloomPipeline_render(bloom, ctx, &tg), 0, "bloom render");
 
     # SSAO reads a (now sampleable) depth buffer.
-    var st, ssao = SrSsaoPipeline_new(ctx, MABDA_TEXFMT_RGBA8);
+    var st, ssao = SrSsaoPipeline_new(ctx, MABDA_TEXFMT_R8);
     var depth = SrDepthBuffer_new(ctx, 16, 16);
     var normals = SrHdrFramebuffer_new(ctx, 16, 16);
     var sampler = sr_create_default_sampler(ctx);
@@ -405,7 +442,7 @@ fn gpp_rust_pipelines() {
     var gt, ssao_bg = SrSsaoPipeline_create_bind_group(ssao, ctx, load64(depth), sampler, load64(normals),
       load64(normals + 8));
     assert(is_ok(gt) == 1, "the SSAO bind group");
-    var ao = gpu_render_target_create(ctx, 16, 16, MABDA_TEXFMT_RGBA8, 1);
+    var ao = gpu_render_target_create(ctx, 16, 16, MABDA_TEXFMT_R8, 1);
     var su: u8[144];
     assert_eq(SrSsaoPipeline_update_uniforms(ssao, ctx, SrSsaoUniforms_default(&su)), 0, "SSAO uniforms");
     assert_eq(SrSsaoPipeline_render(ssao, ctx, ao, ssao_bg), 0, "SSAO render");
@@ -438,6 +475,58 @@ fn gpp_rust_pipelines() {
     return 0;
 }
 
+# n rounds of every pipeline of this program made and dropped, and a texture bind group: 1 when each was made.
+fn gpp_make_all(n, t, layout): i64 {
+    var ctx = _gpp_ctx;
+    var i = 0;
+    while (i < n) {
+        var a, sprite = SrSpritePipeline_new(ctx, MABDA_TEXFMT_RGBA8);
+        var b, mesh = SrMeshPipeline_new(ctx, MABDA_TEXFMT_RGBA8);
+        var c, line = SrLinePipeline_new(ctx, MABDA_TEXFMT_RGBA8);
+        var d, shadow = SrShadowPipeline_new(ctx);
+        var e, post = SrPostProcessPipeline_new(ctx, MABDA_TEXFMT_RGBA8);
+        var f, ssao = SrSsaoPipeline_new(ctx, MABDA_TEXFMT_R8);
+        var bloom = SrBloomPipeline_new(ctx, SR_HDR_FRAMEBUFFER_FORMAT);
+        var group = SrTexture_bind_group(t, ctx, layout);
+        if (is_ok(a) + is_ok(b) + is_ok(c) + is_ok(d) + is_ok(e) + is_ok(f) != 6 || bloom == 0 || group == 0) {
+            return 0;
+        }
+        SrSpritePipeline_drop(ctx, sprite);
+        SrMeshPipeline_drop(ctx, mesh);
+        SrLinePipeline_drop(ctx, line);
+        SrShadowPipeline_drop(ctx, shadow);
+        SrPostProcessPipeline_drop(ctx, post);
+        SrSsaoPipeline_drop(ctx, ssao);
+        SrBloomPipeline_drop(ctx, bloom);
+        gpu_bind_group_release(ctx, group);
+        i = i + 1;
+    }
+    return 1;
+}
+
+# mabda's descriptors (`gpu_*_new`) come from the bump heap and are reused once given back, after a few are queued
+# (its quarantine of 16): after 20 rounds, 10 more take nothing from the heap.
+fn gpp_no_growth() {
+    test_group("cyrius: a pipeline or bind group made and dropped leaves nothing on the bump heap");
+    var ctx = _gpp_ctx;
+    var texel[8];
+    store64(&texel, 0xFFFFFFFF);
+    var tt, t = SrTexture_from_rgba(ctx, &texel, 4, 1, 1);
+    var st, sprite = SrSpritePipeline_new(ctx, MABDA_TEXFMT_RGBA8);
+    assert(is_ok(tt) == 1 && is_ok(st) == 1, "a texture and the sprite pipeline's texture layout");
+    if (is_ok(tt) != 1 || is_ok(st) != 1) { return 0; }
+    var lt, layout = SrSpritePipeline_texture_bind_group_layout(sprite);
+    assert(is_ok(lt) == 1, "the layout");
+    assert_eq(gpp_make_all(20, t, layout), 1, "20 rounds of seven pipelines and a texture's bind group");
+    var used = alloc_used();
+    assert_eq(gpp_make_all(10, t, layout), 1, "10 more");
+    assert_eq(alloc_used() - used, 0, "no bump-heap growth");
+    assert(gpp_clean() == 1, "no error");
+    SrSpritePipeline_drop(ctx, sprite);
+    SrTexture_drop(ctx, t);
+    return 0;
+}
+
 # The launcher's entry. Exit code: failed assertions, or 77 without an adapter.
 fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
     wgpu_ffi_init_table(fn_table_ptr);
@@ -458,6 +547,7 @@ fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
     gpp_framebuffer();
     gpp_ssao_scene();
     gpp_rust_pipelines();
+    gpp_no_growth();
     gpu_context_release(ctx);
     return assert_summary();
 }

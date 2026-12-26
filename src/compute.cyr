@@ -1,12 +1,12 @@
 # compute.cyr — Rust 1.2.0's src/compute.rs (M6 part a): the storage-buffer helpers soorat adds to mabda's compute API.
 #
-# **OPTIONAL**: the GPU half is the `[lib.gpu]` profile (ADR 0002 #63), so this file includes mabda 4.5.1 itself, after
+# **OPTIONAL**: the GPU half is the `[lib.gpu]` profile (ADR 0002 #63), so this file includes mabda itself, after
 # the three leaves mabda's README names, in its order. It is the profile's first GPU file; the later ones include the
 # same four, which compile once.
 #
 # **Re-exports.** Rust re-exports mabda 1.0's ComputePipeline, PingPongBuffer, validate_dispatch, workgroups_1d and
 # workgroups_2d. Cyrius has one namespace, so soorat re-exports nothing, as for GpuContext (ADR 0002 #3): a consumer
-# calls mabda 4.5.1's own (`compute_pipeline_new`, `ping_pong_new`, `validate_dispatch(x, y, z, max_per_dim)`,
+# calls mabda's own (`compute_pipeline_new`, `ping_pong_new`, `validate_dispatch(x, y, z, max_per_dim)`,
 # `workgroups_1d`, `workgroups_2d(dst, w, h, wg_x, wg_y)`). Two differences are mabda's: a workgroup size of 0 gives 0
 # workgroups where Rust's `div_ceil` panics, and validate_dispatch takes the device's
 # max_compute_workgroups_per_dimension instead of its Limits (tests/compute.tcyr pins both).

@@ -126,8 +126,7 @@ fn _sr_fullscreen_pipeline(ctx, m, fs, fmt, l0, l1): i64 {
     if (rc == 0) { rc = gpu_pipeline_desc_target(d, fmt, GPU_BLEND_NONE, GPU_WRITE_ALL); }
     if (rc == 0) { rc = gpu_pipeline_desc_bind_group_layout(d, 0, l0); }
     if (rc == 0 && l1 != 0) { rc = gpu_pipeline_desc_bind_group_layout(d, 1, l1); }
-    if (rc != 0) { return 0; }
-    return gpu_render_pipeline_create_desc(ctx, d);
+    return _sr_render_pipeline_create(ctx, d, rc);
 }
 
 # The layout of a pass input: a filterable 2D texture at binding 0 and a filtering sampler at 1, and, when with_uniform
@@ -138,7 +137,7 @@ fn _sr_input_layout(ctx, with_uniform): i64 {
     gpu_bgl_texture(l, 0, GPU_STAGE_FRAGMENT, GPU_SAMPLE_FLOAT, GPU_VIEW_2D, 0);
     gpu_bgl_sampler(l, 1, GPU_STAGE_FRAGMENT, GPU_SAMPLER_FILTERING);
     if (with_uniform == 1) { gpu_bgl_uniform(l, 2, GPU_STAGE_FRAGMENT, 0, 0); }
-    return gpu_bind_group_layout_create(ctx, l);
+    return _sr_layout_create(ctx, l);
 }
 
 # A bind group in layout of the texture view and sampler at bindings 0 and 1, and the uniform buffer ub at 2 unless 0.
@@ -149,7 +148,7 @@ fn _sr_input_group(ctx, layout, view, sampler, ub): i64 {
     gpu_bg_texture(g, 0, view);
     gpu_bg_sampler(g, 1, sampler);
     if (ub != 0) { gpu_bg_buffer(g, 2, ub, 0, 0); }
-    return gpu_bind_group_create(ctx, g);
+    return _sr_group_create(ctx, g);
 }
 
 # ── BloomPipeline ────────────────────────────────────────────────────────────────────
@@ -161,8 +160,8 @@ struct SrBloomTargets {
 }
 
 # The bloom pipeline: the threshold, horizontal-blur and vertical-blur pipelines, the bloom uniforms' buffer, the bind
-# group layout the three share, and the pass descriptor `render` fills (`gpu_pass_desc_new`'s, from the stdlib's alloc,
-# which never frees). Mirrors `BloomPipeline`.
+# group layout the three share, and the pass descriptor `render` fills (`gpu_pass_desc_new`'s). Mirrors
+# `BloomPipeline`.
 struct SrBloomPipeline { threshold_pipeline; blur_h_pipeline; blur_v_pipeline; uniform_buffer; layout; pass_desc; }
 
 # Releases what p holds that is not 0, then p itself.
@@ -174,6 +173,7 @@ fn _sr_blp_free(ctx, p) {
     }
     if (load64(p + 24) != 0) { gpu_buffer_release(ctx, load64(p + 24)); }
     if (load64(p + 32) != 0) { gpu_bind_group_layout_release(ctx, load64(p + 32)); }
+    gpu_pass_desc_free(load64(p + 40));
     fl_free(p);
     return 0;
 }

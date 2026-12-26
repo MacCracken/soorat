@@ -1,0 +1,83 @@
+# bridges.tcyr — soorat's library bridges in one program: a consumer may take the `optics`, `physics-debug`,
+# `acoustics`, `thermo`, `gpu`, `ranga`, `screenshot` and `drm` features together. hisab before 3.6.0 defined
+# `srgb_to_linear`, `linear_to_srgb`, `premultiply_alpha` and `unpremultiply_alpha`, as ranga does, so `ranga` or
+# `screenshot` didn't compile beside `acoustics` or `thermo`, and where only one definition was kept the other library's
+# callers got the wrong function. Here each library answers through its own.
+#
+# `fluids` is left out for its warning only: goonj and pravash each keep `logging_init` as an alias of their own
+# prefixed function, and the compiler reports a name defined twice. No code of either library, or of soorat's, calls it.
+
+include "tests/lib.cyr"
+include "src/compute.cyr"
+include "src/texture.cyr"
+include "src/sprite_pipeline.cyr"
+include "src/mesh_pipeline.cyr"
+include "src/shadow.cyr"
+include "src/environment.cyr"
+include "src/hdr.cyr"
+include "src/postprocess.cyr"
+include "src/ssao.cyr"
+include "src/gpu_particles.cyr"
+include "src/selah_enc.cyr"
+include "src/screenshot.cyr"
+include "src/screenshot_selah.cyr"
+include "src/texture_ranga.cyr"
+include "src/color_optics.cyr"
+include "src/pbr_optics.cyr"
+include "src/debug_collider.cyr"
+include "src/acoustic_render.cyr"
+include "src/thermo_render.cyr"
+include "src/drm.cyr"
+include "tests/support.cyr"
+
+# |a − b| ≤ eps, all f64: 1 or 0.
+fn br_near(a: f64, b: f64, eps: f64): i64 {
+    var d: f64 = a - b;
+    if (d < 0.0) { d = 0.0 - d; }
+    return d <= eps;
+}
+
+# Runs the bridge tests.
+fn main() {
+    alloc_init();
+
+    # IEC 61966-2-1: ((128/255 + 0.055) / 1.055)^2.4 = 0.2158605001138992…
+    test_group("the sRGB functions of ranga and hisab");
+    var want: f64 = 0.2158605001138992;
+    var c: f64 = 128.0 / 255.0;
+    var rl: f64 = f32_to(srgb_to_linear(128));
+    assert_eq(br_near(rl, want, 0.0000001), 1, "ranga: the byte 128");
+    assert_eq(linear_to_srgb(srgb_to_linear(128)), 128, "ranga: and back");
+    var hl: f64 = hisab_srgb_to_linear(c);
+    assert_eq(br_near(hl, want, 0.000000000000001), 1, "hisab: 128/255");
+    var hs: f64 = hisab_linear_to_srgb(hl);
+    assert_eq(br_near(hs, c, 0.000000000000001), 1, "hisab: and back");
+
+    test_group("the alpha functions");
+    var err = 0;
+    var pb = pixel_buffer_zeroed(1, 1, PF_RGBA8, &err);
+    assert(pb != 0, "a 1 × 1 RGBA8 buffer");
+    store32(pixel_buffer_data(pb), 0x80FF80FF);           # (255, 128, 255, 128)
+    assert_eq(premultiply_alpha(pb), 0, "ranga premultiplies it");
+    assert_eq(load32(pixel_buffer_data(pb)), 0x80804080, "(128, 64, 128, 128): 255·128/255, 128·128/255 rounded");
+
+    test_group("a bridge of each");
+    var col: u8[16];
+    sr_visualization_heat_map(0x3F800000, &col);
+    assert(load32(&col) == 0x3F800000 && load32(&col + 4) == 0, "acoustics: the heat map's hot end is red");
+    SrColor_from_temperature(0x45CB2000, &col);          # 6,500 K
+    assert(_sr_f32_le(0x3F666666, load32(&col)) == 1, "optics: 6,500 K is near white (red ≥ 0.9)");
+    assert_eq(sr_supports_prime("/dev/dri/card999"), 0, "drm: no such card");
+    var px: u8[16];
+    memset(&px, 0x7F, 16);
+    var len = 0;
+    var et, png = sr_encode_pixels(2, 2, &px, 16, SR_SCREENSHOT_FORMAT_PNG, &len);
+    var an = 0;
+    var at, ann = sr_annotate_capture(png, len, vec_new(), SR_SCREENSHOT_FORMAT_PNG, &an);
+    assert(is_ok(et) == 1 && is_ok(at) == 1 && an > 0, "screenshot: selah re-encodes a PNG of soorat's");
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

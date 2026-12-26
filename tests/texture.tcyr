@@ -11,6 +11,23 @@ include "src/compute.cyr"
 include "src/texture.cyr"
 include "tests/support.cyr"
 
+# A context whose backend answers one question, the device's limits (t_limits), or none.
+var _tx_ctx: u8[GPU_CONTEXT_SIZE];
+var _tx_be: u8[BACKEND_SIZE];
+var _tx_side = 0;
+
+# The backend's device-limits slot: max_texture_dimension_2d is _tx_side.
+fn t_limits(ctx, caps): i64 {
+    store64(caps + 32, _tx_side);
+    return 0;
+}
+
+# _sr_max_texture_side on a device whose max_texture_dimension_2d is side.
+fn t_side(side): i64 {
+    _tx_side = side;
+    return _sr_max_texture_side(&_tx_ctx);
+}
+
 # The n bytes written as 2n lowercase hex digits at hex, into dst.
 fn t_unhex(dst, hex, n) {
     var i = 0;
@@ -113,19 +130,41 @@ fn main() {
     var t5, v5 = SrTexture_from_rgba_linear(0, &px, 20, 2, 2, 0);
     assert(is_err_result(t5) == 1 && v5 == SR_ERR_TEXTURE, "20 bytes for 2 x 2");
 
+    test_group("cyrius: the texture limit is the device's, at most mabda's 8192");
+    memset(&_tx_ctx, 0, GPU_CONTEXT_SIZE);
+    memset(&_tx_be, 0, BACKEND_SIZE);
+    store64(&_tx_ctx + 32, &_tx_be);
+    assert_eq(gpu_ctx_backend(&_tx_ctx), &_tx_be, "the context's backend");
+    gpu_error_clear();
+    assert_eq(_sr_max_texture_side(&_tx_ctx), 8192, "a backend that reports no limits: 8192");
+    assert_eq(gpu_last_error(), GPU_ERR_NONE, "and no error left behind");
+    backend_set_slot(&_tx_be, BACKEND_SLOT_DEVICE_LIMITS, &t_limits);
+    assert_eq(t_side(2048), 2048, "a device limited to 2048");
+    assert_eq(t_side(8191), 8191, "one under mabda's bound");
+    assert_eq(t_side(8193), 8192, "one over it");
+    assert_eq(t_side(16384), 8192, "16384: mabda refuses a side past 8192");
+    assert_eq(t_side(0), 8192, "0: not a limit");
+    # mabda gives its record's size no name, so a mabda with a larger one must fail here, not write past the 136 bytes.
+    var heap = alloc_used();
+    gpu_caps_new();
+    assert_eq(alloc_used() - heap, 136, "the capabilities record is 136 bytes, as _sr_max_texture_side has it");
+    _tx_side = 2;
+    var d1, dv1 = SrTexture_from_rgba_with_sampler(&_tx_ctx, &px, 12, 3, 1, 0);
+    assert(is_err_result(d1) == 1 && dv1 == SR_ERR_TEXTURE, "3 x 1 on a device limited to 2");
+
     # 2.0.1 audit H2: the decode went through chitra's allocator 0, the global bump, which chitra_image_free can't free.
     test_group("cyrius: a decode's memory comes back");
     var png = alloc(80);
     t_unhex(png, "89504e470d0a1a0a0000000d4948445200000002000000010806000000f4227f8a0000000e", 37);
     t_unhex(png + 37, "49444154789c63f8cfc000420d000f7a037e77e97f970000000049454e44ae426082", 34);
-    var img = _sr_texture_decode(png, 71);
+    var img = _sr_texture_decode(png, 71, 8192);
     assert(img != 0 && chitra_image_width(img) == 2 && chitra_image_height(img) == 1, "a 2 x 1 PNG decodes");
     chitra_image_free(img);
     var used = alloc_used();
     var r = 0;
     var ok = 1;
     while (r < 100) {
-        var im = _sr_texture_decode(png, 71);
+        var im = _sr_texture_decode(png, 71, 8192);
         if (im == 0) { ok = 0; }
         chitra_image_free(im);
         r = r + 1;

@@ -107,6 +107,36 @@ fn ss_same_file(path, b, n): i64 {
     return memeq(f, b, n);
 }
 
+# side × side RGBA8 pixels of noise (Marsaglia's xorshift64, the triple 13, 7, 17), which no filter or compressor can
+# shorten, encoded as PNG: 1 when chitra decodes the same pixels.
+fn ss_noise(side): i64 {
+    var n = side * side * 4;
+    var px = fl_alloc(n);
+    if (px == 0) { return 0; }
+    var x = 0x9E3779B97F4A7C15;
+    var i = 0;
+    while (i < n) {
+        x = x ^ (x << 13);
+        x = x ^ (x >> 7);
+        x = x ^ (x << 17);
+        store8(px + i, x >> 32);
+        i = i + 1;
+    }
+    var len = 0;
+    var same = 0;
+    var t, png = sr_encode_pixels(side, side, px, n, SR_SCREENSHOT_FORMAT_PNG, &len);
+    if (is_ok(t) == 1) {
+        var img = _sr_texture_decode(png, len, side);
+        if (img != 0 && chitra_image_width(img) == side && chitra_image_height(img) == side) {
+            same = memeq(chitra_image_pixels(img), px, n);
+        }
+        chitra_image_free(img);
+        fl_free(png);
+    }
+    fl_free(px);
+    return same;
+}
+
 # Runs the ported tests and soorat's own.
 fn main() {
     alloc_init();
@@ -201,6 +231,14 @@ fn main() {
     }
     assert_eq(fixtures, 1, "8 patterns × 3 formats byte for byte; JPEG the encoder's own output at quality 75");
     assert_eq(decoded, 1, "chitra: PNG and BMP back to the pattern exactly, JPEG to its size");
+
+    # 2.0.1 refused the last three: the PNG encoder gave the compressor too small a buffer for them.
+    test_group("cyrius: a frame that doesn't compress is encoded as PNG, and chitra decodes the same pixels");
+    assert_eq(ss_noise(1), 1, "1 × 1");
+    assert_eq(ss_noise(64), 1, "64 × 64");
+    assert_eq(ss_noise(65), 1, "65 × 65");
+    assert_eq(ss_noise(200), 1, "200 × 200");
+    assert_eq(ss_noise(512), 1, "512 × 512");
 
     test_group("cyrius: the refusals");
     var o0, o1 = sr_encode_pixels(0xFFFFFFFF, 0xFFFFFFFF, &px, 0, SR_SCREENSHOT_FORMAT_PNG, &len);

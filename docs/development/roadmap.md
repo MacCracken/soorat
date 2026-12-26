@@ -3,7 +3,8 @@
 > **Soorat** (Arabic/Urdu: صورت — form, image, appearance) — GPU rendering engine for the Kiran game engine and AGNOS ecosystem.
 
 **Where it stands.** soorat 2.0 is the Cyrius port, released 2026-12-04 as 2.0.0; 2.0.1 is its first P(-1) audit
-and the audit's repairs. The Rust crate is frozen at 1.2.0 in `rust-old/`, the functionality reference (ADR 0003).
+and the audit's repairs; 2.1.0 moved to cyrius 6.7.24 and to the dependencies that answered soorat's requests, retired
+the stand-ins those had needed, and completed the `drm` surface. The Rust crate is frozen at 1.2.0 in `rust-old/`, the functionality reference (ADR 0003).
 What is done lives in the CHANGELOG (Rust's 1.x releases, and 2.0.0's summary) and in
 [port-log.md](port-log.md) (the port's milestones); this file holds open work only.
 
@@ -11,36 +12,46 @@ What is done lives in the CHANGELOG (Rust's 1.x releases, and 2.0.0's summary) a
 cleanliness check on three targets, and gets a CHANGELOG entry. A behaviour that differs from 1.2.0 gets an ADR 0002
 row. A gap in a dependency is filed upstream with soorat's numbers and tracked in the port plan's §10 ledger.
 
-## 2.0.x — patch releases (fixes, no new API)
+## 2.1.x — patch releases (fixes, no new API)
 
-- [x] **2.0.1: the P(-1) audit** ([2026-12-04-2.0.1-audit.md](../audit/2026-12-04-2.0.1-audit.md)): 22 findings fixed
-  with regression tests, 1 filed upstream (mabda, L41). See the CHANGELOG.
-- [ ] **Retire stand-ins as their upstream fixes ship.** Each is a patch: soorat's code switches to the dependency's
-  API and its `UPSTREAM(Ln)` marker goes. The list is under *Upstream-gated* below.
+- [ ] **The shaders' GGX term.** `pbr.wgsl` and `pbr_skinned.wgsl` add 1e-7 to `PI * denom * denom`, which is not small
+  beside it on a smooth surface: at normal incidence (N·H = 1) the highlight's peak is 4,858 times too low at roughness
+  0.04, 4.2 times at 0.1 and 1.2 % at 0.2. The WGSL is 1.2.0's, verbatim by decision, so the repair needs the
+  maintainer's word, and the lit ranges of the GPU tests move with it.
 - [ ] **The slow benches** (measured, not gated; `docs/benchmarks-rust-v-cyrius.md`). Exactness costs some of this.
-  Each needs a profile before a fix:
-  - `sprite/center_bounds` 115× Rust (29 ns);
-  - `color/lerp` 81× (85 ns);
-  - `animation/compute_joints_64` 38× (43 µs);
-  - `shadow/cascade_splits_4` 25× (ganita's `pow`);
-  - `screenshot/encode_png_256` 20× (selah's row filter and sankoch's deflate, L9 and L35);
-  - `animation/sample_rotation_64x32` 17×.
+  Each needs a profile before a fix. The factor over Rust is the record's, 2.0.1's run; the last number is what 2.1.0
+  takes of 2.0.1's time, measured side by side on a busy machine:
+  - `sprite/center_bounds` 113× (29 ns), 0.67;
+  - `color/lerp` 79× (83 ns), 0.90;
+  - `animation/compute_joints_64` 36× (41 µs), 0.53;
+  - `shadow/cascade_splits_4` 23× (0.92 µs), 0.57;
+  - `screenshot/encode_png_256` 19× (9.0 ms), 0.36 on sankoch's faster deflate; M8's profile had the other
+    half in selah's row filter;
+  - `animation/sample_rotation_64x32` 16× (55 µs), 0.61.
+- [ ] **A recorded bench run of 2.1.0.** The machine was too busy for one when 2.1.0 was finished (2.0.1's own code ran
+  at 2.1 times its recorded times), so `bench-history.csv` ends with 2.0.1's. Run CLAUDE.md's *Benchmarks* steps when
+  the machine is idle.
 - [ ] **The corpus `sprite_grid` scene** stays pending until its texture-decode and blend bounds are decided (M9's
   decision; `examples/basic.rs`'s grid is checked under the 0.6 sRGB bound already).
 - [ ] **Fuzz the untrusted-input parsers** (`*.fcyr`): glTF and its JSON, JSON (`serde`), text (UTF-8), image decode.
   The 2.0.1 audit's highs were all in this surface.
-- [x] **Bench process** (2.0.1, the maintainer's decision): CLAUDE.md's work loop runs `cyrius bench`, recorded by
-  `scripts/bench_record.py`; `scripts/bench-history.sh`, which re-measured the Rust crate with `cargo`, is retired.
 
-## 2.1.0 — next minor (new API)
+## 2.2.0 — next minor (new API)
 
-- [ ] **`em_render`** (bijli, D7, ledger L16): the `em` feature, ported once bijli 2.0 ships its visualization
-  surfaces. Rust's 37 `em_render.rs` tests are deferred to it.
+- [ ] **`em_render`** (bijli, D7, ledger L16): the `em` feature. bijli ships its visualization surfaces since its 2.0.0,
+  so nothing upstream holds it any more. Rust's 37 `em_render.rs` tests and 15 public items come with it.
 - [ ] **Axis convention** for 2D science data, decided with `em_render`. Rust's EM `vector_field_to_arrows` maps sim
   y to world Y, while its field slices map sim y to world Z.
 - [ ] **Per-draw slots for the mesh pipeline's other uniforms** (the 2.0.1 audit's L2). ADR 0002 #7's slots cover the
   camera, model included. The material, lights and shadow-pass uniforms are one buffer each, so draws recorded into
   one pass read their last write.
+
+## 3.0 — the next major (changed signatures)
+
+- [ ] **f32 results as `f32`** (ledger L8): the language returns them since cyrius 6.7.23; soorat's functions return the
+  bits in an i64.
+- [ ] **selah's public raw-RGBA encoder** (ledger L9; `selah_encode_rgba`, selah 1.1.0) in place of the vendored copies
+  in `src/selah_enc.cyr`: every consumer of the `gpu` profile would then have to declare selah.
 
 ## 2.x — the feature backlog (demand-gated)
 
@@ -57,10 +68,10 @@ reuse. Each item is new behaviour, checked against reference tests (plan §13).
 **Performance:**
 - [ ] depth pre-pass, reusing the shadow depth shader with the main camera;
 - [ ] draw-call sorting (opaque front to back, transparent back to front, by material within groups);
-- [ ] bind group caching, after L41 (mabda's builders are never freed);
+- [ ] bind group caching;
 - [ ] ring-buffered uniforms;
 - [ ] pipeline warm-up, to avoid first-frame hitches;
-- [ ] render-graph auto-profiling (GPU timestamps per pass; mabda's profiler gaps are L24).
+- [ ] render-graph auto-profiling (GPU timestamps per pass, into mabda's profiler).
 
 **Visual quality:**
 - [ ] temporal anti-aliasing (jitter, motion vectors, history resolve);
@@ -106,34 +117,15 @@ reuse. Each item is new behaviour, checked against reference tests (plan §13).
 
 ## Upstream-gated
 
-Requests filed in the dependencies (the port plan's §10 ledger), each with soorat's numbers. When one ships, soorat
-takes it in a patch.
-
-**Stand-ins in soorat's code** (an `UPSTREAM(Ln)` marker at each):
-
-| Row | Project | When it ships, soorat… |
-|---|---|---|
-| L1 | ganita | drops its vendored correctly rounded `sin`, `cos`, `acos`, `exp` and `log10` (`src/crmath*.cyr`) |
-| L8 | cyrius | returns f32 values and uses f32 `const`s, in place of bits and `var` constants |
-| L9 | selah | encodes screenshots through selah's public encoders, in place of its vendored copies |
-| L10 | agnodrm | answers the connector, mode and render-node queries of the full `drm` surface |
-| L21 | prakash | calls the allocation-free colour conversions |
-| L22 | ganita | uses ganita's f32 `fmod` for the animation time wrap |
-| L28 | mabda | checks textures against the device's own limit, not 8192 |
-| L30 | mabda | renders SSAO into R8 or R16Float |
-| L31 | mabda | reads a render target's size from mabda, not from the caller |
-| L38 | agnodrm | builds the `drm` profile off Linux |
-
-**Open, with no soorat code waiting:**
-- mabda: L7 (native shader path), L12 (pin tidy-up), L24 (profiler gaps), L41 (builders and records never freed: the
-  2.0.1 audit's M2 and M3);
-- cyrius: L13 (word copies), L14 (port doc clobbering), L29 (a feature naming its own dependency), L34 (stdin spawn on
-  AGNOS);
-- bayan: L23 (duplicate keys, integers above i64::MAX, nesting past 128: valid glTF soorat refuses);
-- hisab or ranga: L18 (the `ranga` profile and `acoustics`/`thermo` can't share a compile);
-- prakash: L26, L27 (rounding of the colour conversions);
-- the rest: L11 (hisab pins), L15 (a shared Wayland library), L16 (bijli, above), L19 and L20 (name clashes), L25
-  (pravash's static data), L35 (sankoch's deflate), L37 (agnodrm's heap).
+Requests filed in the dependencies (the port plan's §10 ledger), each with soorat's numbers. 2.1.0 took what had shipped.
+What is left:
+- mabda: L7 (a shader path that renders on the native backends; *Native backends* above);
+- a shared Wayland window and input library (L15), a project of its own. soorat needs none: the application owns the
+  window;
+- goonj and pravash: L20. Each has a prefixed `logging_init` and keeps the old name until a major version, so
+  `acoustics` with `fluids` warns of a duplicate; soorat calls neither;
+- agnodrm: L19. Its three names that sigil also defines go at its 2.0.0. A program that holds both defines
+  `AGNODRM_PREFIXED_ONLY`.
 
 ## `rust-old/`
 
@@ -150,19 +142,19 @@ every row without it.
 ## Dependency map
 
 ```
-soorat 2.0 (Cyrius)
+soorat 2.1 (Cyrius)
   ├── the Cyrius stdlib          alloc, freelist, ganita, sakshi, …                      [core]
-  ├── mabda 4.5.1                GPU layer (wgpu-native; native AMD / NVIDIA)             [gpu]
-  ├── chitra 1.4.1               image decode (PNG, JPEG, BMP, GIF)                       [gpu]
-  ├── prakash 2.15.2             optics, spectral colour, the BRDF LUT's integration      [optics]
+  ├── mabda 4.5.4                GPU layer (wgpu-native; native AMD / NVIDIA)             [gpu]
+  ├── chitra 1.4.2               image decode (PNG, JPEG, BMP, GIF)                       [gpu]
+  ├── prakash 2.16.0             optics, spectral colour, the BRDF LUT's integration      [optics]
   ├── bayan                      JSON (serde) and glTF's JSON                             [serde, gltf]
-  ├── impetus 2.0.0              collider debug wireframes                                [physics-debug]
-  ├── goonj 2.3.2, hisab         acoustics (ray paths, pressure, modes, balloons)         [acoustics]
-  ├── ushma 2.0.0                thermodynamics (grids, flux, networks, cycles)           [thermo]
-  ├── pravash 2.0.1              fluids (particles, shallow water)                        [fluids]
-  ├── ranga 2.4.0                pixel buffers                                            [ranga]
-  ├── selah 1.0.2                screenshot annotate, redact, clipboard                   [screenshot]
-  └── agnodrm 1.8.1              DRM queries (Linux)                                      [drm]
+  ├── impetus 2.1.0              collider debug wireframes                                [physics-debug]
+  ├── goonj 2.4.0, hisab         acoustics (ray paths, pressure, modes, balloons)         [acoustics]
+  ├── ushma 2.1.0                thermodynamics (grids, flux, networks, cycles)           [thermo]
+  ├── pravash 2.1.0              fluids (particles, shallow water)                        [fluids]
+  ├── ranga 2.5.0                pixel buffers                                            [ranga]
+  ├── selah 1.1.0                screenshot annotate, redact, clipboard                   [screenshot]
+  └── agnodrm 1.9.0              DRM queries                                              [drm]
 ```
 
 Each optional dependency is a profile (`[lib.<feature>]` in `cyrius.cyml`), pinned by tag and commit in
@@ -175,5 +167,5 @@ Soorat is consumed by:
 - **salai**: the editor viewport (the `draw_into_pass` forms);
 - **joshua**: scientific visualization.
 
-Start at [handoff.md](handoff.md) and [state.md](state.md). The numbers: 66 modules in `src/`, 56 test files, 22
+Start at [handoff.md](handoff.md) and [state.md](state.md). The numbers: 64 source files in `src/`, 59 test files, 22
 bench files, 18 GPU programs, 9 WGSL shaders, the correctness corpus in `tests/golden/` (over 25,000 rows).

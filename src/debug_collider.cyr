@@ -2,7 +2,7 @@
 #
 # **OPTIONAL** (ADR 0002 #9, #22). Rust gates it behind the `physics-debug` Cargo feature (impetus). Here the file is
 # outside `[lib]`, bundled by the `[lib.physics-debug]` profile as dist/soorat-physics-debug.cyr, and includes
-# impetus 2.0.0's 3D bundle itself. A consumer that wants it takes that bundle, declares impetus and enables
+# impetus's 3D bundle itself. A consumer that wants it takes that bundle, declares impetus and enables
 # `physics-debug`.
 #
 # Rust's `ColliderShape` is impetus's `ImColliderShape` here (its `kind` and fields). Each shape is drawn as Rust draws

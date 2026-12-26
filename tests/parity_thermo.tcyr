@@ -1,10 +1,9 @@
-# parity_thermo.tcyr — replays the `thermo` feature's golden module, `thermo_render` (src/thermo_render.cyr, ushma
-# 2.0.0; M5 part c).
+# parity_thermo.tcyr — replays the `thermo` feature's golden module, `thermo_render` (src/thermo_render.cyr; M5
+# part c).
 #
 # It compiles what a consumer of dist/soorat-thermo.cyr compiles: the library and the renderers on ushma and hisab.
-# It is a harness of its own, as the acoustics one is: a test compile with ushma and the renderers holds 105,352
-# bytes of static data before the harness, and goonj with src/crmath_ext.cyr (47 KB), or prakash and impetus (40 KB),
-# on top would pass the compiler's 128 KiB advisory, a warning that fails the gate (port-parity §6.1, §6.5).
+# It is a harness of its own, as the acoustics one is: together the features' libraries hold more static data than the
+# compiler's 128 KiB advisory allows without dead-code elimination (port-parity §6.1, §6.5).
 # CI resolves `cyrius deps --features optics,physics-debug,acoustics,thermo,fluids`. Format and rules:
 # scripts/oracle/README.md; the machinery: tests/parity_core.cyr.
 #

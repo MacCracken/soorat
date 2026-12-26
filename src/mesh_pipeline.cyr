@@ -140,8 +140,8 @@ fn sr_create_terrain_mesh(ctx, config, heights, n, a): i64 {
 # ── MeshPipeline ──────────────────────────────────────────────────────────────────────
 
 # The PBR mesh pipeline: the render pipeline, its four bind group layouts, the camera, light-array, material and
-# shadow-pass uniform buffers, their group-0 bind group, and the pass descriptor `draw` fills (`gpu_pass_desc_new`'s,
-# from the stdlib's alloc, which never frees: SrMeshPipeline_drop leaves it, once per pipeline). Mirrors `MeshPipeline`.
+# shadow-pass uniform buffers, their group-0 bind group, and the pass descriptor `draw` fills (`gpu_pass_desc_new`'s).
+# Mirrors `MeshPipeline`.
 struct SrMeshPipeline {
     pipeline; uniform_layout; material_layout; shadow_layout; ibl_layout; camera_buffer; light_buffer;
     material_buffer; shadow_buffer; uniform_bind_group; pass_desc;
@@ -206,6 +206,7 @@ fn _sr_mp_free(ctx, p) {
         if (load64(p + k) != 0) { gpu_bind_group_layout_release(ctx, load64(p + k)); }
         k = k + 8;
     }
+    gpu_pass_desc_free(load64(p + _SR_MP_PASS));
     fl_free(p);
     return 0;
 }
@@ -239,7 +240,13 @@ fn _sr_mp_layouts(ctx, p): i64 {
     var l1 = gpu_bind_group_layout_new();
     var l2 = gpu_bind_group_layout_new();
     var l3 = gpu_bind_group_layout_new();
-    if (l0 == 0 || l1 == 0 || l2 == 0 || l3 == 0) { return 0; }
+    if (l0 == 0 || l1 == 0 || l2 == 0 || l3 == 0) {
+        gpu_bind_group_layout_free(l0);
+        gpu_bind_group_layout_free(l1);
+        gpu_bind_group_layout_free(l2);
+        gpu_bind_group_layout_free(l3);
+        return 0;
+    }
     gpu_bgl_uniform(l0, 0, vf, 1, 192);                                 # camera: a per-draw slot (#7)
     gpu_bgl_uniform(l0, 1, GPU_STAGE_FRAGMENT, 0, 0);                   # light array
     gpu_bgl_uniform(l0, 2, GPU_STAGE_FRAGMENT, 0, 0);                   # material
@@ -249,10 +256,10 @@ fn _sr_mp_layouts(ctx, p): i64 {
     gpu_bgl_texture(l2, 0, GPU_STAGE_FRAGMENT, GPU_SAMPLE_DEPTH, GPU_VIEW_2D, 0);
     gpu_bgl_sampler(l2, 1, GPU_STAGE_FRAGMENT, GPU_SAMPLER_COMPARISON);
     _sr_ibl_layout_fill(l3);
-    store64(p + _SR_MP_ULAYOUT, gpu_bind_group_layout_create(ctx, l0));
-    store64(p + _SR_MP_MLAYOUT, gpu_bind_group_layout_create(ctx, l1));
-    store64(p + _SR_MP_SLAYOUT, gpu_bind_group_layout_create(ctx, l2));
-    store64(p + _SR_MP_ILAYOUT, gpu_bind_group_layout_create(ctx, l3));
+    store64(p + _SR_MP_ULAYOUT, _sr_layout_create(ctx, l0));
+    store64(p + _SR_MP_MLAYOUT, _sr_layout_create(ctx, l1));
+    store64(p + _SR_MP_SLAYOUT, _sr_layout_create(ctx, l2));
+    store64(p + _SR_MP_ILAYOUT, _sr_layout_create(ctx, l3));
     var k = _SR_MP_ULAYOUT;
     while (k <= _SR_MP_ILAYOUT) {
         if (load64(p + k) == 0) { return 0; }
@@ -276,8 +283,7 @@ fn _sr_mp_build(ctx, p, m, fmt): i64 {
         rc = gpu_pipeline_desc_bind_group_layout(d, g, load64(p + _SR_MP_ULAYOUT + g * 8));
         g = g + 1;
     }
-    if (rc != 0) { return 0; }
-    store64(p + _SR_MP_PIPELINE, gpu_render_pipeline_create_desc(ctx, d));
+    store64(p + _SR_MP_PIPELINE, _sr_render_pipeline_create(ctx, d, rc));
     if (load64(p + _SR_MP_PIPELINE) == 0) { return 0; }
     return 1;
 }
@@ -297,13 +303,16 @@ fn _sr_mp_uniforms(ctx, p): i64 {
     var b = 0;
     while (b < 4) {
         var ub = load64(p + _SR_MP_CAMERA + b * 8);
-        if (ub == 0) { return 0; }
+        if (ub == 0) {
+            gpu_bind_group_free(g);
+            return 0;
+        }
         var window = 0;
         if (b == 0) { window = 192; }                                   # one camera slot, offset per draw
         gpu_bg_buffer(g, b, ub, 0, window);
         b = b + 1;
     }
-    store64(p + _SR_MP_UBG, gpu_bind_group_create(ctx, g));
+    store64(p + _SR_MP_UBG, _sr_group_create(ctx, g));
     if (load64(p + _SR_MP_UBG) == 0) { return 0; }
     return 1;
 }

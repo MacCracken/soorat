@@ -12,10 +12,10 @@ fn grid_batch(b) {
     while (row < 5) {
         var col = 0;
         while (col < 5) {
-            var t = _sr_f32_div(_sr_i64_to_f32(row * 5 + col), _sr_i64_to_f32(24));
+            var t = _sr_f32_div(f32_from_i64(row * 5 + col), f32_from_i64(24));
             SrColor_lerp(SR_COLOR_RED, SR_COLOR_BLUE, t, &c);
-            SrSprite_new(_sr_i64_to_f32(100 + col * 80), _sr_i64_to_f32(100 + row * 80), _sr_i64_to_f32(64),
-              _sr_i64_to_f32(64), &s);
+            SrSprite_new(f32_from_i64(100 + col * 80), f32_from_i64(100 + row * 80), f32_from_i64(64),
+              f32_from_i64(64), &s);
             SrSprite_with_color(&s, &c);
             SrSprite_with_z_order(&s, row);
             SrSpriteBatch_push(b, &s);
@@ -33,7 +33,7 @@ fn grid_colours_match(): i64 {
     var want: u8[32];
     var k = 0;
     while (k < 25) {
-        var t = _sr_f32_div(_sr_i64_to_f32(k), _sr_i64_to_f32(24));
+        var t = _sr_f32_div(f32_from_i64(k), f32_from_i64(24));
         SrColor_lerp(SR_COLOR_RED, SR_COLOR_BLUE, t, &c);
         grid_colour(k, &want);
         var ch = 0;

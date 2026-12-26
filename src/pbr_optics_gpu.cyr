@@ -2,7 +2,7 @@
 #
 # **OPTIONAL**: the `[lib.gpu-optics]` profile (the maintainer's call, 2026-12-03: a function that needs two optional
 # features lives in a combined profile), the `gpu` profile plus the `optics` modules (prakash) and this bridge. The LUT
-# is src/pbr_optics.cyr's `sr_generate_brdf_lut` (prakash 2.15.2's integration, ADR 0002 #60), uploaded as linear data
+# is src/pbr_optics.cyr's `sr_generate_brdf_lut` (prakash's integration, ADR 0002 #60), uploaded as linear data
 # (RGBA8, not sRGB: decoding would darken the specular IBL) with a bilinear clamp-to-edge sampler, as Rust's.
 
 # A size × size BRDF LUT texture at samples samples a texel: its bytes generated from the allocator a (the caller's

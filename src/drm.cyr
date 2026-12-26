@@ -1,29 +1,21 @@
-# drm.cyr — Rust 1.2.0's src/drm.rs (M9 part b): kernel-level GPU details, through agnodrm 1.8.1.
+# drm.cyr — Rust 1.2.0's src/drm.rs (M9 part b): kernel-level GPU details, through agnodrm 1.9.0.
 #
 # **OPTIONAL**: the `[lib.drm]` profile, which is the core plus this file (the maintainer's M9 decision). It includes
-# agnodrm's core bundle, which has the enumeration, version and capability queries. It needs no GPU. Rust's module
-# exists without its `drm` feature, returning an empty list, an Err and false. Those fallbacks aren't carried: a compile
-# without the profile has no drm calls (ADR 0002 #85).
-#
-# **Reduced** (D8, ADR 0002 #11): agnodrm 1.8.1 has no connector, mode or render-node query, so ConnectorSummary,
-# `list_connectors` and `list_render_nodes` wait on L10.
-# UPSTREAM(L10): agnodrm:docs/development/issues/2026-11-15-connector-mode-and-render-node-queries.md
+# agnodrm's core bundle, which has the node lists and the version, capability and connector queries. It needs no GPU.
+# Rust's module exists without its `drm` feature, returning an empty list, an Err and false. Those fallbacks aren't
+# carried: a compile without the profile has no drm calls (ADR 0002 #85).
 #
 # **Memory.** Every result is copied into the caller's allocator a (ADR 0002 #74): the records, their paths and
-# strings. agnodrm's own allocations, about 376 B a card a call, stay on the stdlib's bump heap (L37). Each device
-# opened here is closed before the call returns.
+# strings. agnodrm's own blocks are on the freelist and freed before the call returns, and so is each device closed.
 #
-# **Card nodes.** As Rust's, the queries open `/dev/dri/card*` read-write. Opening a card node takes DRM master when no
-# process holds it, as a display server does; it is released on close.
+# **Card nodes.** As Rust's, the queries that take a card open `/dev/dri/card*` read-write. Opening a card node takes
+# DRM master when no process holds it, as a display server does; it is released on close. No query sets a mode or has
+# the kernel probe a display.
 #
-# **Linux only.** agnodrm 1.8.1's core bundle doesn't compile for Windows: it uses O_CLOEXEC, sys_getdents64 and
-# sys_fstat, which that stdlib lacks (L38). So it is included on Linux, and elsewhere the three functions are Rust's
-# non-Linux path: no cards, Err(DeviceRequest), false.
-# UPSTREAM(L38): agnodrm:docs/development/issues/2026-12-03-core-bundle-does-not-compile-off-linux.md
+# **Off Linux** there is no DRM: agnodrm lists no nodes and refuses the queries, so these functions answer as Rust's
+# non-Linux path does: empty lists, Err(DeviceRequest), false.
 
-#ifdef CYRIUS_TARGET_LINUX
 include "lib/agnodrm-core.cyr"
-#endif
 
 # A DRM driver's version: major, minor and patchlevel (i32, sign-extended), then its name, date and description, each
 # a pointer to NUL-terminated bytes and a length (in the caller's allocator). Mirrors `DriverVersion`.
@@ -33,8 +25,20 @@ struct SrDriverVersion { major; minor; patchlevel; name; name_len; date; date_le
 # *SrDriverVersion, or 0 for Rust's None. Mirrors `CardInfo`.
 struct SrCardInfo { path; path_len; driver; }
 
-# DRM's primary nodes are minors 0–63, so a list of 64 holds every card.
-const _SR_DRM_MAX_CARDS = 64;
+# A DRM render node: its device path (e.g. `/dev/dri/renderD128`, NUL-terminated, with its length). Mirrors the
+# `PathBuf` of `list_render_nodes`.
+struct SrRenderNode { path; path_len; }
+
+# A display connector: its DRM object id, its type's name (Rust's `{:?}` of agnosys's ConnectorType, as "HDMIA" or
+# "DisplayPort", NUL-terminated, with its length), connected 1 when a display is plugged in, and the display's size in
+# millimetres, 0 × 0 when it gives none. Mirrors `ConnectorSummary`.
+struct SrConnectorSummary { id; connector_type; connector_type_len; connected; mm_width; mm_height; }
+
+# DRM's primary nodes are minors 0–63 and its render nodes 128–191, so a list of 64 holds every one of a kind.
+const _SR_DRM_MAX_NODES = 64;
+
+# The most connectors agnodrm lists for a device (its DRM_CONNECTORS_MAX; it refuses a device with more).
+const _SR_DRM_MAX_CONNECTORS = 256;
 
 # An SrDriverVersion as a typed pointer.
 #must_use
@@ -45,6 +49,18 @@ fn _sr_as_dv(p): *SrDriverVersion {
 # An SrCardInfo as a typed pointer.
 #must_use
 fn _sr_as_card(p): *SrCardInfo {
+    return p;
+}
+
+# An SrRenderNode as a typed pointer.
+#must_use
+fn _sr_as_node(p): *SrRenderNode {
+    return p;
+}
+
+# An SrConnectorSummary as a typed pointer.
+#must_use
+fn _sr_as_conn(p): *SrConnectorSummary {
     return p;
 }
 
@@ -67,12 +83,64 @@ fn _sr_drm_copy(a, s, len_out): i64 {
     return c;
 }
 
+# Gives back the error e of a refused agnodrm query (its record on the freelist; a small packed number when even that
+# couldn't be allocated).
+fn _sr_drm_err_free(e): i64 {
+    if (e >= 0x100000) { fl_free(e); }
+    return 0;
+}
+
+# The open DRM device at the path card_path, or −1.
+fn _sr_drm_open(card_path): i64 {
+    var t, fd = drm_open_a(fl_allocator(), card_path);
+    if (is_err_result(t) == 1) {
+        _sr_drm_err_free(fd);
+        return 0 - 1;
+    }
+    return fd;
+}
+
+# The n freelist blocks whose addresses are at blocks, freed.
+fn _sr_drm_free(blocks, n): i64 {
+    var k = 0;
+    while (k < n) {
+        fl_free(load64(blocks + k * 8));
+        k = k + 1;
+    }
+    return 0;
+}
+
+# 1 when the NUL-terminated x comes after y in byte order.
+fn _sr_drm_after(x, y): i64 {
+    var i = 0;
+    while (load8(x + i) != 0 && load8(x + i) == load8(y + i)) { i = i + 1; }
+    return load8(x + i) > load8(y + i);
+}
+
+# The n NUL-terminated paths at paths in ascending byte order, as Rust sorts them (insertion: a machine has a few).
+fn _sr_drm_paths_sort(paths, n): i64 {
+    var i = 1;
+    while (i < n) {
+        var p = load64(paths + i * 8);
+        var j = i;
+        while (j > 0 && _sr_drm_after(load64(paths + j * 8 - 8), p) == 1) {
+            store64(paths + j * 8, load64(paths + j * 8 - 8));
+            j = j - 1;
+        }
+        store64(paths + j * 8, p);
+        i = i + 1;
+    }
+    return 0;
+}
+
 # The driver version of the open DRM device fd into out (an SrDriverVersion), its strings copied into a: 1, or 0 when
 # the version query or a copy fails.
 fn _sr_drm_version(fd, a, out): i64 {
-    #ifdef CYRIUS_TARGET_LINUX
-    var t, v = drm_get_driver_version(fd);
-    if (is_err_result(t) == 1) { return 0; }
+    var t, v = drm_get_driver_version_a(fl_allocator(), fd);
+    if (is_err_result(t) == 1) {
+        _sr_drm_err_free(v);
+        return 0;
+    }
     var d: *SrDriverVersion = _sr_as_dv(out);
     var n = 0;
     d.name = _sr_drm_copy(a, drm_verinfo_name(v), &n);
@@ -81,76 +149,194 @@ fn _sr_drm_version(fd, a, out): i64 {
     d.date_len = n;
     d.description = _sr_drm_copy(a, drm_verinfo_desc(v), &n);
     d.description_len = n;
-    if (d.name == 0 || d.date == 0 || d.description == 0) { return 0; }
     d.major = _sr_drm_i32(drm_verinfo_major(v));
     d.minor = _sr_drm_i32(drm_verinfo_minor(v));
     d.patchlevel = _sr_drm_i32(drm_verinfo_patch(v));
+    fl_free(v);
+    if (d.name == 0 || d.date == 0 || d.description == 0) { return 0; }
     return 1;
-    #endif
-    return 0;
 }
 
-# The DRM cards under `/dev/dri` (`card*`, in directory order), each with its driver's version when the card opens and
+# The record of the card at path into c (an SrCardInfo), its path and its driver's version from a: 1, or 0 when the
+# path can't be copied.
+fn _sr_drm_card(c: *SrCardInfo, path, a): i64 {
+    var len = 0;
+    c.driver = 0;
+    c.path = _sr_drm_copy(a, path, &len);
+    c.path_len = len;
+    if (c.path == 0) { return 0; }
+    var fd = _sr_drm_open(path);
+    if (fd < 0) { return 1; }
+    var dv = alloc_via(a, sizeof(SrDriverVersion));
+    if (dv != 0 && _sr_drm_version(fd, a, dv) == 1) { c.driver = dv; }
+    drm_close(fd);
+    return 1;
+}
+
+# The DRM cards under `/dev/dri` (`card*`, sorted by path), each with its driver's version when the card opens and
 # answers: the records (an array of SrCardInfo, 24 bytes each) are allocated from a and their address stored at out,
-# and the count returned. 0 cards, with out 0, when `/dev/dri` can't be read or a allocation fails. Mirrors
+# and the count returned. 0 cards, with out 0, when `/dev/dri` can't be read or an allocation fails. Mirrors
 # `list_cards`.
 fn sr_list_cards(a, out): i64 {
     _sr_debug("soorat::drm: listing drm cards");
     store64(out, 0);
-    #ifdef CYRIUS_TARGET_LINUX
     var paths: i64[64];
-    var t, n = drm_list_devices(&paths, _SR_DRM_MAX_CARDS);
-    if (is_err_result(t) == 1 || n <= 0) { return 0; }
+    var t, n = drm_list_devices_a(fl_allocator(), &paths, _SR_DRM_MAX_NODES);
+    if (is_err_result(t) == 1) {
+        _sr_drm_err_free(n);
+        return 0;
+    }
+    if (n == 0) { return 0; }
+    _sr_drm_paths_sort(&paths, n);
     var cards = alloc_via(a, n * sizeof(SrCardInfo));
-    if (cards == 0) { return 0; }
+    var ok = cards != 0;
     var k = 0;
-    while (k < n) {
-        var c: *SrCardInfo = _sr_as_card(cards + k * sizeof(SrCardInfo));
-        var len = 0;
-        c.path = _sr_drm_copy(a, paths[k], &len);
-        if (c.path == 0) { return 0; }
-        c.path_len = len;
-        c.driver = 0;
-        var ot, fd = drm_open(paths[k]);
-        if (is_err_result(ot) == 0) {
-            var dv = alloc_via(a, sizeof(SrDriverVersion));
-            if (dv != 0 && _sr_drm_version(fd, a, dv) == 1) { c.driver = dv; }
-            drm_close(fd);
-        }
+    while (ok == 1 && k < n) {
+        ok = _sr_drm_card(_sr_as_card(cards + k * sizeof(SrCardInfo)), paths[k], a);
         k = k + 1;
     }
+    _sr_drm_free(&paths, n);
+    if (ok != 1) { return 0; }
     store64(out, cards);
     return n;
-    #endif
-    return 0;
+}
+
+# The DRM render nodes under `/dev/dri` (`renderD*`, sorted by path): the records (an array of SrRenderNode, 16 bytes
+# each) are allocated from a and their address stored at out, and the count returned. 0 nodes, with out 0, when
+# `/dev/dri` can't be read or an allocation fails. Mirrors `list_render_nodes`.
+fn sr_list_render_nodes(a, out): i64 {
+    store64(out, 0);
+    var paths: i64[64];
+    var t, n = drm_list_render_nodes_a(fl_allocator(), &paths, _SR_DRM_MAX_NODES);
+    if (is_err_result(t) == 1) {
+        _sr_drm_err_free(n);
+        return 0;
+    }
+    if (n == 0) { return 0; }
+    _sr_drm_paths_sort(&paths, n);
+    var nodes = alloc_via(a, n * sizeof(SrRenderNode));
+    var ok = nodes != 0;
+    var k = 0;
+    while (ok == 1 && k < n) {
+        var r: *SrRenderNode = _sr_as_node(nodes + k * sizeof(SrRenderNode));
+        var len = 0;
+        r.path = _sr_drm_copy(a, paths[k], &len);
+        r.path_len = len;
+        ok = r.path != 0;
+        k = k + 1;
+    }
+    _sr_drm_free(&paths, n);
+    if (ok != 1) { return 0; }
+    store64(out, nodes);
+    return n;
 }
 
 # The driver version of the DRM card at card_path (a NUL-terminated path) into out (an SrDriverVersion), its strings
 # allocated from a: Ok(out), or Err(SR_ERR_DEVICE_REQUEST) when the card doesn't open or doesn't answer (Rust's "DRM
 # open failed" and "DRM version query failed"; the message isn't carried, ADR 0002 #1). Mirrors `driver_version`.
 fn sr_driver_version(card_path, a, out): Result {
-    #ifdef CYRIUS_TARGET_LINUX
-    var ot, fd = drm_open(card_path);
-    if (is_err_result(ot) == 1) { return Err(SR_ERR_DEVICE_REQUEST); }
+    var fd = _sr_drm_open(card_path);
+    if (fd < 0) { return Err(SR_ERR_DEVICE_REQUEST); }
     var ok = _sr_drm_version(fd, a, out);
     drm_close(fd);
     if (ok != 1) { return Err(SR_ERR_DEVICE_REQUEST); }
     return Ok(out);
-    #endif
-    return Err(SR_ERR_DEVICE_REQUEST);
+}
+
+# The name of the kernel's connector type `type` as Rust prints agnosys's ConnectorType, or 0 for a number the kernel's
+# headers don't define (Rust's Other).
+#must_use
+fn _sr_drm_connector_name(type): i64 {
+    if (type == DRM_CONN_UNKNOWN) { return "Unknown"; }
+    if (type == DRM_CONN_VGA) { return "VGA"; }
+    if (type == DRM_CONN_DVII) { return "DVII"; }
+    if (type == DRM_CONN_DVID) { return "DVID"; }
+    if (type == DRM_CONN_DVIA) { return "DVIA"; }
+    if (type == DRM_CONN_COMPOSITE) { return "Composite"; }
+    if (type == DRM_CONN_SVIDEO) { return "SVideo"; }
+    if (type == DRM_CONN_LVDS) { return "LVDS"; }
+    if (type == DRM_CONN_COMPONENT) { return "Component"; }
+    if (type == DRM_CONN_DIN) { return "NinePinDIN"; }
+    if (type == DRM_CONN_DISPLAYPORT) { return "DisplayPort"; }
+    if (type == DRM_CONN_HDMIA) { return "HDMIA"; }
+    if (type == DRM_CONN_HDMIB) { return "HDMIB"; }
+    if (type == DRM_CONN_TV) { return "TV"; }
+    if (type == DRM_CONN_EDP) { return "EDP"; }
+    if (type == DRM_CONN_VIRTUAL) { return "Virtual"; }
+    if (type == DRM_CONN_DSI) { return "DSI"; }
+    if (type == DRM_CONN_DPI) { return "DPI"; }
+    if (type == DRM_CONN_WRITEBACK) { return "Writeback"; }
+    if (type == DRM_CONN_SPI) { return "SPI"; }
+    if (type == DRM_CONN_USB) { return "USB"; }
+    return 0;
+}
+
+# A connector of the kernel's type `type` (a u32) named in the allocator a, "Other(<type>)" when it has no name: the
+# NUL-terminated string, its length stored at len_out, or 0 when the allocator fails.
+fn _sr_drm_connector_type(type, a, len_out): i64 {
+    var name = _sr_drm_connector_name(type);
+    if (name != 0) { return _sr_drm_copy(a, name, len_out); }
+    var buf: u8[32];
+    memcpy(&buf, "Other(", 6);
+    var n = 6 + fmt_int_buf(type, &buf + 6);
+    store8(&buf + n, 41);
+    store8(&buf + n + 1, 0);
+    return _sr_drm_copy(a, &buf, len_out);
+}
+
+# The connector c (agnodrm's drm_conninfo) into out, its type's name from a: 1, or 0 when the allocator fails.
+fn _sr_drm_connector(out: *SrConnectorSummary, c, a): i64 {
+    var len = 0;
+    out.id = drm_conninfo_id(c);
+    out.connector_type = _sr_drm_connector_type(drm_conninfo_type(c), a, &len);
+    out.connector_type_len = len;
+    out.connected = drm_conninfo_status(c) == DRM_CONNECTED;
+    out.mm_width = drm_conninfo_mm_width(c);
+    out.mm_height = drm_conninfo_mm_height(c);
+    return out.connector_type != 0;
+}
+
+# The display connectors of the DRM card at card_path (a NUL-terminated path), in the kernel's order: Ok(their count),
+# the records (an array of SrConnectorSummary, 48 bytes each) allocated from a and their address stored at out (0 for
+# none, as for a card that drives no display); or Err(SR_ERR_DEVICE_REQUEST) when the card doesn't open, doesn't
+# answer, or an allocation fails (Rust's "DRM open failed" and "DRM mode resources failed"; the message isn't carried,
+# ADR 0002 #1). A connector unplugged with its hub during the call is left out. Mirrors `list_connectors`.
+fn sr_list_connectors(card_path, a, out): Result {
+    store64(out, 0);
+    var fd = _sr_drm_open(card_path);
+    if (fd < 0) { return Err(SR_ERR_DEVICE_REQUEST); }
+    var infos: i64[256];
+    var t, n = drm_list_connectors_a(fl_allocator(), fd, &infos, _SR_DRM_MAX_CONNECTORS);
+    drm_close(fd);
+    if (is_err_result(t) == 1) {
+        _sr_drm_err_free(n);
+        return Err(SR_ERR_DEVICE_REQUEST);
+    }
+    if (n == 0) { return Ok(0); }
+    var conns = alloc_via(a, n * sizeof(SrConnectorSummary));
+    var ok = conns != 0;
+    var k = 0;
+    while (ok == 1 && k < n) {
+        ok = _sr_drm_connector(_sr_as_conn(conns + k * sizeof(SrConnectorSummary)), infos[k], a);
+        k = k + 1;
+    }
+    _sr_drm_free(&infos, n);
+    if (ok != 1) { return Err(SR_ERR_DEVICE_REQUEST); }
+    store64(out, conns);
+    return Ok(n);
 }
 
 # 1 when the DRM card at card_path (a NUL-terminated path) supports PRIME buffer sharing (DRM_CAP_PRIME nonzero), else
 # 0: also when it doesn't open or the query fails. Mirrors `supports_prime`.
 #must_use
 fn sr_supports_prime(card_path): i64 {
-    #ifdef CYRIUS_TARGET_LINUX
-    var ot, fd = drm_open(card_path);
-    if (is_err_result(ot) == 1) { return 0; }
-    var ct, v = drm_get_capability(fd, DRM_CAP_PRIME);
+    var fd = _sr_drm_open(card_path);
+    if (fd < 0) { return 0; }
+    var ct, v = drm_get_capability_a(fl_allocator(), fd, DRM_CAP_PRIME);
     drm_close(fd);
-    if (is_err_result(ct) == 1 || v == 0) { return 0; }
-    return 1;
-    #endif
-    return 0;
+    if (is_err_result(ct) == 1) {
+        _sr_drm_err_free(v);
+        return 0;
+    }
+    return v != 0;
 }
