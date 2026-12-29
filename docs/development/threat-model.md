@@ -20,6 +20,9 @@
 > or bytes that aren't UTF-8 in any string now refuse a JSON document, as they did a glTF one. What the JSON reader, the
 > glTF loaders and the skeleton functions keep between calls is static or on the freelist, so an application that
 > allocates inside a scope of its own can't take it away.
+>
+> **2.1.1.** Up to 2.1.0 a glTF file with 8- or 16-bit indices, a valid one too, made the loader read past the end of
+> their block: a crash where that memory ended, and never a wrong value. Each index is now read at its own width.
 
 Soorat runs inside games, editors and visualization tools that load content
 they did not author. The relevant failure modes are crashes (panics, wgpu

@@ -10,8 +10,9 @@
   correctness (ADR 0003), not Rust's outputs.
 - **The Cyrius port** shipped as **2.0.0** (2026-12-04). **2.0.1** is its first P(-1) audit and the repairs
   ([the audit](../audit/2026-12-04-2.0.1-audit.md), CHANGELOG `[2.0.1]`). **2.1.0** (2026-12-26) is on cyrius 6.7.24 and
-  takes what the dependencies shipped for soorat (CHANGELOG `[2.1.0]`). `VERSION` is the single source;
-  `cyrius.cyml` reads it through `${file:VERSION}`. Open work: [roadmap.md](roadmap.md).
+  takes what the dependencies shipped for soorat (CHANGELOG `[2.1.0]`). **2.1.1** (2026-12-29) repairs a read past the
+  end of a glTF file's narrow indices (CHANGELOG `[2.1.1]`). `VERSION` is the single source; `cyrius.cyml` reads it
+  through `${file:VERSION}`. Open work: [roadmap.md](roadmap.md).
 
 ## Port progress
 
@@ -235,7 +236,7 @@ so the cross-target builds use `--locked`.
   - `cyrius audit` exits 0; `cyrius distlib --check` is current (14 bundles: the core and 13 profiles, `screenshot`
     and `drm` the newest); `cyrius vet` is clean;
   - all 59 test files gave the same results and the same per-function rows on x86_64 ELF, aarch64 (qemu) and x86_64 PE
-    (wine) on 2026-12-26, but for `drm`'s kernel queries, which run on Linux only (the earlier passes: port-parity
+    (wine) on 2026-12-29, but for `drm`'s kernel queries, which run on Linux only (the earlier passes: port-parity
     §11.2, §7.12, §6.9).
 - **Ledgers:**
   - surface: 912 public items, 776 ported, 119 n/a, 17 deferred, all `em_render`'s (D7)

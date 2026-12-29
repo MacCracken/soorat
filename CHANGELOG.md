@@ -5,7 +5,10 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.1.1] - 2026-12-29
+
+One repair, for every program that loads glTF. No public function or signature changes, and the toolchain and
+dependency versions are 2.1.0's.
 
 ### Fixed
 - **A glTF file with 8- or 16-bit indices could crash the loader.** `sr_load_gltf_meshes` read each index of a primitive

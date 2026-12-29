@@ -30,6 +30,8 @@ We are porting **away from Rust to Cyrius**.
   plan's §10). Every golden row replays, none pending; the `drm` surface is complete; the only stand-ins left are L8 and
   L9, which need a major version. Open work is [the roadmap](roadmap.md). The milestone record below is the port's
   history, in the words of its day: a version, a count or a "waits on" there is of that date.
+- **2.1.1 (2026-12-29):** the glTF loader read 8- and 16-bit indices 4 bytes at a time, past the end of their block
+  (CHANGELOG `[2.1.1]`). tests/gltf.tcyr's guard-page allocator `G` is the pattern for finding such a read.
 - **Rust 1.2.0** (tag `1.2.0`) is frozen in `rust-old/` as the functionality reference.
 - **The Cyrius port (2.0.0) has M0–M8 ported: the CPU track, the GPU core, shadows with image-based lighting, and
   post-processing, particles and screenshots. Part 0 is complete** (2026-12-03). M9 is complete too. The

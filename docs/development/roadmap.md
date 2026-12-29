@@ -4,7 +4,8 @@
 
 **Where it stands.** soorat 2.0 is the Cyrius port, released 2026-12-04 as 2.0.0; 2.0.1 is its first P(-1) audit
 and the audit's repairs; 2.1.0 moved to cyrius 6.7.24 and to the dependencies that answered soorat's requests, retired
-the stand-ins those had needed, and completed the `drm` surface. The Rust crate is frozen at 1.2.0 in `rust-old/`, the functionality reference (ADR 0003).
+the stand-ins those had needed, and completed the `drm` surface; 2.1.1 repairs a read past the end of narrow glTF
+indices. The Rust crate is frozen at 1.2.0 in `rust-old/`, the functionality reference (ADR 0003).
 What is done lives in the CHANGELOG (Rust's 1.x releases, and 2.0.0's summary) and in
 [port-log.md](port-log.md) (the port's milestones); this file holds open work only.
 
