@@ -229,6 +229,185 @@ fn t_chain(d, n, cyc): i64 {
     return p + 4 - d;
 }
 
+# ── blocks that end at unreadable memory ──
+# A read past a block usually lands in the arena's own memory and is lost. Here each block's last byte is its mapping's
+# last, so the first byte past it faults. `G` is an Allocator of such blocks (8-byte sizes, as src/arena.cyr's); its
+# reset unmaps them.
+var G: i64[5];
+var G_BLOCKS = 0;                                        # the newest block's mapping, each linked to the one before
+
+# A mapping with room for size bytes at its end: its base, or 0. The word at 0 is the caller's, the end is at 8. The
+# guard is 64 KiB, aarch64's largest page. Windows needs none: it reserves 64 KiB granules, and nothing is mapped past
+# a partly used one.
+fn g_map(size): i64 {
+    var n = (size + 16 + 0xFFFF) & (0 - 0x10000);
+    var guard = 0x10000;
+    #ifdef CYRIUS_TARGET_WIN
+    n = n + 4096;
+    guard = 0;
+    #endif
+    var b = cyr_mmap(0, n + guard, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, 0 - 1, 0);
+    if (b <= 0) { return 0; }
+    if (guard > 0 && cyr_mprotect(b + n, guard, PROT_NONE) != 0) { return 0; }
+    store64(b + 8, b + n);
+    return b;
+}
+
+# alloc_fn of G.
+fn g_alloc(ctx, size): i64 {
+    if (size <= 0) { return 0; }
+    var s = (size + 7) & (0 - 8);
+    var b = g_map(s);
+    if (b == 0) { return 0; }
+    store64(b, G_BLOCKS);
+    G_BLOCKS = b;
+    return load64(b + 8) - s;
+}
+
+# realloc_fn of G: always a new block.
+fn g_realloc(ctx, old, old_size, new_size): i64 {
+    var p = g_alloc(ctx, new_size);
+    if (p == 0 || old == 0) { return p; }
+    var n = old_size;
+    if (new_size < n) { n = new_size; }
+    if (n > 0) { memcpy(p, old, n); }
+    return p;
+}
+
+# free_fn of G: nothing, as an arena's.
+fn g_free(ctx, p): i64 { return 0; }
+
+# reset_fn of G.
+fn g_reset(ctx): i64 {
+    while (G_BLOCKS != 0) {
+        var b = G_BLOCKS;
+        G_BLOCKS = load64(b);
+        cyr_munmap(b, load64(b + 8) - b + 0x10000);
+    }
+    return 0;
+}
+
+var G_IX: i64[9] = { 0, 1, 127, 128, 255, 256, 257, 298, 299 };
+
+# Index k (0–8) of a document of g_doc's whose indices are isz bytes wide: strictly increasing, up to the width's
+# largest that is a vertex of 300.
+fn g_ix(isz, k): i64 {
+    if (isz == 1 && k >= 4) { return 246 + k; }
+    return G_IX[k];
+}
+
+# A GLB into BUF: 300 vertices with normals (0, 0, 1), and nine indices g_ix(isz, k) of isz bytes. With sparse 0 they
+# are the triangles' and every position is the origin; with sparse 1 they are a sparse POSITION's, which moves vertex
+# g_ix(isz, k) to (k + 1, 0, 0), and the triangles have no indices. Its length.
+fn g_doc(isz, sparse): i64 {
+    var ct = "5125";
+    if (isz == 1) { ct = "5121"; }
+    if (isz == 2) { ct = "5123"; }
+    var js = BUF + 20;
+    store8(js, 0);
+    t_cat(js, "{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":3744}],\"bufferViews\":[", 1);
+    t_cat(js, "{\"buffer\":0,\"byteLength\":3600},{\"buffer\":0,\"byteOffset\":3600,\"byteLength\":36},", 1);
+    t_cat(js, "{\"buffer\":0,\"byteOffset\":3636,\"byteLength\":108}],\"accessors\":[", 1);
+    t_cat(js, "{\"bufferView\":0,\"componentType\":5126,\"count\":300,\"type\":\"VEC3\"},", 1);
+    t_cat(js, "{\"componentType\":5126,\"count\":300,\"type\":\"VEC3\",\"min\":[0,0,0],\"max\":", 1);
+    if (sparse == 1) {
+        t_cat(js, "[9,0,0],\"sparse\":{\"count\":9,\"indices\":{\"bufferView\":1,\"componentType\":", 1);
+        t_cat(js, ct, 1);
+        t_cat(js, "},\"values\":{\"bufferView\":2}}}],\"meshes\":[{\"primitives\":[{", 1);
+    } else {
+        t_cat(js, "[0,0,0]},{\"bufferView\":1,\"count\":9,\"type\":\"SCALAR\",\"componentType\":", 1);
+        t_cat(js, ct, 1);
+        t_cat(js, "}],\"meshes\":[{\"primitives\":[{\"indices\":2,", 1);
+    }
+    t_cat(js, "\"attributes\":{\"POSITION\":1,\"NORMAL\":0}}]}]}", 1);
+    while (strlen(js) % 4 != 0) { t_cat(js, " ", 1); }
+    var jl = strlen(js);
+    memcpy(BUF, "glTF", 4);
+    store32(BUF + 4, 2);
+    store32(BUF + 8, 28 + jl + 3744);
+    store32(BUF + 12, jl);
+    store32(BUF + 16, 0x4E4F534A);
+    store32(js + jl, 3744);
+    store32(js + jl + 4, 0x004E4942);
+    var bin = js + jl + 8;
+    memset(bin, 0, 3744);
+    var k = 0;
+    while (k < 300) {
+        store32(bin + k * 12 + 8, 0x3F800000);
+        k = k + 1;
+    }
+    k = 0;
+    while (k < 9) {
+        if (isz == 1) { store8(bin + 3600 + k, g_ix(isz, k)); }
+        if (isz == 2) { store16(bin + 3600 + k * 2, g_ix(isz, k)); }
+        if (isz == 4) { store32(bin + 3600 + k * 4, g_ix(isz, k)); }
+        store32(bin + 3636 + k * 12, f32_from(f64_from(k + 1)));
+        k = k + 1;
+    }
+    return 28 + jl + 3744;
+}
+
+# 1 when m (an SrMeshData) is what g_doc(isz, sparse) describes.
+fn g_mesh_ok(m, isz, sparse): i64 {
+    if (load64(m + 8) != 300) { return 0; }
+    var want_ni = 9;
+    if (sparse == 1) { want_ni = 300; }
+    if (load64(m + 24) != want_ni) { return 0; }
+    var ix = load64(m + 16);
+    var i = 0;
+    while (i < want_ni) {
+        var want = i;
+        if (sparse == 0) { want = g_ix(isz, i); }
+        if ((load32(ix + i * 4) & 0xFFFFFFFF) != want) { return 0; }
+        i = i + 1;
+    }
+    var k = 0;
+    i = 0;
+    while (i < 300) {
+        var x = 0;
+        if (sparse == 1 && k < 9 && i == g_ix(isz, k)) {
+            k = k + 1;
+            x = f32_from(f64_from(k));
+        }
+        if (is3(load64(m) + i * 48, x, 0, 0) == 0) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# Loads g_doc(isz, sparse) with the document and every block of the loader's at unreadable memory: 0 when the mesh is
+# right, 1 when it is not, 2 when the document is refused, 3 without memory.
+fn g_load(isz, sparse, out): i64 {
+    var n = g_doc(isz, sparse);
+    var b = g_map(n);
+    if (b == 0) { return 3; }
+    var doc = load64(b + 8) - n;
+    memcpy(doc, BUF, n);
+    var arena = _sr_gl_arena;
+    _sr_gl_arena = &G;
+    var r = 0;
+    if (sr_load_gltf_meshes(doc, n, &G, out) != 0) {
+        r = 2;
+    } elif (g_mesh_ok(load64(out), isz, sparse) == 0) {
+        r = 1;
+    }
+    reset_via(&G);
+    _sr_gl_arena = arena;
+    cyr_munmap(b, load64(b + 8) - b + 0x10000);
+    return r;
+}
+
+# g_load in a child process, so that a fault fails one assertion: its result × 256 plus the signal that ended it (11 or
+# 139, SIGSEGV: a read past a block). Windows has no fork: g_load runs here, and a fault ends the file.
+fn g_status(isz, sparse, out): i64 {
+    var pid = sys_fork();
+    if (pid == 0) { sys_exit_group(g_load(isz, sparse, out)); }
+    if (pid < 0) { return g_load(isz, sparse, out) * 256; }
+    var st = 0 - 1;
+    sys_waitpid(pid, &st, 0);
+    return st & 0xFFFFFFFF;
+}
+
 # Runs the ported and Cyrius-only glTF tests.
 fn main() {
     alloc_init();
@@ -563,6 +742,18 @@ fn main() {
     assert_eq(load32(xj + 8 * 112 + 84), 0x3916CBFF, "a q_x near tie its estimate rounds up");
     assert(exact_agrees("spec_matrix_joints.glb", out) == 1, "every branch exact: the same joints");
     assert(exact_agrees("spec_matrix_exact.glb", out) == 1, "every tie and near tie exact: the same joints");
+
+    test_group("reads_stay_inside_their_blocks");
+    store64(&G, &g_alloc);
+    store64(&G + 8, &g_realloc);
+    store64(&G + 16, &g_free);
+    store64(&G + 24, &g_reset);
+    assert_eq(g_status(1, 0, out), 0, "8-bit indices");
+    assert_eq(g_status(2, 0, out), 0, "16-bit indices");
+    assert_eq(g_status(4, 0, out), 0, "32-bit indices");
+    assert_eq(g_status(1, 1, out), 0, "a sparse accessor's 8-bit indices");
+    assert_eq(g_status(2, 1, out), 0, "a sparse accessor's 16-bit indices");
+    assert_eq(g_status(4, 1, out), 0, "a sparse accessor's 32-bit indices");
 
     test_group("decode_arena_does_not_grow");
     var rn = fixture("spec_ok.glb");

@@ -14651,18 +14651,14 @@ fn _sr_gl_read(ai, esize): i64 {
         var si = _sr_jg(sp, "indices");
         var sv = _sr_jg(sp, "values");
         var ict = _sr_jint(_sr_jg(si, "componentType"));
-        var isz = 4;
-        if (ict == 5121) { isz = 1; }
-        if (ict == 5123) { isz = 2; }
+        var isz = _sr_gc_csize(ict);
         if (_sr_gl_items(_sr_jidx(si, "bufferView"), _sr_jint_or(si, "byteOffset", 0), sc, isz) == 0) { return 0; }
         var ib = _sr_gl_items_at;
         if (_sr_gl_items(_sr_jidx(sv, "bufferView"), _sr_jint_or(sv, "byteOffset", 0), sc, esize) == 0) { return 0; }
         var vb = _sr_gl_items_at;
         var k = 0;
         while (k < sc) {
-            var ix = load32(ib + k * 4) & 0xFFFFFFFF;
-            if (isz == 1) { ix = load8(ib + k); }
-            if (isz == 2) { ix = load16(ib + k * 2); }
+            var ix = _sr_gc_comp(ib + k * isz, ict);
             var i = 0;
             while (i < esize) {
                 store8(base + ix * esize + i, load8(vb + k * esize + i));
@@ -15009,9 +15005,7 @@ fn _sr_gl_primitive(p, a, m): i64 {
     var ii = _sr_jidx(p, "indices");
     if (ii >= 0) {
         var ct = _sr_gl_ctype(ii);
-        var isz = 4;
-        if (ct == 5121) { isz = 1; }
-        if (ct == 5123) { isz = 2; }
+        var isz = _sr_gc_csize(ct);
         if (_sr_gl_read(ii, isz) == 0) {
             _sr_gl_fail("the indices' data is in an external resource, which this loader doesn't read");
             return 0 - 1;
@@ -15021,10 +15015,7 @@ fn _sr_gl_primitive(p, a, m): i64 {
         if (ix == 0) { _sr_gl_fail("out of memory"); return 0 - 1; }
         var q = 0;
         while (q < ni) {
-            var v = load32(_sr_gl_rd + q * 4) & 0xFFFFFFFF;
-            if (isz == 1) { v = load8(_sr_gl_rd + q); }
-            if (isz == 2) { v = load16(_sr_gl_rd + q * 2); }
-            store32(ix + q * 4, v);
+            store32(ix + q * 4, _sr_gc_comp(_sr_gl_rd + q * isz, ct));
             q = q + 1;
         }
     } else {

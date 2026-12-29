@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- **A glTF file with 8- or 16-bit indices could crash the loader.** `sr_load_gltf_meshes` read each index of a primitive
+  as 4 bytes and only then at its own width, so it read up to four times as far as the indices go; both loaders did the
+  same with a sparse accessor's indices. The values were right, and the extra bytes were usually the decode arena's own,
+  but where that memory ended soon after the indices, a valid file ended the program with SIGSEGV. Each index is now
+  read at its own width (`_sr_gc_comp`, which the checks already used). Every loaded value is unchanged. The new group in
+  `tests/gltf.tcyr`, `reads_stay_inside_their_blocks`, loads with every block ending at unreadable memory.
+
 ## [2.1.0] - 2026-12-26
 
 soorat moves to cyrius 6.7.24 and to the releases of its dependencies that answered its requests. The local copies and
