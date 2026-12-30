@@ -112,6 +112,8 @@ EXTRA = {
     # The glTF loader (M3 part c, the `gltf` profile) has no Rust bench.
     "gltf/load_spec_ok": "M3: both glTF loaders on spec_ok.glb (2.2 KB of JSON, every object type), spec checks "
                          "included (Part 0e); no Rust bench",
+    "gltf/load_model_spec_ok": "2.1.2: sr_load_gltf_model on spec_ok.glb: the two loaders' results from one reading of "
+                               "it, with its pieces, places and materials; no Rust bench",
     "gltf/load_spec_float_stress": "M3: both glTF loaders on spec_float_stress.glb (151 KB of JSON, 400 joints), "
                                    "spec checks included (Part 0e); no Rust bench",
     "gltf/flat_normal_1000": "M3: the implicit flat normals of 1,000 random triangles, each component its exact value "

@@ -22,7 +22,7 @@ it the tests that include several of the optional libraries warn about their sta
 
 - `src/`: the library, one module per file; `cyrius.cyml`'s `[lib]` lists the core, and each `[lib.<profile>]` a
   profile. A module that needs an optional dependency includes it itself and lives outside `[lib]`.
-- `shaders/`: the WGSL, 1.2.0's verbatim, embedded by `[embed]`.
+- `shaders/`: the WGSL, 1.2.0's verbatim but for soorat's own `model.wgsl`, embedded by `[embed]`.
 - `tests/`: `*.tcyr` (run by `cyrius test`), `*.bcyr` (benchmarks, `cyrius bench`), `gpu_*.cyr` (device programs),
   `golden/` (the correctness corpus) and the generated class G ranges (`*_cases.cyr`).
 - `scripts/`: `oracle/` (the corpus's reference, `validate.py`, and the class G derivations), the ledgers

@@ -20,8 +20,8 @@ the application ──── owns the window (Wayland) and the mabda GPU context
 
 The core computes everything the GPU consumes, as bytes in WGSL's layouts: vertices, indices, uniform blocks, mip
 chains, the render graph's order. The GPU half uploads those bytes through mabda's public API (`gpu_*`, never its
-internal wgpu layer) and records the passes. The WGSL shaders in `shaders/` are 1.2.0's, embedded at build time
-(`[embed]`).
+internal wgpu layer) and records the passes. The WGSL shaders in `shaders/` are 1.2.0's, and soorat's
+own `model.wgsl`, embedded at build time (`[embed]`).
 
 ## The core (`dist/soorat.cyr`, 32 modules)
 
@@ -42,14 +42,21 @@ internal wgpu layer) and records the passes. The WGSL shaders in `shaders/` are 
 | `thermo` | `thermo_render` | ushma, hisab |
 | `fluids` | `fluid_render` | pravash |
 | `serde` | `json` | bayan |
-| `gltf` | `gltf`, `gltf_check` (the glTF 2.0 validity rules) | bayan |
+| `gltf` | `gltf`, `gltf_check` (the glTF 2.0 validity rules), `gltf_scene` (a file as a whole model) | bayan |
 | `physics-debug` | `debug_collider` | impetus |
-| `gpu` | `compute`, `gpu_error`, `capabilities`, `texture`, `material`, `sprite_pipeline`, `mesh_pipeline` (PBR, per-draw slots), `line_pipeline`, `shadow`, `environment` (IBL), `hdr`, `postprocess`, `ssao`, `gpu_particles`, `selah_enc` and `screenshot` (encoders), `surface` (SrWindow) | mabda, chitra |
+| `gpu` | `compute`, `gpu_error`, `capabilities`, `texture`, `material`, `sprite_pipeline`, `mesh_pipeline` (PBR, per-draw slots), `line_pipeline`, `shadow`, `model_pipeline` (glTF materials, bones and their shadows), `environment` (IBL), `hdr`, `postprocess`, `ssao`, `gpu_particles`, `selah_enc` and `screenshot` (encoders), `surface` (SrWindow) | mabda, chitra |
 | `ranga` | the GPU half plus `texture_ranga` | ranga |
 | `gpu-optics` | the GPU half with `optics` plus `pbr_optics_gpu` (the BRDF LUT texture) | prakash |
 | `gpu-gltf` | the GPU half with `gltf` plus `gltf_model` (`load_model`) | bayan |
 | `screenshot` | the GPU half plus `screenshot_selah` (capture, annotate, redact, clipboard) | selah, ranga |
 | `drm` | the core plus `drm` | agnodrm |
+
+**A glTF model from file to screen:** `sr_load_gltf_model` gives its pieces, places, materials and bones;
+`SrMesh_new` or `SrMesh_new_skinned`, `SrTexture_*` and `SrModelMaterial_new` put them on the card. Each frame
+`SrAnimationClip_sample` and `SrSkeleton_compute_joint_matrices_above` pose a skeleton,
+`SrModelPipeline_update_figure_at` uploads it, `SrModelPipeline_render_shadows` and `SrModelPipeline_draw` draw it, and
+the post-process pipeline makes a picture of it. `tests/gpu_model_pipeline.cyr`'s `mo_file_scene` is all of that in
+code.
 
 `cyrius distlib --all` writes each as `dist/soorat-<profile>.cyr`, with a sidecar of the stdlib leaves it needs.
 

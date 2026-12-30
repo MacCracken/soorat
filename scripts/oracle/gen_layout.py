@@ -38,7 +38,7 @@ BASE = [
     ("SrM4", [("c0", "SrV4"), ("c1", "SrV4"), ("c2", "SrV4"), ("c3", "SrV4")]),
 ]
 
-# (Rust type, its module, [(field, Cyrius type, array length or 0)]), in tests/golden/layout.tsv's order.
+# (Rust type, its module or None for one soorat added (Cyrius only), [(field, Cyrius type, array length or 0)]), in tests/golden/layout.tsv's order.
 TABLE = [
     ("GpuParticle", "gpu_particles", [("position", "SrV4", 0), ("velocity", "SrV4", 0), ("color", "SrV4", 0)]),
     ("SimParams", "gpu_particles",
@@ -54,6 +54,10 @@ TABLE = [
     ("MaterialUniforms", "pbr_material",
      [("base_color_factor", "SrV4", 0), ("metallic", "f32", 0), ("roughness", "f32", 0), ("_pad0", "f32", 0),
       ("_pad1", "f32", 0)]),
+    ("ModelMaterialUniforms", None,
+     [("base_color_factor", "SrV4", 0), ("emissive_factor", "SrV3", 0), ("alpha_cutoff", "f32", 0),
+      ("metallic", "f32", 0), ("roughness", "f32", 0), ("normal_scale", "f32", 0), ("occlusion_strength", "f32", 0),
+      ("alpha_mode", "u32", 0), ("_pad0", "f32", 0), ("_pad1", "f32", 0), ("_pad2", "f32", 0)]),
     ("SsaoUniforms", "ssao", [("params", "SrV4", 0), ("projection", "SrM4", 0), ("inv_projection", "SrM4", 0)]),
     ("CameraUniforms", "mesh_pipeline",
      [("view_proj", "SrM4", 0), ("model", "SrM4", 0), ("camera_pos", "SrV4", 0), ("normal_matrix_0", "SrV4", 0),
@@ -94,6 +98,11 @@ SHADER_STRUCTS = {
                                          ("lights", "array<GpuLight, 8>")],
     ("pbr.wgsl", "MaterialUniforms"): [("base_color_factor", "vec4<f32>"), ("metallic", "f32"), ("roughness", "f32"),
                                        ("_pad0", "f32"), ("_pad1", "f32")],
+    ("model.wgsl", "MaterialUniforms"): [("base_color_factor", "vec4<f32>"), ("emissive_factor", "vec3<f32>"),
+                                         ("alpha_cutoff", "f32"), ("metallic", "f32"), ("roughness", "f32"),
+                                         ("normal_scale", "f32"), ("occlusion_strength", "f32"), ("alpha_mode", "u32"),
+                                         ("_pad0", "f32"), ("_pad1", "f32"), ("_pad2", "f32")],
+    ("model.wgsl", "JointUniforms"): [("joint_count", "vec4<f32>"), ("joints", "array<mat4x4<f32>, 128>")],
     ("ssao.wgsl", "SsaoUniforms"): [("params", "vec4<f32>"), ("projection", "mat4x4<f32>"),
                                     ("inv_projection", "mat4x4<f32>")],
     ("pbr.wgsl", "CameraUniforms"): [("view_proj", "mat4x4<f32>"), ("model", "mat4x4<f32>"), ("camera_pos", "vec4<f32>"),
@@ -134,6 +143,7 @@ MODEL = {
     "GpuLight": ("uniform", ("pbr.wgsl", "GpuLight")),
     "LightArrayUniforms": ("uniform", ("pbr.wgsl", "LightArrayUniforms")),
     "MaterialUniforms": ("uniform", ("pbr.wgsl", "MaterialUniforms")),
+    "ModelMaterialUniforms": ("uniform", ("model.wgsl", "MaterialUniforms")),
     "SsaoUniforms": ("uniform", ("ssao.wgsl", "SsaoUniforms")),
     "CameraUniforms": ("uniform", ("pbr.wgsl", "CameraUniforms")),
     "LightUniforms": ("uniform", (None, "LightUniforms")),
@@ -477,7 +487,8 @@ def layout_cyr():
         out += wrap_struct(name, [f"{f}: {t}" for f, t in fields])
     out.append("")
     for name, mod, fields in TABLE:
-        out.append(f"# Rust `{mod}::{name}`: {size_of('Sr' + name)} bytes.")
+        what = f"Rust `{mod}::{name}`" if mod else f"`{name}`, Cyrius only (ADR 0002 #90)"
+        out.append(f"# {what}: {size_of('Sr' + name)} bytes.")
         out += wrap_struct("Sr" + name, cyrius_fields(fields))
     return "\n".join(out) + "\n"
 

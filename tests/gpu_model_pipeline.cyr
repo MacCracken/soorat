@@ -1,0 +1,802 @@
+# gpu_model_pipeline.cyr — the model pipeline (src/model_pipeline.cyr, shaders/model.wgsl; 2.1.2, ADR 0002 #90) on a
+# real device (scripts/gpu_test.sh model_pipeline), on mabda's @public API, with mabda's error channel clear after each
+# check.
+#
+# **Class G (ADR 0003 #7)**, in three kinds of scene on a 16 × 16 target:
+# - **lit**: a quad over the whole rgba16float target under one light, with pictures, from behind, or bent, every pixel
+#   within the f16 range scripts/oracle/gen_model.py derives from WGSL's and Vulkan's rules (tests/model_cases.cyr);
+# - **placed**: quads on whole pixels, with no light and no ambient, so that a surface is exactly what it emits (factors
+#   an f16 holds, times a white texel): every pixel is a quad's colour or the clear, bit for bit. Bones and models move
+#   the quads by whole pixels (dyadic matrices), cut-outs take away the half their picture says;
+# - **shadows**: the map's depths, texel by texel, in tests/shadow_scene.cyr's windows.
+# Then a whole file: the figure tests/golden/gltf/spec_model_figure.glb, loaded, posed and drawn.
+
+include "tests/lib.cyr"
+include "src/gltf.cyr"
+include "src/gltf_check.cyr"
+include "src/gltf_scene.cyr"
+include "src/compute.cyr"
+include "src/texture.cyr"
+include "src/sprite_pipeline.cyr"
+include "src/mesh_pipeline.cyr"
+include "src/shadow.cyr"
+include "src/model_pipeline.cyr"
+include "src/environment.cyr"
+include "tests/shadow_scene.cyr"
+include "tests/model_cases.cyr"
+
+var _mo_ctx = 0;
+var _mo_p = 0;                    # the SrModelPipeline, its targets and the two shared bind groups
+var _mo_rt = 0;
+var _mo_depth = 0;
+var _mo_shadow = 0;
+var _mo_black = 0;
+
+# ── making things ────────────────────────────────────────────────────────────────────
+
+# A linear 1 × 1 or n × 1 texture of the n RGBA8 texels at px, sampled nearest (srgb 1: sRGB-encoded). The SrTexture.
+fn mo_texture(px, n, srgb): i64 {
+    var s = gpu_sampler_object_create(_mo_ctx, GPU_FILTER_NEAREST, GPU_ADDRESS_CLAMP, GPU_COMPARE_NONE);
+    var t = 0;
+    var v = 0;
+    if (srgb == 1) {
+        t, v = SrTexture_from_rgba_with_sampler(_mo_ctx, px, n * 4, n, 1, s);
+    } else {
+        t, v = SrTexture_from_rgba_linear(_mo_ctx, px, n * 4, n, 1, s);
+    }
+    if (is_ok(t) != 1) { return 0; }
+    return v;
+}
+
+# A 1 × 1 HDR environment map of the three f16 at h (words), alpha 1.
+fn mo_map(h, a): i64 {
+    var face: u8[8];
+    store16(&face, load64(h));
+    store16(&face + 2, load64(h + 8));
+    store16(&face + 4, load64(h + 16));
+    store16(&face + 6, 0x3C00);
+    var faces: u8[96];
+    var f = 0;
+    while (f < 6) {
+        store64(&faces + f * 16, &face);
+        store64(&faces + f * 16 + 8, 8);
+        f = f + 1;
+    }
+    var t, e = SrEnvironmentMap_from_faces_hdr(_mo_ctx, &faces, 1, a);
+    if (is_ok(t) != 1) { return 0; }
+    return e;
+}
+
+# The image-based lighting group of the irradiance and prefiltered texels at h (6 f16 words) and the LUT bytes x and y.
+fn mo_ibl(h, x, y): i64 {
+    var a = arena_allocator_growable(65536);
+    var irr = mo_map(h, a);
+    var pre = mo_map(h + 24, a);
+    var px: u8[4];
+    store32(&px, x | y << 8 | 0xFF000000);
+    var lut = mo_texture(&px, 1, 0);
+    if (irr == 0 || pre == 0 || lut == 0) { return 0; }
+    return SrIblBindGroup_new(_mo_ctx, SrModelPipeline_ibl_bind_group_layout(_mo_p), irr, pre, lut);
+}
+
+# The normal of the quads mo_quad makes, and what bends them: a joint for each of the left and the right corners, with
+# their weights (4 joints and 4 f32 a side at _mo_bones: left, right).
+var _mo_nrm: u8[12];
+var _mo_bones: u8[64];
+
+# Sets _mo_nrm to the f32 bits x, y and z.
+fn mo_normal(x, y, z) {
+    store32(&_mo_nrm, x);
+    store32(&_mo_nrm + 4, y);
+    store32(&_mo_nrm + 8, z);
+    return 0;
+}
+
+# Every corner bent by the joints a and b with weights wa and wb (f32 bits).
+fn mo_bones(a, b, wa, wb) {
+    memset(&_mo_bones, 0, 64);
+    var s = 0;
+    while (s < 2) {
+        store32(&_mo_bones + s * 32, a);
+        store32(&_mo_bones + s * 32 + 4, b);
+        store32(&_mo_bones + s * 32 + 16, wa);
+        store32(&_mo_bones + s * 32 + 20, wb);
+        s = s + 1;
+    }
+    return 0;
+}
+
+# A quad over the pixels [x0, x1) × [y0, y1) of a 16 × 16 target at depth z8/8: counter-clockwise from the front, or
+# clockwise when cw is 1; u from 0 to 1 left to right (the other way when mir is 1) and v top to bottom; white; the
+# normal _mo_nrm; with the joints and weights of _mo_bones when skinned is 1. The SrMesh.
+fn mo_quad(x0, y0, x1, y1, z8, cw, mir, skinned): i64 {
+    var v: u8[384];
+    var ix: u8[24];
+    memset(&v, 0, 384);
+    var size = 48;
+    if (skinned == 1) { size = 96; }
+    var k = 0;
+    while (k < 4) {
+        var q = &v + k * size;
+        var right = 0;
+        if (k == 1 || k == 2) { right = 1; }
+        var px = x0 + (x1 - x0) * right;
+        var low = 0;
+        if (k < 2) { low = 1; }
+        var py = y0 + (y1 - y0) * low;
+        store32(q, gs_q(2 * px - 16, 16));
+        store32(q + 4, gs_q(16 - 2 * py, 16));
+        store32(q + 8, gs_q(z8, 8));
+        memcpy(q + 12, &_mo_nrm, 12);
+        store32(q + 24, f32_from_i64(right ^ mir));
+        store32(q + 28, f32_from_i64(low));
+        store32(q + 32, 0x3F800000);
+        store32(q + 36, 0x3F800000);
+        store32(q + 40, 0x3F800000);
+        store32(q + 44, 0x3F800000);
+        if (skinned == 1) { memcpy(q + 64, &_mo_bones + right * 32, 32); }
+        k = k + 1;
+    }
+    var order = 0x030200020100;                    # 0 1 2, 0 2 3 (a byte each)
+    if (cw == 1) { order = 0x020300010200; }       # 0 2 1, 0 3 2
+    k = 0;
+    while (k < 6) {
+        store32(&ix + k * 4, (order >> (k * 8)) & 0xFF);
+        k = k + 1;
+    }
+    if (skinned == 1) { return SrMesh_new_skinned(_mo_ctx, &v, 4, &ix, 6); }
+    return SrMesh_new(_mo_ctx, &v, 4, &ix, 6);
+}
+
+# A material that is what it emits: black, rough, r, g and b (f32 bits) of light, alpha mode mode with a cutoff of ½ and
+# alpha the factor's (f32 bits), base its base colour picture or 0.
+fn mo_glow(r, g, b, mode, alpha, base, two_sided): i64 {
+    var u: u8[64];
+    SrModelMaterialUniforms_default(&u);
+    store64(&u, 0);
+    store32(&u + 8, 0);
+    store32(&u + 12, alpha);
+    store32(&u + 16, r);
+    store32(&u + 20, g);
+    store32(&u + 24, b);
+    store32(&u + 48, mode);
+    var pics: i64[5];
+    var i = 0;
+    while (i < 5) {
+        pics[i] = 0;
+        i = i + 1;
+    }
+    pics[0] = base;
+    var t, m = SrModelMaterial_new(_mo_p, _mo_ctx, &u, &pics, two_sided);
+    if (is_ok(t) != 1) { return 0; }
+    return m;
+}
+
+# Writes draw i of the SrModelDraw array d.
+fn mo_draw(d, i, mesh, material, slot, figure) {
+    store64(d + i * 32, mesh);
+    store64(d + i * 32 + 8, material);
+    store64(d + i * 32 + 16, slot);
+    store64(d + i * 32 + 24, figure);
+    return d;
+}
+
+# Draws the n draws at d into the target cleared to zeros, with the image-based lighting ibl: the result code.
+fn mo_pass(d, n, ibl): i64 {
+    var clear: u8[16];
+    memset(&clear, 0, 16);
+    var pp: u8[48];
+    store64(&pp, _mo_rt);
+    store64(&pp + 8, _mo_depth);
+    store64(&pp + 16, _mo_shadow);
+    store64(&pp + 24, ibl);
+    store64(&pp + 32, &clear);
+    store64(&pp + 40, 0);
+    return SrModelPipeline_draw(_mo_p, _mo_ctx, &pp, d, n);
+}
+
+# Camera slot slot: far back at (0, 0, 2^40), its model a move by tx and ty pixels (right and down).
+fn mo_camera(slot, tx, ty): i64 {
+    var cam: u8[192];
+    SrCameraUniforms_default(&cam);
+    store32(&cam + 136, 0x53800000);
+    store32(&cam + 64 + 48, gs_q(2 * tx, 16));
+    store32(&cam + 64 + 52, gs_q(0 - 2 * ty, 16));
+    return SrModelPipeline_update_camera_at(_mo_p, _mo_ctx, slot, &cam);
+}
+
+# Figure fig: n joints, joint k a move by k·tx pixels right and k·ty down.
+fn mo_figure(fig, n, tx, ty): i64 {
+    var js: u8[8208];
+    SrJointUniforms_default(&js);
+    store32(&js, f32_from_i64(n));
+    var k = 0;
+    while (k < n) {
+        store32(&js + 16 + k * 64 + 48, gs_q(2 * k * tx, 16));
+        store32(&js + 16 + k * 64 + 52, gs_q(0 - 2 * k * ty, 16));
+        k = k + 1;
+    }
+    return SrModelPipeline_update_figure_at(_mo_p, _mo_ctx, fig, &js);
+}
+
+# No lights and no ambient, or the light and the ambient of case c (tests/model_cases.cyr).
+fn mo_lights(c): i64 {
+    var la: u8[544];
+    memset(&la, 0, 544);
+    if (c != 0) {
+        store32(&la + 12, load64(c + 23 * 8));
+        store32(&la + 16, 0x3F800000);
+        var i = 0;
+        while (i < 3) {
+            store32(&la + 32 + i * 4, load64(c + (16 + i) * 8));
+            i = i + 1;
+        }
+        i = 0;
+        while (i < 4) {
+            store32(&la + 64 + i * 4, load64(c + (19 + i) * 8));
+            i = i + 1;
+        }
+    }
+    return SrModelPipeline_update_lights(_mo_p, _mo_ctx, &la);
+}
+
+# ── checking ─────────────────────────────────────────────────────────────────────────
+
+# A key that orders the f16 bits h by value.
+fn mo_key(h): i64 {
+    if (h >= 0x8000) { return 0 - (h & 0x7FFF); }
+    return h;
+}
+
+# How many of the target's channels lie outside the four (lo, hi) f16 ranges at r (words); the first few printed.
+fn mo_misses(r): i64 {
+    var got: u8[2048];
+    memset(&got, 0x55, 2048);
+    if (gpu_render_target_read(_mo_ctx, _mo_rt, &got, 2048) != 0) { return 0 - 1; }
+    var bad = 0;
+    var i = 0;
+    while (i < 1024) {
+        var h = load16(&got + i * 2);
+        var ch = i % 4;
+        if (mo_key(h) < mo_key(load64(r + ch * 16)) || mo_key(h) > mo_key(load64(r + ch * 16 + 8))) {
+            if (bad < 4) {
+                print("    pixel ", 10);
+                print_num(i / 4);
+                print(" channel ", 9);
+                print_num(ch);
+                print(": f16 ", 6);
+                fmt_hex(h);
+                println("");
+            }
+            bad = bad + 1;
+        }
+        i = i + 1;
+    }
+    return bad;
+}
+
+# The placed scenes' model: rectangles of pixels, 5 words each (x0, y0, x1, y1, the four f16 as one word), a later one
+# over an earlier one; the clear is all zeros.
+var _mo_rects: u8[640];
+var _mo_nr = 0;
+
+# Expects the pixels [x0, x1) × [y0, y1) to be the f16 r, g, b and alpha 1.
+fn mo_expect(x0, y0, x1, y1, r, g, b) {
+    var q = &_mo_rects + _mo_nr * 40;
+    store64(q, x0);
+    store64(q + 8, y0);
+    store64(q + 16, x1);
+    store64(q + 24, y1);
+    store64(q + 32, r | g << 16 | b << 32 | 0x3C00 << 48);
+    _mo_nr = _mo_nr + 1;
+    return 0;
+}
+
+# 1 when every pixel is as expected; then forgets the rectangles.
+fn mo_as_expected(): i64 {
+    var got: u8[2048];
+    memset(&got, 0x55, 2048);
+    if (gpu_render_target_read(_mo_ctx, _mo_rt, &got, 2048) != 0) { return 0; }
+    var bad = 0;
+    var i = 0;
+    while (i < 256) {
+        var want = 0;
+        var k = 0;
+        while (k < _mo_nr) {
+            var q = &_mo_rects + k * 40;
+            if (i % 16 >= load64(q) && i % 16 < load64(q + 16) && i / 16 >= load64(q + 8) && i / 16 < load64(q + 24)) {
+                want = load64(q + 32);
+            }
+            k = k + 1;
+        }
+        if (load64(&got + i * 8) != want) {
+            if (bad < 4) {
+                print("    pixel (", 11);
+                print_num(i % 16);
+                print(", ", 2);
+                print_num(i / 16);
+                print("): ", 3);
+                fmt_hex(load64(&got + i * 8));
+                println("");
+            }
+            bad = bad + 1;
+        }
+        i = i + 1;
+    }
+    _mo_nr = 0;
+    if (bad == 0) { return 1; }
+    return 0;
+}
+
+# ── the scenes ───────────────────────────────────────────────────────────────────────
+
+# Every lit case of tests/model_cases.cyr.
+fn mo_lit_scenes() {
+    var ctx = _mo_ctx;
+    var c: u8[640];
+    var k = 0;
+    while (k < moc_count()) {
+        test_group("cyrius: class G, a lit surface, every pixel inside its derived f16 range");
+        moc_case(k, &c);
+        var u: u8[64];
+        memset(&u, 0, 64);
+        var i = 0;
+        while (i < 13) {
+            store32(&u + i * 4, load64(&c + i * 8));
+            i = i + 1;
+        }
+        var pics: i64[5];
+        i = 0;
+        while (i < 5) {
+            var px: u8[4];
+            store32(&px, load64(&c + (32 + i) * 8));
+            var srgb = 0;
+            if (i == 0 || i == 4) { srgb = 1; }
+            pics[i] = 0;
+            if (((load64(&c + 37 * 8) >> i) & 1) == 1) { pics[i] = mo_texture(&px, 1, srgb); }
+            i = i + 1;
+        }
+        var back = load64(&c + 38 * 8) & 1;
+        var cw = load64(&c + 38 * 8) >> 1;
+        var t, m = SrModelMaterial_new(_mo_p, ctx, &u, &pics, back);
+        assert(is_ok(t) == 1, "the material");
+        assert_eq(mo_lights(&c), 0, "the light");
+        mo_normal(load64(&c + 13 * 8), load64(&c + 14 * 8), load64(&c + 15 * 8));
+        mo_bones(0, 0, 0x3F800000, 0);
+        var fig = 0 - 1;
+        if (load64(&c + 56 * 8) == 1) {
+            var js: u8[8208];
+            memset(&js, 0, 8208);
+            store32(&js, 0x3F800000);
+            i = 0;
+            while (i < 16) {
+                store32(&js + 16 + i * 4, load64(&c + (40 + i) * 8));
+                i = i + 1;
+            }
+            fig = 3;
+            assert_eq(SrModelPipeline_update_figure_at(_mo_p, ctx, fig, &js), 0, "the joint");
+        }
+        var mesh = mo_quad(0, 0, 16, 16, 4, cw, load64(&c + 39 * 8), fig == 3);
+        var ibl = mo_ibl(&c + 24 * 8, load64(&c + 30 * 8), load64(&c + 31 * 8));
+        assert(mesh != 0 && ibl != 0, "the quad and the light from all sides");
+        var d: u8[32];
+        assert_eq(mo_pass(mo_draw(&d, 0, mesh, m, 0, fig), 1, load64(ibl)), 0, "draw");
+        assert_eq(mo_misses(&c + 57 * 8), 0, "all 256 pixels, all four channels");
+        assert(gs_clean() == 1, "no error");
+        if (back == 1) {
+            # The same surface with one side: its back is left out.
+            var s, one = SrModelMaterial_new(_mo_p, ctx, &u, &pics, 0);
+            assert_eq(mo_pass(mo_draw(&d, 0, mesh, one, 0, fig), 1, load64(ibl)), 0, "draw it one-sided");
+            assert(mo_as_expected() == 1, "nothing from behind");
+            SrModelMaterial_drop(ctx, one);
+        }
+        SrModelMaterial_drop(ctx, m);
+        i = 0;
+        while (i < 5) {
+            if (pics[i] != 0) { SrTexture_drop(ctx, pics[i]); }
+            i = i + 1;
+        }
+        SrIblBindGroup_drop(ctx, ibl);
+        SrMesh_drop(ctx, mesh);
+        k = k + 1;
+    }
+    return 0;
+}
+
+# Where draws come out: slots, materials, joints, figures and cut-outs.
+fn mo_placed_scenes() {
+    var ctx = _mo_ctx;
+    var p = _mo_p;
+    var half = 0x3F000000;
+    var one = 0x3F800000;
+    var none = 0 - 1;
+    var d: u8[256];
+    mo_lights(0);
+    mo_normal(0, 0x3F19999A, 0x3F4CCCCD);
+    var red = mo_glow(one, 0, 0, SR_ALPHA_MODE_OPAQUE, one, 0, 0);
+    var green = mo_glow(0, half, 0, SR_ALPHA_MODE_OPAQUE, 0x3E800000, 0, 0);
+    var both = mo_glow(0, 0, one, SR_ALPHA_MODE_OPAQUE, one, 0, 1);
+    assert(red != 0 && green != 0 && both != 0, "three materials");
+    var flat = mo_quad(0, 0, 4, 4, 4, 0, 0, 0);
+    var turned_away = mo_quad(0, 0, 4, 4, 4, 1, 0, 0);
+
+    test_group("cyrius: class G, a pass of draws, each with a slot and a material of its own");
+    assert(mo_camera(0, 0, 0) == 0 && mo_camera(1, 5, 0) == 0 && mo_camera(63, 0, 8) == 0, "three slots");
+    mo_draw(&d, 0, flat, red, 0, none);
+    mo_draw(&d, 1, flat, green, 1, none);
+    mo_draw(&d, 2, turned_away, both, 63, none);
+    mo_draw(&d, 3, turned_away, red, 1, none);
+    assert_eq(mo_pass(&d, 4, _mo_black), 0, "draw");
+    mo_expect(0, 0, 4, 4, 0x3C00, 0, 0);
+    mo_expect(5, 0, 9, 4, 0, 0x3800, 0);
+    mo_expect(0, 8, 4, 12, 0, 0, 0x3C00);
+    # The green one's alpha is ¼, which an opaque material leaves out.
+    assert(mo_as_expected() == 1, "each where its slot says, of its material; of the backs the two-sided one's alone");
+    assert(gs_clean() == 1, "no error");
+
+    test_group("cyrius: class G, joints move what hangs on them");
+    # Figure 0: joint 1 five pixels right, joint 2 ten; figure 1: joint 1 eight down.
+    assert(mo_figure(0, 3, 5, 0) == 0 && mo_figure(1, 2, 0, 8) == 0, "two figures");
+    mo_bones(1, 0, one, 0);
+    var arm = mo_quad(0, 0, 4, 4, 4, 0, 0, 1);
+    mo_draw(&d, 0, arm, red, 0, 0);
+    mo_draw(&d, 1, arm, green, 0, 1);
+    mo_draw(&d, 2, flat, both, 0, none);
+    assert_eq(mo_pass(&d, 3, _mo_black), 0, "one mesh as two figures, and one that nothing bends");
+    mo_expect(5, 0, 9, 4, 0x3C00, 0, 0);
+    mo_expect(0, 8, 4, 12, 0, 0x3800, 0);
+    mo_expect(0, 0, 4, 4, 0, 0, 0x3C00);
+    assert(mo_as_expected() == 1, "each by its own figure");
+    mo_bones(0, 2, half, half);
+    var mid = mo_quad(0, 0, 4, 4, 4, 0, 0, 1);
+    assert_eq(mo_pass(mo_draw(&d, 0, mid, red, 0, 0), 1, _mo_black), 0, "half of joint 0 and half of joint 2");
+    mo_expect(5, 0, 9, 4, 0x3C00, 0, 0);
+    assert(mo_as_expected() == 1, "half way");
+    mo_bones(0, 2, 0x3E800000, 0x3E800000);
+    var quarter = mo_quad(0, 0, 4, 4, 4, 0, 0, 1);
+    assert_eq(mo_pass(mo_draw(&d, 0, quarter, red, 0, 0), 1, _mo_black), 0, "a quarter of each");
+    mo_expect(5, 0, 9, 4, 0x3C00, 0, 0);
+    assert(mo_as_expected() == 1, "the same place: weights count by their sum");
+    mo_bones(1, 3, half, half);
+    var past = mo_quad(0, 0, 4, 4, 4, 0, 0, 1);
+    assert_eq(mo_pass(mo_draw(&d, 0, past, red, 0, 0), 1, _mo_black), 0, "half of joint 1 and half of one there isn't");
+    mo_expect(5, 0, 9, 4, 0x3C00, 0, 0);
+    assert(mo_as_expected() == 1, "joint 1 alone");
+    mo_bones(0, 0, 0, 0);
+    var loose = mo_quad(0, 0, 4, 4, 4, 0, 0, 1);
+    mo_draw(&d, 0, loose, red, 0, 0);
+    mo_draw(&d, 1, arm, green, 1, 40);
+    assert_eq(mo_pass(&d, 2, _mo_black), 0, "no weight at all, and a figure nobody wrote");
+    mo_expect(0, 0, 4, 4, 0x3C00, 0, 0);
+    mo_expect(5, 0, 9, 4, 0, 0x3800, 0);
+    assert(mo_as_expected() == 1, "both stay where the mesh and the slot put them");
+    # The left side by joint 0 and the right by joint 1: the quad is stretched.
+    mo_bones(0, 0, one, 0);
+    store32(&_mo_bones + 32, 1);
+    var rubber = mo_quad(0, 0, 4, 4, 4, 0, 0, 1);
+    assert_eq(mo_pass(mo_draw(&d, 0, rubber, red, 0, 0), 1, _mo_black), 0, "a side to each joint");
+    mo_expect(0, 0, 9, 4, 0x3C00, 0, 0);
+    assert(mo_as_expected() == 1, "from the one to the other");
+    assert(gs_clean() == 1, "no error");
+
+    test_group("cyrius: class G, cut out and blended");
+    var px: u8[8];
+    store32(&px, 0x7F000000);                      # alpha 127/255, below ½, then 128/255, above it
+    store32(&px + 4, 0x80000000);
+    var leaf = mo_texture(&px, 2, 1);
+    var cut = mo_glow(one, 0, 0, SR_ALPHA_MODE_MASK, one, leaf, 0);
+    var solid = mo_glow(one, 0, 0, SR_ALPHA_MODE_OPAQUE, one, leaf, 0);
+    var glass = mo_glow(one, 0, 0, SR_ALPHA_MODE_BLEND, half, 0, 0);
+    mo_draw(&d, 0, flat, cut, 0, none);
+    mo_draw(&d, 1, flat, solid, 1, none);
+    mo_draw(&d, 2, flat, green, 0, none);
+    assert_eq(mo_pass(&d, 3, _mo_black), 0, "cut out, solid with the same picture, and green in the first's place");
+    mo_expect(0, 0, 2, 4, 0, 0x3800, 0);
+    mo_expect(2, 0, 4, 4, 0x3C00, 0, 0);
+    mo_expect(5, 0, 9, 4, 0x3C00, 0, 0);
+    assert(mo_as_expected() == 1, "the half below the cutoff isn't there, nor is its depth: the green shows through");
+    var g: u8[64];
+    SrModelMaterialUniforms_default(&g);
+    store32(&g + 48, SR_ALPHA_MODE_OPAQUE);
+    store32(&g + 20, one);
+    store64(&g, 0);
+    assert_eq(SrModelMaterial_update(cut, ctx, &g), 0, "the cut one made solid, green and black");
+    assert_eq(mo_pass(mo_draw(&d, 0, flat, cut, 0, none), 1, _mo_black), 0, "draw it");
+    mo_expect(0, 0, 4, 4, 0, 0x3C00, 0);
+    assert(mo_as_expected() == 1, "all of it there");
+    var back4 = mo_quad(0, 0, 4, 4, 6, 0, 0, 0);
+    mo_draw(&d, 0, back4, green, 0, none);
+    mo_draw(&d, 1, flat, glass, 0, none);
+    assert_eq(mo_pass(&d, 2, _mo_black), 0, "glass before green");
+    var got: u8[2048];
+    gpu_render_target_read(ctx, _mo_rt, &got, 2048);
+    assert(load16(&got) == 0x3800 && load16(&got + 2) == 0x3400, "half its red, and half the green behind it");
+    assert(gs_clean() == 1, "no error");
+
+    test_group("cyrius: what is out of range is refused");
+    assert_eq(mo_pass(mo_draw(&d, 0, flat, red, 64, none), 1, _mo_black), SR_ERR_OTHER, "slot 64");
+    assert_eq(mo_pass(mo_draw(&d, 0, flat, red, 0 - 1, none), 1, _mo_black), SR_ERR_OTHER, "slot -1");
+    assert_eq(mo_pass(mo_draw(&d, 0, arm, red, 0, 64), 1, _mo_black), SR_ERR_OTHER, "figure 64");
+    assert_eq(mo_pass(mo_draw(&d, 0, flat, 0, 0, none), 1, _mo_black), SR_ERR_OTHER, "no material");
+    assert(mo_camera(64, 0, 0) == SR_ERR_OTHER && mo_figure(64, 1, 0, 0) == SR_ERR_OTHER, "writes to them");
+    var js: u8[16];
+    store32(&js, 0x43010000);                      # 129 joints
+    assert_eq(SrModelPipeline_update_figure_at(p, ctx, 0, &js), SR_ERR_OTHER, "129 joints");
+    store32(&js, 0x7FC00000);
+    assert_eq(SrModelPipeline_update_figure_at(p, ctx, 0, &js), SR_ERR_OTHER, "NaN joints");
+    assert(gs_clean() == 1, "nothing reached the device");
+
+    # ── shadows ──
+    test_group("cyrius: class G, shadows: a slot, a figure and a material each; kept or cleared");
+    var map = SrShadowMap_new(ctx, 16);
+    var su: u8[128];
+    SrShadowUniforms_default(&su);
+    assert_eq(SrModelPipeline_update_caster_at(p, ctx, 0, &su), 0, "slot 0 where the mesh is");
+    store32(&su + 64 + 52, gs_q(0 - 16, 16));
+    assert_eq(SrModelPipeline_update_caster_at(p, ctx, 1, &su), 0, "slot 1 eight texels down");
+    _gs_n = 16;
+    _gs_nq = 0;
+    mo_draw(&d, 0, flat, red, 0, none);
+    mo_draw(&d, 1, arm, green, 1, 0);
+    mo_draw(&d, 2, turned_away, red, 1, none);
+    assert_eq(SrModelPipeline_render_shadows(p, ctx, map, &d, 3, 0), 0, "a flat one, a bent one, and a back");
+    gs_record(0, 0, 4, 4, 4, 4);
+    gs_record(5, 8, 9, 12, 4, 4);
+    assert(gs_map_ok(load64(map), 16) == 1, "the bent one's shadow is where it is; a one-sided back throws none");
+    mo_draw(&d, 0, turned_away, both, 1, none);
+    assert_eq(SrModelPipeline_render_shadows(p, ctx, map, &d, 1, 1), 0, "a two-sided back on top");
+    gs_record(0, 8, 4, 12, 4, 4);
+    assert(gs_map_ok(load64(map), 16) == 1, "it throws one, and the others' are kept");
+    var fence = mo_glow(0, 0, 0, SR_ALPHA_MODE_MASK, one, leaf, 0);
+    var fence2 = mo_glow(0, 0, 0, SR_ALPHA_MODE_MASK, one, leaf, 1);
+    mo_draw(&d, 0, flat, fence, 0, none);
+    mo_draw(&d, 1, arm, fence, 0, 0);
+    mo_draw(&d, 2, turned_away, fence2, 1, none);
+    assert_eq(SrModelPipeline_render_shadows(p, ctx, map, &d, 3, 0), 0, "cut out: flat, bent, and a two-sided back");
+    _gs_nq = 0;
+    gs_record(2, 0, 4, 4, 4, 4);
+    gs_record(7, 0, 9, 4, 4, 4);
+    gs_record(2, 8, 4, 12, 4, 4);
+    assert(gs_map_ok(load64(map), 16) == 1, "the half that is there throws one, and the map was cleared");
+    assert_eq(SrModelPipeline_render_shadows(p, ctx, map, mo_draw(&d, 0, flat, red, 64, none), 1, 0), SR_ERR_OTHER,
+      "slot 64 refused");
+    assert(gs_clean() == 1, "no error");
+
+    test_group("cyrius: class G, a surface in the shadow the pass made");
+    # The light's view is the identity: the quad at depth ¼ over the left half shadows the one at ½ behind it. Under a
+    # light alone the shadowed pixels are 0 to 2^-23 and the others aren't.
+    var st, sg = SrModelPipeline_create_shadow_bind_group(p, ctx, map);
+    assert(is_ok(st) == 1, "the map's bind group");
+    var occluder = mo_quad(0, 0, 8, 16, 2, 0, 0, 0);
+    var wall = mo_quad(0, 0, 16, 16, 4, 0, 0, 0);
+    mo_draw(&d, 0, occluder, red, 0, none);
+    assert_eq(SrModelPipeline_render_shadows(p, ctx, map, &d, 1, 0), 0, "its shadow");
+    var sp: u8[80];
+    SrShadowPassUniforms_default(&sp);
+    store32(&sp + 64, 0x44000000);                 # 512: taps a 32nd of this map's texel apart
+    assert_eq(SrModelPipeline_update_shadow_pass(p, ctx, &sp), 0, "the light's view");
+    var c: u8[640];
+    moc_case(0, &c);
+    mo_lights(&c);
+    var u: u8[64];
+    var i = 0;
+    while (i < 16) {
+        store32(&u + i * 4, load64(&c + i * 8));
+        i = i + 1;
+    }
+    store64(&u + 48, 0);
+    var nopics: i64[5];
+    memset(&nopics, 0, 40);
+    var mt, wm = SrModelMaterial_new(p, ctx, &u, &nopics, 0);
+    var keep = _mo_shadow;
+    _mo_shadow = sg;
+    assert_eq(mo_pass(mo_draw(&d, 0, wall, wm, 0, none), 1, _mo_black), 0, "draw the wall");
+    _mo_shadow = keep;
+    gpu_render_target_read(ctx, _mo_rt, &got, 2048);
+    var bad = 0;
+    i = 0;
+    while (i < 256) {
+        var h = load16(&got + i * 8) & 0x7FFF;
+        if (i % 16 < 7 && h > 2) { bad = bad + 1; }
+        if (i % 16 > 8 && (h < load64(&c + 57 * 8) - 1 || h > load64(&c + 58 * 8) + 1)) { bad = bad + 1; }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "dark on the left, lit on the right");
+    memset(&sp, 0, 64);
+    SrModelPipeline_update_shadow_pass(p, ctx, &sp);
+    assert(gs_clean() == 1, "no error");
+    return 0;
+}
+
+# What a mirror turns round (glTF 2.0 §3.7.4): the pipeline sees it in the matrices it is given.
+fn mo_mirror_scenes() {
+    var ctx = _mo_ctx;
+    var p = _mo_p;
+    var one = 0x3F800000;
+    var none = 0 - 1;
+    var d: u8[128];
+    mo_lights(0);
+    mo_normal(0, 0x3F19999A, 0x3F4CCCCD);
+    var red = mo_glow(one, 0, 0, SR_ALPHA_MODE_OPAQUE, one, 0, 0);
+    var flat = mo_quad(0, 0, 4, 4, 4, 0, 0, 0);
+    mo_bones(0, 0, one, 0);
+    var arm = mo_quad(0, 0, 4, 4, 4, 0, 0, 1);
+
+    test_group("cyrius: class G, mirrored models and figures keep their fronts");
+    # Slot 5: x turned round, so pixels 0-3 come out at 12-15. Figure 5: y, so rows 0-3 at 12-15.
+    var cam: u8[192];
+    SrCameraUniforms_default(&cam);
+    store32(&cam + 136, 0x53800000);
+    store32(&cam + 64, 0xBF800000);
+    store32(&cam + 144, 0xBF800000);              # the normal matrix's x, by the inverse transpose
+    assert_eq(SrModelPipeline_update_camera_at(p, ctx, 5, &cam), 0, "a slot that mirrors x");
+    var js: u8[8208];
+    SrJointUniforms_default(&js);
+    store32(&js, one);
+    store32(&js + 16 + 20, 0xBF800000);
+    assert_eq(SrModelPipeline_update_figure_at(p, ctx, 5, &js), 0, "a figure that mirrors y");
+    mo_draw(&d, 0, flat, red, 5, none);
+    mo_draw(&d, 1, arm, red, 0, 5);
+    mo_draw(&d, 2, arm, red, 5, 5);
+    assert_eq(mo_pass(&d, 3, _mo_black), 0, "one-sided: by the slot, by the figure, by both");
+    mo_expect(12, 0, 16, 4, 0x3C00, 0, 0);
+    mo_expect(0, 12, 4, 16, 0x3C00, 0, 0);
+    mo_expect(12, 12, 16, 16, 0x3C00, 0, 0);
+    assert(mo_as_expected() == 1, "each there, from its front");
+    var away = mo_quad(0, 0, 4, 4, 4, 1, 0, 0);
+    assert_eq(mo_pass(mo_draw(&d, 0, away, red, 5, none), 1, _mo_black), 0, "a back, mirrored");
+    assert(mo_as_expected() == 1, "still a back: nothing");
+    assert(gs_clean() == 1, "no error");
+
+    test_group("cyrius: class G, a mirrored two-sided surface is lit from the side the light is on");
+    # Case 0's quad and light (tests/model_cases.cyr); mirrored in x its picture is the same.
+    var c: u8[640];
+    moc_case(0, &c);
+    mo_lights(&c);
+    var u: u8[64];
+    memset(&u, 0, 64);
+    var i = 0;
+    while (i < 12) {
+        store32(&u + i * 4, load64(&c + i * 8));
+        i = i + 1;
+    }
+    var pics: i64[5];
+    memset(&pics, 0, 40);
+    var t, wall = SrModelMaterial_new(p, ctx, &u, &pics, 1);
+    var whole = mo_quad(0, 0, 16, 16, 4, 0, 0, 0);
+    assert_eq(mo_pass(mo_draw(&d, 0, whole, wall, 5, none), 1, _mo_black), 0, "draw");
+    assert_eq(mo_misses(&c + 57 * 8), 0, "its normals aren't turned round");
+    assert(is_ok(t) == 1 && gs_clean() == 1, "no error");
+
+    test_group("cyrius: class G, mirrored shadows");
+    var map = SrShadowMap_new(ctx, 16);
+    var su: u8[128];
+    SrShadowUniforms_default(&su);
+    store32(&su + 64, 0xBF800000);
+    assert_eq(SrModelPipeline_update_caster_at(p, ctx, 5, &su), 0, "a caster that mirrors x");
+    SrShadowUniforms_default(&su);
+    assert_eq(SrModelPipeline_update_caster_at(p, ctx, 6, &su), 0, "and one that doesn't");
+    mo_draw(&d, 0, flat, red, 5, none);
+    mo_draw(&d, 1, arm, red, 6, 5);
+    mo_draw(&d, 2, away, red, 5, none);
+    assert_eq(SrModelPipeline_render_shadows(p, ctx, map, &d, 3, 0), 0, "by the slot, by the figure, and a back");
+    _gs_n = 16;
+    _gs_nq = 0;
+    gs_record(12, 0, 16, 4, 4, 4);
+    gs_record(0, 12, 4, 16, 4, 4);
+    assert(gs_map_ok(load64(map), 16) == 1, "the fronts throw one, the back none");
+    assert(gs_clean() == 1, "no error");
+    return 0;
+}
+
+# The whole way: the figure's file, loaded, posed, on the card and drawn, with the other mesh of its scene.
+fn mo_file_scene() {
+    var ctx = _mo_ctx;
+    var p = _mo_p;
+    test_group("cyrius: class G, a file: loaded, posed and drawn");
+    var a = arena_allocator_growable(1 << 20);
+    var buf = alloc(65536);
+    var n = file_read_all("tests/golden/gltf/spec_model_figure.glb", buf, 65536);
+    var g: SrGltfModel;
+    assert_eq(sr_load_gltf_model(buf, n, a, &g), 0, "loads");
+    assert(load64(&g + offsetof(SrGltfModel, piece_count)) == 3 && load64(&g + 40) == 1, "three pieces, one skeleton");
+    # Its second joint moved 50 of its units to the right: half a screen, once the armature has made it a hundredth.
+    var sk = load64(&g + 32);
+    store32(load64(sk) + 112 + 72, 0x42480000);
+    var js: u8[8208];
+    SrJointUniforms_default(&js);
+    var m: u8[8192];
+    var c = SrSkeleton_compute_joint_matrices_above(sk, load64(load64(&g + offsetof(SrGltfModel, above))), &m);
+    assert_eq(c, 2, "two joints");
+    SrJointUniforms_set_joints(&js, &m, c);
+    assert_eq(SrModelPipeline_update_figure_at(p, ctx, 7, &js), 0, "its joints");
+    mo_lights(0);
+    var d: u8[96];
+    var pics: i64[5];
+    memset(&pics, 0, 40);
+    var cam: u8[192];
+    var i = 0;
+    while (i < 3) {
+        var pc = load64(&g + offsetof(SrGltfModel, pieces)) + i * sizeof(SrGltfPiece);
+        var k = load64(pc);
+        var md = load64(&g) + k * sizeof(SrMeshData);
+        var mt = load64(&g + offsetof(SrGltfModel, materials)) + load64(md + 32) * sizeof(SrGltfMaterial);
+        var t, mat = SrModelMaterial_new(p, ctx, mt, &pics, load64(mt + offsetof(SrGltfMaterial, double_sided)));
+        assert(is_ok(t) == 1, "its material");
+        var mesh = 0;
+        var fig = 0 - 1;
+        if (load64(pc + 16) >= 0) {
+            fig = 7;
+            mesh = SrMesh_new_skinned(ctx, load64(load64(&g + offsetof(SrGltfModel, skinned)) + k * 8), load64(md + 8),
+              load64(md + 16), load64(md + 24));
+        } else {
+            mesh = SrMesh_new(ctx, load64(md), load64(md + 8), load64(md + 16), load64(md + 24));
+        }
+        assert(mesh != 0, "its mesh");
+        SrCameraUniforms_default(&cam);
+        store32(&cam + 136, 0x53800000);
+        SrCameraUniforms_set_model(&cam, pc + 32);
+        assert_eq(SrModelPipeline_update_camera_at(p, ctx, 10 + i, &cam), 0, "its place");
+        mo_draw(&d, i, mesh, mat, 10 + i, fig);
+        i = i + 1;
+    }
+    assert_eq(mo_pass(&d, 3, _mo_black), 0, "draw");
+    mo_expect(4, 4, 8, 8, 0x3800, 0x3400, 0x3C00);
+    mo_expect(8, 8, 12, 12, 0x3400, 0x3800, 0x3A00);
+    mo_expect(12, 2, 14, 4, 0x3C00, 0, 0x3800);
+    assert(mo_as_expected() == 1, "the half on the root, the half on the joint that moved, and the sign from behind");
+    assert(gs_clean() == 1, "no error");
+    return 0;
+}
+
+# The launcher's entry. Exit code: failed assertions, or 77 without an adapter.
+fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
+    wgpu_ffi_init_table(fn_table_ptr);
+    if (preinit_ptr == 0) {
+        println("gpu_model_pipeline: no adapter");
+        return 77;
+    }
+    var rt0, ctx = gpu_context_from_preinit(preinit_ptr);
+    if (ctx == 0) {
+        println("gpu_model_pipeline: no context");
+        return 77;
+    }
+    _mo_ctx = ctx;
+    _gs_ctx = ctx;
+    test_group("cyrius: the model pipeline, its targets and groups");
+    gpu_error_clear();
+    var t0 = clock_now_ns();
+    var pt, p = SrModelPipeline_new(ctx, MABDA_TEXFMT_RGBA16F);
+    print("    made in us: ", 16);
+    print_num((clock_now_ns() - t0) / 1000);
+    println("");
+    assert(is_ok(pt) == 1, "Ok(the pipeline)");
+    assert(gs_clean() == 1, "no error");
+    if (is_ok(pt) != 1) { return assert_summary(); }
+    _mo_p = p;
+    _mo_rt = gpu_render_target_create(ctx, 16, 16, MABDA_TEXFMT_RGBA16F, 1);
+    _mo_depth = SrDepthBuffer_new(ctx, 16, 16);
+    var none = SrShadowMap_new(ctx, 1);
+    var st, sg = SrModelPipeline_create_shadow_bind_group(p, ctx, none);
+    _mo_shadow = sg;
+    var zero: u8[48];
+    memset(&zero, 0, 48);
+    var black = mo_ibl(&zero, 0, 0);
+    assert(_mo_rt != 0 && _mo_depth != 0 && is_ok(st) == 1 && black != 0, "every object");
+    _mo_black = load64(black);
+    var sp: u8[80];
+    SrShadowPassUniforms_default(&sp);
+    memset(&sp, 0, 64);                           # light_view_proj all zero: every shadow coordinate's w is 0
+    assert_eq(SrModelPipeline_update_shadow_pass(p, ctx, &sp), 0, "the zero shadow projection");
+    assert_eq(mo_camera(0, 0, 0), 0, "the far camera");
+    assert(gs_clean() == 1, "no error");
+    mo_lit_scenes();
+    mo_placed_scenes();
+    mo_mirror_scenes();
+    mo_file_scene();
+    SrModelPipeline_drop(ctx, p);
+    SrModelPipeline_drop(ctx, 0);
+    SrModelMaterial_drop(ctx, 0);
+    gpu_context_release(ctx);
+    return assert_summary();
+}

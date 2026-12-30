@@ -642,6 +642,16 @@ fn sr_load_gltf_meshes(bytes, len, a, out): i64 {
     store64(out + 24, 0);
     _sr_debug("soorat::gltf_loader: loading gltf meshes");
     if (_sr_gl_load(bytes, len) == 0) { return SR_ERR_MODEL; }
+    return _sr_gl_meshes(a, out);
+}
+
+# Where each glTF mesh's kept primitives begin in the list _sr_gl_meshes made (one more than there are meshes: the
+# next one's start is a mesh's end), and each kept primitive's JSON object. src/gltf_scene.cyr reads them.
+var _sr_gl_first = 0;
+var _sr_gl_prims = 0;
+
+# sr_load_gltf_meshes on the document already loaded and checked: 0 with out filled, or SR_ERR_MODEL.
+fn _sr_gl_meshes(a, out): i64 {
     var sl[16];
     var ni = _sr_gl_n(SR_GL_C_IMAGES);
     var imgs = alloc_via(a, ni * 16 + 8);
@@ -695,7 +705,10 @@ fn sr_load_gltf_meshes(bytes, len, a, out): i64 {
         mi = mi + 1;
     }
     var ms = alloc_via(a, total * 40 + 8);
-    if (ms == 0) { _sr_gl_fail("out of memory"); return SR_ERR_MODEL; }
+    _sr_gl_first = alloc_via(_sr_gl_arena, mi * 8 + 8);
+    _sr_gl_prims = alloc_via(_sr_gl_arena, total * 8 + 8);
+    if (ms == 0 || _sr_gl_first == 0 || _sr_gl_prims == 0) { _sr_gl_fail("out of memory"); return SR_ERR_MODEL; }
+    store64(_sr_gl_first, 0);
     var mc = 0;
     mi = 0;
     while (mi < _sr_gl_n(SR_GL_C_MESHES)) {
@@ -704,10 +717,12 @@ fn sr_load_gltf_meshes(bytes, len, a, out): i64 {
         while (pj < _sr_jlen(prims)) {
             var r = _sr_gl_primitive(_sr_jat(prims, pj), a, ms + mc * 40);
             if (r < 0) { return SR_ERR_MODEL; }
+            store64(_sr_gl_prims + mc * 8, _sr_jat(prims, pj));     # overwritten by the next when not kept
             mc = mc + r;
             pj = pj + 1;
         }
         mi = mi + 1;
+        store64(_sr_gl_first + mi * 8, mc);
     }
     store64(out, ms);
     store64(out + 8, mc);
@@ -1195,18 +1210,18 @@ fn _sr_gl_dc_bigs(m, sig): i64 {
         var ap = load64(bb + (9 + (c + 1) % 3) * 8);
         var aq = load64(bb + (9 + (c + 2) % 3) * 8);
         store64(bb + (12 + c) * 8, _sr_bn_mul(ap, aq));
-        if (load64(bb + (12 + c) * 8) == 0) { return 0; }
+        if (load64(bb + (12 + c) * 8) == 0) { _sr_gq_oom = 1; }
         c = c + 1;
     }
     store64(bb + 15 * 8, _sr_bn_mul(load64(bb + 12 * 8), load64(bb + 9 * 8)));
-    if (load64(bb + 15 * 8) == 0) { return 0; }
+    if (load64(bb + 15 * 8) == 0) { _sr_gq_oom = 1; }
     i = 0;
     while (i < 9) {
         store64(bb + (16 + i) * 8, _sr_bn_mul(load64(bb + i * 8), load64(bb + (12 + i / 3) * 8)));
-        if (load64(bb + (16 + i) * 8) == 0) { return 0; }
+        if (load64(bb + (16 + i) * 8) == 0) { _sr_gq_oom = 1; }
         i = i + 1;
     }
-    return 1;
+    return 1 - _sr_gq_oom;
 }
 
 # Frees the exact path's bigs.
@@ -1586,11 +1601,17 @@ fn sr_load_gltf_animations(bytes, len, a, out): i64 {
     store64(out + 16, 0);
     store64(out + 24, 0);
     if (_sr_gl_load(bytes, len) == 0) { return SR_ERR_MODEL; }
+    return _sr_gl_anims(a, out);
+}
+
+# sr_load_gltf_animations on the document already loaded and checked: 0 with out filled, or SR_ERR_MODEL.
+fn _sr_gl_anims(a, out): i64 {
     var nn = _sr_gl_n(SR_GL_C_NODES);
     var ns = _sr_gl_n(SR_GL_C_SKINS);
     var skels = alloc_via(a, ns * 16 + 8);
     if (skels == 0) { _sr_gl_fail("out of memory"); return SR_ERR_MODEL; }
     var ident = alloc_via(_sr_gl_arena, 64);
+    if (ident == 0) { _sr_gl_fail("out of memory"); return SR_ERR_MODEL; }
     _sr_copy_words(ident, SR_IDENTITY_MAT4, 64);
     # Node → joint maps (−1: not a joint), set up once (the 2.0.1 audit's M1: one of every node per skin): the first
     # skin's, kept for the clips, and a scratch each later skin sets and clears; and per node, 1 + the skin whose walk
@@ -1599,7 +1620,7 @@ fn sr_load_gltf_animations(bytes, len, a, out): i64 {
     var jmap = alloc_via(_sr_gl_arena, nn * 8 + 8);
     var jsc = alloc_via(_sr_gl_arena, nn * 8 + 8);
     var clean = alloc_via(_sr_gl_arena, nn * 8 + 8);
-    if (ident == 0 || jmap == 0 || jsc == 0 || clean == 0) { _sr_gl_fail("out of memory"); return SR_ERR_MODEL; }
+    if (jmap == 0 || jsc == 0 || clean == 0) { _sr_gl_fail("out of memory"); return SR_ERR_MODEL; }
     memset(jmap, 0xFF, nn * 8 + 8);
     memset(jsc, 0xFF, nn * 8 + 8);
     memset(clean, 0, nn * 8 + 8);

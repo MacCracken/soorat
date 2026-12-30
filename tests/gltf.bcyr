@@ -1,15 +1,16 @@
-# gltf.bcyr — the glTF loader's load time (M3 part c), the specification's checks included (Part 0e). Rust 1.2.0 has
-# no glTF bench, so these are extras: both loaders on spec_ok.glb (a 2.2 KB JSON chunk using every object type) and on
-# spec_float_stress.glb (151 KB: 400 joints, 4,000 decimals), each into a frame arena reset per iteration. Both
-# are valid; Rust's rich.glb and float_stress.glb, which the gltf/load_rich and gltf/load_float_stress records
-# measured, are not. Then the implicit flat normals (Part 0e's readers): 1,000 random triangles a batch (the fast
-# path), and one near tie (spec_mesh_flat_exact.glb's first triangle, which takes the exact path). Then a matrix
-# joint's exact decomposition: spec_matrix_joints.glb's ten matrices a batch (every branch), and one q_x near tie of
-# spec_matrix_exact.glb (its exact path).
+# gltf.bcyr — the glTF loader's load time (M3 part c), the specification's checks included (Part 0e). Rust 1.2.0 has no
+# glTF bench, so these are extras: both loaders on spec_ok.glb (a 2.2 KB JSON chunk using every object type) and on
+# spec_float_stress.glb (151 KB: 400 joints, 4,000 decimals), each into a frame arena reset per iteration. Both are
+# valid, and sr_load_gltf_model reads the first as well; Rust's rich.glb and float_stress.glb, which the gltf/load_rich
+# and gltf/load_float_stress records measured, are not. Then the implicit flat normals (Part 0e's readers): 1,000
+# random triangles a batch (the fast path), and one near tie (spec_mesh_flat_exact.glb's first triangle, which takes
+# the exact path). Then a matrix joint's exact decomposition: spec_matrix_joints.glb's ten matrices a batch (every
+# branch), and one q_x near tie of spec_matrix_exact.glb (its exact path).
 
 include "tests/lib.cyr"
 include "src/gltf.cyr"
 include "src/gltf_check.cyr"
+include "src/gltf_scene.cyr"
 
 var _sink = 0;
 
@@ -33,6 +34,21 @@ fn bench_load(b, buf, len, a, out, n): i64 {
         reset_via(a);
         _sink = sr_load_gltf_meshes(buf, len, a, out);
         _sink = _sink + sr_load_gltf_animations(buf, len, a, out);
+        i = i + 1;
+    }
+    bench_batch_stop(b, n);
+    bench_report(b);
+    return 0;
+}
+
+# Times n loads of the whole model of [buf, buf + len) as the bench b.
+fn bench_model(b, buf, len, a, n): i64 {
+    var g: SrGltfModel;
+    bench_batch_start(b);
+    var i = 0;
+    while (i < n) {
+        reset_via(a);
+        _sink = sr_load_gltf_model(buf, len, a, &g);
         i = i + 1;
     }
     bench_batch_stop(b, n);
@@ -150,6 +166,7 @@ fn main(): i64 {
     var buf = alloc(262144);
     var n = fixture("spec_ok.glb", buf, 262144);
     bench_load(bench_new("gltf/load_spec_ok"), buf, n, a, out, 2000);
+    bench_model(bench_new("gltf/load_model_spec_ok"), buf, n, a, 2000);
     n = fixture("spec_float_stress.glb", buf, 262144);
     bench_load(bench_new("gltf/load_spec_float_stress"), buf, n, a, out, 50);
     # 1,000 triangles, coordinates k/1024 for k in [-2^20, 2^20) from an LCG: exact in f32.

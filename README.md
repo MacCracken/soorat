@@ -8,7 +8,7 @@ engine, the salai editor and the joshua visualizer. 2D sprites, 3D PBR meshes, s
 animation, debug wireframes, post-processing, terrain, text, UI, particles and scientific visualisation.
 
 **2.0.0 is the Cyrius port** of the Rust crate (1.2.0, the last Rust release, kept in `rust-old/`). The WGSL shaders
-are 1.2.0's; the API is a Cyrius library's, and the application now owns the window and the GPU context. Coming from
+are 1.2.0's, but for one of its own (2.1.2); the API is a Cyrius library's, and the application now owns the window and the GPU context. Coming from
 1.2: [the migration guide](docs/guides/migration-2.0.md).
 
 ## Features
@@ -16,6 +16,9 @@ are 1.2.0's; the API is a Cyrius library's, and the application now owns the win
 - **2D sprites**: rotation, atlas UV regions, batched multi-texture draws, persistent GPU buffers, u16/u32 indices
 - **3D PBR**: Cook-Torrance (GGX, Smith, Fresnel-Schlick), up to 8 directional, point and spot lights,
   metallic-roughness materials; several meshes in one pass, each with its own model (2.0)
+- **Models** (2.1.2): glTF materials with five pictures (colour, metalness and roughness, normals, occlusion, emission),
+  opaque, cut out or blended, one- or two-sided; meshes bent by up to 128 joints on the card, 64 figures at a time; their
+  shadows
 - **Shadows**: directional PCF 3 × 3, cascaded shadow maps (1–4), a shadow atlas
 - **Image-based lighting**: cube environment maps with a CPU mip chain, the BRDF LUT (with `optics`)
 - **Animation**: skeletons in any joint order, glTF skins, LINEAR / STEP / CUBICSPLINE samplers (the cubic Hermite
@@ -26,13 +29,14 @@ are 1.2.0's; the API is a Cyrius library's, and the application now owns the win
 - **Terrain**, **text** (bitmap glyph atlas, UTF-8), **UI** panels and labels, **LOD** selection
 - **Scientific visualisation**: acoustic ray paths, pressure maps, room modes and directivity (goonj); thermal grids,
   profiles and cycles (ushma); SPH particles and shallow water (pravash)
-- **glTF 2.0**: models and animations, assets checked against the specification and refused when invalid
+- **glTF 2.0**: whole models (pieces in their places, materials, bones) and animations, assets checked against the
+  specification and refused when invalid
 - **Screenshots**: PNG, BMP and JPEG encoding; capture, annotation, redaction and the clipboard (selah)
 - **Windows**: a Wayland surface per window, any number sharing one GPU context
 - **DRM**: card and render-node lists, driver version, connectors and PRIME support (Linux; elsewhere the card and node
   lists are empty, PRIME is unsupported, and the driver version and connectors are an error)
 - **Correct to the last bit**: maths and colour conversions are computed exactly and rounded once, checked against a
-  28,588-row corpus derived from the mathematics and the specifications, not from 1.2.0's outputs
+  29,082-row corpus derived from the mathematics and the specifications, not from 1.2.0's outputs
 
 ## Getting soorat
 
@@ -42,7 +46,7 @@ names the one it wants in its `cyrius.cyml` and runs `cyrius deps`:
 ```toml
 [deps.soorat]
 git = "https://github.com/MacCracken/soorat.git"
-tag = "2.1.1"
+tag = "2.1.2"
 modules = ["dist/soorat.cyr"]          # or dist/soorat-gpu.cyr, dist/soorat-optics.cyr, …
 ```
 
@@ -110,7 +114,7 @@ run it from a Wayland session with `sh scripts/gpu_test.sh --example basic`.
 ```sh
 cyrius deps --features optics,physics-debug,acoustics,thermo,fluids,gpu,ranga,screenshot,drm
 cyrius build
-CYRIUS_DCE=1 cyrius test --bounds        # 59 test files, the 28,588-row corpus replay among them
+CYRIUS_DCE=1 cyrius test --bounds        # 61 test files, the 29,082-row corpus replay among them
 cyrius distlib --all                     # dist/soorat.cyr and the profiles
 sh scripts/gpu_test.sh                   # the GPU programs, on a device (mabda's checkout beside this one)
 ```
@@ -123,7 +127,7 @@ runs Rust.
 ## Stats
 
 776 of 1.2.0's 912 public items ported (the rest not carried or deferred, each with its reason); 433 of its 502 tests
-ported; all 35 of its benchmarks twinned; 64 source files; 9 WGSL shaders; 18 GPU test programs.
+ported; all 35 of its benchmarks twinned; 66 source files; 10 WGSL shaders; 19 GPU test programs.
 
 ## License
 

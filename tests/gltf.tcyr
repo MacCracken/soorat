@@ -9,6 +9,7 @@
 include "tests/lib.cyr"
 include "src/gltf.cyr"
 include "src/gltf_check.cyr"
+include "src/gltf_scene.cyr"
 include "tests/support.cyr"
 
 var A = 0;
@@ -88,6 +89,33 @@ fn exact_agrees(name, out): i64 {
         i = i + 1;
     }
     return 1;
+}
+
+# Loads the fixture name's skeletons with one big number refused, each step-th in turn, the decomposition's bounds times
+# slack (f32 bits): how far it went until none was, or −1 when a load without memory gave anything but SR_ERR_MODEL
+# "out of memory".
+fn no_bigs(name, slack, step, out): i64 {
+    var unit: f64 = 1.0;
+    var wide: f64 = f32_to(slack);
+    var n = fixture(name);
+    var k = 0;
+    var r = 0 - 2;
+    _sr_gl_dc_slack = wide;
+    while (r == 0 - 2) {
+        reset_via(A);
+        _sr_bn_fail_in = k;
+        var got = sr_load_gltf_animations(BUF, n, A, out);
+        if (_sr_bn_fail_in == 0 - 2) {
+            if (got != SR_ERR_MODEL || streq(sr_gltf_last_error(), "out of memory") == 0) { r = 0 - 1; }
+        } else {
+            r = k;
+            if (got != 0) { r = 0 - 1; }
+        }
+        k = k + step;
+    }
+    _sr_bn_fail_in = 0 - 1;
+    _sr_gl_dc_slack = unit;
+    return r;
 }
 
 # 1 when both loaders load the fixture name.
@@ -506,6 +534,20 @@ fn main() {
     assert(loads("count_float.glb", out) == 1, "a count written 3.0 (Rust refused it)");
     assert(loads("extras_array.glb", out) == 1, "an array in extras (Rust refused it)");
 
+    # A view without byteStride is tightly packed, its effective stride the element size (§3.6.2.4): four bytes, four
+    # shorts or two shorts apart are on 4-byte boundaries. 2.1.1 refused every component narrower than 4 bytes there.
+    test_group("tightly_packed_attributes");
+    assert(loads("spec_tight_attributes.glb", out) == 1, "JOINTS_0, WEIGHTS_0, COLOR_0 and TEXCOORD_0 with no stride");
+    assert_eq(meshes("spec_tight_attributes.glb", out), 0, "its meshes");
+    var tv = alloc(96);
+    memset(tv, 0, 96);
+    if (load64(out + 8) == 2) { memcpy(tv, load64(load64(out)) + 48, 48); }
+    assert(load32(tv + 24) == f32_from(261.0 / 65535.0) && load32(tv + 28) == f32_from(1.0 / 65535.0), "vertex 1's UV");
+    assert(load32(tv + 32) == f32_from(3.0 / 255.0) && load32(tv + 44) == f32_from(13.0 / 255.0), "and its colour");
+    assert(refused("spec_bad_tight_color_vec3_u8.glb", out) == 1, "three bytes with no stride");
+    assert(refused("spec_bad_tight_color_vec3_u16.glb", out) == 1, "three shorts with no stride");
+    assert(refused("spec_bad_uv_not_aligned.glb", out) == 1, "two bytes with no stride");
+
     test_group("exact_json_numbers");
     assert(loads("spec_ok_count_exponent.glb", out) == 1, "a count written 0.4e1");
     assert(refused("spec_bad_count_fraction_tiny.glb", out) == 1, "a count of 4.0000000000000000001");
@@ -754,6 +796,12 @@ fn main() {
     assert_eq(g_status(1, 1, out), 0, "a sparse accessor's 8-bit indices");
     assert_eq(g_status(2, 1, out), 0, "a sparse accessor's 16-bit indices");
     assert_eq(g_status(4, 1, out), 0, "a sparse accessor's 32-bit indices");
+
+    # A joint's matrix is decomposed on big numbers where f64 can't decide (always, with its bounds widened). 2.1.1 went
+    # on without some of them when memory ran out: a rotation with a 0 in it, or a read at address 0.
+    test_group("matrix_joints_without_memory");
+    assert(no_bigs("spec_matrix_joints.glb", 0x58800000, 211, out) > 5000, "one in 211 bigs, the bounds widened");
+    assert(no_bigs("spec_matrix_exact.glb", 0x3F800000, 1, out) > 20, "each big of the near-ties' own exact path");
 
     test_group("decode_arena_does_not_grow");
     var rn = fixture("spec_ok.glb");

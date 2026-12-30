@@ -1304,6 +1304,48 @@ fn SrSkeleton_compute_joint_matrices(sk, out): i64 {
     return c;
 }
 
+# a·b (16 f32 each, column-major) into out (not a or b), each entry the exact sum of its four products rounded once, an
+# exact zero +0. A matrix with a term that isn't finite is sr_mul_mat4's, IEEE 754's operations in f64.
+fn _sr_mul_mat4_once(a, b, out) {
+    var t[32];
+    var zero: f64 = 0.0;
+    var one: f64 = 1.0;
+    var fin = 1;
+    var i = 0;
+    while (i < 16) {
+        var bad: f64 = zero;
+        var k = 0;
+        while (k < 4) {
+            var x: f64 = f32_to(load32(a + (k * 4 + i % 4) * 4));
+            var y: f64 = f32_to(load32(b + (i / 4 * 4 + k) * 4));
+            var p: f64 = x * y;                                # exact: two f32
+            bad = bad + (p - p);
+            store64(&t + k * 8, p);
+            k = k + 1;
+        }
+        if (bad == zero) { store32(out + i * 4, _sr_cr_sum_f32(&t, 4, one, 0)); } else { fin = 0; }
+        i = i + 1;
+    }
+    if (fin == 0) { return sr_mul_mat4(a, b, out); }
+    return out;
+}
+
+# The joint matrices of a skeleton that hangs on something: above's matrix for the joint (16 f32 each, as many as there
+# are joints: an SrGltfModel's `above`) times SrSkeleton_compute_joint_matrices', each entry of that product exact and
+# rounded once, into out; returns how many, as that does. With above 0 they are that function's. Cyrius only (ADR 0002
+# #90).
+fn SrSkeleton_compute_joint_matrices_above(sk, above, out): i64 {
+    var c = SrSkeleton_compute_joint_matrices(sk, out);
+    var m[64];
+    var i = 0;
+    while (above != 0 && i < c) {
+        _sr_mul_mat4_once(above + i * 64, out + i * 64, &m);
+        _sr_copy_words(out + i * 64, &m, 64);
+        i = i + 1;
+    }
+    return c;
+}
+
 # ── slerp ────────────────────────────────────────────────────────────────────────────
 # slerp's outputs are its formula's exact values rounded once (ADR 0003, ADR 0002 #45): c = a·b; b and c negated when
 # c < 0; the nlerp weights (1 − t, t) when c > 0.9995f32, else sin((1 − t)θ)/sin θ and sin(tθ)/sin θ with θ = acos(c)

@@ -466,7 +466,7 @@ value.
 
 | Class | Tolerance | soorat |
 |---|---|---|
-| **A — correct** | identical bits or integers (NaN matches any NaN) | every golden row: 28,588 in 32 modules, among them colours and their bytes, sRGB tables, f16 packing, indices and counts, glyph lookups, every vertex, normal, UV and matrix, the shadow splits, animation, glTF verdicts and readers, the JSON reading, struct layouts, the BRDF LUT |
+| **A — correct** | identical bits or integers (NaN matches any NaN) | every golden row: 29,082 in 32 modules, among them colours and their bytes, sRGB tables, f16 packing, indices and counts, glyph lookups, every vertex, normal, UV and matrix, the shadow splits, animation, glTF verdicts and readers, the JSON reading, struct layouts, the BRDF LUT |
 | **Unit tests** | the tolerance stated in the test | the ported Rust tests and soorat's own (`tests/*.tcyr`): properties such as winding against normals, unit normals, white → white, slerp endpoints, the 12 integration tests |
 | **G — image** | analytic scenes bit for bit; lit scenes at sample pixels within a tolerance derived from WGSL's floating-point accuracy rules (ADR 0003 #7, decided 2026-12-03) | the reference scenes in §4 step 6: flat fills, pixel-aligned coverage and 8-bit blends exactly; shading against its formula evaluated exactly at the sampled pixels. Rust's renders in `tests/golden/render/` are data, not an oracle; the uploads are CPU math and take class A |
 

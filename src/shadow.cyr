@@ -193,17 +193,24 @@ fn _sr_shp_record(ctx, pass, mesh): i64 {
     return bad;
 }
 
+# Begins a depth-only pass on shadow_map (an SrShadowMap) with the pass descriptor pd: the map cleared to 1, or kept
+# when load_depth is 1. The pass, or 0 when mabda refuses it.
+fn _sr_shp_begin(pd, ctx, shadow_map, load_depth): i64 {
+    gpu_pass_desc_reset(pd);
+    var one: f64 = 1.0;
+    var op = GPU_LOAD_CLEAR;
+    if (load_depth == 1) { op = GPU_LOAD_LOAD; }
+    if (gpu_pass_desc_depth(pd, load64(shadow_map), op, one) != 0) { return 0; }
+    return gpu_render_pass_begin_desc(ctx, pd);
+}
+
 # Renders the count meshes at meshes (an array of SrMesh pointers, Rust's `&[&Mesh]`) into shadow_map (an
 # SrShadowMap), depth only: the map is cleared to 1, then each mesh is drawn from the light's view (the uniforms'
 # light_view_proj · model). 0, or SR_ERR_OTHER when mabda refuses a step (its reason in
 # gpu_last_error_message()); Rust's can't fail. Mirrors `ShadowPipeline::render`.
 fn SrShadowPipeline_render(p, ctx, shadow_map, meshes, count): i64 {
     _sr_debug("soorat::shadow: rendering shadow pass");
-    var pd = load64(p + _SR_SHP_PASS);
-    gpu_pass_desc_reset(pd);
-    var one: f64 = 1.0;
-    if (gpu_pass_desc_depth(pd, load64(shadow_map), GPU_LOAD_CLEAR, one) != 0) { return SR_ERR_OTHER; }
-    var pass = gpu_render_pass_begin_desc(ctx, pd);
+    var pass = _sr_shp_begin(load64(p + _SR_SHP_PASS), ctx, shadow_map, 0);
     if (pass == 0) { return SR_ERR_OTHER; }
     var bad = 0;
     if (gpu_render_pass_set_pipeline(ctx, pass, load64(p + _SR_SHP_PIPELINE)) != 0) { bad = 1; }
@@ -222,13 +229,17 @@ fn SrShadowPipeline_render(p, ctx, shadow_map, meshes, count): i64 {
 # uniforms of per-draw slot i (SrShadowPipeline_update_uniforms_at's): so each mesh takes its own model in one pass.
 # count is at most SR_DRAW_SLOTS. 0, or SR_ERR_OTHER for too many meshes or a refused step. Cyrius only (ADR 0002 #7).
 fn SrShadowPipeline_render_slots(p, ctx, shadow_map, meshes, count): i64 {
+    return SrShadowPipeline_render_slots_load(p, ctx, shadow_map, meshes, count, 0);
+}
+
+# SrShadowPipeline_render_slots with load_depth as SrMeshDrawParams has it: 0 clears the map first, 1 keeps what is in
+# it. So any number of meshes throw shadows into one map: write up to SR_DRAW_SLOTS slots, render them with 0, write the
+# next ones' over them, render those with 1, and so on (each call submits its pass, so the slots are free again when it
+# returns). Cyrius only (2.1.2; ADR 0002 #7).
+fn SrShadowPipeline_render_slots_load(p, ctx, shadow_map, meshes, count, load_depth): i64 {
     _sr_debug("soorat::shadow: rendering shadow pass, a slot per mesh");
     if (count < 0 || count > SR_DRAW_SLOTS) { return SR_ERR_OTHER; }
-    var pd = load64(p + _SR_SHP_PASS);
-    gpu_pass_desc_reset(pd);
-    var one: f64 = 1.0;
-    if (gpu_pass_desc_depth(pd, load64(shadow_map), GPU_LOAD_CLEAR, one) != 0) { return SR_ERR_OTHER; }
-    var pass = gpu_render_pass_begin_desc(ctx, pd);
+    var pass = _sr_shp_begin(load64(p + _SR_SHP_PASS), ctx, shadow_map, load_depth);
     if (pass == 0) { return SR_ERR_OTHER; }
     var bad = 0;
     if (gpu_render_pass_set_pipeline(ctx, pass, load64(p + _SR_SHP_PIPELINE)) != 0) { bad = 1; }
@@ -398,6 +409,11 @@ fn SrShadowAtlas_max_lights(a): i64 {
 fn SrMeshPipeline_create_shadow_bind_group(p, ctx, shadow_map): Result {
     var lt, layout = SrMeshPipeline_shadow_bind_group_layout(p);
     if (is_ok(lt) != 1) { return Err(SR_ERR_PIPELINE); }
+    return _sr_shadow_group(ctx, layout, shadow_map);
+}
+
+# A bind group of layout (a depth texture at 0, a comparison sampler at 1) on shadow_map: Ok(it) or Err(SR_ERR_OTHER).
+fn _sr_shadow_group(ctx, layout, shadow_map): Result {
     var g = gpu_bind_group_new(layout);
     if (g == 0) { return Err(SR_ERR_OTHER); }
     gpu_bg_texture(g, 0, load64(shadow_map));

@@ -151,6 +151,37 @@ fn _lp_MaterialUniforms(out): i64 {
     return 5;
 }
 
+# Measures `SrModelMaterialUniforms`.
+fn _lp_ModelMaterialUniforms(out): i64 {
+    var t: SrModelMaterialUniforms;
+    var base = &t;
+    memset(base, 0, sizeof(SrModelMaterialUniforms));
+    t.base_color_factor.x = _lp_mk(1);
+    t.emissive_factor.x = _lp_mk(2);
+    t.alpha_cutoff = _lp_mk(3);
+    t.metallic = _lp_mk(4);
+    t.roughness = _lp_mk(5);
+    t.normal_scale = _lp_mk(6);
+    t.occlusion_strength = _lp_mk(7);
+    t.alpha_mode = 1007;
+    t._pad0 = _lp_mk(9);
+    t._pad1 = _lp_mk(10);
+    t._pad2 = _lp_mk(11);
+    store64(out, sizeof(SrModelMaterialUniforms));
+    store64(out + 8, _lp_find(base, sizeof(SrModelMaterialUniforms), _lp_mk(1)));
+    store64(out + 16, _lp_find(base, sizeof(SrModelMaterialUniforms), _lp_mk(2)));
+    store64(out + 24, _lp_find(base, sizeof(SrModelMaterialUniforms), _lp_mk(3)));
+    store64(out + 32, _lp_find(base, sizeof(SrModelMaterialUniforms), _lp_mk(4)));
+    store64(out + 40, _lp_find(base, sizeof(SrModelMaterialUniforms), _lp_mk(5)));
+    store64(out + 48, _lp_find(base, sizeof(SrModelMaterialUniforms), _lp_mk(6)));
+    store64(out + 56, _lp_find(base, sizeof(SrModelMaterialUniforms), _lp_mk(7)));
+    store64(out + 64, _lp_find(base, sizeof(SrModelMaterialUniforms), 1007));
+    store64(out + 72, _lp_find(base, sizeof(SrModelMaterialUniforms), _lp_mk(9)));
+    store64(out + 80, _lp_find(base, sizeof(SrModelMaterialUniforms), _lp_mk(10)));
+    store64(out + 88, _lp_find(base, sizeof(SrModelMaterialUniforms), _lp_mk(11)));
+    return 11;
+}
+
 # Measures `SrSsaoUniforms`.
 fn _lp_SsaoUniforms(out): i64 {
     var t: SrSsaoUniforms;
@@ -323,6 +354,7 @@ fn _lp_measure(fp, fl, out): i64 {
     if (_lp_name_is(fp, fl, "layout::GpuLight") == 1) { return _lp_GpuLight(out); }
     if (_lp_name_is(fp, fl, "layout::LightArrayUniforms") == 1) { return _lp_LightArrayUniforms(out); }
     if (_lp_name_is(fp, fl, "layout::MaterialUniforms") == 1) { return _lp_MaterialUniforms(out); }
+    if (_lp_name_is(fp, fl, "layout::ModelMaterialUniforms") == 1) { return _lp_ModelMaterialUniforms(out); }
     if (_lp_name_is(fp, fl, "layout::SsaoUniforms") == 1) { return _lp_SsaoUniforms(out); }
     if (_lp_name_is(fp, fl, "layout::CameraUniforms") == 1) { return _lp_CameraUniforms(out); }
     if (_lp_name_is(fp, fl, "layout::LightUniforms") == 1) { return _lp_LightUniforms(out); }

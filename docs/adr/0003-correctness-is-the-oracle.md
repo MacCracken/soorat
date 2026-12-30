@@ -111,6 +111,11 @@ may contain Rust. `rust-old/` stays until the port is finished.
          the pixels exactly; BMP's layout is fixed by the format. JPEG has no single correct output: by the dependency
          rule (#2), its bytes must equal the vendored selah encoder's for the same pixels, form a valid JPEG and decode
          to the right size. Not chosen: a decode-error bound from the quantization tables.
+     - **Applied to the model pipeline** (2.1.2, 2026-12-30; `scripts/oracle/gen_model.py`): the same single assumption.
+       WGSL gives `dpdx` and `dpdy` no accuracy, but defines them as differences between neighbouring fragments, so a
+       derivative is read as the difference of two interpolated values, each within 2^-20: within 2^-19 of the
+       vertices' largest magnitude. Under alpha 1 exactly the blend is 1·x = x, so a colour at the shader's limit of 65,504
+       is stored as that. The sRGB pictures' colours are 0 or 255 only, as decoding others is undecided (M9).
      - **Decided at M9** (the maintainer, 2026-12-03):
        - **sRGB stores:** WebGPU and Vulkan give no numeric bound for the linear → sRGB encode on store. One more
          assumption is stated with the tests: each stored byte lies within 0.6 of 255 × sRGB(x), computed exactly. That

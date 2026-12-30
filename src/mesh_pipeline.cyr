@@ -112,11 +112,16 @@ fn _sr_mesh_buffer(ctx, data, n, usage, ok): i64 {
 # The SrMesh, freed with SrMesh_drop, or 0 when memory runs out or mabda refuses a buffer. Mirrors `Mesh::new`.
 fn SrMesh_new(ctx, vertices, vertex_count, indices, index_count): i64 {
     _sr_debug("soorat::mesh_pipeline: creating mesh");
+    return _sr_mesh_new(ctx, vertices, vertex_count * 48, indices, index_count);
+}
+
+# SrMesh_new for the nbytes of vertices at vertices, whatever their layout.
+fn _sr_mesh_new(ctx, vertices, nbytes, indices, index_count): i64 {
     var m = fl_alloc(sizeof(SrMesh));
     if (m == 0) { return 0; }
     memset(m, 0, sizeof(SrMesh));
     var ok = 1;
-    store64(m, _sr_mesh_buffer(ctx, vertices, vertex_count * 48, GPU_BUFFER_USAGE_VERTEX, &ok));
+    store64(m, _sr_mesh_buffer(ctx, vertices, nbytes, GPU_BUFFER_USAGE_VERTEX, &ok));
     store64(m + 8, _sr_mesh_buffer(ctx, indices, index_count * 4, GPU_BUFFER_USAGE_INDEX, &ok));
     if (ok == 0) {
         SrMesh_drop(ctx, m);

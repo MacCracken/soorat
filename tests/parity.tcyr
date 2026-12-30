@@ -40,6 +40,7 @@ include "tests/lib.cyr"
 include "src/json.cyr"
 include "src/gltf.cyr"
 include "src/gltf_check.cyr"
+include "src/gltf_scene.cyr"
 include "tests/layout_probe.cyr"
 include "tests/ulp.cyr"
 
@@ -1654,6 +1655,79 @@ fn _par_got_u32s(p, n) {
     return 0;
 }
 
+fn _par_gltf_model(n, a): i64 {
+    var g = alloc_via(a, sizeof(SrGltfModel));
+    var rc = sr_load_gltf_model(_par_gl_buf, n, a, g);
+    if (rc != 0) {
+        _par_got_err(rc);
+        return 1;
+    }
+    var i = 0;
+    var j = 0;
+    _par_got_i(load64(g + offsetof(SrGltfModel, piece_count)));
+    while (i < load64(g + offsetof(SrGltfModel, piece_count))) {
+        var p = load64(g + offsetof(SrGltfModel, pieces)) + i * sizeof(SrGltfPiece);
+        j = 0;
+        while (j < 4) {
+            _par_got_i(load64(p + j * 8));
+            j = j + 1;
+        }
+        _par_got_g32s(p + 32, 16);
+        i = i + 1;
+    }
+    _par_got_i(load64(g + offsetof(SrGltfModel, material_count)));
+    i = 0;
+    while (i < load64(g + offsetof(SrGltfModel, material_count))) {
+        var m = load64(g + offsetof(SrGltfModel, materials)) + i * sizeof(SrGltfMaterial);
+        _par_got_g32s(m, 12);
+        _par_got_i(load32(m + 48));
+        j = 0;
+        while (j < 31) {                             # double_sided, then the five pictures' six numbers
+            _par_got_i(load64(m + 64 + j * 8));
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    _par_got_i(load64(g + 8));
+    i = 0;
+    while (i < load64(g + 8)) {
+        var vs = load64(load64(g + offsetof(SrGltfModel, skinned)) + i * 8);
+        var md = load64(g) + i * sizeof(SrMeshData);
+        var nv = load64(md + 8);
+        if (vs == 0) {
+            _par_got_none();
+        } else {
+            var same = 1;                            # the first 48 bytes are the mesh's own vertex
+            _par_got_seq(nv * 8);
+            j = 0;
+            while (j < nv) {
+                if (memeq(vs + j * 96, load64(md) + j * 48, 48) == 0) { same = 0; }
+                var k = 0;
+                while (k < 8) {
+                    _par_got_g(load32(vs + j * 96 + 48 + (k + (k / 4) * 4) * 4));
+                    k = k + 1;
+                }
+                j = j + 1;
+            }
+            _par_got_seq(nv * 4 * same);             # none when a vertex isn't the mesh's: the row then fails
+            j = 0;
+            while (j < nv * 4 * same) {
+                _par_got_i(load32(vs + (j / 4) * 96 + 64 + (j % 4) * 4));
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+    _par_got_i(load64(g + offsetof(SrGltfModel, skeleton_count)));
+    i = 0;
+    while (i < load64(g + offsetof(SrGltfModel, skeleton_count))) {
+        var nj = load64(load64(g + offsetof(SrGltfModel, skeletons)) + i * 16 + 8);
+        _par_got_g32s(load64(load64(g + offsetof(SrGltfModel, above)) + i * 8), nj * 16);
+        i = i + 1;
+    }
+    return 1;
+}
+
 fn _par_gltf(fp, fl): i64 {
     if (_par_gl_arena == 0) { _par_gl_arena = arena_allocator_growable(1 << 20); }
     reset_via(_par_gl_arena);
@@ -1691,6 +1765,7 @@ fn _par_gltf(fp, fl): i64 {
         }
         return 1;
     }
+    if (_par_eq(fp, fl, "load_gltf_model") == 1) { return _par_gltf_model(n, a); }
     if (_par_eq(fp, fl, "load_gltf_animations") == 1) {
         var rc2 = sr_load_gltf_animations(_par_gl_buf, n, a, out);
         if (rc2 != 0) {

@@ -1,6 +1,6 @@
 # Where the pieces of a model are, and of what they are
 
-**Status:** open.
+**Status:** ✅ **RESOLVED** in 2.1.2 (2026-12-30). See Resolution at the end.
 **Placement:** unpinned.
 **Discovered:** 2026-12-30, models in kiran (phase 8.1).
 **Severity:** Medium: a gap, and no mistake.
@@ -25,3 +25,27 @@ It takes all of it from what the reader leaves behind after a call: `_sr_gl_root
 A function that gives the model as a whole: its pieces, each with its shape, its place as a matrix, its material and its skin, or -1; the materials with all of the above; the weights as `SrSkinnedVertex3D` has them; and for each skeleton the matrix above its roots.
 
 And for the card: the mesh pipeline leaves out the backs of triangles. For `doubleSided` one is needed that doesn't, and that turns the normal around for them. kiran puts such triangles into the shape twice.
+
+## Resolution
+
+**2.1.2.** `sr_load_gltf_model(bytes, len, a, out)` (`src/gltf_scene.cyr`, in the `gltf` and `gpu-gltf` bundles) reads
+a file once and gives all of it, in the caller's memory: an `SrGltfModel` with
+
+1. `pieces`: for each shape on a node of the scene to be seen, which mesh, which node, its place as a matrix (each number
+   exact and rounded once), its skin or −1, and whether it is mirrored, so that its triangles go round the other way
+   (`SrModelPipeline` sees that by itself);
+2. `materials`: all the numbers, `alphaMode`, `alphaCutoff`, `doubleSided`, and all five pictures with their samplers;
+3. `skinned`: for each mesh its vertices as `SrSkinnedVertex3D`, in the order the mesh has them, or 0;
+4. `above`: for each skeleton a matrix for each joint, that of what its root hangs on.
+   `SrSkeleton_compute_joint_matrices_above(sk, above, out)` works out the joints with it.
+
+Beside them are the meshes, pictures, skeletons and clips of the two loaders, unchanged. A node with a mesh may lie 128
+nodes deep, and a file crafted to keep the reader busy is refused. The reader is still for one thread at a time, but nothing is taken from it after the call any more, so a lock
+around the call is enough.
+
+**For the card:** `SrModelPipeline` draws a material with `two_sided` 1 from behind as well, with its normals turned
+round there. `SrMeshPipeline` is as it was.
+
+Tests: every fixture's pieces, places, materials, weights and armatures against an independent model of the
+specification (`validate.py`'s `gl_model_ref`, 469 rows); `tests/gltf_scene.tcyr`; and a figure on a turned armature a
+hundredth as large, loaded and drawn on the Radeon (`tests/gpu_model_pipeline.cyr`).

@@ -1,0 +1,93 @@
+# model_pipeline.tcyr — the model pipeline's checks that need no device (src/model_pipeline.cyr; Cyrius only, 2.1.2, ADR
+# 0002 #90): its records' layouts, what a material uploads, and that a missing context is an Err with nothing left
+# behind. tests/gpu_model_pipeline.cyr draws with it on a device.
+
+include "tests/lib.cyr"
+include "src/compute.cyr"
+include "src/texture.cyr"
+include "src/sprite_pipeline.cyr"
+include "src/mesh_pipeline.cyr"
+include "src/shadow.cyr"
+include "src/model_pipeline.cyr"
+include "tests/support.cyr"
+
+# Runs the checks.
+fn main() {
+    alloc_init();
+
+    test_group("layouts");
+    assert(sizeof(SrModelDraw) == 32 && sizeof(SrModelPassParams) == 48, "a draw, a pass's parameters");
+    assert(sizeof(SrModelMaterial) == 40 && sizeof(SrMesh) == 24, "a material; a mesh as it was");
+    assert(sizeof(SrMeshPipeline) == 88 && sizeof(SrShadowPipeline) == 40, "the older pipelines as they were");
+    assert(SR_FIGURE_SLOT_STRIDE >= sizeof(SrJointUniforms) && SR_FIGURE_SLOT_STRIDE % 256 == 0,
+      "a figure's slot holds its joints, at an offset WebGPU takes");
+    assert(SR_FIGURE_SLOT_STRIDE - sizeof(SrJointUniforms) < 256, "and no more than it must");
+    assert_eq(offsetof(SrModelPipeline, mirrors), sizeof(SrModelPipeline) - 8, "the drop loops' order");
+
+    test_group("what_a_material_uploads");
+    var m: SrModelMaterial;
+    memset(&m, 0, sizeof(SrModelMaterial));
+    var u: u8[64];
+    var o: u8[64];
+    SrModelMaterialUniforms_default(&u);
+    _sr_mm_fill(&m, &u, &o);
+    assert(load32(&o + 40) == 0 && _sr_mm_cut(&u) == 0, "no normal picture: its scale 0; opaque: not cut out");
+    store32(&o + 40, 0x3F800000);
+    assert_eq(memeq(&o, &u, 64), 1, "the rest as given");
+    store64(&m + 32, 1);
+    store32(&u + 48, SR_ALPHA_MODE_MASK);
+    _sr_mm_fill(&m, &u, &o);
+    assert(memeq(&o, &u, 64) == 1 && _sr_mm_cut(&u) == 1, "with one: all of it; a mask: cut out");
+    store32(&u + 48, SR_ALPHA_MODE_BLEND);
+    assert_eq(_sr_mm_cut(&u), 0, "blended: not cut out");
+    assert_eq(SrModelMaterial_update(&m, 0, &u), SR_ERR_OTHER, "an update the card doesn't get");
+    store32(&u + 48, SR_ALPHA_MODE_MASK);
+    SrModelMaterial_update(&m, 0, &u);
+    assert_eq(load64(&m + 24), 0, "leaves the material as it was");
+
+    test_group("which_matrices_mirror");
+    var x: u8[64];
+    _sr_mat4_set_identity(&x);
+    assert_eq(_sr_mo_mirrors(&x), 0, "the identity");
+    store32(&x + 20, 0xBF800000);
+    assert_eq(_sr_mo_mirrors(&x), 1, "one axis turned round");
+    store32(&x + 40, 0xC0000000);
+    assert_eq(_sr_mo_mirrors(&x), 0, "two");
+    store32(&x + 40, 0);
+    assert_eq(_sr_mo_mirrors(&x), 0, "flattened: neither");
+    # Columns (1, 1, 0), (1, 1 ± 2^-23, 0) and (0, 0, 2^-140): determinants of ±2^-163, next to terms of 2^-140.
+    memset(&x, 0, 64);
+    store32(&x, 0x3F800000);
+    store32(&x + 4, 0x3F800000);
+    store32(&x + 16, 0x3F800000);
+    store32(&x + 20, 0x3F7FFFFF);
+    store32(&x + 40, 0x00000200);
+    assert_eq(_sr_mo_mirrors(&x), 1, "by a hair");
+    store32(&x + 20, 0x3F800001);
+    assert_eq(_sr_mo_mirrors(&x), 0, "and by a hair not");
+    store32(&x, 0x7F800000);
+    assert_eq(_sr_mo_mirrors(&x), 0, "an infinity: no");
+
+    test_group("without_a_device");
+    fl_poison_enable();
+    var live = fl_live_count();
+    var t, v = SrModelPipeline_new(0, MABDA_TEXFMT_RGBA16F);
+    assert(is_err_result(t) == 1 && v == SR_ERR_SHADER, "no context: Err(Shader)");
+    var p: SrModelPipeline;
+    memset(&p, 0, sizeof(SrModelPipeline));
+    var pics: i64[5];
+    memset(&pics, 0, 40);
+    t, v = SrModelMaterial_new(&p, 0, &u, &pics, 1);
+    assert(is_err_result(t) == 1 && v == SR_ERR_OTHER, "a material: Err(Other)");
+    var tri: u8[288];
+    memset(&tri, 0, 288);
+    assert_eq(SrMesh_new_skinned(0, &tri, 3, &tri, 3), 0, "a skinned mesh: 0");
+    assert_eq(SrModelPipeline_drop(0, 0) + SrModelMaterial_drop(0, 0), 0, "dropping 0 is a no-op");
+    assert_eq(fl_live_count(), live, "nothing left behind");
+    fl_poison_disable();
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

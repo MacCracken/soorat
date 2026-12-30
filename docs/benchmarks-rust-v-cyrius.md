@@ -68,6 +68,7 @@
 | `gltf/decompose_near_tie` | M3: one node matrix whose q_x lies beside an f32 midpoint, decomposed through the exact path (signs in Q(√A0, √A1, √A2)); no Rust bench | 94.76 µs |
 | `gltf/flat_normal_1000` | M3: the implicit flat normals of 1,000 random triangles, each component its exact value rounded once (Part 0e); no Rust bench (Rust wrote (0, 1, 0)) | 338.35 µs |
 | `gltf/flat_normal_near_tie` | M3: one flat normal whose component lies beside an f32 midpoint, so it takes the exact path (crsum's exact sign); no Rust bench | 8.48 µs |
+| `gltf/load_model_spec_ok` | 2.1.2: sr_load_gltf_model on spec_ok.glb: the two loaders' results from one reading of it, with its pieces, places and materials; no Rust bench | — |
 | `gltf/load_spec_float_stress` | M3: both glTF loaders on spec_float_stress.glb (151 KB of JSON, 400 joints), spec checks included (Part 0e); no Rust bench | 11.81 ms |
 | `gltf/load_spec_ok` | M3: both glTF loaders on spec_ok.glb (2.2 KB of JSON, every object type), spec checks included (Part 0e); no Rust bench | 239.74 µs |
 | `json/color_from_json` | M1: a serde_json Color document, read (bayan's value tree); no Rust bench | 2.11 µs |

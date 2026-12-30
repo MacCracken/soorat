@@ -5195,7 +5195,7 @@ class GlModel:
                 _no(off + (cnt - 1) * st + size > _i(v["byteLength"]), f"accessors[{ai}] runs past its buffer view")
                 _no(stride is not None and stride < size, f"accessors[{ai}]: byteStride below the element size")
                 if "attribute" in self.acc_use[ai]:
-                    _no(off % 4 or (cs % 4 and stride is None), f"accessors[{ai}]: vertex attribute not 4-byte aligned")
+                    _no(off % 4 or st % 4, f"accessors[{ai}]: vertex attribute not 4-byte aligned")
             if "sparse" in a:
                 sp = a["sparse"]
                 sc = _i(sp["count"])
@@ -5793,7 +5793,149 @@ def gl_anims_ref(g):
     return skels, clips
 
 
+def _gl_place(g, nd):
+    """Node nd's global transform (16 f32): the exact product of the local transforms from its root down, each entry
+    rounded once, an exact zero +0."""
+    return [_xr_round(v) for v in _gl_exact(g, nd)]
+
+
+def _gl_exact(g, nd):
+    """That product itself, 16 exact numbers."""
+    N = g.c("nodes")
+    chain = g.ancestors(nd)[::-1]
+    _no(len(chain) > 128, f"nodes[{nd}] is drawn from more than 128 nodes deep, the loader's own limit")
+
+    def joint(i, par):
+        n = N[i]
+        return {"parent": par, "ib": IDENT16, "t": [x.f32() for x in n["translation"]] if "translation" in n else [0.0] * 3,
+                "r": [x.f32() for x in n["rotation"]] if "rotation" in n else [0.0, 0.0, 0.0, 1.0],
+                "s": [x.f32() for x in n["scale"]] if "scale" in n else [1.0] * 3}
+    m = None
+    for i in chain:
+        loc = [_xr(x.f32()) for x in N[i]["matrix"]] if "matrix" in N[i] else _xr_local(joint(i, -1))
+        m = loc if m is None else _xr_mul_mat4(m, loc)
+    return m
+
+
+def _xr_flips(m):
+    """1 when the determinant of the exact matrix m's upper-left 3 x 3 is negative."""
+    q = [_Q(v[0]) * _Q(2) ** v[1] for v in m]
+    a, b, c = q[0:3], q[4:7], q[8:11]
+    d = (a[0] * (b[1] * c[2] - b[2] * c[1]) - b[0] * (a[1] * c[2] - a[2] * c[1]) + c[0] * (a[1] * b[2] - a[2] * b[1]))
+    return 1 if d < 0 else 0
+
+
+def gl_model_ref(g):
+    """load_gltf_model beside the two loaders' own results: (pieces, materials, skinned, above).
+    - a piece per kept primitive of the mesh of each node of the scene to be seen (`scene`, else the first, else every
+      node: §3.5.1), by node and primitive: (mesh, node, skin or -1, mirrored, place), a skinned one's place the
+      identity (§3.7.3.3), mirrored where the determinant of what puts it there is negative (§3.7.4's winding rule): the
+      node's global transform, or a skinned one's first joint's at rest, its global transform times its inverse bind
+      (2.0.1 names the node there too, whose transform a skinned mesh ignores; the geometry is what turns);
+    - a material's numbers, alpha mode, sidedness and five pictures (§3.9, §5.19, §5.26), defaults filled in;
+    - skinned: per kept primitive its tangents and weights, and its joints, in the mesh's vertex order, or None;
+    - above: per skeleton and joint the global transform of its root joint's parent node, or the identity."""
+    N, first, kept = g.c("nodes"), [], []
+    for m in g.c("meshes"):
+        first.append(len(kept))
+        kept += [p for p in m["primitives"] if _i(p.get("mode"), 4) == 4 and "POSITION" in p["attributes"]]
+    first.append(len(kept))
+    skinned = []
+    for p in kept:
+        at = p["attributes"]
+        if "JOINTS_0" not in at or "WEIGHTS_0" not in at:
+            skinned.append(None)
+            continue
+        jn, wt = _need(g.eff(_i(at["JOINTS_0"])), "JOINTS_0"), _need(g.eff(_i(at["WEIGHTS_0"])), "WEIGHTS_0")
+        order, tan = range(len(jn)), None
+        if "NORMAL" in at:
+            tan = _need(g.eff(_i(at["TANGENT"])), "TANGENT") if "TANGENT" in at else None
+        elif "indices" in p:
+            order = [e[0] for e in _need(g.eff(_i(p["indices"])), "indices")]
+        fl, ints = [], []
+        for j in order:
+            fl += (list(tan[j]) if tan is not None else [0.0] * 4) + list(wt[j])
+            ints += list(jn[j])
+        skinned.append((fl, ints))
+    above = []
+    for s in g.c("skins"):
+        js = [_i(x) for x in s["joints"]]
+        on, mats = set(js), []
+        for nd in js:
+            while g.parent[nd] in on:
+                nd = g.parent[nd]
+            mats.append(IDENT16 if g.parent[nd] is None else _gl_place(g, g.parent[nd]))
+        above.append(mats)
+    mats = []
+    for m in g.c("materials"):
+        pbr = m.get("pbrMetallicRoughness", {})
+
+        def num(o, k, d):
+            return o[k].f32() if k in o else d
+
+        def pic(o, k):
+            if k not in o:
+                return {}, [-1, 0, 10497, 10497, -1, -1]
+            t = g.c("textures")[_i(o[k]["index"])]
+            if "source" not in t:
+                return {}, [-1, 0, 10497, 10497, -1, -1]
+            sm = g.c("samplers")[_i(t["sampler"])] if "sampler" in t else {}
+            return o[k], [_i(t["source"]), _i(o[k].get("texCoord"), 0), _i(sm.get("wrapS"), 10497),
+                          _i(sm.get("wrapT"), 10497), _i(sm.get("magFilter"), -1), _i(sm.get("minFilter"), -1)]
+        ni, nt = pic(m, "normalTexture")
+        oi, ot = pic(m, "occlusionTexture")
+        nums = ([x.f32() for x in pbr["baseColorFactor"]] if "baseColorFactor" in pbr else [1.0] * 4) + \
+            ([x.f32() for x in m["emissiveFactor"]] if "emissiveFactor" in m else [0.0] * 3) + \
+            [num(m, "alphaCutoff", 0.5), num(pbr, "metallicFactor", 1.0), num(pbr, "roughnessFactor", 1.0),
+             num(ni, "scale", 1.0), num(oi, "strength", 1.0)]
+        mats.append((nums, {"OPAQUE": 0, "MASK": 1, "BLEND": 2}[m.get("alphaMode", "OPAQUE")],
+                     1 if m.get("doubleSided", False) else 0,
+                     [pic(pbr, "baseColorTexture")[1], pic(pbr, "metallicRoughnessTexture")[1], nt, ot,
+                      pic(m, "emissiveTexture")[1]]))
+    scenes, pieces = g.c("scenes"), []
+    seen = g.scene_nodes(_i(g.r.get("scene"), 0)) if scenes else set(range(len(N)))
+    for ni, n in enumerate(N):
+        if ni not in seen or "mesh" not in n:
+            continue
+        me = _i(n["mesh"])
+        rng = range(first[me], first[me + 1])
+        if not rng:
+            continue
+        skin = _i(n["skin"]) if "skin" in n else -1
+        if skin >= 0:
+            sk = g.c("skins")[skin]
+            jm = _gl_exact(g, _i(sk["joints"][0]))
+            if "inverseBindMatrices" in sk:
+                ib = _need(g.eff(_i(sk["inverseBindMatrices"])), "inverseBindMatrices")[0]
+                jm = _xr_mul_mat4(jm, [_xr(x) for x in ib])
+            place, flip = IDENT16, _xr_flips(jm)
+        else:
+            place, flip = _gl_place(g, ni), _xr_flips(_gl_exact(g, ni))
+        pieces += [(k, ni, skin, flip, place) for k in rng]
+    return pieces, mats, skinned, above
+
+
 # ── gltf: the rows ──────────────────────────────────────────────────────────────────────
+
+def _gl_model_tokens(pieces, mats, skinned, above):
+    out = [f"i:{len(pieces)}"]
+    for k, ni, skin, flip, place in pieces:
+        out += [f"i:{k}", f"i:{ni}", f"i:{skin}", f"i:{flip}", "v:16"] + ["g:%08x" % bits(x) for x in place]
+    out.append(f"i:{len(mats)}")
+    for nums, mode, both, pics in mats:
+        out += ["v:12"] + ["g:%08x" % bits(x) for x in nums] + [f"i:{mode}", f"i:{both}"]
+        out += [f"i:{x}" for p in pics for x in p]
+    out.append(f"i:{len(skinned)}")
+    for s in skinned:
+        if s is None:
+            out.append("n:")
+            continue
+        out += [f"v:{len(s[0])}"] + ["g:%08x" % bits(x) for x in s[0]] + [f"v:{len(s[1])}"] + [f"i:{x}" for x in s[1]]
+    out.append(f"i:{len(above)}")
+    for ms in above:
+        out += [f"v:{16 * len(ms)}"] + ["g:%08x" % bits(x) for m in ms for x in m]
+    return " ".join(out)
+
 
 def _gl_mesh_tokens(meshes, images):
     out = [f"i:{len(meshes)}"]
@@ -5838,6 +5980,9 @@ def gltf_verdict(fn, name):
             g = GlModel(data)
             if fn == "load_gltf_meshes":
                 out = _gl_mesh_tokens(*gl_meshes_ref(g))
+            elif fn == "load_gltf_model":
+                gl_meshes_ref(g), gl_anims_ref(g)              # what those loaders refuse, this one does
+                out = _gl_model_tokens(*gl_model_ref(g))
             else:
                 out = _gl_anim_tokens(*gl_anims_ref(g))
             why = "valid glTF 2.0; loads"
@@ -5862,10 +6007,11 @@ def gltf_note(fn, ins, note):
 
 
 def gltf_extra():
-    """The rows of gen_gltf.py's fixtures (spec_*), both loaders each."""
-    names = sorted(n for n in os.listdir(os.path.join(GOLDEN, "gltf")) if n.startswith("spec_"))
-    return [(fn, s_token(n.encode()), "", f"{EMITTED}{n}") for n in names
-            for fn in ("load_gltf_meshes", "load_gltf_animations")]
+    """The rows of gen_gltf.py's fixtures (spec_*), both loaders each, then load_gltf_model's of every fixture."""
+    every = sorted(n for n in os.listdir(os.path.join(GOLDEN, "gltf")) if n.endswith((".glb", ".gltf")))
+    return [(fn, s_token(n.encode()), "", f"{EMITTED}{n}") for n in every if n.startswith("spec_")
+            for fn in ("load_gltf_meshes", "load_gltf_animations")] + \
+        [("load_gltf_model", s_token(n.encode()), "", f"{EMITTED}{n}") for n in every]
 
 
 def check_gltf():

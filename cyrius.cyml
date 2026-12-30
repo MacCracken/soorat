@@ -15,7 +15,7 @@ entry = "src/main.cyr"
 output = "build/soorat"
 dce = true
 
-# The WGSL shaders, Rust 1.2.0's verbatim (port plan §2.6), each `NAME()` / `NAME_len()` (the cyrius guide, "Embedding
+# The WGSL shaders, Rust 1.2.0's verbatim (port plan §2.6) but for soorat's own model.wgsl (ADR 0002 #90), each `NAME()` / `NAME_len()` (the cyrius guide, "Embedding
 # data files"), added as each pipeline is ported; a GPU profile carries the ones it calls (`[lib.gpu] embed`). Every
 # compile carries every embed, the CPU tests' too, in cycc's string pool: string literals are not static data, so the
 # 128 KiB advisory doesn't count them. scripts/gpu_test.sh generates the same functions for the GPU programs.
@@ -31,6 +31,7 @@ SR_WGSL_POSTPROCESS = "shaders/postprocess.wgsl"
 SR_WGSL_SSAO = "shaders/ssao.wgsl"
 SR_WGSL_GPU_PARTICLES = "shaders/gpu_particles.wgsl"
 SR_WGSL_PBR_SKINNED = "shaders/pbr_skinned.wgsl"
+SR_WGSL_MODEL = "shaders/model.wgsl"
 
 # stdlib leaves, vendored into lib/ by `cyrius deps` and prepended to every compile:
 #   math / ganita — f64_sqrt and the f32 tier (f32_to / f32_from, ganita_f32_*), port plan §9.1
@@ -396,8 +397,8 @@ modules = [
     "src/json.cyr",
 ]
 
-# The glTF loader's bundle, dist/soorat-gltf.cyr: the library plus load_gltf_meshes / load_gltf_animations on bayan
-# (ADR 0002 #25). Opt-in for bayan, as serde is; a consumer adds "bayan" to its stdlib leaves.
+# The glTF loader's bundle, dist/soorat-gltf.cyr: the library plus load_gltf_meshes / load_gltf_animations and
+# load_gltf_model on bayan (ADR 0002 #25, #90). Opt-in for bayan, as serde is; a consumer adds "bayan" to its stdlib leaves.
 [lib.gltf]
 modules = [
     "src/error.cyr",
@@ -434,6 +435,7 @@ modules = [
     "src/fluid.cyr",
     "src/gltf.cyr",
     "src/gltf_check.cyr",
+    "src/gltf_scene.cyr",
 ]
 
 # The `physics-debug` feature's bundle, dist/soorat-physics-debug.cyr: the library plus LineBatch::collider (impetus).
@@ -520,6 +522,7 @@ modules = [
     "src/mesh_pipeline.cyr",
     "src/line_pipeline.cyr",
     "src/shadow.cyr",
+    "src/model_pipeline.cyr",
     "src/environment.cyr",
     "src/hdr.cyr",
     "src/postprocess.cyr",
@@ -531,7 +534,7 @@ modules = [
 ]
 embed = [
     "SR_WGSL_SPRITE", "SR_WGSL_LINE", "SR_WGSL_PBR", "SR_WGSL_SHADOW", "SR_WGSL_BLOOM", "SR_WGSL_POSTPROCESS", "SR_WGSL_SSAO",
-    "SR_WGSL_GPU_PARTICLES",
+    "SR_WGSL_GPU_PARTICLES", "SR_WGSL_MODEL",
 ]
 
 # `ranga` (ADR 0002 #66): the gpu profile plus Texture::from_pixel_buffer, which src/texture_ranga.cyr includes ranga for.
@@ -579,6 +582,7 @@ modules = [
     "src/mesh_pipeline.cyr",
     "src/line_pipeline.cyr",
     "src/shadow.cyr",
+    "src/model_pipeline.cyr",
     "src/environment.cyr",
     "src/hdr.cyr",
     "src/postprocess.cyr",
@@ -590,7 +594,7 @@ modules = [
 ]
 embed = [
     "SR_WGSL_SPRITE", "SR_WGSL_LINE", "SR_WGSL_PBR", "SR_WGSL_SHADOW", "SR_WGSL_BLOOM", "SR_WGSL_POSTPROCESS", "SR_WGSL_SSAO",
-    "SR_WGSL_GPU_PARTICLES",
+    "SR_WGSL_GPU_PARTICLES", "SR_WGSL_MODEL",
 ]
 
 # `gpu-optics` (M6, the maintainer's call 2026-12-03: a function needing two optional features lives in a combined
@@ -638,6 +642,7 @@ modules = [
     "src/mesh_pipeline.cyr",
     "src/line_pipeline.cyr",
     "src/shadow.cyr",
+    "src/model_pipeline.cyr",
     "src/environment.cyr",
     "src/hdr.cyr",
     "src/postprocess.cyr",
@@ -652,7 +657,7 @@ modules = [
 ]
 embed = [
     "SR_WGSL_SPRITE", "SR_WGSL_LINE", "SR_WGSL_PBR", "SR_WGSL_SHADOW", "SR_WGSL_BLOOM", "SR_WGSL_POSTPROCESS", "SR_WGSL_SSAO",
-    "SR_WGSL_GPU_PARTICLES",
+    "SR_WGSL_GPU_PARTICLES", "SR_WGSL_MODEL",
 ]
 
 # `gpu-gltf` (M6, as `gpu-optics`): the `gpu` profile plus the `gltf` modules and Model / load_model's bridge; a
@@ -700,6 +705,7 @@ modules = [
     "src/mesh_pipeline.cyr",
     "src/line_pipeline.cyr",
     "src/shadow.cyr",
+    "src/model_pipeline.cyr",
     "src/environment.cyr",
     "src/hdr.cyr",
     "src/postprocess.cyr",
@@ -710,11 +716,12 @@ modules = [
     "src/surface.cyr",
     "src/gltf.cyr",
     "src/gltf_check.cyr",
+    "src/gltf_scene.cyr",
     "src/gltf_model.cyr",
 ]
 embed = [
     "SR_WGSL_SPRITE", "SR_WGSL_LINE", "SR_WGSL_PBR", "SR_WGSL_SHADOW", "SR_WGSL_BLOOM", "SR_WGSL_POSTPROCESS", "SR_WGSL_SSAO",
-    "SR_WGSL_GPU_PARTICLES",
+    "SR_WGSL_GPU_PARTICLES", "SR_WGSL_MODEL",
 ]
 
 # `screenshot` (M8 part e; ADR 0003 #7's M8 decision, probes P33 and P35): the `gpu` profile plus the six selah-typed
@@ -763,6 +770,7 @@ modules = [
     "src/mesh_pipeline.cyr",
     "src/line_pipeline.cyr",
     "src/shadow.cyr",
+    "src/model_pipeline.cyr",
     "src/environment.cyr",
     "src/hdr.cyr",
     "src/postprocess.cyr",
@@ -775,7 +783,7 @@ modules = [
 ]
 embed = [
     "SR_WGSL_SPRITE", "SR_WGSL_LINE", "SR_WGSL_PBR", "SR_WGSL_SHADOW", "SR_WGSL_BLOOM", "SR_WGSL_POSTPROCESS", "SR_WGSL_SSAO",
-    "SR_WGSL_GPU_PARTICLES",
+    "SR_WGSL_GPU_PARTICLES", "SR_WGSL_MODEL",
 ]
 
 # `drm` (M9 part b; ADR 0002 #85, probe P36): the core plus drm.rs, src/drm.cyr, which includes agnodrm 1.9.0's

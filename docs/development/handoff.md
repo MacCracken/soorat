@@ -32,6 +32,13 @@ We are porting **away from Rust to Cyrius**.
   history, in the words of its day: a version, a count or a "waits on" there is of that date.
 - **2.1.1 (2026-12-29):** the glTF loader read 8- and 16-bit indices 4 bytes at a time, past the end of their block
   (CHANGELOG `[2.1.1]`). tests/gltf.tcyr's guard-page allocator `G` is the pattern for finding such a read.
+- **2.1.2 (2026-12-30):** kiran's six issues (CHANGELOG `[2.1.2]`, ADR 0002 #90), archived in `issues/archived/`. New
+  files: `src/gltf_scene.cyr` (`sr_load_gltf_model`), `src/model_pipeline.cyr` and `shaders/model.wgsl`,
+  `scripts/oracle/gen_model.py` with `tests/model_cases.cyr`, `tests/shadow_scene.cyr` (the shadow model two GPU
+  programs share), and the tests of each. The maintainer asked for the new functions in a patch release. Patterns worth
+  keeping: `nm_loop` in tests/animation.tcyr and `refusals` in tests/gltf_scene.tcyr refuse each allocation in turn; a
+  scene that only emits light is exact, so placing, bones and cut-outs are checked bit for bit. The `UPSTREAM(L49)` to
+  `(L55)` stand-ins in kiran can go when it moves its pin (L54 too: a model material has numbers of its own).
 - **Rust 1.2.0** (tag `1.2.0`) is frozen in `rust-old/` as the functionality reference.
 - **The Cyrius port (2.0.0) has M0–M8 ported: the CPU track, the GPU core, shadows with image-based lighting, and
   post-processing, particles and screenshots. Part 0 is complete** (2026-12-03). M9 is complete too. The
@@ -768,6 +775,7 @@ sh scripts/gpu_test.sh                       # on the dev box (M6 on): the GPU p
 python3 -I -B scripts/oracle/validate.py .
 python3 -I -B scripts/oracle/gen_layout.py . --check
 python3 -I -B scripts/oracle/gen_tables.py . --check
+python3 -I -B scripts/oracle/gen_lit.py . --check       # and gen_model.py, gen_post.py, gen_grid.py, gen_gltf.py
 python3 -I -B scripts/surface_parity.py . --check
 python3 -I -B scripts/rust_test_ledger.py . --check     # --write after a test or milestone change
 python3 -I -B scripts/bench_record.py . --check         # regenerate with no flag after recording

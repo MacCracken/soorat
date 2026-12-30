@@ -427,6 +427,256 @@ def mesh_unorm():
     return b.finish()
 
 
+def tight_attributes():
+    """Every narrow vertex attribute whose element is a multiple of 4 bytes, in a view of its own without byteStride:
+    tightly packed, so its effective stride is the element size and the 4-byte rule for vertex attributes holds
+    (§3.6.2.4). JOINTS_0 u8, WEIGHTS_0 u8 and u16, TEXCOORD_0 u16, COLOR_0 u8 and u16 (VEC4), on a skinned node."""
+    b = Builder()
+    pos = [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.5]]
+    prims = []
+    for ct, one in ((5121, 255), (5123, 65535)):
+        joints = [[1, 0, 0, 0], [0, 1, 0, 0], [1, 0, 0, 0]]
+        w = [[one, 0, 0, 0], [one - 100, 100, 0, 0], [one - 3, 3, 0, 0]]
+        prims.append({"attributes": {
+            "POSITION": b.data(5126, "VEC3", pos, target=34962, bounds=True),
+            "NORMAL": b.data(5126, "VEC3", [[0.0, 0.0, 1.0]] * 3, target=34962),
+            "JOINTS_0": b.data(ct, "VEC4", joints, target=34962),
+            "WEIGHTS_0": b.data(ct, "VEC4", w, target=34962, norm=True),
+            "COLOR_0": b.data(ct, "VEC4", [[one, 0, 7, one], [3, 6, 12, 13], [14, 15, 24, 25]], target=34962, norm=True),
+            "TEXCOORD_0": b.data(5123, "VEC2", [[257, 65535], [261, 1], [32768, 0]], target=34962, norm=True)}})
+    b.add("meshes", {"primitives": prims})
+    b.add("nodes", {"mesh": 0, "skin": 0})
+    b.add("nodes", {"children": [2]})
+    b.add("nodes", {"translation": [0.0, 1.0, 0.0]})
+    b.add("skins", {"joints": [1, 2]})
+    b.add("scenes", {"nodes": [0, 1]})
+    return b.finish()
+
+
+# ── load_gltf_model's documents (ADR 0002 #90) ────────────────────────────────────────────
+
+def _triangle(b, extra=None, normals=True):
+    at = {"POSITION": b.data(5126, "VEC3", [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], target=34962, bounds=True)}
+    if normals:
+        at["NORMAL"] = b.data(5126, "VEC3", [[0.0, 0.0, 1.0]] * 3, target=34962)
+    at.update(extra or {})
+    return at
+
+
+def model_places():
+    """Where the pieces are: two scenes, of which `scene` names the second; a mesh of two triangle lists and a line
+    list on two nodes; places through nested translations, rotations and scales (one, 1 + 2^-24, an f32 midpoint), a
+    matrix above and below other nodes (one that shears nothing but is no decomposition's exact product), mirrors by a
+    negative scale and by a matrix, two mirrors that undo each other; a node of the other scene, one in no scene, and
+    one with a mesh nothing of which is read."""
+    b = Builder()
+    b.add("meshes", {"primitives": [{"attributes": _triangle(b)}, {"attributes": _triangle(b), "mode": 3},
+                                    {"attributes": _triangle(b), "material": 0}]})
+    b.add("meshes", {"primitives": [{"attributes": _triangle(b)}]})
+    b.add("meshes", {"primitives": [{"attributes": _triangle(b), "mode": 0}]})
+    b.add("materials", {})
+    nodes = [
+        {"children": [1, 2], "translation": [1.0, -2.0, 0.5], "rotation": [0.0, f32(0.6), 0.0, f32(0.8)]},
+        {"mesh": 0, "translation": [f32(0.1), f32(0.2), f32(0.3)], "scale": [f32(1.1), 2.0, f32(0.7)]},
+        {"children": [3], "scale": [-1.0, 1.0, f32(1.3)]},
+        {"mesh": 1, "children": [4], "rotation": [f32(0.1), f32(-0.7), f32(0.1), f32(0.7)]},
+        {"mesh": 0, "matrix": [f32(0.8), f32(0.6), 0.0, 0.0, f32(0.6), f32(-0.8), 0.0, 0.0, 0.0, 0.0, f32(1.7), 0.0,
+                               f32(0.3), -3.0, f32(1e-3), 1.0]},
+        {"mesh": 1, "translation": [5.0, 0.0, 0.0]},
+        {"mesh": 1},
+        {"children": [8], "translation": [1.0, 0.0, -0.0]},
+        {"mesh": 1, "translation": [2.0 ** -24, 0.0, 0.0]},
+        {"children": [10], "matrix": [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0]},
+        {"mesh": 1, "translation": [3 * 2.0 ** -24, 0.0, 0.0]},
+        {"mesh": 2},
+        {"mesh": 1, "matrix": [f32(0.1), f32(0.2), 0.0, 0.0, f32(-0.2), f32(0.1), 0.0, 0.0, 0.0, 0.0, f32(0.3), 0.0,
+                               -0.0, f32(7.1), 0.0, 1.0]}]
+    for n in nodes:
+        b.add("nodes", n)
+    b.add("scenes", {"nodes": [5]})
+    b.add("scenes", {"nodes": [9, 0, 7, 11, 12]})
+    b.doc["scene"] = 1
+    return b.finish()
+
+
+def model_materials():
+    """Every property of a material, five pictures with samplers of their own, a texture without an image, the
+    defaults, each alpha mode, and numbers whose decimals round."""
+    b = Builder()
+    uv = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]
+    at = _triangle(b)
+    at["TEXCOORD_0"], at["TEXCOORD_1"] = (b.data(5126, "VEC2", uv, target=34962) for _ in range(2))
+    b.add("meshes", {"primitives": [{"attributes": at, "material": 0}]})
+    png = b"\x89PNG\r\n\x1a\n"
+    for k in range(3):
+        b.add("images", {"bufferView": b.view(png + bytes([k])), "mimeType": "image/png"})
+    b.add("samplers", {})
+    b.add("samplers", {"wrapS": 33071, "wrapT": 33648, "magFilter": 9728, "minFilter": 9987})
+    b.add("samplers", {"wrapS": 10497, "wrapT": 33071, "minFilter": 9729})
+    for t in ({"source": 0}, {"source": 1, "sampler": 1}, {"source": 2, "sampler": 2}, {"sampler": 0},
+              {"source": 1, "sampler": 0}):
+        b.add("textures", t)
+    b.add("materials", {"pbrMetallicRoughness": {
+        "baseColorFactor": [0.1, 0.2, 0.3, 0.4], "metallicFactor": 0.6, "roughnessFactor": 0.7,
+        "baseColorTexture": {"index": 0}, "metallicRoughnessTexture": {"index": 1}},
+        "normalTexture": {"index": 2, "scale": -1.3}, "occlusionTexture": {"index": 1, "strength": 0.35, "texCoord": 1},
+        "emissiveTexture": {"index": 4}, "emissiveFactor": [1.0, 0.9, 0.05], "alphaMode": "MASK", "alphaCutoff": 0.33,
+        "doubleSided": True})
+    b.add("materials", {"alphaMode": "BLEND", "doubleSided": False, "pbrMetallicRoughness": {
+        "baseColorFactor": [1, 1, 1, 0.5], "metallicFactor": 0}})
+    b.add("materials", {"name": "defaults"})
+    b.add("materials", {"alphaMode": "OPAQUE", "normalTexture": {"index": 3, "scale": 0.5}, "pbrMetallicRoughness": {}})
+    b.add("nodes", {"mesh": 0})
+    b.add("scenes", {"nodes": [0]})
+    return b.finish()
+
+
+def model_bones():
+    """Which bones bend a vertex and what they hang on: joints and weights in the vertices' order, with normals and
+    tangents, and without normals, where each triangle's corners are vertices of their own, in the indices' order, and
+    the tangents are ignored; a skeleton under an armature turned and made a hundredth as large, with a second root
+    joint below a node of its own; another under a matrix; one whose root is a root; the skinned node's own transform,
+    which counts for nothing."""
+    b = Builder()
+    j8 = b.data(5121, "VEC4", [[0, 1, 0, 0], [2, 0, 0, 0], [1, 2, 0, 3]], target=34962)
+    w8 = b.data(5121, "VEC4", [[128, 127, 0, 0], [255, 0, 0, 0], [3, 250, 0, 2]], target=34962, norm=True)
+    tan = b.data(5126, "VEC4", [[1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, -1.0], [f32(0.6), f32(0.8), 0.0, 1.0]],
+                 target=34962)
+    first = {"JOINTS_0": j8, "WEIGHTS_0": w8, "TANGENT": tan}
+    p4 = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 1.0, f32(0.1)]]
+    second = {"POSITION": b.data(5126, "VEC3", p4, target=34962, bounds=True),
+              "JOINTS_0": b.data(5123, "VEC4", [[k, 0, 0, 0] for k in range(4)], target=34962),
+              "WEIGHTS_0": b.data(5126, "VEC4", [[1.0, 0.0, 0.0, 0.0]] * 4, target=34962),
+              "TANGENT": b.data(5126, "VEC4", [[1.0, 0.0, 0.0, 1.0]] * 4, target=34962)}
+    b.add("meshes", {"primitives": [{"attributes": _triangle(b, first)}, {
+        "attributes": second, "indices": b.data(5121, "SCALAR", [[2], [0], [1], [2], [1], [3]], target=34963)}]})
+    b.add("meshes", {"primitives": [{"attributes": _triangle(b)}]})
+    c = f32(0.70710678)
+    for n in ({"mesh": 0, "skin": 0, "translation": [9.0, 9.0, 9.0]},
+              {"children": [2, 5], "rotation": [-c, 0.0, 0.0, c], "scale": [f32(0.01)] * 3},
+              {"children": [3, 4], "translation": [0.0, 1.0, 0.0]}, {"translation": [0.0, f32(0.3), 0.0]}, {},
+              {"children": [6], "translation": [0.0, f32(-0.7), f32(0.2)]}, {"rotation": [0.0, 0.0, c, c]},
+              {"children": [8], "matrix": [0.0, 2.0, 0.0, 0.0, -2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0,
+                                           f32(0.1), f32(0.2), f32(0.3), 1.0]},
+              {"children": [9], "translation": [f32(0.7), 0.0, 0.0]}, {}, {"mesh": 0, "skin": 2}, {"mesh": 1}):
+        b.add("nodes", n)
+    b.add("skins", {"joints": [2, 3, 6, 4]})
+    b.add("skins", {"joints": [9]})
+    b.add("skins", {"joints": [1, 2, 3, 4]})
+    b.add("scenes", {"nodes": [0, 1, 7, 10, 11]})
+    return b.finish()
+
+
+def model_figure():
+    """A figure as Blender exports one: its armature stands on the y axis by a quarter turn about x and is a hundredth
+    as large as it is made; one half hangs on the root joint and the other on its child. Beside it a mesh in a place of
+    its own, seen from behind. tests/gpu_model_pipeline.cyr draws it: each half and the mesh cover whole pixels."""
+    b = Builder()
+
+    def quad(pts, nrm, tris, extra):
+        at = {"POSITION": b.data(5126, "VEC3", pts, target=34962, bounds=True),
+              "NORMAL": b.data(5126, "VEC3", [nrm] * 4, target=34962)}
+        at.update(extra)
+        return {"attributes": at, "indices": b.data(5121, "SCALAR", [[i] for i in tris], target=34963)}
+    halves = []
+    for joint, z0 in ((0, 0.0), (1, -50.0)):
+        pts = [[-50.0, -50.0, z0], [0.0, -50.0, z0], [0.0, -50.0, z0 + 50.0], [-50.0, -50.0, z0 + 50.0]]
+        halves.append(quad(pts, [0.0, f32(-0.8), f32(0.6)], [0, 1, 2, 0, 2, 3], {
+            "JOINTS_0": b.data(5121, "VEC4", [[joint, 0, 0, 0]] * 4, target=34962),
+            "WEIGHTS_0": b.data(5121, "VEC4", [[255, 0, 0, 0]] * 4, target=34962, norm=True)}))
+        halves[-1]["material"] = joint
+    b.add("meshes", {"primitives": halves})
+    pts = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]]
+    b.add("meshes", {"primitives": [dict(quad(pts, [0.0, f32(-0.6), f32(-0.8)], [0, 2, 1, 0, 3, 2], {}), material=2)]})
+    for e in ([0.5, 0.25, 1.0], [0.25, 0.5, 0.75]):
+        b.add("materials", {"emissiveFactor": e})
+    b.add("materials", {"emissiveFactor": [1.0, 0.0, 0.5], "doubleSided": True})
+    c = f32(0.70710678)
+    b.add("nodes", {"name": "figure", "mesh": 0, "skin": 0})
+    b.add("nodes", {"name": "armature", "children": [2], "rotation": [-c, 0.0, 0.0, c], "scale": [f32(0.01)] * 3})
+    b.add("nodes", {"name": "root", "children": [3], "translation": [0.0, 0.0, 10.0]})
+    b.add("nodes", {"name": "tip", "translation": [0.0, 0.0, 20.0]})
+    b.add("nodes", {"name": "sign", "mesh": 1, "translation": [0.5, 0.5, 0.75], "scale": [0.25, 0.25, 1.0]})
+    ibm = [[1.0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0, 1.0, 0, 0, 0, z, 1.0] for z in (-10.0, -30.0)]
+    b.add("skins", {"joints": [2, 3], "inverseBindMatrices": b.data(5126, "MAT4", ibm)})
+    b.add("scenes", {"nodes": [0, 1, 4]})
+    return b.finish()
+
+
+def model_mirrored():
+    """Winding (§3.7.4): figures of one mesh, below an armature with a negative scale, one whose bind matrix mirrors as
+    well (twice: not at all), one below a mirror given by a matrix, and one that nothing mirrors but its own node,
+    which counts for nothing; rigid pieces below one, two and three mirrors."""
+    b = Builder()
+    bones = {"JOINTS_0": b.data(5121, "VEC4", [[0, 0, 0, 0]] * 3, target=34962),
+             "WEIGHTS_0": b.data(5121, "VEC4", [[255, 0, 0, 0]] * 3, target=34962, norm=True)}
+    b.add("meshes", {"primitives": [{"attributes": _triangle(b, bones)}]})
+    b.add("meshes", {"primitives": [{"attributes": _triangle(b)}]})
+    flip = [-1.0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0, 1.0]
+    for n in ({"children": [1, 2], "scale": [-1.0, 1.0, 1.0]}, {"translation": [0.0, 1.0, 0.0]}, {"mesh": 0, "skin": 0},
+              {"mesh": 0, "skin": 1}, {"children": [5], "matrix": [0.0, 1.0, 0, 0, 1.0, 0.0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0, 1.0]},
+              {}, {"mesh": 0, "skin": 2}, {}, {"mesh": 0, "skin": 3, "scale": [1.0, -1.0, 1.0]},
+              {"mesh": 1, "scale": [1.0, 1.0, -2.0], "children": [10]}, {"mesh": 1, "scale": [-1.0, -3.0, -1.0],
+                                                                      "children": [11]},
+              {"mesh": 1, "matrix": flip}):
+        b.add("nodes", n)
+    b.add("skins", {"joints": [1]})
+    b.add("skins", {"joints": [1], "inverseBindMatrices": b.data(5126, "MAT4", [flip])})
+    b.add("skins", {"joints": [5]})
+    b.add("skins", {"joints": [7]})
+    b.add("scenes", {"nodes": [0, 3, 4, 6, 7, 8, 9]})
+    return b.finish()
+
+
+def model_wide():
+    """12 nested matrices, the first a move by 1 and all with entries down to 2^-137, and below them eight meshes side
+    by side, each moved by an odd number of 2^-24: its place is an f32 midpoint but for those entries, which say up or
+    down, so every one needs the exact product, of terms hundreds of bits apart. A ninth hangs on the fourth of them."""
+    b = Builder()
+    b.add("meshes", {"primitives": [{"attributes": _triangle(b)}]})
+    for k in range(12):
+        t = 2.0 ** -(7 * k + 60)
+        b.add("nodes", {"children": [k + 1] + ([20] if k == 3 else []),
+                        "matrix": [1.0, t, 0.0, 0.0, t if k % 2 else -t, 1.0, 2.0 ** -90, 0.0, 0.0, 0.0, 1.0, 0.0,
+                                   t if k else 1.0, 2.0 ** (k + 1), 0.0, 1.0]})
+    b.doc["nodes"][-1]["children"] = list(range(12, 20))
+    for k in range(8):
+        b.add("nodes", {"mesh": 0, "translation": [2.0 ** -24 * (2 * k + 1), 2.0 ** (k - 12), 1.0]})
+    b.add("nodes", {"mesh": 0, "scale": [f32(0.1), f32(0.2), f32(0.3)]})
+    b.add("scenes", {"nodes": [0]})
+    return b.finish()
+
+
+def _chain(depth, matrix=None):
+    """A mesh on the last of depth nodes, each below the one before; no scenes, so every node is drawn. matrix: the
+    index of a node given by one."""
+    b = Builder()
+    b.add("meshes", {"primitives": [{"attributes": _triangle(b)}]})
+    for k in range(depth):
+        n = {"translation": [f32(0.1), 0.0, 1.0], "rotation": [0.0, 0.0, f32(0.6), f32(0.8)]}
+        if k == matrix:
+            n = {"matrix": [f32(0.8), f32(0.6), 0.0, 0.0, f32(-0.6), f32(0.8), 0.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+                            f32(0.1), 0.0, 1.0, 1.0]}
+        n["children" if k + 1 < depth else "mesh"] = [k + 1] if k + 1 < depth else 0
+        b.add("nodes", n)
+    return b.finish()
+
+
+def model_deep():
+    """128 nodes deep: as deep as load_gltf_model goes."""
+    return _chain(128)
+
+
+def model_deep_matrix():
+    """20 nodes deep with a matrix on the way."""
+    return _chain(20, 9)
+
+
+def model_too_deep():
+    """129 nodes deep: valid, and past load_gltf_model's own limit."""
+    return _chain(129)
+
+
 def mesh_layout():
     """Interleaved attributes (one view, byteStride 32), u8/u16/u32 indices, a sparse POSITION over a view and a sparse
     TEXCOORD_0 over zeros, every topology (only triangle lists are read), a primitive without POSITION (skipped)."""
@@ -582,6 +832,9 @@ MESH_INVALID = {
     "nan_position": (mesh_flat, lambda d, bn: _patch_f32(d, bn, 2, 0, float("nan"))),
     "uv_snorm": (mesh_unorm, lambda d, bn: _set(["accessors", 0, "componentType"], 5120)(d)),
     "uv_not_aligned": (mesh_unorm, lambda d, bn: _set(["bufferViews", 0, "byteStride"], _DEL)(d)),
+    # tightly packed, an element of 6 or 3 bytes puts the next one off the 4-byte boundary (§3.6.2.4)
+    "tight_color_vec3_u16": (tight_attributes, lambda d, bn: _set(["accessors", 10, "type"], "VEC3")(d)),
+    "tight_color_vec3_u8": (tight_attributes, lambda d, bn: _set(["accessors", 4, "type"], "VEC3")(d)),
     "color_above_1": (mesh_unorm, lambda d, bn: _patch_f32(d, bn, len(d["accessors"]) - 1, 0, 1.5)),
     "shared_view_no_stride": (mesh_layout, lambda d, bn: _set(["bufferViews", 0, "byteStride"], _DEL)(d)),
     "stride_below_element": (mesh_layout, lambda d, bn: _set(["bufferViews", 0, "byteStride"], 8)(d)),
@@ -1275,7 +1528,11 @@ def fixtures():
     for fn, name in ((mesh_flat, "mesh_flat"), (mesh_unorm, "mesh_unorm"), (mesh_layout, "mesh_layout"),
                      (mesh_morph_skin, "mesh_morph_skin"), (anim, "anim"), (matrix_joints, "matrix_joints"), (matrix_exact, "matrix_exact"),
                      (float_stress, "float_stress"), (joint_intermediate, "joint_intermediate"),
-                     (mesh_flat_exact, "mesh_flat_exact"), (mesh_colors, "mesh_colors"), (anim_weights, "anim_weights")):
+                     (mesh_flat_exact, "mesh_flat_exact"), (mesh_colors, "mesh_colors"), (anim_weights, "anim_weights"),
+                     (tight_attributes, "tight_attributes"), (model_places, "model_places"),
+                     (model_materials, "model_materials"), (model_bones, "model_bones"), (model_deep, "model_deep"), (model_figure, "model_figure"),
+                     (model_mirrored, "model_mirrored"), (model_wide, "model_wide"),
+                     (model_deep_matrix, "model_deep_matrix"), (model_too_deep, "model_too_deep")):
         d, bn = fn()
         out.append((f"spec_{name}.glb", glb(d, bn)))
     for k, (base, edit) in MESH_INVALID.items():

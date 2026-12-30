@@ -5,6 +5,66 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.2] - 2026-12-30
+
+Six issues that kiran filed while drawing its first levels with soorat
+([archived](docs/development/issues/archived/)): two bugs, and four things a level needs that soorat didn't offer. The
+four are new functions, records and a shader beside what there was. **No function, record or default of 2.1.1 changes**,
+so a program moves by its tag alone. The toolchain and the dependency versions are 2.1.0's.
+
+### Fixed
+- **Valid glTF files were refused** with "a vertex attribute accessor is not 4-byte aligned": those with bones, weights
+  or colours of four bytes or four shorts, or texture coordinates of two shorts, in a buffer view that names no
+  `byteStride`. Without one the values stand one behind the other (glTF 2.0 §3.6.2.4), so these are on 4-byte
+  boundaries. Many exporters write figures this way. Elements of 2, 3 and 6 bytes are still refused there. (This is the
+  published 2.0.1 text; the editors' draft of the next one asks for a `byteStride` here, and Khronos's validator accepts
+  both. soorat reads both.) soorat's
+  model of the specification had the same mistake; 4 recorded fixtures (8 rows of `tests/golden/gltf.tsv`) keep their
+  verdict and get the right reason (ADR 0002 #62).
+- **A crash when memory ran out in the skeleton functions' exact path.** `SrSkeleton_compute_joint_matrices` and
+  `sr_world_transforms` read address 0 when an allocation after the first few was refused, where they promise to return 0.
+  Every operation on the exact numbers (`src/crsum.cyr`) now passes a failure on.
+- **`sr_load_gltf_animations` could give a wrong rotation without memory,** or crash: decomposing a joint's matrix went on
+  without some of its numbers. It is `SR_ERR_MODEL` with "out of memory" now. Found while looking for more of the above,
+  as was a write to address 0 when the reader's memory ran out just before the first skeleton.
+
+### Added
+- **`sr_load_gltf_model(bytes, len, a, out)`** (the `gltf` and `gpu-gltf` profiles; `src/gltf_scene.cyr`) gives a file as
+  a whole model, an `SrGltfModel` read once: beside the two loaders' meshes, images, skeletons and clips it has the
+  **pieces** (`SrGltfPiece`: which shape stands where in the scene, each number of its matrix exact and rounded once),
+  the **materials** (`SrGltfMaterial`: every number, alpha mode, `doubleSided`, and five pictures with their samplers),
+  each mesh's vertices with their **bones** as `SrSkinnedVertex3D`, and for each skeleton the matrices of **what it hangs on**.
+  `SrSkeleton_compute_joint_matrices_above(sk, above, out)` works the joints out with those. It has two limits of its own:
+  a node to draw may lie 128 nodes deep, and the exact arithmetic for the places is limited by the file's size, so that a
+  crafted file can't keep it busy (about 3 s a megabyte at the worst; an ordinary file needs next to none). ADR 0002 #90.
+- **`SrModelPipeline`** (every profile with the GPU half; `src/model_pipeline.cyr`, `shaders/model.wgsl`) draws such
+  models. ADR 0002 #90.
+  - **Materials** (`SrModelMaterial_new`, `_update`, `_drop`; `SrModelMaterialUniforms`): pictures for the colour,
+    metalness and roughness, normals, occlusion and emission, each optional; opaque, cut out or blended; seen from one
+    side or both, the normals turned round behind. Each material is a bind group with its own numbers, so every mesh of a
+    pass can have another.
+  - **Bones:** 64 figures of up to 128 joints (`SrModelPipeline_update_figure_at`), for meshes of
+    `SrMesh_new_skinned`. The card bends them, in both passes, from joints written once.
+  - **Drawing:** `SrModelPipeline_draw` and `_draw_into_pass` take `SrModelDraw`s: a mesh, a material, one of 64 slots for
+    camera and model (`_update_camera_at`), and a figure or −1.
+  - **Mirrors:** what a negative scale turns round keeps its front, for models and for figures. The pipeline sees it in
+    the matrices it is given; the caller does nothing.
+  - **Shadows:** `SrModelPipeline_render_shadows`, with bent, cut-out and two-sided casters, into a map that is cleared or
+    kept (`_update_caster_at`, `_create_shadow_bind_group`).
+  - Its highlights on smooth surfaces are brighter than `SrMeshPipeline`'s, and right: it leaves out the 1e-7 that
+    `pbr.wgsl` adds to the GGX term (the roadmap's open item), 4.2 times at roughness 0.1, below 1.2 % from 0.2 on. A
+    mirror's can pass what the HDR target holds, so the shader stops at the largest 16-bit float, 65,504.
+- **`SrShadowPipeline_render_slots_load(p, ctx, shadow_map, meshes, count, load_depth)`** keeps what is in the shadow map
+  when `load_depth` is 1, so that more than 64 meshes throw shadows into it (ADR 0002 #7).
+
+### Performance
+Measured on a busy machine:
+- `gltf/load_model_spec_ok`, new: 84 µs, where the two loaders take 151 µs in the same run for less.
+- What there was is as fast as 2.1.1's: 100 loads of matrix joints, 1,000 of `spec_ok.glb` and 2,000 exact joint chains
+  take 0.3 % more instructions.
+- Making an `SrModelPipeline` (20 render pipelines) took 117 ms on the Radeon the first time and 11 ms once the driver
+  had them. A recorded bench run is still owed (roadmap).
+
 ## [2.1.1] - 2026-12-29
 
 One repair, for every program that loads glTF. No public function or signature changes, and the toolchain and

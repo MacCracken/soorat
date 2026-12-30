@@ -438,7 +438,10 @@ fn _sr_step32(r, cmp, ctx): i64 {
 # A big is a freelist block: its kind (0 finite, 1 +∞, 2 −∞, 3 NaN) at 0, its sign (0 or 1) at 8, the exponent e at 16,
 # the limb count n at 24 and n limbs of 26 bits at 32, least significant first: (−1)^sign · Σ limb_i·2^(26·i) · 2^e.
 # Zero is n = 0 (unsigned: its sign is the caller's rule). Every operation returns a new big, or 0 when an allocation
-# fails; _sr_bn_free releases one. Specials follow IEEE 754 on the exact values: ∞·0 and ∞ − ∞ are NaN.
+# fails, and 0 too when an operand is 0, so a failure anywhere in a formula reaches its last step and the caller tests
+# that alone. What reads a big for a number or a sign (_sr_bn_f32, _to64, _top, _sgn, _is0, _bits, _sticky) has no
+# such answer: its operand is never 0. _sr_bn_free releases a big. Specials follow IEEE 754 on the exact values: ∞·0
+# and ∞ − ∞ are NaN.
 
 var _SR_BN_MASK = 0x3FFFFFF;
 
@@ -545,8 +548,9 @@ fn _sr_bn_is0(a): i64 {
     return 0;
 }
 
-# x·y exactly.
+# x·y exactly, or 0.
 fn _sr_bn_mul(x, y): i64 {
+    if (x == 0 || y == 0) { return 0; }
     var kx = load64(x);
     var ky = load64(y);
     if (kx == 3 || ky == 3) { return _sr_bn_special(3); }
@@ -595,8 +599,9 @@ fn _sr_bn_shl_into(a, d, dst, m) {
     return dst;
 }
 
-# x + y (neg 0) or x − y (neg 1), exactly.
+# x + y (neg 0) or x − y (neg 1), exactly, or 0.
 fn _sr_bn_add(x, y, neg): i64 {
+    if (x == 0 || y == 0) { return 0; }
     var kx = load64(x);
     var ky = load64(y);
     if (kx == 3 || ky == 3) { return _sr_bn_special(3); }
@@ -778,6 +783,7 @@ fn _sr_bn_top(a): i64 {
 
 # A copy of the finite a, or 0.
 fn _sr_bn_copy(a): i64 {
+    if (a == 0) { return 0; }
     var n = load64(a + 24);
     var r = _sr_bn_new(n);
     if (r == 0) { return 0; }
@@ -816,6 +822,7 @@ fn _sr_bn_bitsx(a, pos, cnt): i64 {
 
 # ⌊|a| / 2^q⌋ as an untrimmed big of exponent q and sign 0 (finite a), or 0.
 fn _sr_bn_fix(a, q): i64 {
+    if (a == 0) { return 0; }
     var top = _sr_bn_top(a);
     if (top <= q) { return _sr_bn_new(0); }
     var nb = top - q;
@@ -836,6 +843,7 @@ fn _sr_bn_fix(a, q): i64 {
 
 # a truncated toward zero to a multiple of 2^q (finite a), or 0.
 fn _sr_bn_trunc(a, q): i64 {
+    if (a == 0) { return 0; }
     if (load64(a + 24) == 0 || load64(a + 16) >= q) { return _sr_bn_copy(a); }
     var r = _sr_bn_fix(a, q);
     if (r == 0) { return 0; }

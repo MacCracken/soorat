@@ -2,12 +2,14 @@
 # GLB loader, part c, through the `gltf` profile's src/gltf.cyr). Then the Cyrius-only
 # tests: CUBICSPLINE playback (ADR 0002 #13, class R against the glTF formula evaluated here independently), the exact
 # f32 fmod, ganita's correctly rounded acos and sin, the layouts, and the exact tiers (ADR 0003): joint
-# chains and dyadics, slerp's arbitrary precision and its tiers' agreement and bounds. The golden rows
+# chains and dyadics, slerp's arbitrary precision and its tiers' agreement and bounds, and what they answer without
+# memory. The golden rows
 # (tests/golden/animation.tsv) are replayed by tests/parity.tcyr.
 
 include "tests/lib.cyr"
 include "src/gltf.cyr"
 include "src/gltf_check.cyr"
+include "src/gltf_scene.cyr"
 include "tests/support.cyr"
 
 var A = 0;
@@ -559,6 +561,95 @@ fn test_slerp_tiers() {
     return 0;
 }
 
+# The clip nm_call samples and the slerp context it takes.
+var NM_CLIP = 0;
+var NM_CX = 0;
+
+# What nm_loop runs: 0 a skeleton's joint matrices, 1 and 2 its world transforms (both walks), 3 a clip's sample of a
+# rotation, 4 slerp's arbitrary-precision tier. s: the skeleton (0–3); out: the result. How many matrices (0–2), 1 (3),
+# or the tier's answer (4).
+fn nm_call(which, s, out): i64 {
+    if (which == 0) { return SrSkeleton_compute_joint_matrices(s, out); }
+    if (which == 1) { return sr_world_transforms(load64(s), load64(s + 8), out); }
+    if (which == 2) { return sr_world_transforms_resolved(load64(s), load64(s + 8), out); }
+    if (which == 4) { return _sr_slerp_bn(NM_CX, 4, 200, 0, out); }
+    SrAnimationClip_sample(NM_CLIP, s, 0x3F000000);
+    memcpy(out, load64(s) + 84, 16);
+    return 1;
+}
+
+# nm_call with every step-th of its allocations refused in turn: the k-th and all after it (all 1: the freelist's own
+# hook), or the k-th big alone (all 0). fail is its answer then, and want (n bytes) its result once none is refused,
+# which is good. How far that went, or −1 when an answer was wrong, a block leaked, or the result differed.
+fn nm_loop(which, s, all, step, fail, good, want, n): i64 {
+    var out = alloc(n);
+    var k = 0;
+    while (k < 100000) {
+        var live = fl_live_count();
+        if (all == 1) { fl_fail_after(k); } else { _sr_bn_fail_in = k; }
+        var r = nm_call(which, s, out);
+        var hit = 0;
+        if (all == 1 && _fl_fail_n > k) { hit = 1; }
+        if (all == 0 && _sr_bn_fail_in == 0 - 2) { hit = 1; }
+        fl_fail_after(0 - 1);
+        _sr_bn_fail_in = 0 - 1;
+        if (fl_live_count() != live) { return 0 - 1; }
+        if (hit == 0) {
+            if (r != good || memeq(out, want, n) == 0) { return 0 - 1; }
+            return k;
+        }
+        if (r != fail) { return 0 - 1; }
+        k = k + step;
+    }
+    return 0 - 1;
+}
+
+# soorat's own: without memory the exact paths give up as their functions say (2.1.1 read address 0, _sr_bn_add of a
+# big that could not be made). The skeleton: the second bone at x = 2^-24 on the first at x = 1, so its x, 1 + 2^-24, is
+# midway between two f32s and only the exact path rounds it (to 1, the even one); the third is the second's place again.
+fn test_no_memory() {
+    test_group("exact_paths_without_memory");
+    var js = alloc_via(A, 3 * 112);
+    jt(js, 0, 0 - 1, 0x3F800000, 0, 0);
+    jt(js, 1, 0, 0x33800000, 0, 0);
+    jt(js, 2, 1, 0, 0, 0);
+    var s = skel(js, 3);
+    var want = alloc(3 * 64);
+    assert_eq(SrSkeleton_compute_joint_matrices(s, want), 3, "with memory: three matrices");
+    assert(load32(want + 64 + 48) == 0x3F800000 && load32(want + 128 + 48) == 0x3F800000, "1 + 2^-24 rounds to 1");
+    fl_poison_enable();                            # fl_live_count counts from here
+    assert(nm_loop(0, s, 1, 1, 0, 3, want, 192) > 100, "joint matrices: 0 from each refused allocation on");
+    assert(nm_loop(0, s, 0, 1, 0, 3, want, 192) > 100, "joint matrices: 0 for each refused big");
+    assert(nm_loop(1, s, 1, 1, 0, 3, want, 192) > 100, "world transforms, likewise");
+    assert(nm_loop(1, s, 0, 1, 0, 3, want, 192) > 100, "each big");
+    assert(nm_loop(2, s, 1, 1, 0, 3, want, 192) > 100, "by the general walk");
+    assert(nm_loop(2, s, 0, 1, 0, 3, want, 192) > 100, "each big");
+    # A quarter turn about x and its inverse, halfway: x cancels exactly, which f64 can't tell from a small number, so
+    # the exact path signs the zero. Without it the f64 evaluation stands, the same here.
+    var a = quat(H, 0, 0, H);
+    var b = quat(H | 0x80000000, 0, 0, H);
+    var va = alloc_via(A, 32);
+    memcpy(va, a, 16);
+    memcpy(va + 16, b, 16);
+    NM_CLIP = clip1(0x40000000, SR_ANIMATION_PROPERTY_ROTATION, track(words(0, 0x3F800000, 0, 0), va, 4, 2), 2);
+    var w1 = quat(0, 0, 0, 0x3F800000);
+    assert(nm_loop(3, s, 1, 1, 1, 1, w1, 16) > 20, "a clip's rotation: posed, whatever is refused");
+    assert(nm_loop(3, s, 0, 1, 1, 1, w1, 16) > 20, "each big");
+    # slerp's arbitrary-precision tier at t = 0.3 between (0, 0, 0, 1) and a quarter turn about x.
+    NM_CX = alloc(336);
+    memset(NM_CX, 0, 336);
+    var t3: f64 = f32_to(0x3E99999A);
+    var one: f64 = 1.0;
+    store64(NM_CX + 96, t3);
+    store64(NM_CX + 120, one);
+    var far = alloc(16);
+    _sr_slerp_core(quat(0, 0, 0, 0x3F800000), a, NM_CX, far);
+    assert(nm_loop(4, s, 1, 23, 0 - 1, 1, far, 16) > 1000, "slerp's exact tier: −1 for one allocation in 23, refused");
+    assert(nm_loop(4, s, 0, 23, 0 - 1, 1, far, 16) > 1000, "one big in 23");
+    fl_poison_disable();
+    return 0;
+}
+
 # Runs the ported and Cyrius-only animation tests.
 fn main() {
     alloc_init();
@@ -985,6 +1076,7 @@ fn main() {
 
     test_dyadic();
     test_chain_tiers();
+    test_no_memory();
 
     return assert_summary();
 }

@@ -23,7 +23,8 @@ status: `docs/development/state.md`. The port's working notes: `docs/development
 
 **Layout.**
 - The **repository root is the Cyrius project**: `cyrius.cyml`, `src/`, `tests/`, and `shaders/` (Rust's WGSL,
-  verbatim, each embedded by `[embed]` as its pipeline is ported; M6).
+  verbatim, each embedded by `[embed]` as its pipeline is ported; M6; and `model.wgsl`, soorat's own since 2.1.2, ADR
+  0002 #90).
 - **`rust-old/` is the frozen Rust 1.2.0 source: the functionality reference, not the oracle** (ADR 0003).
   - It says *what* to port: the surface, the behaviour, the tests. **Never edit it**, and **never delete it until the
     port is finished.**

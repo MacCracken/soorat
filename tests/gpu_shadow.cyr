@@ -3,7 +3,7 @@
 # ShadowAtlas, and MeshPipeline::create_shadow_bind_group.
 #
 # **Class G (ADR 0003 #7, its M7 extension).** The shadow pass's depths are read back and checked texel by texel against
-# `gs_model`:
+# `gs_model` (tests/shadow_scene.cyr, which tests/gpu_model_pipeline.cyr uses too):
 # - **coverage**: quads on whole texels of a square map (NDC x = 2px/n − 1, y = 1 − 2py/n, exact), a texel covered when
 #   its centre is inside; a quad wound counter-clockwise in NDC is drawn, a clockwise one culled (Rust's Back culling);
 # - **the clear**: `render` clears the map to 1, so every texel no quad covers reads exactly 1.0;
@@ -22,182 +22,9 @@ include "src/texture.cyr"
 include "src/sprite_pipeline.cyr"
 include "src/mesh_pipeline.cyr"
 include "src/shadow.cyr"
+include "tests/shadow_scene.cyr"
 
-var _gs_ctx = 0;
 var _gs_mp = 0;
-
-# 1 when mabda's error channel is clear, else 0 (its message printed); then clears it.
-fn gs_clean(): i64 {
-    if (gpu_last_error() == GPU_ERR_NONE) { return 1; }
-    print("    mabda: ", 11);
-    print(gpu_last_error_message(), strlen(gpu_last_error_message()));
-    println("");
-    gpu_error_clear();
-    return 0;
-}
-
-# ── Meshes and the model ─────────────────────────────────────────────────────────────
-
-# The model's quads, at most 8, 6 words each at _gs_quads + 48·i: x0, y0, x1, y1 (texels), zl8, zr8 (the left and
-# right edges' depths in eighths); a culled quad is not recorded. _gs_n is the map's side.
-var _gs_quads: u8[384];
-var _gs_nq = 0;
-var _gs_n = 16;
-
-# The f32 bits of n/d (a small exact quotient).
-fn gs_q(n, d): i64 {
-    return _sr_f32_div(f32_from_i64(n), f32_from_i64(d));
-}
-
-# Writes vertex k of the 48-byte SrVertex3D array v: the NDC position of texel corner (px, py) at depth z8/8, normal
-# +Z, uv 0, colour (1, 1, 1, 1).
-fn gs_vertex(v, k, px, py, z8) {
-    var p = v + k * 48;
-    memset(p, 0, 48);
-    store32(p, gs_q(2 * px - _gs_n, _gs_n));
-    store32(p + 4, gs_q(_gs_n - 2 * py, _gs_n));
-    store32(p + 8, gs_q(z8, 8));
-    store32(p + 20, 0x3F800000);
-    store32(p + 32, 0x3F800000);
-    store32(p + 36, 0x3F800000);
-    store32(p + 40, 0x3F800000);
-    store32(p + 44, 0x3F800000);
-    return 0;
-}
-
-# A one-quad SrMesh over texels [x0, x1) × [y0, y1), depth zl8/8 on its left edge and zr8/8 on its right:
-# counter-clockwise in NDC (recorded in the model), or clockwise when cw is 1 (culled, not recorded). 0 when refused.
-fn gs_quad(x0, y0, x1, y1, zl8, zr8, cw): i64 {
-    var v: u8[192];
-    var ix: u8[24];
-    gs_vertex(&v, 0, x0, y1, zl8);
-    gs_vertex(&v, 1, x1, y1, zr8);
-    gs_vertex(&v, 2, x1, y0, zr8);
-    gs_vertex(&v, 3, x0, y0, zl8);
-    store32(&ix, 0);
-    if (cw == 0) {
-        store32(&ix + 4, 1);
-        store32(&ix + 8, 2);
-        store32(&ix + 12, 0);
-        store32(&ix + 16, 2);
-        store32(&ix + 20, 3);
-    } else {
-        store32(&ix + 4, 2);
-        store32(&ix + 8, 1);
-        store32(&ix + 12, 0);
-        store32(&ix + 16, 3);
-        store32(&ix + 20, 2);
-    }
-    return SrMesh_new(_gs_ctx, &v, 4, &ix, 6);
-}
-
-# Records quad (x0, y0, x1, y1, zl8, zr8) in the model.
-fn gs_record(x0, y0, x1, y1, zl8, zr8) {
-    var r = &_gs_quads + _gs_nq * 48;
-    store64(r, x0);
-    store64(r + 8, y0);
-    store64(r + 16, x1);
-    store64(r + 24, y1);
-    store64(r + 32, zl8);
-    store64(r + 40, zr8);
-    _gs_nq = _gs_nq + 1;
-    return 0;
-}
-
-# 2^k as an f64, for −1000 < k < 1000.
-fn gs_pow2(k): f64 {
-    var r: f64 = 0.0;
-    store64(&r, (k + 1023) << 52);
-    return r;
-}
-
-# Quad r's expected depth at texel column px, as (lo, hi): f64 bits of the exact biased depth less and plus the
-# tolerance (see the header).
-fn gs_window(r, px): (i64, i64) {
-    var x0 = load64(r);
-    var w = load64(r + 16) - x0;
-    var zl8 = load64(r + 32);
-    var zr8 = load64(r + 40);
-    var zmax8 = zl8;
-    if (zr8 > zmax8) { zmax8 = zr8; }
-    var num: f64 = f64_from(zl8 * 2 * w + (zr8 - zl8) * (2 * (px - x0) + 1));
-    var den: f64 = f64_from(16 * w);
-    var z: f64 = num / den;
-    var zmax: f64 = f64_from(zmax8);
-    var eight: f64 = 8.0;
-    zmax = zmax / eight;
-    var e = ((load64(&zmax) >> 52) & 0x7FF) - 1023;
-    var dz = zr8 - zl8;
-    if (dz < 0) { dz = 0 - dz; }
-    var slope: f64 = f64_from(dz);
-    var sden: f64 = f64_from(8 * w);
-    slope = slope / sden;
-    var bias: f64 = gs_pow2(e - 22);               # 2 · 2^(e − 23)
-    var two: f64 = 2.0;
-    bias = bias + two * slope;
-    var want: f64 = z + bias;
-    var p20: f64 = gs_pow2(0 - 20);
-    var p22: f64 = gs_pow2(0 - 22);                 # 4 · 2^-24
-    var tol: f64 = p20 * zmax;
-    tol = tol + p22;
-    var lo: f64 = want - tol;
-    var hi: f64 = want + tol;
-    return (load64(&lo), load64(&hi));
-}
-
-# 1 when the n × n shadow map target reads back as the model: exactly 1.0 where no quad covers a texel, and within the
-# nearest covering quad's window where one does (the windows of overlapping quads are disjoint: ½ apart).
-fn gs_map_ok(target, n): i64 {
-    var got: u8[4096];
-    memset(&got, 0x55, 4096);
-    if (gpu_render_target_read(_gs_ctx, target, &got, n * n * 4) != 0) { return 0; }
-    var bad = 0;
-    var py = 0;
-    while (py < n) {
-        var px = 0;
-        while (px < n) {
-            var lo = 0;
-            var hi = 0;
-            var k = 0;
-            while (k < _gs_nq) {
-                var r = &_gs_quads + k * 48;
-                if (px >= load64(r) && px < load64(r + 16) && py >= load64(r + 8) && py < load64(r + 24)) {
-                    var l, h = gs_window(r, px);
-                    if (hi == 0 || h < hi) {
-                        lo = l;
-                        hi = h;
-                    }
-                }
-                k = k + 1;
-            }
-            var bits = load32(&got + (py * n + px) * 4);
-            var ok = 0;
-            if (hi == 0) {
-                if (bits == 0x3F800000) { ok = 1; }
-            } else {
-                var d: f64 = f32_to(bits);
-                var db = load64(&d);
-                if (bits < 0x7F800000 && db >= lo && db <= hi) { ok = 1; }
-            }
-            if (ok == 0) {
-                if (bad < 4) {
-                    print("    texel (", 11);
-                    print_num(px);
-                    print(", ", 2);
-                    print_num(py);
-                    print("): f32 ", 7);
-                    fmt_hex(bits);
-                    println("");
-                }
-                bad = bad + 1;
-            }
-            px = px + 1;
-        }
-        py = py + 1;
-    }
-    if (bad == 0) { return 1; }
-    return 0;
-}
 
 # Sets the pipeline's uniforms: light_view_proj diag(s/2, s/2, 1, 1) and model a translation by tx/8 in x (s and tx
 # integers; s = 2, tx = 0 gives the identities).
@@ -308,6 +135,42 @@ fn gs_pass_scenes(p) {
     assert_eq(SrShadowPipeline_render_slots(p, ctx, m, &ms, SR_DRAW_SLOTS + 1), SR_ERR_OTHER, "65 meshes refused");
     assert_eq(SrShadowPipeline_update_uniforms_at(p, ctx, SR_DRAW_SLOTS, &ms), SR_ERR_OTHER, "slot 64 refused");
     assert_eq(gs_uniforms(p, 2, 0), 0, "slot 0 back to the identities");
+    assert(gs_clean() == 1, "no error");
+
+    test_group("cyrius: class G, render_slots_load (2.1.2): more meshes than there are slots, in one map");
+    # 80 one-texel quads, 16 to a row from row 0 on: one mesh, each time with a model of its own, 64 and then 16.
+    _gs_nq = 0;
+    var dot1 = gs_quad(0, 0, 1, 1, 4, 4, 0);
+    var many: u8[512];
+    var i = 0;
+    while (i < 64) {
+        store64(&many + i * 8, dot1);
+        i = i + 1;
+    }
+    var bad = 0;
+    i = 0;
+    while (i < 80) {
+        var u: u8[128];
+        SrShadowUniforms_default(&u);
+        store32(&u + 64 + 48, gs_q(2 * (i % 16), 16));
+        store32(&u + 64 + 52, gs_q(0 - 2 * (i / 16), 16));
+        if (SrShadowPipeline_update_uniforms_at(p, ctx, i % 64, &u) != 0) { bad = bad + 1; }
+        i = i + 1;
+        if (i == 64) { bad = bad + SrShadowPipeline_render_slots_load(p, ctx, m, &many, 64, 0); }
+        if (i == 80) { bad = bad + SrShadowPipeline_render_slots_load(p, ctx, m, &many, 16, 1); }
+    }
+    assert_eq(bad, 0, "64 meshes, then 16 more on top of them");
+    gs_record(0, 0, 16, 5, 4, 4);
+    assert(gs_map_ok(load64(m), 16) == 1, "rows 0 to 4 whole: the second pass kept the first one's 64");
+    assert_eq(SrShadowPipeline_render_slots_load(p, ctx, m, &many, 16, 0), 0, "the 16 again, load_depth 0");
+    _gs_nq = 0;
+    gs_record(0, 4, 16, 5, 4, 4);
+    assert(gs_map_ok(load64(m), 16) == 1, "row 4 alone: cleared first");
+    assert_eq(SrShadowPipeline_render_slots(p, ctx, m, &many, 16), 0, "render_slots");
+    assert(gs_map_ok(load64(m), 16) == 1, "clears, as before");
+    assert_eq(SrShadowPipeline_render_slots_load(p, ctx, m, &many, 65, 1), SR_ERR_OTHER, "65 meshes refused");
+    assert_eq(gs_uniforms(p, 2, 0), 0, "slot 0 back to the identities");
+    SrMesh_drop(ctx, dot1);
     assert(gs_clean() == 1, "no error");
 
     test_group("cyrius: an empty mesh records nothing");

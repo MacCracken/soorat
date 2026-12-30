@@ -1,6 +1,6 @@
 # A file whose bytes are tightly packed is refused
 
-**Status:** open.
+**Status:** ✅ **RESOLVED** in 2.1.2 (2026-12-30). See Resolution at the end.
 **Placement:** unpinned.
 **Discovered:** 2026-12-30, models in kiran (phase 8.1).
 **Severity:** High: many files with a skeleton can't be read, though they are valid.
@@ -32,3 +32,19 @@ When soorat refuses a file with this text, kiran writes the missing `byteStride`
 ## What would do
 
 `off % 4 != 0 || st % 4 != 0`: `st` is there already, and is the size of the element when the view names no stride. Three bytes without a stride are refused then as well, rightly.
+
+## Resolution
+
+**2.1.2.** `_sr_gc_accessors` (`src/gltf_check.cyr`) asks for `off % 4 == 0 && st % 4 == 0`, `st` being the element's
+size where the view names no stride, as proposed here. The rule was wrong in soorat's own model of the specification
+too (`scripts/oracle/validate.py`), which is why the corpus didn't show it; both are repaired.
+
+Read now: `JOINTS_0`, `WEIGHTS_0` and `COLOR_0` of four bytes or four shorts, and `TEXCOORD_0` of two shorts, in a view
+without `byteStride` (the new fixture `spec_tight_attributes.glb`). Still refused: three bytes, three shorts and two
+bytes. No file that was refused for another reason is read by it: four fixtures of the corpus now give that other
+reason.
+
+This is the published text (2.0.1). The editors' draft of the next one on GitHub asks for a `byteStride` where a
+component is narrower than 4 bytes, so an exporter does well to write one; soorat reads both.
+
+Tests: `tests/gltf.tcyr` (`tightly_packed_attributes`) and the corpus' rows; both fail without the repair.

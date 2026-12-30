@@ -1,0 +1,462 @@
+// Model shader: a glTF 2.0 model's surfaces and bones (soorat 2.1.2, Cyrius only: ADR 0002 #90).
+//
+// - vs_main, vs_skinned: a mesh in its place, or one bent by its joints first.
+// - fs_main: pbr.wgsl's lights, shadow map and image-based lighting, with a material's five pictures (base colour,
+//   metalness and roughness, normal, occlusion, emission), its alpha mode, and surfaces seen from behind.
+// - vs_shadow, vs_shadow_skinned: the same meshes for the shadow map; fs_shadow leaves out what a picture cuts out.
+//
+// The light functions are pbr.wgsl's but for distribution_ggx: pbr.wgsl adds 1e-7 to its denominator, which makes the
+// highlight of a smooth surface thousands of times too dark. The denominator is never 0 here (roughness is at least
+// 0.04), so nothing is added.
+
+const PI: f32 = 3.14159265358979323846;
+const MAX_LIGHTS: u32 = 8u;
+const MAX_JOINTS: u32 = 128u;
+
+const LIGHT_DIRECTIONAL: f32 = 0.0;
+const LIGHT_POINT: f32 = 1.0;
+const LIGHT_SPOT: f32 = 2.0;
+
+// The largest finite number of a 16-bit float.
+const LARGEST_HALF: f32 = 65504.0;
+
+const ALPHA_OPAQUE: u32 = 0u;
+const ALPHA_MASK: u32 = 1u;
+
+// ── Uniforms ────────────────────────────────────────────────────────────────
+
+struct CameraUniforms {
+    view_proj: mat4x4<f32>,
+    model: mat4x4<f32>,
+    camera_pos: vec4<f32>,
+    normal_matrix_0: vec4<f32>,
+    normal_matrix_1: vec4<f32>,
+    normal_matrix_2: vec4<f32>,
+}
+
+struct GpuLight {
+    position_type: vec4<f32>,
+    direction_range: vec4<f32>,
+    color_intensity: vec4<f32>,
+    spot_params: vec4<f32>,
+}
+
+struct LightArrayUniforms {
+    ambient: vec4<f32>,
+    light_count: vec4<f32>,
+    lights: array<GpuLight, 8>,
+}
+
+struct ShadowUniforms {
+    light_view_proj: mat4x4<f32>,
+    shadow_map_size: vec4<f32>,
+}
+
+struct JointUniforms {
+    joint_count: vec4<f32>,
+    joints: array<mat4x4<f32>, 128>,
+}
+
+struct CasterUniforms {
+    light_view_proj: mat4x4<f32>,
+    model: mat4x4<f32>,
+}
+
+struct MaterialUniforms {
+    base_color_factor: vec4<f32>,
+    emissive_factor: vec3<f32>,
+    alpha_cutoff: f32,
+    metallic: f32,
+    roughness: f32,
+    normal_scale: f32,
+    occlusion_strength: f32,
+    alpha_mode: u32,
+    _pad0: f32,
+    _pad1: f32,
+    _pad2: f32,
+}
+
+@group(0) @binding(0) var<uniform> camera: CameraUniforms;
+@group(0) @binding(1) var<uniform> light_array: LightArrayUniforms;
+@group(0) @binding(2) var<uniform> shadow_uniforms: ShadowUniforms;
+@group(0) @binding(3) var<uniform> joint_palette: JointUniforms;
+
+// The shadow map's own group 0: what throws the shadow, and the same joints.
+@group(0) @binding(0) var<uniform> caster: CasterUniforms;
+
+@group(1) @binding(0) var<uniform> material: MaterialUniforms;
+@group(1) @binding(1) var t_base_color: texture_2d<f32>;
+@group(1) @binding(2) var s_base_color: sampler;
+@group(1) @binding(3) var t_metallic_roughness: texture_2d<f32>;
+@group(1) @binding(4) var s_metallic_roughness: sampler;
+@group(1) @binding(5) var t_normal: texture_2d<f32>;
+@group(1) @binding(6) var s_normal: sampler;
+@group(1) @binding(7) var t_occlusion: texture_2d<f32>;
+@group(1) @binding(8) var s_occlusion: sampler;
+@group(1) @binding(9) var t_emissive: texture_2d<f32>;
+@group(1) @binding(10) var s_emissive: sampler;
+
+@group(2) @binding(0) var t_shadow_map: texture_depth_2d;
+@group(2) @binding(1) var s_shadow_map: sampler_comparison;
+
+@group(3) @binding(0) var t_irradiance: texture_cube<f32>;
+@group(3) @binding(1) var s_irradiance: sampler;
+@group(3) @binding(2) var t_prefiltered: texture_cube<f32>;
+@group(3) @binding(3) var s_prefiltered: sampler;
+@group(3) @binding(4) var t_brdf_lut: texture_2d<f32>;
+@group(3) @binding(5) var s_brdf_lut: sampler;
+
+// ── Vertices ────────────────────────────────────────────────────────────────
+
+struct VertexInput {
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) tex_coords: vec2<f32>,
+    @location(3) color: vec4<f32>,
+}
+
+// The tangent (location 4) isn't read: the fragment stage works its own out, so both kinds of mesh look alike.
+struct SkinnedVertexInput {
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) tex_coords: vec2<f32>,
+    @location(3) color: vec4<f32>,
+    @location(5) joints: vec4<u32>,
+    @location(6) weights: vec4<f32>,
+}
+
+struct VertexOutput {
+    @builtin(position) clip_position: vec4<f32>,
+    @location(0) world_position: vec3<f32>,
+    @location(1) world_normal: vec3<f32>,
+    @location(2) tex_coords: vec2<f32>,
+    @location(3) color: vec4<f32>,
+    @location(4) shadow_coords: vec4<f32>,
+}
+
+struct Bent {
+    position: vec3<f32>,
+    normal: vec3<f32>,
+}
+
+// A vertex bent by its joints: the weighted mean of their matrices moves the position, and its inverse transpose the
+// normal (as cofactors, the determinant's sign put back, so that it needs no division). A joint past the palette has no
+// part in it; a vertex with no part of any joint stays where it is.
+fn bend(position: vec3<f32>, normal: vec3<f32>, joints: vec4<u32>, weights: vec4<f32>) -> Bent {
+    let count = min(u32(joint_palette.joint_count.x), MAX_JOINTS);
+    var m = mat4x4<f32>();
+    var total = 0.0;
+    for (var i = 0u; i < 4u; i++) {
+        let w = weights[i];
+        let j = joints[i];
+        if w > 0.0 && j < count {
+            m += joint_palette.joints[j] * w;
+            total += w;
+        }
+    }
+    if total <= 0.0 {
+        return Bent(position, normal);
+    }
+    let a = m[0].xyz;
+    let b = m[1].xyz;
+    let c = m[2].xyz;
+    let bc = cross(b, c);
+    var n = bc * normal.x + cross(c, a) * normal.y + cross(a, b) * normal.z;
+    if dot(a, bc) < 0.0 {
+        n = -n;
+    }
+    if dot(n, n) == 0.0 {
+        n = normal;
+    }
+    return Bent((m * vec4<f32>(position, 1.0)).xyz / total, normalize(n));
+}
+
+fn placed(position: vec3<f32>, normal: vec3<f32>, tex_coords: vec2<f32>, color: vec4<f32>) -> VertexOutput {
+    var out: VertexOutput;
+    let world_pos = camera.model * vec4<f32>(position, 1.0);
+    out.clip_position = camera.view_proj * world_pos;
+    out.world_position = world_pos.xyz;
+    out.world_normal = normalize(vec3<f32>(
+        dot(camera.normal_matrix_0.xyz, normal),
+        dot(camera.normal_matrix_1.xyz, normal),
+        dot(camera.normal_matrix_2.xyz, normal),
+    ));
+    out.tex_coords = tex_coords;
+    out.color = color;
+    out.shadow_coords = shadow_uniforms.light_view_proj * world_pos;
+    return out;
+}
+
+@vertex
+fn vs_main(in: VertexInput) -> VertexOutput {
+    return placed(in.position, in.normal, in.tex_coords, in.color);
+}
+
+@vertex
+fn vs_skinned(in: SkinnedVertexInput) -> VertexOutput {
+    let v = bend(in.position, in.normal, in.joints, in.weights);
+    return placed(v.position, v.normal, in.tex_coords, in.color);
+}
+
+// ── PBR functions ───────────────────────────────────────────────────────────
+
+fn fresnel_schlick(f0: vec3<f32>, cos_theta: f32) -> vec3<f32> {
+    let ct = clamp(cos_theta, 0.0, 1.0);
+    return f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - ct, 5.0);
+}
+
+fn fresnel_schlick_roughness(f0: vec3<f32>, cos_theta: f32, roughness: f32) -> vec3<f32> {
+    let ct = clamp(cos_theta, 0.0, 1.0);
+    let max_reflect = max(vec3<f32>(1.0 - roughness), f0);
+    return f0 + (max_reflect - f0) * pow(1.0 - ct, 5.0);
+}
+
+fn distribution_ggx(n_dot_h: f32, roughness: f32) -> f32 {
+    let a = roughness * roughness;
+    let a2 = a * a;
+    let ndh = clamp(n_dot_h, 0.0, 1.0);
+    let denom = ndh * ndh * (a2 - 1.0) + 1.0;
+    return a2 / (PI * denom * denom);
+}
+
+fn geometry_schlick_ggx(n_dot_v: f32, roughness: f32) -> f32 {
+    let r = roughness + 1.0;
+    let k = (r * r) / 8.0;
+    let ndv = clamp(n_dot_v, 0.0, 1.0);
+    return ndv / (ndv * (1.0 - k) + k + 1e-7);
+}
+
+fn geometry_smith(n_dot_v: f32, n_dot_l: f32, roughness: f32) -> f32 {
+    return geometry_schlick_ggx(n_dot_v, roughness) * geometry_schlick_ggx(n_dot_l, roughness);
+}
+
+// ── Shadow sampling (PCF 3x3) ───────────────────────────────────────────────
+
+fn sample_shadow(light_clip: vec4<f32>) -> f32 {
+    if light_clip.w <= 0.0 {
+        return 1.0;
+    }
+    let ndc = light_clip.xyz / light_clip.w;
+    let coords = vec3<f32>(ndc.x * 0.5 + 0.5, -ndc.y * 0.5 + 0.5, ndc.z);
+    if coords.x < 0.0 || coords.x > 1.0 || coords.y < 0.0 || coords.y > 1.0 || coords.z > 1.0 || coords.z < 0.0 {
+        return 1.0;
+    }
+    let shadow_size = max(shadow_uniforms.shadow_map_size.x, 512.0);
+    let texel_size = 1.0 / shadow_size;
+    var shadow = 0.0;
+    for (var x: i32 = -1; x <= 1; x++) {
+        for (var y: i32 = -1; y <= 1; y++) {
+            let offset = vec2<f32>(f32(x), f32(y)) * texel_size;
+            shadow += textureSampleCompareLevel(t_shadow_map, s_shadow_map, coords.xy + offset, coords.z);
+        }
+    }
+    return shadow / 9.0;
+}
+
+// ── Lighting ────────────────────────────────────────────────────────────────
+
+fn compute_light_contribution(
+    light: GpuLight,
+    world_pos: vec3<f32>,
+    n: vec3<f32>,
+    v: vec3<f32>,
+    f0: vec3<f32>,
+    albedo: vec3<f32>,
+    metallic: f32,
+    roughness: f32,
+    n_dot_v: f32,
+) -> vec3<f32> {
+    let light_type = light.position_type.w;
+    let color = light.color_intensity.rgb;
+    let intensity = light.color_intensity.a;
+
+    var l: vec3<f32>;
+    var attenuation = 1.0;
+
+    if light_type == LIGHT_DIRECTIONAL {
+        l = -normalize(light.position_type.xyz);
+    } else {
+        let to_light = light.position_type.xyz - world_pos;
+        let distance = length(to_light);
+        l = to_light / max(distance, 1e-7);
+
+        let range = light.direction_range.w;
+        if range > 0.0 {
+            let ratio = clamp(1.0 - pow(distance / range, 4.0), 0.0, 1.0);
+            attenuation = ratio * ratio / (distance * distance + 1.0);
+        } else {
+            attenuation = 1.0 / (distance * distance + 1.0);
+        }
+
+        if light_type == LIGHT_SPOT {
+            let spot_dir = normalize(light.direction_range.xyz);
+            let cos_angle = dot(-l, spot_dir);
+            let inner_cos = light.spot_params.x;
+            let outer_cos = light.spot_params.y;
+            let spot_factor = clamp((cos_angle - outer_cos) / (inner_cos - outer_cos + 1e-7), 0.0, 1.0);
+            attenuation *= spot_factor * spot_factor;
+        }
+    }
+
+    let h = normalize(v + l);
+    let n_dot_l = max(dot(n, l), 0.0);
+    let n_dot_h = max(dot(n, h), 0.0);
+    let h_dot_v = max(dot(h, v), 0.0);
+
+    if n_dot_l <= 0.0 {
+        return vec3<f32>(0.0);
+    }
+
+    let d = distribution_ggx(n_dot_h, roughness);
+    let f = fresnel_schlick(f0, h_dot_v);
+    let g = geometry_smith(n_dot_v, n_dot_l, roughness);
+    let specular = (d * g) * f / max(4.0 * n_dot_v * n_dot_l, 0.001);
+
+    let k_s = f;
+    let k_d = (vec3<f32>(1.0) - k_s) * (1.0 - metallic);
+    let diffuse = k_d * albedo / PI;
+
+    let radiance = color * intensity * attenuation;
+    return (diffuse + specular) * radiance * n_dot_l;
+}
+
+// ── Normal picture ──────────────────────────────────────────────────────────
+
+// The unit normal ng turned as the normal picture says (texel, 0 to 1 a channel; glTF 2.0 §3.9.3: x along u, y the way
+// v shrinks). Those two directions on the surface come from how the position (dpx, dpy) and the texture coordinates
+// (dux, duy) change from one pixel to the next; where they don't say (no picture, or coordinates that stand still), it
+// is ng.
+fn turned(
+    ng: vec3<f32>,
+    texel: vec3<f32>,
+    dpx: vec3<f32>,
+    dpy: vec3<f32>,
+    dux: vec2<f32>,
+    duy: vec2<f32>,
+) -> vec3<f32> {
+    let det = dux.x * duy.y - duy.x * dux.y;
+    if material.normal_scale == 0.0 || det == 0.0 {
+        return ng;
+    }
+    let along = sign(det) * (dpx * duy.y - dpy * dux.y);
+    let up = sign(det) * (dpx * duy.x - dpy * dux.x);
+    let flat_along = along - ng * dot(ng, along);
+    let len2 = dot(flat_along, flat_along);
+    if len2 == 0.0 {
+        return ng;
+    }
+    let t = flat_along * inverseSqrt(len2);
+    var b = cross(ng, t);
+    if dot(b, up) < 0.0 {
+        b = -b;
+    }
+    let m = (texel * 2.0 - 1.0) * vec3<f32>(material.normal_scale, material.normal_scale, 1.0);
+    return normalize(t * m.x + b * m.y + ng * m.z);
+}
+
+// ── Fragments ───────────────────────────────────────────────────────────────
+
+@fragment
+fn fs_main(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    // What needs the neighbouring pixels comes first, before anything branches.
+    let base_texel = textureSample(t_base_color, s_base_color, in.tex_coords);
+    let rough_texel = textureSample(t_metallic_roughness, s_metallic_roughness, in.tex_coords);
+    let normal_texel = textureSample(t_normal, s_normal, in.tex_coords);
+    let occlusion_texel = textureSample(t_occlusion, s_occlusion, in.tex_coords);
+    let emissive_texel = textureSample(t_emissive, s_emissive, in.tex_coords);
+    let dpx = dpdx(in.world_position);
+    let dpy = dpdy(in.world_position);
+    let dux = dpdx(in.tex_coords);
+    let duy = dpdy(in.tex_coords);
+
+    let base_color = base_texel * in.color * material.base_color_factor;
+    let albedo = base_color.rgb;
+    let metallic = material.metallic * rough_texel.b;
+    let roughness = max(material.roughness * rough_texel.g, 0.04);
+
+    // From behind, a surface's normals point the other way (glTF 2.0 §3.9.5), the picture's among them.
+    let facing = turned(normalize(in.world_normal), normal_texel.rgb, dpx, dpy, dux, duy);
+    let n = select(-facing, facing, front);
+    let v = normalize(camera.camera_pos.xyz - in.world_position);
+    let n_dot_v = max(dot(n, v), 0.001);
+
+    let f0 = mix(vec3<f32>(0.04), albedo, metallic);
+
+    // Image-based light from all sides, less what the occlusion picture says doesn't get there.
+    let irradiance = textureSample(t_irradiance, s_irradiance, n).rgb;
+    let k_s_ambient = fresnel_schlick_roughness(f0, n_dot_v, roughness);
+    let k_d_ambient = (vec3<f32>(1.0) - k_s_ambient) * (1.0 - metallic);
+    let diffuse_ibl = k_d_ambient * albedo * irradiance;
+    let r = reflect(-v, n);
+    let max_mip = 4.0;
+    let prefiltered = textureSampleLevel(t_prefiltered, s_prefiltered, r, roughness * max_mip).rgb;
+    let brdf = textureSample(t_brdf_lut, s_brdf_lut, vec2<f32>(n_dot_v, roughness)).rg;
+    let specular_ibl = prefiltered * (k_s_ambient * brdf.x + brdf.y);
+    let open = 1.0 + material.occlusion_strength * (occlusion_texel.r - 1.0);
+    let ambient_ibl = (diffuse_ibl + specular_ibl) * light_array.ambient.a * open;
+
+    var alpha = base_color.a;
+    if material.alpha_mode == ALPHA_MASK && alpha < material.alpha_cutoff {
+        discard;
+    }
+    if material.alpha_mode == ALPHA_OPAQUE || material.alpha_mode == ALPHA_MASK {
+        alpha = 1.0;
+    }
+
+    var direct = vec3<f32>(0.0);
+    let light_count = u32(light_array.light_count.x);
+    for (var i = 0u; i < light_count && i < MAX_LIGHTS; i++) {
+        var contribution = compute_light_contribution(
+            light_array.lights[i],
+            in.world_position,
+            n, v, f0, albedo,
+            metallic, roughness, n_dot_v,
+        );
+        // The first light, when it is a directional one, is what the shadow map is for.
+        if i == 0u && light_array.lights[0].position_type.w == LIGHT_DIRECTIONAL {
+            contribution *= sample_shadow(in.shadow_coords);
+        }
+        direct += contribution;
+    }
+
+    let emissive = material.emissive_factor * emissive_texel.rgb;
+
+    // Linear HDR: the post-process pipeline makes a picture of it. A mirror's highlight can pass the largest number the
+    // HDR target holds, and an infinity there would come out of the tone map as no number at all.
+    return vec4<f32>(min(ambient_ibl + direct + emissive, vec3<f32>(LARGEST_HALF)), alpha);
+}
+
+// ── Shadow map ──────────────────────────────────────────────────────────────
+
+struct ShadowOutput {
+    @builtin(position) clip_position: vec4<f32>,
+    @location(0) tex_coords: vec2<f32>,
+    @location(1) alpha: f32,
+}
+
+fn shadow_vertex(position: vec3<f32>, tex_coords: vec2<f32>, alpha: f32) -> ShadowOutput {
+    var out: ShadowOutput;
+    out.clip_position = caster.light_view_proj * (caster.model * vec4<f32>(position, 1.0));
+    out.tex_coords = tex_coords;
+    out.alpha = alpha;
+    return out;
+}
+
+@vertex
+fn vs_shadow(in: VertexInput) -> ShadowOutput {
+    return shadow_vertex(in.position, in.tex_coords, in.color.a);
+}
+
+@vertex
+fn vs_shadow_skinned(in: SkinnedVertexInput) -> ShadowOutput {
+    return shadow_vertex(bend(in.position, in.normal, in.joints, in.weights).position, in.tex_coords, in.color.a);
+}
+
+// For a material whose picture cuts it out: what isn't there throws no shadow.
+@fragment
+fn fs_shadow(in: ShadowOutput) {
+    let texel = textureSample(t_base_color, s_base_color, in.tex_coords);
+    if texel.a * in.alpha * material.base_color_factor.a < material.alpha_cutoff {
+        discard;
+    }
+}

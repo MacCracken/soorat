@@ -23,6 +23,12 @@
 >
 > **2.1.1.** Up to 2.1.0 a glTF file with 8- or 16-bit indices, a valid one too, made the loader read past the end of
 > their block: a crash where that memory ended, and never a wrong value. Each index is now read at its own width.
+>
+> **2.1.2.** Without memory the exact numbers behind joints and glTF matrices read address 0, or gave a wrong rotation;
+> they fail as their callers say now. `sr_load_gltf_model` multiplies nodes by their meshes' primitives, so a small
+> document can ask for many pieces (96 bytes each): it takes them from the caller's allocator, which should have a cap.
+> Its places are exact, and nested matrices of far-apart numbers make exact numbers long: siblings share them, and the
+> work is limited by the file's size, about 3 s a megabyte at the worst on the dev box.
 
 Soorat runs inside games, editors and visualization tools that load content
 they did not author. The relevant failure modes are crashes (panics, wgpu

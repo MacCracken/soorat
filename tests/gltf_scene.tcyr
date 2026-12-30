@@ -1,0 +1,332 @@
+# gltf_scene.tcyr — sr_load_gltf_model (src/gltf_scene.cyr; Cyrius only, 2.1.2, ADR 0002 #90): what it gives of a file
+# as a caller reads it, that its shapes, images, skeletons and clips are the two loaders' own, what is left when it
+# fails, and each allocation refused in turn. tests/parity.tcyr replays every fixture's pieces, places, materials,
+# weights and armatures against scripts/oracle/validate.py's gl_model_ref; tests/gpu_model_pipeline.cyr draws one.
+
+include "tests/lib.cyr"
+include "src/gltf.cyr"
+include "src/gltf_check.cyr"
+include "src/gltf_scene.cyr"
+include "tests/support.cyr"
+
+var A = 0;
+var BUF = 0;
+var LEN = 0;
+var OUT: u8[112];                 # an SrGltfModel
+
+# Reads tests/golden/gltf/<name> into BUF, its length into LEN.
+fn fixture(name) {
+    var path: u8[256];
+    memcpy(&path, "tests/golden/gltf/", 18);
+    memcpy(&path + 18, name, strlen(name) + 1);
+    LEN = file_read_all(&path, BUF, 1048576);
+    return LEN;
+}
+
+# sr_load_gltf_model on the fixture name, into OUT: its result.
+fn model(name): i64 {
+    reset_via(A);
+    fixture(name);
+    return sr_load_gltf_model(BUF, LEN, A, &OUT);
+}
+
+# Piece i of OUT.
+fn piece(i): i64 { return load64(&OUT + offsetof(SrGltfModel, pieces)) + i * sizeof(SrGltfPiece); }
+
+# Material i of OUT.
+fn material(i): i64 { return load64(&OUT + offsetof(SrGltfModel, materials)) + i * sizeof(SrGltfMaterial); }
+
+# 1 when the n words at p are all 0.
+fn zeros(p, n): i64 {
+    var i = 0;
+    while (i < n) {
+        if (load64(p + i * 8) != 0) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# 1 when the pictures' six numbers at p are these.
+fn picture_is(p, image, set, ws, wt, mag, min): i64 {
+    if (load64(p) != image || load64(p + 8) != set || load64(p + 16) != ws || load64(p + 24) != wt) { return 0; }
+    return load64(p + 32) == mag && load64(p + 40) == min;
+}
+
+# 1 when the model of the fixture name has the shapes and images of sr_load_gltf_meshes and the skeletons and clips of
+# sr_load_gltf_animations, byte for byte where they point at numbers.
+fn agrees(name): i64 {
+    if (model(name) != 0) { return 0; }
+    var g: SrGltfModel;
+    memcpy(&g, &OUT, sizeof(SrGltfModel));
+    var ms: SrGltfMeshes;
+    var an: SrGltfAnimations;
+    if (sr_load_gltf_meshes(BUF, LEN, A, &ms) != 0) { return 0; }
+    if (sr_load_gltf_animations(BUF, LEN, A, &an) != 0) { return 0; }
+    if (load64(&ms + 8) != load64(&g + 8) || load64(&ms + 24) != load64(&g + 24)) { return 0; }
+    if (load64(&an + 8) != load64(&g + 40) || load64(&an + 24) != load64(&g + 56)) { return 0; }
+    var i = 0;
+    while (i < load64(&g + 8)) {
+        var x = load64(&g) + i * 40;
+        var y = load64(&ms) + i * 40;
+        if (load64(x + 8) != load64(y + 8) || load64(x + 24) != load64(y + 24)) { return 0; }
+        if (load64(x + 32) != load64(y + 32)) { return 0; }
+        if (memeq(load64(x), load64(y), load64(x + 8) * 48) == 0) { return 0; }
+        if (memeq(load64(x + 16), load64(y + 16), load64(x + 24) * 4) == 0) { return 0; }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < load64(&g + 40)) {
+        var s = load64(&g + 32) + i * 16;
+        var t = load64(&an) + i * 16;
+        if (load64(s + 8) != load64(t + 8)) { return 0; }
+        if (memeq(load64(s), load64(t), load64(s + 8) * sizeof(SrJoint)) == 0) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# ── refused allocations ──
+
+# CAPPED is an allocator that gives CAP blocks of A's and then none.
+var CAP = 0;
+var CAPPED: i64[5];
+
+# Its alloc_fn.
+fn cap_alloc(ctx, size): i64 {
+    if (CAP == 0) { return 0; }
+    CAP = CAP - 1;
+    return alloc_via(A, size);
+}
+
+# Its realloc_fn: none.
+fn cap_realloc(ctx, old, old_size, new_size): i64 { return 0; }
+
+# Its free_fn: nothing, as an arena's.
+fn cap_free(ctx, p): i64 { return 0; }
+
+# Its reset_fn: nothing.
+fn cap_reset(ctx): i64 { return 0; }
+
+# Loads the fixture name with the k-th allocation and all after it refused, k from 0 until none is: the caller's
+# allocator's (own 1) or the freelist's (own 0: the reader's memory and the exact numbers'), and with own 2 the k-th big
+# number alone. How many there were, or −1 when a refusal wasn't SR_ERR_MODEL with out all zeros.
+fn refusals(name, own): i64 {
+    fixture(name);
+    var k = 0;
+    while (k < 100000) {
+        reset_via(A);
+        var al = A;
+        CAP = 0 - 1;
+        if (own == 1) {
+            al = &CAPPED;
+            CAP = k;
+        }
+        if (own == 0) {
+            _sr_ar_close(&_sr_gl_arec);                     # what the last load left; its next one starts anew
+            _sr_gl_arena = _sr_ar_open(&_sr_gl_arec, 65536);
+            fl_fail_after(k);
+        }
+        if (own == 2) { _sr_bn_fail_in = k; }
+        memset(&OUT, 0x55, sizeof(SrGltfModel));
+        var r = sr_load_gltf_model(BUF, LEN, al, &OUT);
+        fl_fail_after(0 - 1);
+        _sr_bn_fail_in = 0 - 1;
+        if (r == 0) { return k; }
+        if (r != SR_ERR_MODEL) { return 0 - 1; }
+        # Without memory for the JSON tree itself the reason is that it doesn't parse.
+        if (own != 0 && streq(sr_gltf_last_error(), "out of memory") == 0) { return 0 - 1; }
+        if (zeros(&OUT, sizeof(SrGltfModel) / 8) == 0) { return 0 - 1; }
+        k = k + 1;
+    }
+    return 0 - 1;
+}
+
+# Runs the tests.
+fn main() {
+    alloc_init();
+    A = arena_allocator_growable(1 << 20);
+    BUF = alloc(1048576);
+    var one = 0x3F800000;
+
+    test_group("layouts");
+    assert(sizeof(SrGltfTexture) == 48 && sizeof(SrGltfMaterial) == 312, "a picture, a material");
+    assert(sizeof(SrGltfPiece) == 96 && sizeof(SrGltfModel) == 112, "a piece, a model");
+    assert(sizeof(SrModelMaterialUniforms) == 64 && offsetof(SrGltfMaterial, double_sided) == 64,
+      "a material begins with what the shader takes");
+    assert(offsetof(SrGltfModel, skeletons) == 32, "a model begins with the two loaders' records");
+
+    test_group("where_the_pieces_are");
+    assert_eq(model("spec_model_places.glb"), 0, "loads");
+    assert_eq(load64(&OUT + offsetof(SrGltfModel, piece_count)), 8, "eight: the scene named by `scene`, not the first");
+    var p = piece(0);
+    var q = piece(1);
+    assert(load64(p) == 0 && load64(q) == 1 && load64(p + 8) == 1 && load64(q + 8) == 1, "two shapes, on node 1");
+    assert(memeq(p + 32, q + 32, 64) == 1, "in one place");
+    assert(load64(piece(2)) == 2 && load64(piece(2) + 24) == 1, "node 3, under a negative scale: mirrored");
+    assert(load64(piece(3)) == 0 && load64(piece(3) + 8) == 4 && load64(piece(3) + 24) == 0,
+      "the first mesh again on node 4, mirrored twice: not at all");
+    assert(load32(piece(5) + 32 + 48) == one && load64(piece(5) + 8) == 8, "1 + 2^-24 across is 1, the even one");
+    assert(load32(piece(6) + 32 + 48) == 0x3F800002 && load64(piece(6) + 8) == 10, "1 + 3·2^-24 is 1 + 2^-22");
+    p = load64(&OUT) + load64(piece(1)) * sizeof(SrMeshData);
+    assert(load64(p + 32) == 0 && load64(load64(&OUT) + 32) == SR_MATERIAL_NONE, "a shape's material, or none");
+
+    test_group("of_what_they_are");
+    assert_eq(model("spec_model_materials.glb"), 0, "loads");
+    assert_eq(load64(&OUT + offsetof(SrGltfModel, material_count)), 4, "four materials");
+    var m = material(0);
+    assert(load32(m) == f32_from(0.1) && load32(m + 12) == f32_from(0.4), "the colour factor");
+    assert(load32(m + 16) == one && load32(m + 24) == f32_from(0.05), "the emission");
+    assert(load32(m + 28) == f32_from(0.33) && load32(m + 48) == SR_ALPHA_MODE_MASK, "cut out at 0.33");
+    assert(load32(m + 32) == f32_from(0.6) && load32(m + 36) == f32_from(0.7), "metalness, roughness");
+    assert(load32(m + 40) == f32_from(0.0 - 1.3) && load32(m + 44) == f32_from(0.35), "normal, occlusion strength");
+    assert_eq(load64(m + 64), 1, "seen from both sides");
+    assert(picture_is(m + 72, 0, 0, 10497, 10497, 0 - 1, 0 - 1) == 1, "a texture without a sampler repeats");
+    assert(picture_is(m + 120, 1, 0, 33071, 33648, 9728, 9987) == 1, "one with everything");
+    assert(picture_is(m + 168, 2, 0, 10497, 33071, 0 - 1, 9729) == 1, "one with a part of it");
+    assert(picture_is(m + 216, 1, 1, 33071, 33648, 9728, 9987) == 1, "one for texture coordinates 1");
+    assert(picture_is(m + 264, 1, 0, 10497, 10497, 0 - 1, 0 - 1) == 1, "one with an empty sampler");
+    assert(load32(material(1) + 48) == SR_ALPHA_MODE_BLEND && load64(material(1) + 64) == 0, "blended, from one side");
+    var u: u8[64];
+    SrModelMaterialUniforms_default(&u);
+    assert(memeq(material(2), &u, 64) == 1 && picture_is(material(2) + 72, 0 - 1, 0, 10497, 10497, 0 - 1, 0 - 1) == 1,
+      "one that says nothing: the default, without pictures");
+    assert(load32(&u + 32) == one && load32(&u + 36) == one && load32(&u + 28) == 0x3F000000, "metal, rough, ½");
+    assert(load64(material(3) + 168) == 0 - 1 && load32(material(3) + 40) == one, "a texture without an image is none");
+
+    test_group("which_bones_bend_them");
+    assert_eq(model("spec_model_bones.glb"), 0, "loads");
+    var sk = load64(&OUT + offsetof(SrGltfModel, skinned));
+    assert(load64(sk) != 0 && load64(sk + 8) != 0 && load64(sk + 16) == 0, "two shapes with bones and one without");
+    var v = load64(sk) + 2 * 96;
+    assert(memeq(v, load64(load64(&OUT)) + 2 * 48, 48) == 1, "a vertex begins with the shape's own");
+    assert(load32(v + 48) == f32_from(0.6) && load32(v + 60) == one, "its tangent");
+    assert(load32(v + 64) == 1 && load32(v + 68) == 2 && load32(v + 76) == 3, "its joints");
+    assert(load32(v + 80) == f32_from(3.0 / 255.0) && load32(v + 84) == f32_from(250.0 / 255.0), "their weights");
+    v = load64(sk + 8);
+    assert(load32(v + 64) == 2 && load32(v + 96 + 64) == 0 && load32(v + 5 * 96 + 64) == 3,
+      "without normals the corners are the indices' 2, 0, 1, 2, 1, 3");
+    assert(load64(v + 48) == 0 && load64(v + 56) == 0, "and the tangents are left out");
+    assert(load64(piece(0) + 16) == 0 && memeq(piece(0) + 32, SR_IDENTITY_MAT4, 64) == 1,
+      "a bent piece's skin, and no place of its own");
+
+    test_group("what_the_bones_hang_on");
+    var ab = load64(&OUT + offsetof(SrGltfModel, above));
+    var h: u8[64];
+    var sj: SrJoint;
+    SrJoint_default(&sj);
+    store32(&sj + 84, 0xBF3504F3);                # −0.70710678 about x
+    store32(&sj + 96, 0x3F3504F3);
+    store32(&sj + 100, f32_from(0.01));
+    store32(&sj + 104, f32_from(0.01));
+    store32(&sj + 108, f32_from(0.01));
+    sr_local_transform(&sj, &h);
+    var z = 0;
+    while (z < 16) {                               # its zeros are signed as compose_trs signs them, a place's are +0
+        if ((load32(&h + z * 4) & 0x7FFFFFFF) == 0) { store32(&h + z * 4, 0); }
+        z = z + 1;
+    }
+    assert(memeq(load64(ab), &h, 64) == 1 && memeq(load64(ab) + 64, &h, 64) == 1, "the armature, for the root and on");
+    assert(memeq(load64(ab) + 128, &h, 64) == 0, "the second root hangs on a node of its own under it");
+    assert(memeq(load64(ab) + 192, &h, 64) == 1, "a joint listed after it is still the first root's");
+    assert(memeq(load64(ab + 16), SR_IDENTITY_MAT4, 64) == 1, "a root that hangs on nothing: the identity");
+    var k0 = load64(&OUT + 32);
+    var jm: u8[8192];
+    var ja: u8[8192];
+    var want: u8[64];
+    assert(SrSkeleton_compute_joint_matrices(k0, &jm) == 4, "four joints");
+    assert(SrSkeleton_compute_joint_matrices_above(k0, load64(ab), &ja) == 4, "and with what is above them");
+    var i = 0;
+    var same = 1;
+    while (i < 4) {
+        _sr_mul_mat4_once(load64(ab) + i * 64, &jm + i * 64, &want);
+        if (memeq(&ja + i * 64, &want, 64) == 0) { same = 0; }
+        i = i + 1;
+    }
+    assert_eq(same, 1, "each the one times the other");
+    assert(SrSkeleton_compute_joint_matrices_above(k0, 0, &ja) == 4 && memeq(&ja, &jm, 256) == 1, "none: the same");
+
+    # 1·1 + 2^-12·2^-12 + 2^-30·2^-30 lies just above the midpoint 1 + 2^-24: f64 loses the last term and ties to 1.
+    var fa: u8[64];
+    var fb: u8[64];
+    memset(&fa, 0, 64);
+    memset(&fb, 0, 64);
+    store32(&fa, one);
+    store32(&fa + 16, 0x39800000);
+    store32(&fa + 32, 0x30800000);
+    store32(&fb, one);
+    store32(&fb + 4, 0x39800000);
+    store32(&fb + 8, 0x30800000);
+    _sr_mul_mat4_once(&fa, &fb, &want);
+    assert_eq(load32(&want), 0x3F800001, "each entry the exact sum rounded once");
+    store32(&fa, 0x7F800000);
+    _sr_mul_mat4_once(&fa, &fb, &want);
+    assert_eq(load32(&want) & 0xFFFFFFFF, 0x7F800000, "an infinity as IEEE 754 has it");
+
+    test_group("the_rest_is_the_two_loaders");
+    assert(agrees("spec_model_bones.glb") == 1, "bones");
+    assert(agrees("skinned_animation.glb") == 1, "an animation");
+    assert(agrees("spec_mesh_flat.glb") == 1, "flat normals");
+    assert(agrees("spec_model_materials.glb") == 1, "images");
+    assert(agrees("spec_matrix_joints.glb") == 1, "matrix joints");
+
+    test_group("what_it_refuses");
+    memset(&OUT, 0x55, sizeof(SrGltfModel));
+    assert_eq(model("spec_bad_cycle.glb"), SR_ERR_MODEL, "an invalid document");
+    assert_eq(zeros(&OUT, sizeof(SrGltfModel) / 8), 1, "out all zeros");
+    assert_eq(model("spec_model_deep.glb"), 0, "a mesh 128 nodes deep");
+    assert_eq(model("spec_model_too_deep.glb"), SR_ERR_MODEL, "129");
+    assert_streq(sr_gltf_last_error(), "a node to draw lies more than 128 nodes deep", "with its reason");
+    assert_eq(sr_load_gltf_meshes(BUF, LEN, A, &OUT), 0, "which its shapes alone don't mind");
+
+    # Siblings share what is above them, and a file can't ask for more exact arithmetic than its size allows.
+    test_group("exact_places_cost_what_the_file_weighs");
+    assert_eq(model("spec_model_wide.glb"), 0, "nine places, each beside a midpoint");
+    var used = (1 << 24) + LEN * _SR_GM_WORK - _sr_gm_left;
+    assert(used > 10000 && used < 200000, "20 exact products, not 12 for each");
+    var work = _SR_GM_WORK;
+    _SR_GM_WORK = (used / 2 - (1 << 24)) / LEN;
+    assert_eq(model("spec_model_wide.glb"), SR_ERR_MODEL, "with half of that");
+    var why = sr_gltf_last_error();
+    assert(why != 0 && streq(why, "its nodes' places take more exact arithmetic than its size allows") == 1, "refused");
+    _SR_GM_WORK = work;
+    assert_eq(model("spec_model_places.glb"), 0, "and the next file loads");
+
+    test_group("refused_allocations");
+    var level = sakshi_get_level();
+    sakshi_set_level(SK_ERROR);                   # one fixture has a primitive that isn't triangles: a WARN each time
+    store64(&CAPPED, &cap_alloc);
+    store64(&CAPPED + 8, &cap_realloc);
+    store64(&CAPPED + 16, &cap_free);
+    store64(&CAPPED + 24, &cap_reset);
+    assert(refusals("spec_model_places.glb", 1) > 5, "the caller's allocator");
+    assert(refusals("spec_model_bones.glb", 1) > 10, "with bones");
+    assert(refusals("spec_model_materials.glb", 1) > 5, "with materials");
+    assert(refusals("spec_model_places.glb", 2) > 50, "each exact number");
+    assert(refusals("spec_model_bones.glb", 2) > 50, "with bones");
+    assert(refusals("spec_model_wide.glb", 2) > 500, "and with wide ones, shared");
+    assert(refusals("spec_model_places.glb", 0) > 50, "the reader's own memory");
+    assert(refusals("spec_model_bones.glb", 0) > 50, "with bones");
+
+    test_group("loads_leave_nothing_behind");
+    model("spec_model_bones.glb");
+    used = alloc_used();
+    fl_poison_enable();
+    model("spec_model_bones.glb");
+    model("spec_model_places.glb");
+    var live = fl_live_count();
+    i = 0;
+    while (i < 50) {
+        model("spec_model_bones.glb");
+        model("spec_model_places.glb");
+        i = i + 1;
+    }
+    assert(alloc_used() == used && fl_live_count() == live, "100 loads: no growth");
+    fl_poison_disable();
+    sakshi_set_level(level);
+
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

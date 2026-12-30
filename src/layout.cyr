@@ -58,6 +58,11 @@ struct SrLightArrayUniforms {
 }
 # Rust `pbr_material::MaterialUniforms`: 32 bytes.
 struct SrMaterialUniforms { base_color_factor: SrV4; metallic: f32; roughness: f32; _pad0: f32; _pad1: f32; }
+# `ModelMaterialUniforms`, Cyrius only (ADR 0002 #90): 64 bytes.
+struct SrModelMaterialUniforms {
+    base_color_factor: SrV4; emissive_factor: SrV3; alpha_cutoff: f32; metallic: f32; roughness: f32; normal_scale: f32;
+    occlusion_strength: f32; alpha_mode: u32; _pad0: f32; _pad1: f32; _pad2: f32;
+}
 # Rust `ssao::SsaoUniforms`: 144 bytes.
 struct SrSsaoUniforms { params: SrV4; projection: SrM4; inv_projection: SrM4; }
 # Rust `mesh_pipeline::CameraUniforms`: 192 bytes.

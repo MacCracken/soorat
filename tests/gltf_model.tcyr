@@ -9,6 +9,7 @@ include "src/sprite_pipeline.cyr"
 include "src/mesh_pipeline.cyr"
 include "src/gltf.cyr"
 include "src/gltf_check.cyr"
+include "src/gltf_scene.cyr"
 include "src/gltf_model.cyr"
 include "tests/support.cyr"
 

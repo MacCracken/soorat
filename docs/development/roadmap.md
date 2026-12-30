@@ -2,12 +2,12 @@
 
 > **Soorat** (Arabic/Urdu: صورت — form, image, appearance) — GPU rendering engine for the Kiran game engine and AGNOS ecosystem.
 
-**Where it stands.** soorat 2.0 is the Cyrius port, released 2026-12-04 as 2.0.0; 2.0.1 is its first P(-1) audit
-and the audit's repairs; 2.1.0 moved to cyrius 6.7.24 and to the dependencies that answered soorat's requests, retired
-the stand-ins those had needed, and completed the `drm` surface; 2.1.1 repairs a read past the end of narrow glTF
-indices. The Rust crate is frozen at 1.2.0 in `rust-old/`, the functionality reference (ADR 0003).
-What is done lives in the CHANGELOG (Rust's 1.x releases, and 2.0.0's summary) and in
-[port-log.md](port-log.md) (the port's milestones); this file holds open work only.
+**Where it stands.** soorat 2.0 is the Cyrius port, released 2026-12-04 as 2.0.0; 2.0.1 is its first P(-1) audit and
+the audit's repairs; 2.1.0 moved to cyrius 6.7.24 and to the dependencies that answered soorat's requests, retired the
+stand-ins those had needed, and completed the `drm` surface; 2.1.1 repairs a read past the end of narrow glTF indices;
+2.1.2 answers kiran's six issues, new functions among them. The Rust crate is frozen at 1.2.0 in `rust-old/`, the
+functionality reference (ADR 0003). What is done lives in the CHANGELOG (Rust's 1.x releases, and 2.0.0's summary) and
+in [port-log.md](port-log.md) (the port's milestones); this file holds open work only.
 
 **How work lands** (CLAUDE.md's work loop): every change is tested against correctness (ADR 0003), passes the
 cleanliness check on three targets, and gets a CHANGELOG entry. A behaviour that differs from 1.2.0 gets an ADR 0002
@@ -15,10 +15,13 @@ row. A gap in a dependency is filed upstream with soorat's numbers and tracked i
 
 ## 2.1.x — patch releases (fixes, no new API)
 
+2.1.2 has new API (additions only), at the maintainer's request.
+
 - [ ] **The shaders' GGX term.** `pbr.wgsl` and `pbr_skinned.wgsl` add 1e-7 to `PI * denom * denom`, which is not small
   beside it on a smooth surface: at normal incidence (N·H = 1) the highlight's peak is 4,858 times too low at roughness
   0.04, 4.2 times at 0.1 and 1.2 % at 0.2. The WGSL is 1.2.0's, verbatim by decision, so the repair needs the
-  maintainer's word, and the lit ranges of the GPU tests move with it.
+  maintainer's word, and the lit ranges of the GPU tests move with it. `model.wgsl` (2.1.2) is soorat's own and adds
+  nothing there, so until then the two pipelines' highlights differ on surfaces smoother than about 0.2.
 - [ ] **The slow benches** (measured, not gated; `docs/benchmarks-rust-v-cyrius.md`). Exactness costs some of this.
   Each needs a profile before a fix. The factor over Rust is the record's, 2.0.1's run; the last number is what 2.1.0
   takes of 2.0.1's time, measured side by side on a busy machine:
@@ -29,7 +32,7 @@ row. A gap in a dependency is filed upstream with soorat's numbers and tracked i
   - `screenshot/encode_png_256` 19× (9.0 ms), 0.36 on sankoch's faster deflate; M8's profile had the other
     half in selah's row filter;
   - `animation/sample_rotation_64x32` 16× (55 µs), 0.61.
-- [ ] **A recorded bench run of 2.1.0.** The machine was too busy for one when 2.1.0 was finished (2.0.1's own code ran
+- [ ] **A recorded bench run of 2.1.x.** The machine was too busy for one when 2.1.0 was finished, and again for 2.1.2 (2.0.1's own code ran
   at 2.1 times its recorded times), so `bench-history.csv` ends with 2.0.1's. Run CLAUDE.md's *Benchmarks* steps when
   the machine is idle.
 - [ ] **The corpus `sprite_grid` scene** stays pending until its texture-decode and blend bounds are decided (M9's
@@ -45,7 +48,8 @@ row. A gap in a dependency is filed upstream with soorat's numbers and tracked i
   y to world Y, while its field slices map sim y to world Z.
 - [ ] **Per-draw slots for the mesh pipeline's other uniforms** (the 2.0.1 audit's L2). ADR 0002 #7's slots cover the
   camera, model included. The material, lights and shadow-pass uniforms are one buffer each, so draws recorded into
-  one pass read their last write.
+  one pass read their last write. The model pipeline (2.1.2) needs none for its materials, which have their numbers in a
+  bind group each.
 
 ## 3.0 — the next major (changed signatures)
 
@@ -62,7 +66,8 @@ reuse. Each item is new behaviour, checked against reference tests (plan §13).
 
 **From 1.1.0's backlog** (plan §13):
 - [ ] GGX-prefiltered environment mips (the mips are box-filtered now);
-- [ ] cascade selection in `pbr.wgsl` (`CascadeUniforms`, `ShadowAtlas` and `PointShadowMap` have no shader consumer);
+- [ ] cascade selection in `pbr.wgsl` and `model.wgsl` (`CascadeUniforms`, `ShadowAtlas` and `PointShadowMap` have no
+  shader consumer);
 - [ ] node-centred heatmaps (samples render as cells starting at the node, half a cell from the arrows);
 - [ ] an SSAO normals pass (no pass writes the view-space normals SSAO reads).
 
@@ -77,8 +82,10 @@ reuse. Each item is new behaviour, checked against reference tests (plan §13).
 **Visual quality:**
 - [ ] temporal anti-aliasing (jitter, motion vectors, history resolve);
 - [ ] GTAO in place of the hemisphere-sampling SSAO;
-- [ ] shader permutations (`pbr.wgsl` and `pbr_skinned.wgsl` from one source);
-- [ ] IBL in `pbr_skinned.wgsl`;
+- [ ] IBL in `pbr_skinned.wgsl` (no pipeline has that shader; bent meshes have image-based light in the model pipeline
+  since 2.1.2);
+- [ ] shader permutations (`pbr.wgsl`, `pbr_skinned.wgsl` and `model.wgsl` from one source; the last has bent and rigid
+  meshes, image-based light for both, and shares its light functions' text with the first);
 - [ ] an algebraic hash in SSAO in place of the sin-based one (banding on mobile GPUs).
 
 **Scientific visualization** (joshua):
@@ -108,7 +115,7 @@ reuse. Each item is new behaviour, checked against reference tests (plan §13).
 ## Native backends
 
 - [ ] **Render through mabda's native backends** (ledger L7): once mabda has a render-capable shader path (a WGSL
-  front end, on its v5 roadmap), soorat's nine shaders move to it and leave the wgpu-on-AMD route. This is soorat's
+  front end, on its v5 roadmap), soorat's ten shaders move to it and leave the wgpu-on-AMD route. This is soorat's
   part of mabda's v5.1 retirement gate (plan §13).
 
 ## Downstream
@@ -168,5 +175,5 @@ Soorat is consumed by:
 - **salai**: the editor viewport (the `draw_into_pass` forms);
 - **joshua**: scientific visualization.
 
-Start at [handoff.md](handoff.md) and [state.md](state.md). The numbers: 64 source files in `src/`, 59 test files, 22
-bench files, 18 GPU programs, 9 WGSL shaders, the correctness corpus in `tests/golden/` (over 25,000 rows).
+Start at [handoff.md](handoff.md) and [state.md](state.md). The numbers: 66 source files in `src/`, 61 test files, 22
+bench files, 19 GPU programs, 10 WGSL shaders, the correctness corpus in `tests/golden/` (over 25,000 rows).

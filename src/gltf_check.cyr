@@ -1662,7 +1662,7 @@ fn _sr_gc_accessors(): i64 {
                 return _sr_gl_fail("an accessor runs past its buffer view");
             }
             if (st0 != 0 && st0 < size) { return _sr_gl_fail("an accessor's byteStride is below its element size"); }
-            if ((u & _SR_GU_ATTR) != 0 && (off % 4 != 0 || (cs % 4 != 0 && st0 == 0))) {
+            if ((u & _SR_GU_ATTR) != 0 && (off % 4 != 0 || st % 4 != 0)) {   # st: the element size when tightly packed
                 return _sr_gl_fail("a vertex attribute accessor is not 4-byte aligned");
             }
         }

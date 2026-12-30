@@ -30,3 +30,26 @@ fn SrMaterialUniforms_dielectric(base_color, roughness, out) {
 fn SrMaterialUniforms_metal(base_color, roughness, out) {
     return _sr_material(base_color, 0x3F800000, roughness, out);
 }
+
+# ── the model pipeline's material (Cyrius only: ADR 0002 #90) ─────────────────────────
+
+# How a material's alpha is taken (glTF 2.0 §3.9.4): SR_ALPHA_MODE_OPAQUE ignores it, SR_ALPHA_MODE_MASK draws what is
+# at least alpha_cutoff as opaque and leaves the rest out, SR_ALPHA_MODE_BLEND blends by it. An SrModelMaterialUniforms'
+# alpha_mode.
+enum SrAlphaMode {
+    SR_ALPHA_MODE_OPAQUE = 0;
+    SR_ALPHA_MODE_MASK = 1;
+    SR_ALPHA_MODE_BLEND = 2;
+}
+
+# glTF 2.0's default material into out (an SrModelMaterialUniforms): white, metallic 1, roughness 1, normal scale and
+# occlusion strength 1, emitting nothing, opaque with a cutoff of ½.
+fn SrModelMaterialUniforms_default(out) {
+    memset(out, 0, sizeof(SrModelMaterialUniforms));
+    store64(out, 0x3F8000003F800000);
+    store64(out + 8, 0x3F8000003F800000);
+    store32(out + 28, 0x3F000000);
+    store64(out + 32, 0x3F8000003F800000);
+    store64(out + 40, 0x3F8000003F800000);
+    return out;
+}
