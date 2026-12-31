@@ -1,0 +1,1554 @@
+# gpu_hair.cyr — the hair pipeline (src/hair.cyr, shaders/hair.wgsl; 2.3.0, ADR 0002 #95) on a real device
+# (scripts/gpu_test.sh hair), on mabda's @public API, with mabda's error channel clear after each check.
+#
+# **Class G (ADR 0003 #7).** What is expected never comes from the shader:
+# - **where hair is**: the plane geometry of a line with a breadth. A pixel is covered when its centre is nearer to the
+#   line than half the breadth, and not when it is further than √2 halves (the corner of a bend); what lies within a
+#   20th of a pixel of an edge isn't checked. In perspective a hair b broad and d away is b · h/(2 d tan(fov/2)) pixels;
+# - **thin hair**: which rows of a hair are kept is said by its number, the row's and how broad it is (hair.wgsl's
+#   `kept`, whole numbers but for one comparison). Here it is worked out once more, and that the rows of each hair are
+#   its share of them, within three;
+# - **light**: the f16 ranges that scripts/oracle/gen_hair.py derives from Kajiya and Kay (tests/hair_cases.cyr);
+# - **shadows**: the depth of the hair, within 2^-20, and scripts/oracle/gen_hair.py's fading.
+
+include "tests/lib.cyr"
+include "src/compute.cyr"
+include "src/texture.cyr"
+include "src/sprite_pipeline.cyr"
+include "src/mesh_pipeline.cyr"
+include "src/shadow.cyr"
+include "src/model_pipeline.cyr"
+include "src/hair.cyr"
+include "src/environment.cyr"
+include "tests/shadow_scene.cyr"
+include "tests/cascade_scene.cyr"
+include "tests/hair_cases.cyr"
+
+const _HA_N = 64;                 # the target's side
+var _ha_ctx = 0;
+var _ha_p = 0;                    # the pipelines of one and of four samples, and which one is drawn with
+var _ha_p1 = 0;
+var _ha_p4 = 0;
+var _ha_rt = 0;                   # the targets it draws into
+var _ha_depth = 0;
+var _ha_shadow = 0;               # the bind groups: a shadow map that is never read, and a sky that is white
+var _ha_sky = 0;
+var _ha_rows = 0;                 # the rows of the next SrHair
+var _ha_img = 0;                  # what was drawn last, 8 bytes for each pixel
+
+# ── making things ────────────────────────────────────────────────────────────────────
+
+# Point i of the rows: x, y and z, and the breadth b.
+fn ha_point(i, x: f64, y: f64, z: f64, b: f64) {
+    var q = _ha_rows + i * 16;
+    store32(q, f32_from(x));
+    store32(q + 4, f32_from(y));
+    store32(q + 8, f32_from(z));
+    store32(q + 12, f32_from(b));
+    return 0;
+}
+
+# Point i at the pixels (x, y) from the upper left of the target, at depth ½, b pixels broad: the camera of slot 0 is
+# the identity.
+fn ha_pixel(i, x: f64, y: f64, b: f64) {
+    var half: f64 = 32.0;
+    return ha_point(i, x / half - 1.0, 1.0 - y / half, 0.5, b / half);
+}
+
+# A look that is white all over, into out: what is there of the hair is as bright as the sky.
+fn ha_white(out) {
+    memset(out, 0, 64);
+    var i = 0;
+    while (i < 7) {
+        if (i != 3) { store32(out + i * 4, 0x3F800000); }
+        i = i + 1;
+    }
+    store32(out + 48, 0x3F800000);
+    return out;
+}
+
+# White hair of the first hairs × points points of the rows.
+fn ha_hair(hairs, points): i64 {
+    var look: u8[64];
+    var t, h = SrHair_new(_ha_p, _ha_ctx, ha_white(&look), hairs, points);
+    if (is_ok(t) != 1) { return 0; }
+    if (SrHair_update(h, _ha_ctx, _ha_rows, hairs, points) != 0) { return 0; }
+    return h;
+}
+
+# An n × n HDR map of the 3 f16 at h (words), as the irradiance of an image-based lighting group.
+fn ha_ibl(h): i64 {
+    var ctx = _ha_ctx;
+    var face: u8[8];
+    store16(&face, load64(h));
+    store16(&face + 2, load64(h + 8));
+    store16(&face + 4, load64(h + 16));
+    store16(&face + 6, 0x3C00);
+    var faces: u8[96];
+    var f = 0;
+    while (f < 6) {
+        store64(&faces + f * 16, &face);
+        store64(&faces + f * 16 + 8, 8);
+        f = f + 1;
+    }
+    var t, e = SrEnvironmentMap_from_faces_hdr(ctx, &faces, 1, 0);
+    var px: u8[4];
+    store32(&px, 0xFFFFFFFF);
+    var lt, lut = SrTexture_from_rgba_linear(ctx, &px, 4, 1, 1, sr_create_default_sampler(ctx));
+    if (is_ok(t) != 1 || is_ok(lt) != 1) { return 0; }
+    # A group of the model pipeline's layout: it has to fit.
+    return SrIblBindGroup_new(ctx, SrHairPipeline_ibl_bind_group_layout(_ha_p1), e, e, lut);
+}
+
+# Draws the hair h from slot slot into the target cleared to zeros and reads it to _ha_img: 0, or an error.
+fn ha_shot(h, slot): i64 {
+    var clear: u8[16];
+    memset(&clear, 0, 16);
+    var pp: SrModelPassParams;
+    pp.color_view = _ha_rt;
+    pp.depth = _ha_depth;
+    pp.shadow_bind_group = _ha_shadow;
+    pp.ibl_bind_group = load64(_ha_sky);
+    pp.clear_color = &clear;
+    pp.load_depth = 0;
+    var d: SrHairDraw;
+    d.hair = h;
+    d.slot = slot;
+    memset(_ha_img, 0x55, _HA_N * _HA_N * 8);
+    var rc = SrHairPipeline_draw(_ha_p, _ha_ctx, &pp, &d, 1);
+    if (rc != 0) { return rc; }
+    return gpu_render_target_read(_ha_ctx, _ha_rt, _ha_img, _HA_N * _HA_N * 8);
+}
+
+# The red of the pixel (x, y) that was drawn, as f16 bits.
+fn ha_red(x, y): i64 { return load16(_ha_img + (y * _HA_N + x) * 8); }
+
+# Keeps what was drawn: a copy, freed with fl_free.
+fn ha_keep(): i64 {
+    var c = fl_alloc(_HA_N * _HA_N * 8);
+    memcpy(c, _ha_img, _HA_N * _HA_N * 8);
+    return c;
+}
+
+# 1 when what was drawn is the copy c, byte for byte.
+fn ha_is(c): i64 { return memeq(c, _ha_img, _HA_N * _HA_N * 8); }
+
+# No lights, and the ambient intensity a (f32 bits), for the pipeline p.
+fn ha_lights(p, a) {
+    var la: u8[544];
+    memset(&la, 0, 544);
+    store32(&la + 12, a);
+    return SrHairPipeline_update_lights(p, _ha_ctx, &la);
+}
+
+# ── the geometry ─────────────────────────────────────────────────────────────────────
+
+# A line through n points, in pixels: x and y of each, f64.
+var _ha_line: i64[64];
+
+# Coordinate c of point i of the line.
+fn ha_at(i, c): f64 {
+    var v: f64 = 0.0;
+    store64(&v, _ha_line[2 * i + c]);
+    return v;
+}
+
+# Sets point i of the line, and point `row` of the rows, to the pixels (x, y), b broad.
+fn ha_node(i, row, x: f64, y: f64, b: f64) {
+    _ha_line[2 * i] = load64(&x);
+    _ha_line[2 * i + 1] = load64(&y);
+    return ha_pixel(row, x, y, b);
+}
+
+# Whether the centre of pixel (px, py) is on the line of n points, half as broad as half: 1 it is, 0 it isn't, −1 too
+# near to an edge, an end or the outside of a bend to say.
+fn ha_where(px, py, n, half: f64): i64 {
+    var x: f64 = f64_from(2 * px + 1) / 2.0;
+    var y: f64 = f64_from(2 * py + 1) / 2.0;
+    var slack: f64 = 0.05;
+    var root2: f64 = 1.4142135623730951;
+    var out: f64 = half * root2 + slack;
+    var on = 0;
+    var may = 0;
+    var i = 0;
+    while (i + 1 < n) {
+        var ax: f64 = ha_at(i, 0);
+        var ay: f64 = ha_at(i, 1);
+        var dx: f64 = ha_at(i + 1, 0) - ax;
+        var dy: f64 = ha_at(i + 1, 1) - ay;
+        var len: f64 = f64_sqrt(dx * dx + dy * dy);
+        dx = dx / len;
+        dy = dy / len;
+        var rx: f64 = x - ax;
+        var ry: f64 = y - ay;
+        var s: f64 = rx * dx + ry * dy;
+        var d: f64 = _sr_abs64(rx * dy - ry * dx);
+        if (s > slack && s < len - slack && d < half - slack) { on = 1; }
+        # Its distance from the piece, ends and all.
+        var over: f64 = 0.0;
+        if (s < 0.0) { over = 0.0 - s; }
+        if (s > len) { over = s - len; }
+        if (over * over + d * d < out * out) { may = 1; }
+        # Where the line turns back, its tip is cut off across the turn: nothing is said about what is that near.
+        if (i > 0) {
+            var bx: f64 = ax - ha_at(i - 1, 0);
+            var by: f64 = ay - ha_at(i - 1, 1);
+            var near: f64 = rx * rx + ry * ry;
+            var turns: f64 = bx * dx + by * dy;
+            if (turns < 0.01 && near < out * out) { return 0 - 1; }
+        }
+        i = i + 1;
+    }
+    if (on == 1) { return 1; }
+    if (may == 1) { return 0 - 1; }
+    return 0;
+}
+
+# How many pixels of what was drawn aren't as the line of n points, half as broad as half, says; the first few printed.
+# The number of those it says something about goes to *said.
+fn ha_off(n, half: f64, said): i64 {
+    var bad = 0;
+    var known = 0;
+    var i = 0;
+    while (i < _HA_N * _HA_N) {
+        var w = ha_where(i % _HA_N, i / _HA_N, n, half);
+        var there = ha_red(i % _HA_N, i / _HA_N) != 0;
+        if (w == 1) { known = known + 1; }
+        if (w >= 0 && w != there) {
+            if (bad < 4) {
+                print("    pixel (", 11);
+                print_num(i % _HA_N);
+                print(", ", 2);
+                print_num(i / _HA_N);
+                print(") should be ", 12);
+                print_num(w);
+                println("");
+            }
+            bad = bad + 1;
+        }
+        i = i + 1;
+    }
+    store64(said, known);
+    return bad;
+}
+
+var _ha_seed = 12345;
+
+# A number from 0 to n − 1.
+fn ha_any(n): i64 {
+    _ha_seed = (_ha_seed * 1103515245 + 12345) & 0x7FFFFFFF;
+    return (_ha_seed >> 12) % n;
+}
+
+# In how many pieces what was drawn is (pixels that touch at a side or a corner are one).
+fn ha_pieces(): i64 {
+    var n = _HA_N * _HA_N;
+    var seen = fl_alloc(n);
+    var todo = fl_alloc(n * 8);
+    memset(seen, 0, n);
+    var pieces = 0;
+    var i = 0;
+    while (i < n) {
+        if (load8(seen + i) == 0 && ha_red(i % _HA_N, i / _HA_N) != 0) {
+            pieces = pieces + 1;
+            var k = 1;
+            store64(todo, i);
+            store8(seen + i, 1);
+            while (k > 0) {
+                k = k - 1;
+                var at = load64(todo + k * 8);
+                var j = 0;
+                while (j < 9) {
+                    var x = at % _HA_N + j % 3 - 1;
+                    var y = at / _HA_N + j / 3 - 1;
+                    if (x >= 0 && y >= 0 && x < _HA_N && y < _HA_N) {
+                        if (load8(seen + y * _HA_N + x) == 0 && ha_red(x, y) != 0) {
+                            store8(seen + y * _HA_N + x, 1);
+                            store64(todo + k * 8, y * _HA_N + x);
+                            k = k + 1;
+                        }
+                    }
+                    j = j + 1;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    fl_free(todo);
+    fl_free(seen);
+    return pieces;
+}
+
+# Hairs that are broader than a pixel.
+fn ha_broad_scenes() {
+    var ctx = _ha_ctx;
+    var said = 0;
+    test_group("cyrius: class G, straight hairs, on whole pixels: each pixel");
+    ha_pixel(0, 40.0, 16.0, 4.0);
+    ha_pixel(1, 40.0, 48.0, 4.0);
+    var h = ha_hair(1, 2);
+    assert_eq(ha_shot(h, 0), 0, "4 broad, from row 16 to row 48 at column 40");
+    var bad = 0;
+    var i = 0;
+    while (i < 4096) {
+        var inside = i % 64 >= 38 && i % 64 < 42 && i / 64 >= 16 && i / 64 < 48;
+        var want = 0;
+        if (inside == 1) { want = 0x3C003C003C003C00; }
+        if (load64(_ha_img + i * 8) != want) { bad = bad + 1; }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "columns 38 to 41 as white as the sky, and nothing else");
+    var one = ha_keep();
+    i = 0;
+    while (i < 9) {
+        ha_pixel(i, 40.0, 16.0 + 4.0 * f64_from(i), 4.0);
+        i = i + 1;
+    }
+    var h9 = ha_hair(1, 9);
+    assert_eq(ha_shot(h9, 0), 0, "the same in 8 pieces");
+    assert_eq(ha_is(one), 1, "the same picture");
+    i = 0;
+    while (i < 9) {
+        ha_pixel(i, 40.0, 48.0 - 4.0 * f64_from(i), 4.0);
+        i = i + 1;
+    }
+    assert_eq(SrHair_update(h9, ctx, _ha_rows, 1, 9), 0, "from its end to its root");
+    assert_eq(ha_shot(h9, 0), 0, "drawn");
+    assert_eq(ha_is(one), 1, "the same picture");
+    i = 0;
+    while (i < 9) {
+        var k = i;
+        if (k > 1) { k = 1; }
+        ha_pixel(i, 40.0, 16.0 + 32.0 * f64_from(k), 4.0);
+        i = i + 1;
+    }
+    assert_eq(SrHair_update(h9, ctx, _ha_rows, 1, 9), 0, "two real points, the last one repeated");
+    assert_eq(ha_shot(h9, 0), 0, "drawn");
+    assert_eq(ha_is(one), 1, "the same picture");
+    SrHair_drop(ctx, h9);
+    fl_free(one);
+    assert(gs_clean() == 1, "no error");
+
+    test_group("cyrius: class G, straight hairs in all directions, each pixel off the edges");
+    bad = 0;
+    var sum = 0;
+    i = 0;
+    while (i < 24) {
+        var c: f64 = ganita_f64_cos_cr(f64_from(i) * 0.2617993877991494);
+        var s: f64 = ganita_f64_sin_cr(f64_from(i) * 0.2617993877991494);
+        ha_node(0, 0, 32.0 - 25.0 * c, 32.0 - 25.0 * s, 5.0);
+        ha_node(1, 1, 32.0 + 25.0 * c, 32.0 + 25.0 * s, 5.0);
+        bad = bad + SrHair_update(h, ctx, _ha_rows, 1, 2) + ha_shot(h, 0);
+        var half: f64 = 2.5;
+        bad = bad + ha_off(2, half, &said);
+        sum = sum + said;
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "24 directions");
+    assert(sum > 24 * 200, "200 pixels of each and more are known to be on it");
+    SrHair_drop(ctx, h);
+
+    test_group("cyrius: class G, 200 hairs that bend as they like");
+    bad = 0;
+    sum = 0;
+    i = 0;
+    while (i < 200) {
+        var n = 3 + ha_any(6);
+        var b: f64 = 1.5 + f64_from(ha_any(100)) / 20.0;
+        var k = 0;
+        while (k < n) {
+            ha_node(k, k, f64_from(ha_any(1024)) / 16.0, f64_from(ha_any(1024)) / 16.0, b);
+            k = k + 1;
+        }
+        var hb = ha_hair(1, n);
+        bad = bad + ha_shot(hb, 0) + ha_off(n, b / 2.0, &said);
+        if (ha_pieces() != 1) { bad = bad + 1; }
+        sum = sum + said;
+        SrHair_drop(ctx, hb);
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "each as broad as it is everywhere, and in one piece");
+    assert(sum > 200 * 50, "50 pixels of each and more are known to be on it");
+    assert(gs_clean() == 1, "no error");
+
+    test_group("cyrius: class G, hairs that aren't joined, and hairs that are gone");
+    # 16 hairs of 3 points, 4 pixels apart and 2 broad.
+    i = 0;
+    while (i < 48) {
+        ha_pixel(i, 2.0 + 4.0 * f64_from(i / 3), 8.0 + 24.0 * f64_from(i % 3), 2.0);
+        i = i + 1;
+    }
+    var many = ha_hair(16, 3);
+    assert_eq(ha_shot(many, 0), 0, "16 upright hairs");
+    bad = 0;
+    i = 0;
+    while (i < 4096) {
+        var here = i % 4 == 1 || i % 4 == 2;
+        if (i / 64 < 8 || i / 64 >= 56) { here = 0; }
+        if ((ha_red(i % 64, i / 64) != 0) != here) { bad = bad + 1; }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "nothing between them");
+    ha_pixel(0, 50.0, 4.0, 2.0);
+    ha_pixel(1, 50.0, 20.0, 2.0);
+    ha_pixel(2, 10.0, 40.0, 6.0);
+    ha_pixel(3, 30.0, 40.0, 6.0);
+    assert_eq(SrHair_update(many, ctx, _ha_rows, 2, 2), 0, "two others in the same room");
+    assert_eq(ha_shot(many, 0), 0, "drawn");
+    var few = ha_keep();
+    var fresh = ha_hair(2, 2);
+    assert_eq(ha_shot(fresh, 0), 0, "and in one of their own");
+    assert_eq(ha_is(few), 1, "the same picture: nothing of the 16 is left");
+    fl_free(few);
+    SrHair_drop(ctx, fresh);
+    assert_eq(SrHair_update(many, ctx, _ha_rows, 0, 3), 0, "none");
+    assert_eq(ha_shot(many, 0), 0, "drawn");
+    bad = 0;
+    i = 0;
+    while (i < 4096) {
+        if (load64(_ha_img + i * 8) != 0) { bad = bad + 1; }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "nothing");
+    assert(SrHair_update(many, ctx, _ha_rows, 5, 1) == 0 && ha_shot(many, 0) == 0, "hairs of one point draw nothing");
+    assert_eq(SrHair_update(many, ctx, _ha_rows, 24, 2), 0, "48 points in another shape fit");
+    assert_eq(SrHair_update(many, ctx, _ha_rows, 7, 7), SR_ERR_OTHER, "49 don't");
+    assert_eq(SrHair_update(many, ctx, _ha_rows, 0 - 1, 3), SR_ERR_OTHER, "-1 hairs");
+    assert_eq(SrHair_update(many, ctx, _ha_rows, 0xFFFFFFFF, 0xFFFFFFFF), SR_ERR_OTHER, "all that can be counted");
+    assert(load64(many + 32) == 24 && load64(many + 40) == 2, "it still has the 48");
+    SrHair_drop(ctx, many);
+    assert(gs_clean() == 1, "no error");
+    return 0;
+}
+
+# ── in perspective ───────────────────────────────────────────────────────────────────
+
+# The camera (an SrCameraUniforms) that looks at (0, 0, 0) from d away, turned by a around the upright and lifted by
+# up (radians), with a field of view of 90 degrees, into out.
+fn ha_look(d: f64, a: f64, up: f64, out) {
+    SrCameraUniforms_default(out);
+    var sa: f64 = ganita_f64_sin_cr(a);
+    var ca: f64 = ganita_f64_cos_cr(a);
+    var su: f64 = ganita_f64_sin_cr(up);
+    var cu: f64 = ganita_f64_cos_cr(up);
+    var far: f64 = 100.0;
+    var near: f64 = 0.1;
+    # The way back to the eye, to the right, and up.
+    var b: f64[3];
+    b[0] = sa * cu;
+    b[1] = su;
+    b[2] = ca * cu;
+    var r: f64[3];
+    r[0] = ca;
+    r[1] = 0.0;
+    r[2] = 0.0 - sa;
+    var u: f64[3];
+    u[0] = 0.0 - sa * su;
+    u[1] = cu;
+    u[2] = 0.0 - ca * su;
+    var k = 0;
+    while (k < 3) {
+        store32(out + k * 16, f32_from(r[k]));
+        store32(out + k * 16 + 4, f32_from(u[k]));
+        store32(out + k * 16 + 8, f32_from(b[k] * far / (near - far)));
+        store32(out + k * 16 + 12, f32_from(0.0 - b[k]));
+        store32(out + 128 + k * 4, f32_from(b[k] * d));
+        k = k + 1;
+    }
+    # The eye's own place, taken away.
+    store32(out + 48, 0);
+    store32(out + 52, 0);
+    store32(out + 56, f32_from((d * far - near * far) / (far - near)));
+    store32(out + 60, f32_from(d));
+    return out;
+}
+
+# Hair through a camera.
+fn ha_far_scenes() {
+    var ctx = _ha_ctx;
+    var cam: u8[192];
+    var zero: f64 = 0.0;
+    test_group("cyrius: class G, in perspective a hair is as broad from every side of it");
+    # 0.45 broad and 2 away, 16 pixels for each metre: 7.2 pixels, 8 pixels' centres in each row, and 2 metres of it.
+    ha_point(0, 0.0, 1.0, 0.0, 0.45);
+    ha_point(1, 0.0, 0.25, 0.0, 0.45);
+    ha_point(2, 0.0, 0.0 - 1.0, 0.0, 0.45);
+    var h = ha_hair(1, 3);
+    var bad = 0;
+    var i = 0;
+    while (i < 12) {
+        ha_look(2.0, f64_from(i) * 0.5235987755982988 + 0.1, zero, &cam);
+        bad = bad + SrHairPipeline_update_camera_at(_ha_p, ctx, 7, &cam, 64, 64) + ha_shot(h, 7);
+        var k = 0;
+        while (k < 4096) {
+            var on = k % 64 >= 28 && k % 64 < 36 && k / 64 >= 16 && k / 64 < 48;
+            if ((ha_red(k % 64, k / 64) != 0) != on) { bad = bad + 1; }
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "from 12 sides, every pixel");
+    i = 0;
+    while (i < 6) {
+        ha_look(2.0, f64_from(i), f64_from(i) * 0.2, &cam);
+        bad = bad + SrHairPipeline_update_camera_at(_ha_p, ctx, 7, &cam, 64, 64) + ha_shot(h, 7);
+        var c = 0;
+        var x = 0;
+        while (x < 64) {
+            if (ha_red(x, 31) != 0) { c = c + 1; }
+            if (ha_red(x, 32) != 0) { c = c + 1; }
+            x = x + 1;
+        }
+        if (c != 16) { bad = bad + 1; }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "and from above, up to 57 degrees, in the middle");
+    assert(gs_clean() == 1, "no error");
+
+    test_group("cyrius: class G, behind the eye and past it");
+    # It comes from behind the camera and runs on in front of it, 0.4 beside.
+    ha_point(0, 0.4, 0.0, 3.0, 0.2);
+    ha_point(1, 0.4, 0.0, 1.0, 0.2);
+    ha_point(2, 0.4, 0.0, 0.0 - 6.0, 0.2);
+    assert_eq(SrHair_update(h, ctx, _ha_rows, 1, 3), 0, "a hair past the camera");
+    ha_look(2.0, zero, zero, &cam);
+    assert_eq(SrHairPipeline_update_camera_at(_ha_p, ctx, 7, &cam, 64, 64), 0, "which stands at z = 2");
+    assert_eq(ha_shot(h, 7), 0, "drawn");
+    # From 8 away, 1.6 pixels right of the middle, to where it leaves on the right; always about the height of the eye.
+    bad = 0;
+    var seen = 0;
+    i = 0;
+    while (i < 4096) {
+        if (ha_red(i % 64, i / 64) != 0) {
+            seen = seen + 1;
+            if (i % 64 < 33) { bad = bad + 1; }
+        }
+        i = i + 1;
+    }
+    assert(seen > 100 && bad == 0, "what is in front of it is there, on its side, and nothing comes round from behind");
+    SrHair_drop(ctx, h);
+    assert(gs_clean() == 1, "no error");
+
+    test_group("cyrius: class G, a picture that is twice as wide as high");
+    # 64 × 32 pixels: a metre is 32 pixels across and 16 down. A hair of 3/16 lies 3 pixels high and stands 6 wide.
+    var wide = gpu_render_target_create(ctx, 64, 32, MABDA_TEXFMT_RGBA16F, 1);
+    var wided = SrDepthBuffer_new(ctx, 64, 32);
+    var rt = _ha_rt;
+    var depth = _ha_depth;
+    SrCameraUniforms_default(&cam);
+    assert_eq(SrHairPipeline_update_camera_at(_ha_p, ctx, 6, &cam, 64, 32), 0, "its camera");
+    ha_point(0, 0.0 - 0.5, 0.53125, 0.5, 0.1875);
+    ha_point(1, 0.5, 0.53125, 0.5, 0.1875);
+    ha_point(2, 0.15625, 0.0, 0.5, 0.1875);
+    ha_point(3, 0.15625, 0.0 - 0.75, 0.5, 0.1875);
+    # Two that are half a pixel broad, one lying and one standing: 1/32 of a metre and 1/64.
+    ha_point(4, 0.0 - 0.75, 0.0 - 0.90625, 0.5, 0.03125);
+    ha_point(5, 0.75, 0.0 - 0.90625, 0.5, 0.03125);
+    ha_point(6, 0.0 - 0.734375, 0.75, 0.5, 0.015625);
+    ha_point(7, 0.0 - 0.734375, 0.0 - 0.75, 0.5, 0.015625);
+    h = ha_hair(4, 2);
+    _ha_rt = wide;
+    _ha_depth = wided;
+    var clear: u8[16];
+    memset(&clear, 0, 16);
+    var pp: SrModelPassParams;
+    pp.color_view = wide;
+    pp.depth = wided;
+    pp.shadow_bind_group = _ha_shadow;
+    pp.ibl_bind_group = load64(_ha_sky);
+    pp.clear_color = &clear;
+    pp.load_depth = 0;
+    var sd: SrHairDraw;
+    sd.hair = h;
+    sd.slot = 6;
+    assert_eq(SrHairPipeline_draw(_ha_p, ctx, &pp, &sd, 1), 0, "drawn");
+    gpu_render_target_read(ctx, wide, _ha_img, 16384);
+    bad = 0;
+    var thin_lying = 0;
+    var thin_standing = 0;
+    i = 0;
+    while (i < 2048) {
+        var px = i % 64;
+        var py = i / 64;
+        var there = load16(_ha_img + i * 8) != 0;
+        var on3 = (px >= 16 && px < 48 && py >= 6 && py < 9) || (px >= 34 && px < 40 && py >= 16 && py < 28);
+        if (py == 30 && px >= 8 && px < 56) {
+            thin_lying = thin_lying + there;
+        } elif (px == 8 && py >= 4 && py < 28) {
+            thin_standing = thin_standing + there;
+        } elif (there != on3) {
+            bad = bad + 1;
+        }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "3 high and 6 wide, and nothing beside the thin ones' own pixels");
+    assert(thin_lying >= 21 && thin_lying <= 27, "half of the lying one's 48 pixels");
+    assert(thin_standing >= 10 && thin_standing <= 14, "half of the standing one's 24");
+    SrHair_drop(ctx, h);
+    SrDepthBuffer_drop(ctx, wided);
+    gpu_render_target_release(ctx, wide);
+    _ha_rt = rt;
+    _ha_depth = depth;
+    assert(gs_clean() == 1, "no error");
+
+    test_group("cyrius: class G, a model moves hair and makes it broader");
+    ha_pixel(0, 32.0, 16.0, 4.0);
+    ha_pixel(1, 32.0, 48.0, 4.0);
+    h = ha_hair(1, 2);
+    SrCameraUniforms_default(&cam);
+    store32(&cam + 64, 0x3FC00000);                # 1½ times, and 8 pixels to the right
+    store32(&cam + 84, 0x3FC00000);
+    store32(&cam + 104, 0x3FC00000);
+    store32(&cam + 112, 0x3E800000);
+    store32(&cam + 120, 0xBE800000);
+    assert_eq(SrHairPipeline_update_camera_at(_ha_p, ctx, 63, &cam, 64, 64), 0, "slot 63");
+    assert_eq(ha_shot(h, 63), 0, "drawn");
+    bad = 0;
+    i = 0;
+    while (i < 4096) {
+        var on2 = i % 64 >= 37 && i % 64 < 43 && i / 64 >= 8 && i / 64 < 56;
+        if ((ha_red(i % 64, i / 64) != 0) != on2) { bad = bad + 1; }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "6 broad and 48 long at column 40");
+    ha_pixel(0, 32.33, 16.0, 0.4);
+    ha_pixel(1, 32.33, 48.0, 0.4);
+    assert_eq(SrHair_update(h, ctx, _ha_rows, 1, 2), 0, "one that is 0.4 broad");
+    assert_eq(ha_shot(h, 63), 0, "drawn");
+    bad = 0;
+    i = 0;
+    while (i < 4096) {
+        if (ha_red(i % 64, i / 64) != 0) { bad = bad + 1; }
+        i = i + 1;
+    }
+    assert(bad >= 26 && bad <= 32, "is 0.6 then: 28.8 of its 48 rows");
+    assert_eq(SrHairPipeline_update_camera_at(_ha_p, ctx, 64, &cam, 64, 64), SR_ERR_OTHER, "slot 64 refused");
+    assert_eq(SrHairPipeline_update_camera_at(_ha_p, ctx, 0 - 1, &cam, 64, 64), SR_ERR_OTHER, "slot -1 refused");
+    assert_eq(SrHairPipeline_update_camera_at(_ha_p, ctx, 1, &cam, 0, 64), SR_ERR_OTHER, "no picture refused");
+    assert(ha_shot(h, 64) == SR_ERR_OTHER && ha_shot(0, 0) == SR_ERR_OTHER, "drawing from slot 64, and no hair, too");
+    assert_eq(ha_shot(h, 40), 0, "a slot nobody wrote");
+    bad = 0;
+    i = 0;
+    while (i < 4096) {
+        if (load64(_ha_img + i * 8) != 0) { bad = bad + 1; }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "draws nothing");
+    SrHair_drop(ctx, h);
+    assert(gs_clean() == 1, "no error");
+    return 0;
+}
+
+# ── thin hair ────────────────────────────────────────────────────────────────────────
+
+# How many of the samples samples of row (or column) `row` hair number hair keeps, c broad in pixels; −1 where that is
+# within 2^-12 of being another number.
+fn ha_kept(row, hair, c: f64, samples): i64 {
+    var n = (row * 2654435769 + hair * 3242174889) & 0xFFFFFFFF;
+    var d: f64 = f64_from(n >> 8) / 16777216.0;
+    var all: f64 = f64_from(samples);
+    var x: f64 = c * all + d;
+    var k = f64_to(x);
+    var off: f64 = x - f64_from(k);
+    var near: f64 = 0.000244140625;
+    if (off < near || off > 1.0 - near) { return 0 - 1; }
+    if (k > samples) { return samples; }
+    return k;
+}
+
+# How broad hair k of the thin scene is, in pixels: from 0.04 to 0.97.
+fn ha_thin(k): f64 { return 0.04 + 0.03 * f64_from(k); }
+
+# 32 hairs of 3 points across the whole target, one in every second column (or row, when lying is 1), each off by its
+# own part of a pixel and `more` from the middle of it.
+fn ha_thin_rows(lying, spread, more: f64) {
+    var k = 0;
+    while (k < 32) {
+        var x: f64 = 1.5 + 2.0 * f64_from(k) + more;
+        if (spread == 1) { x = x + f64_from(k % 5 - 2) * 0.1; }
+        var j = 0;
+        while (j < 3) {
+            var y: f64 = 0.0 - 2.0 + 34.0 * f64_from(j);
+            if (lying == 1) {
+                ha_pixel(k * 3 + j, y, x, ha_thin(k));
+            } else {
+                ha_pixel(k * 3 + j, x, y, ha_thin(k));
+            }
+            j = j + 1;
+        }
+        k = k + 1;
+    }
+    return 0;
+}
+
+# How much of what was drawn isn't as the 32 thin hairs should be, with samples samples; and each hair's share of its
+# 64 rows is checked by itself.
+fn ha_thin_off(lying, samples): i64 {
+    var bad = 0;
+    var k = 0;
+    while (k < 32) {
+        var got: f64 = 0.0;
+        var r = 0;
+        while (r < 64) {
+            var x = 2 * k + 1;
+            var y = r;
+            var gap = ha_red(2 * k, r);
+            if (lying == 1) {
+                x = r;
+                y = 2 * k + 1;
+                gap = ha_red(r, 2 * k);
+            }
+            if (gap != 0) { bad = bad + 1; }
+            var part: f64 = f32_to(f16_to(ha_red(x, y)));
+            got = got + part;
+            var want = ha_kept(r, k, ha_thin(k), samples);
+            if (want >= 0 && part * f64_from(samples) != f64_from(want)) { bad = bad + 1; }
+            r = r + 1;
+        }
+        var share: f64 = 64.0 * ha_thin(k);
+        var limit: f64 = 3.0 / f64_from(samples);
+        if (_sr_abs64(got - share) > limit) { bad = bad + 1; }
+        k = k + 1;
+    }
+    return bad;
+}
+
+# Hairs that are narrower than a pixel.
+fn ha_thin_scenes() {
+    var ctx = _ha_ctx;
+    test_group("cyrius: class G, hairs narrower than a pixel: each keeps its share of its rows");
+    ha_thin_rows(0, 1, 0.0);
+    var h = ha_hair(32, 3);
+    assert_eq(ha_shot(h, 0), 0, "32 upright ones, 0.04 to 0.97 of a pixel broad");
+    assert_eq(ha_thin_off(0, 1), 0, "each row of each");
+    var stand = ha_keep();
+    ha_thin_rows(0, 1, 0.25);
+    assert_eq(SrHair_update(h, ctx, _ha_rows, 32, 3), 0, "a quarter of a pixel to the right");
+    assert_eq(ha_shot(h, 0), 0, "drawn");
+    assert_eq(ha_is(stand), 1, "the same picture: nothing flickers");
+    ha_thin_rows(0, 1, 0.0 - 0.25);
+    assert_eq(SrHair_update(h, ctx, _ha_rows, 32, 3), 0, "a quarter to the left");
+    assert_eq(ha_shot(h, 0), 0, "drawn");
+    assert_eq(ha_is(stand), 1, "the same picture");
+    fl_free(stand);
+    ha_thin_rows(1, 1, 0.0);
+    assert_eq(SrHair_update(h, ctx, _ha_rows, 32, 3), 0, "lying");
+    assert_eq(ha_shot(h, 0), 0, "drawn");
+    assert_eq(ha_thin_off(1, 1), 0, "each column of each");
+    SrHair_drop(ctx, h);
+    assert(gs_clean() == 1, "no error");
+
+    test_group("cyrius: class G, slanting ones, and twice as far away: half as much of them");
+    # 24 hairs from the top to the bottom, 0 to 48 pixels to the side, 0.4 broad: as long as they are, 0.4 of it.
+    var bad = 0;
+    var k = 0;
+    while (k < 24) {
+        ha_pixel(0, 6.0, 0.0 - 1.0, 0.4);
+        ha_pixel(1, 6.0 + 2.0 * f64_from(k), 65.0, 0.4);
+        # As the kth of k + 1: the others lie outside of the picture.
+        var j = 0;
+        while (j < k) {
+            memcpy(_ha_rows + (k - j) * 32, _ha_rows, 32);
+            ha_pixel(j * 2, 200.0, 0.0, 0.4);
+            ha_pixel(j * 2 + 1, 200.0, 1.0, 0.4);
+            j = j + 1;
+        }
+        ha_pixel(k * 2, 6.0, 0.0 - 1.0, 0.4);
+        ha_pixel(k * 2 + 1, 6.0 + 2.0 * f64_from(k), 65.0, 0.4);
+        h = ha_hair(k + 1, 2);
+        bad = bad + ha_shot(h, 0);
+        var seen = 0;
+        var i = 0;
+        while (i < 4096) {
+            if (ha_red(i % 64, i / 64) != 0) { seen = seen + 1; }
+            i = i + 1;
+        }
+        var slant: f64 = 2.0 * f64_from(k) / 66.0;
+        var long: f64 = 64.0 * f64_sqrt(1.0 + slant * slant);
+        # A row of a slanting ribbon has one pixel or two, so it is out by up to twice the three rows.
+        if (_sr_abs64(f64_from(seen) - 0.4 * long) > 6.0) { bad = bad + 1; }
+        SrHair_drop(ctx, h);
+        k = k + 1;
+    }
+    assert_eq(bad, 0, "24 slants");
+    var cam: u8[192];
+    var zero: f64 = 0.0;
+    k = 0;
+    while (k < 48) {
+        ha_point(k, 0.05 * f64_from(k / 2 - 12) + 0.011, 5.0 - 10.0 * f64_from(k % 2), 0.0, 0.02);
+        k = k + 1;
+    }
+    h = ha_hair(24, 2);
+    var amount: f64[3];
+    k = 0;
+    while (k < 3) {
+        ha_look(1.0 * f64_from(1 << k), zero, zero, &cam);
+        bad = bad + SrHairPipeline_update_camera_at(_ha_p, ctx, 7, &cam, 64, 64) + ha_shot(h, 7);
+        var n = 0;
+        var i2 = 0;
+        while (i2 < 4096) {
+            if (ha_red(i2 % 64, i2 / 64) != 0) { n = n + 1; }
+            i2 = i2 + 1;
+        }
+        amount[k] = f64_from(n);
+        k = k + 1;
+    }
+    # 24 hairs of 64 rows, 0.64, 0.32 and 0.16 of a pixel: at 4 away eight share a pixel's column with another at times.
+    assert_eq(bad, 0, "24 hairs, 2 cm broad, from 1, 2 and 4 metres");
+    assert(_sr_abs64(amount[0] - 983.04) < 72.0, "0.64 of 24 columns");
+    assert(_sr_abs64(amount[1] - 491.52) < 72.0, "0.32 of them");
+    assert(amount[2] > 150.0 && amount[2] < 320.0, "and 0.16, less what lies behind another");
+    SrHair_drop(ctx, h);
+    assert(gs_clean() == 1, "no error");
+
+    test_group("cyrius: class G, with four samples: quarters of a pixel");
+    _ha_p = _ha_p4;
+    var rt = _ha_rt;
+    var depth = _ha_depth;
+    _ha_rt = gpu_render_target_create(ctx, 64, 64, MABDA_TEXFMT_RGBA16F, 4);
+    _ha_depth = SrDepthBuffer_new_samples(ctx, 64, 64, 4);
+    assert(_ha_rt != 0 && _ha_depth != 0, "targets of four samples");
+    ha_thin_rows(0, 0, 0.0);
+    h = ha_hair(32, 3);
+    assert_eq(ha_shot(h, 0), 0, "the 32 upright ones");
+    assert_eq(ha_thin_off(0, 4), 0, "each row of each");
+    ha_thin_rows(1, 0, 0.0);
+    assert_eq(SrHair_update(h, ctx, _ha_rows, 32, 3), 0, "lying");
+    assert_eq(ha_shot(h, 0), 0, "drawn");
+    assert_eq(ha_thin_off(1, 4), 0, "each column of each");
+    # Two hairs in one place, half a pixel each: together they cover more than one of them.
+    k = 0;
+    while (k < 32) {
+        ha_pixel(2 * k, 20.5, 0.0 - 1.0, 0.5);
+        ha_pixel(2 * k + 1, 20.5, 65.0, 0.5);
+        k = k + 1;
+    }
+    var sum: f64[4];
+    var n4 = 0;
+    while (n4 < 4) {
+        bad = SrHair_update(h, ctx, _ha_rows, 1 << n4, 2) + ha_shot(h, 0);
+        var all: f64 = 0.0;
+        k = 0;
+        while (k < 64) {
+            all = all + f32_to(f16_to(ha_red(20, k)));
+            k = k + 1;
+        }
+        sum[n4] = all / 64.0;
+        n4 = n4 + 1;
+    }
+    assert_eq(bad, 0, "1, 2, 4 and 8 of them");
+    assert(_sr_abs64(sum[0] - 0.5) < 0.02, "one covers a half");
+    assert(sum[1] > 0.6 && sum[2] > sum[1] && sum[3] > 0.95, "and more of them more, up to all of it");
+    SrHair_drop(ctx, h);
+    SrDepthBuffer_drop(ctx, _ha_depth);
+    gpu_render_target_release(ctx, _ha_rt);
+    _ha_p = _ha_p1;
+    _ha_rt = rt;
+    _ha_depth = depth;
+    assert(gs_clean() == 1, "no error");
+    return 0;
+}
+
+# How many pixels of what was drawn aren't black.
+fn ha_count(): i64 {
+    var n = 0;
+    var i = 0;
+    while (i < _HA_N * _HA_N) {
+        if (ha_red(i % _HA_N, i / _HA_N) != 0) { n = n + 1; }
+        i = i + 1;
+    }
+    return n;
+}
+
+# What many hairs, hairs at one depth, hairs past the eye and long pieces must not do.
+fn ha_many_scenes() {
+    var ctx = _ha_ctx;
+    var look: u8[64];
+    var cam: u8[192];
+    var zero: f64 = 0.0;
+    test_group("cyrius: class G, a thousand thin hairs, lighter and darker ones: no row has just those of one kind");
+    # 16 in each column, 0.15 of a pixel broad, each at its own depth; from 0.5 to 1.5 times the sky's light.
+    var k = 0;
+    while (k < 1024) {
+        ha_pixel(2 * k, f64_from(k % 64) + 0.5, 0.0 - 1.0, 0.15);
+        ha_pixel(2 * k + 1, f64_from(k % 64) + 0.5, 65.0, 0.15);
+        var z = f32_from((f64_from(k * 389 % 1024) + 1.0) / 1100.0);
+        store32(_ha_rows + 2 * k * 16 + 8, z);
+        store32(_ha_rows + (2 * k + 1) * 16 + 8, z);
+        k = k + 1;
+    }
+    var h = ha_hair(1024, 2);
+    ha_white(&look);
+    store32(&look + 12, 0x3F000000);
+    assert_eq(SrHair_update_look(h, ctx, &look), 0, "a variation of a half");
+    assert_eq(ha_shot(h, 0), 0, "drawn");
+    var bad = 0;
+    var few = 0;
+    var r = 0;
+    while (r < 64) {
+        var sum: f64 = 0.0;
+        var least: f64 = 9.0;
+        var most: f64 = 0.0;
+        var n = 0;
+        var x = 0;
+        while (x < 64) {
+            if (ha_red(x, r) != 0) {
+                var v: f64 = f32_to(f16_to(ha_red(x, r)));
+                sum = sum + v;
+                if (v < least) { least = v; }
+                if (v > most) { most = v; }
+                n = n + 1;
+            }
+            x = x + 1;
+        }
+        if (n < 40) { few = few + 1; }
+        # The mean of n even numbers from 0.5 to 1.5 is off by 0.29/√n on the average: 0.04 here.
+        if (_sr_abs64(sum / f64_from(n) - 1.0) > 0.16 || most - least < 0.7) { bad = bad + 1; }
+        r = r + 1;
+    }
+    assert_eq(few, 0, "40 of 64 columns have a hair in each row");
+    assert_eq(bad, 0, "each row is as light as the hair is, and has light and dark ones");
+    SrHair_drop(ctx, h);
+
+    test_group("cyrius: class G, a thin hair at the depth of what is there doesn't show");
+    ha_pixel(0, 32.0, 0.0 - 1.0, 16.0);
+    ha_pixel(1, 32.0, 65.0, 16.0);
+    var broad = ha_hair(1, 2);
+    assert_eq(ha_shot(broad, 0), 0, "a broad hair");
+    var one = ha_keep();
+    ha_pixel(0, 32.5, 0.0 - 1.0, 0.3);
+    ha_pixel(1, 32.5, 65.0, 0.3);
+    var thin = ha_hair(1, 2);
+    store32(ha_white(&look), 0x40000000);
+    store32(&look + 16, 0x40000000);
+    SrHair_update_look(thin, ctx, &look);
+    var pp: SrModelPassParams;
+    pp.color_view = _ha_rt;
+    pp.depth = _ha_depth;
+    pp.shadow_bind_group = _ha_shadow;
+    pp.ibl_bind_group = load64(_ha_sky);
+    pp.clear_color = 0;
+    pp.load_depth = 1;
+    var d: SrHairDraw;
+    d.hair = thin;
+    d.slot = 0;
+    assert_eq(SrHairPipeline_draw(_ha_p, ctx, &pp, &d, 1), 0, "a thin one at the same depth, in a pass that keeps it");
+    gpu_render_target_read(ctx, _ha_rt, _ha_img, 32768);
+    # What isn't nearer isn't drawn; the rows in which it is kept are as deep, so they may be of either.
+    bad = 0;
+    k = 0;
+    while (k < 64) {
+        var kept = ha_kept(k, 0, 0.3, 1);
+        if (kept == 0 && load64(_ha_img + (k * 64 + 32) * 8) != load64(one + (k * 64 + 32) * 8)) { bad = bad + 1; }
+        k = k + 1;
+    }
+    assert_eq(bad, 0, "the rows in which it isn't kept are the broad one's");
+    fl_free(one);
+    SrHair_drop(ctx, broad);
+    SrHair_drop(ctx, thin);
+
+    test_group("cyrius: class G, a ribbon that runs under the eye and on behind it");
+    # Half a metre broad and 0.6 below an eye at (0, 0, 2): t pixels below the middle it is ½ · t/0.6 pixels broad.
+    ha_look(2.0, zero, zero, &cam);
+    assert_eq(SrHairPipeline_update_camera_at(_ha_p, ctx, 7, &cam, 64, 64), 0, "the camera");
+    var ends: i64[4];
+    ends[0] = 3;
+    ends[1] = 5;
+    ends[2] = 40;
+    ends[3] = 2;                                   # just beside the eye
+    var e = 0;
+    bad = 0;
+    while (e < 4) {
+        ha_point(0, 0.0, 0.0 - 0.6, 0.0 - 6.0, 0.5);
+        ha_point(1, 0.0, 0.0 - 0.6, f64_from(ends[e]), 0.5);
+        h = ha_hair(1, 2);
+        bad = bad + ha_shot(h, 7);
+        r = 40;
+        while (r < 64) {
+            var n2 = 0;
+            var x2 = 0;
+            while (x2 < 64) {
+                if (ha_red(x2, r) != 0) { n2 = n2 + 1; }
+                x2 = x2 + 1;
+            }
+            var want: f64 = 0.5 * (f64_from(r) + 0.5 - 32.0) / 0.6;
+            if (_sr_abs64(f64_from(n2) - want) > 1.01) { bad = bad + 1; }
+            r = r + 1;
+        }
+        SrHair_drop(ctx, h);
+        e = e + 1;
+    }
+    assert_eq(bad, 0, "as broad as it is in each of 24 rows, wherever it ends");
+
+    test_group("cyrius: class G, a thin hair that runs away from the eye: as much of it in one piece as in 32");
+    var seen: i64[2];
+    var t = 0;
+    while (t < 2) {
+        var m = 1 + 31 * t;
+        k = 0;
+        while (k < 24) {
+            var j = 0;
+            while (j <= m) {
+                # From a metre away to 17, 0.9 below the eye or above it, side by side.
+                var part: f64 = f64_from(j) / f64_from(m);
+                var y: f64 = 0.0 - 0.9;
+                if (k % 2 == 1) { y = 0.9; }
+                ha_point(k * (m + 1) + j, 0.07 * f64_from(k - 12) + 0.03, y, 1.0 - 16.0 * part, 0.012);
+                j = j + 1;
+            }
+            k = k + 1;
+        }
+        h = ha_hair(24, m + 1);
+        assert_eq(ha_shot(h, 7), 0, "24 hairs");
+        seen[t] = ha_count();
+        SrHair_drop(ctx, h);
+        t = t + 1;
+    }
+    # Each hair is 0.012 · 32/w pixels broad, w from 1 to 17; the two pictures differ by where a row falls.
+    assert(seen[1] > 60 && seen[0] - seen[1] < 25 && seen[1] - seen[0] < 25, "as many pixels, but for a few");
+    assert(gs_clean() == 1, "no error");
+    return 0;
+}
+
+# ── light ────────────────────────────────────────────────────────────────────────────
+
+# The camera of the lit cases: (x, y, ½ + z/16, 1), the eye at (0, 0, 2^40).
+fn ha_lit_camera(out) {
+    SrCameraUniforms_default(out);
+    store32(out + 40, 0x3D800000);
+    store32(out + 56, 0x3F000000);
+    store32(out + 136, 0x53800000);
+    return out;
+}
+
+# Every lit case of tests/hair_cases.cyr, and what the look does besides.
+fn ha_lit_scenes() {
+    var ctx = _ha_ctx;
+    var p = _ha_p;
+    var cam: u8[192];
+    var c: u8[440];
+    var sky = _ha_sky;
+    var keep = _ha_shadow;
+    assert_eq(SrHairPipeline_update_camera_at(p, ctx, 9, ha_lit_camera(&cam), 64, 64), 0, "the lit cases' camera");
+    var map = SrShadowMap_new(ctx, 32);
+    var st, sg = SrHairPipeline_create_shadow_bind_group(p, ctx, map);
+    assert(is_ok(st) == 1, "a shadow map");
+    var before = 0;
+    var k = 0;
+    while (k < hac_count()) {
+        test_group("cyrius: class G, a lit hair, every pixel inside its derived f16 range");
+        hac_case(k, &c);
+        var look: u8[64];
+        memset(&look, 0, 64);
+        var i = 0;
+        while (i < 13) {
+            store32(&look + i * 4, load64(&c + 24 + i * 8));
+            i = i + 1;
+        }
+        # The hair as number n: those before it are nowhere.
+        var n = load64(&c + 37 * 8);
+        memset(_ha_rows, 0, (n + 1) * 32);
+        i = 0;
+        while (i < 3) {
+            store32(_ha_rows + n * 32 + i * 4, load64(&c + i * 8) ^ 0x80000000);
+            store32(_ha_rows + n * 32 + 16 + i * 4, load64(&c + i * 8));
+            if (load64(&c + i * 8) == 0) { store32(_ha_rows + n * 32 + i * 4, 0); }
+            i = i + 1;
+        }
+        store32(_ha_rows + n * 32 + 12, 0x41000000);
+        store32(_ha_rows + n * 32 + 28, 0x41000000);
+        var t, h = SrHair_new(p, ctx, &look, n + 1, 2);
+        assert(is_ok(t) == 1, "the hair");
+        assert_eq(SrHair_update(h, ctx, _ha_rows, n + 1, 2), 0, "its rows");
+        var la: u8[544];
+        memset(&la, 0, 544);
+        store32(&la + 12, load64(&c + 33 * 8));
+        store32(&la + 16, load64(&c + 32 * 8));
+        i = 0;
+        while (i < 16) {
+            store32(&la + 32 + i * 4, load64(&c + (16 + i) * 8));
+            i = i + 1;
+        }
+        i = 0;
+        while (i < 7) {
+            var at = 32 + 64 + i * 4;                  # the second light: its direction, then its colour
+            if (i >= 3) { at = at + 20; }
+            store32(&la + at, load64(&c + (45 + i) * 8));
+            i = i + 1;
+        }
+        assert_eq(SrHairPipeline_update_lights(p, ctx, &la), 0, "its light");
+        var sp: u8[80];
+        SrShadowPassUniforms_default(&sp);
+        memset(&sp, 0, 64);
+        if (load64(&c + 38 * 8) != 0) {
+            # Another hair as broad as the map, that much nearer to the light, whose view is the camera's, but for how
+            # deep it is.
+            var su: u8[128];
+            memcpy(&su, &cam, 64);
+            store32(&su + 40, load64(&c + 52 * 8));
+            _sr_mat4_set_identity(&su + 64);
+            assert_eq(SrHairPipeline_update_caster_at(p, ctx, 3, &su), 0, "the light's view");
+            var gap: f64 = f32_to(load64(&c + 38 * 8));
+            gap = gap / f32_to(load64(&c + 52 * 8));
+            ha_point(0, 0.0 - 4.0, 0.0, 0.0 - gap, 8.0);
+            ha_point(1, 4.0, 0.0, 0.0 - gap, 8.0);
+            var over = ha_hair(1, 2);
+            var sd: SrHairDraw;
+            sd.hair = over;
+            sd.slot = 3;
+            assert_eq(SrHairPipeline_render_shadows(p, ctx, map, &sd, 1, 0), 0, "its shadow");
+            SrHair_drop(ctx, over);
+            memcpy(&sp, &su, 64);
+            _ha_shadow = sg;
+        }
+        assert_eq(SrHairPipeline_update_shadow_pass(p, ctx, &sp), 0, "the shadow pass");
+        _ha_sky = ha_ibl(&c + 34 * 8);
+        assert(_ha_sky != 0, "the sky");
+        assert_eq(ha_shot(h, 9), 0, "drawn");
+        var bad = 0;
+        i = 0;
+        while (i < 4096 * 4) {
+            var ch = i % 4;
+            var lo = 0x3C00;
+            var hi = 0x3C00;
+            if (ch < 3) {
+                lo = load64(&c + (39 + 2 * ch) * 8);
+                hi = load64(&c + (40 + 2 * ch) * 8);
+            }
+            var v = load16(_ha_img + i * 2);
+            if (v < lo || v > hi) {
+                if (bad < 4) {
+                    print("    pixel ", 10);
+                    print_num(i / 4);
+                    print(" channel ", 9);
+                    print_num(ch);
+                    print(": f16 ", 6);
+                    fmt_hex(v);
+                    println("");
+                }
+                bad = bad + 1;
+            }
+            i = i + 1;
+        }
+        assert_eq(bad, 0, "all 4,096 pixels, all four channels");
+        if (k == 4) { assert_eq(ha_is(before), 1, "turned round, the same picture"); }
+        if (before != 0) { fl_free(before); }
+        before = ha_keep();
+        SrIblBindGroup_drop(ctx, _ha_sky);
+        _ha_shadow = keep;
+        SrHair_drop(ctx, h);
+        assert(gs_clean() == 1, "no error");
+        k = k + 1;
+    }
+    fl_free(before);
+    _ha_sky = sky;
+    ha_lights(p, 0x3F800000);
+
+    test_group("cyrius: class G, from the colour of the root to that of the end; another look");
+    # An upright hair of 5 points from row 0 to row 64 under a white sky.
+    k = 0;
+    while (k < 5) {
+        ha_pixel(k, 32.0, 16.0 * f64_from(k), 8.0);
+        k = k + 1;
+    }
+    var h5 = ha_hair(1, 5);
+    var lk: u8[64];
+    ha_white(&lk);
+    store32(&lk + 4, 0);
+    store32(&lk + 8, 0x3E800000);
+    store32(&lk + 16, 0);
+    store32(&lk + 24, 0x3E800000);
+    assert_eq(SrHair_update_look(h5, ctx, &lk), 0, "red at the root and green at the end");
+    assert_eq(ha_shot(h5, 0), 0, "drawn");
+    var off = 0;
+    k = 0;
+    while (k < 64) {
+        var at: f64 = (f64_from(k) + 0.5) / 64.0;
+        var r: f64 = f32_to(f16_to(load16(_ha_img + (k * 64 + 32) * 8)));
+        var g: f64 = f32_to(f16_to(load16(_ha_img + (k * 64 + 32) * 8 + 2)));
+        if (_sr_abs64(r - (1.0 - at)) > 0.001 || _sr_abs64(g - at) > 0.001) { off = off + 1; }
+        if (load16(_ha_img + (k * 64 + 32) * 8 + 4) != 0x3400) { off = off + 1; }
+        k = k + 1;
+    }
+    assert_eq(off, 0, "evenly from the one to the other, and the blue as it is");
+    assert(load64(h5 + 32) == 1 && load64(h5 + 40) == 5, "the rows stay");
+    SrHair_drop(ctx, h5);
+    gpu_bind_group_release(ctx, sg);
+    SrShadowMap_drop(ctx, map);
+    assert(gs_clean() == 1, "no error");
+    return 0;
+}
+
+# ── shadows, and hair among meshes ───────────────────────────────────────────────────
+
+# The cascades' scene (tests/cascade_scene.cyr) for the hair pipeline: its wall is one hair, so broad that it covers the
+# target.
+var _ha_wall = 0;
+
+# Draws the wall and reads its picture to out: a 16 × 16 target of its own.
+fn ha_cas_draw(out): i64 {
+    var clear: u8[16];
+    memset(&clear, 0, 16);
+    var pp: SrModelPassParams;
+    pp.color_view = _ha_rt;
+    pp.depth = _ha_depth;
+    pp.shadow_bind_group = _ha_shadow;
+    pp.ibl_bind_group = load64(_ha_sky);
+    pp.clear_color = &clear;
+    pp.load_depth = 0;
+    var d: SrHairDraw;
+    d.hair = _ha_wall;
+    d.slot = 11;
+    if (SrHairPipeline_draw(_ha_p, _ha_ctx, &pp, &d, 1) != 0) { return 1; }
+    return gpu_render_target_read(_ha_ctx, _ha_rt, out, 2048);
+}
+
+# Has the hair pipeline read the cascades c.
+fn ha_cas_use(c): i64 { return SrHairPipeline_update_cascades(_ha_p, _ha_ctx, c); }
+
+# What hair does to a shadow map, and what the cascades do to hair.
+fn ha_shadow_scenes() {
+    var ctx = _ha_ctx;
+    var p = _ha_p;
+    test_group("cyrius: class G, hair in a shadow map: its depth, where it is; kept or cleared");
+    var map = SrShadowMap_new(ctx, 64);
+    var su: u8[128];
+    SrShadowUniforms_default(&su);
+    assert_eq(SrHairPipeline_update_caster_at(p, ctx, 0, &su), 0, "a light whose view is the map");
+    store32(&su + 64 + 48, 0x3E800000);
+    assert_eq(SrHairPipeline_update_caster_at(p, ctx, 63, &su), 0, "a slot that moves hair 8 texels right");
+    assert_eq(SrHairPipeline_update_caster_at(p, ctx, 64, &su), SR_ERR_OTHER, "slot 64 refused");
+    var z0: f64 = 0.25;
+    var z1: f64 = 0.75;
+    ha_point(0, 0.0 - 0.5, 1.5, 0.25 - 0.125, 0.25);      # columns 12 to 19, from depth ⅛ to ¾ − ⅛ over 3 metres
+    ha_point(1, 0.0 - 0.5, 0.0 - 1.5, 0.75 + 0.125, 0.25);
+    var h = ha_hair(1, 2);
+    var d: SrHairDraw;
+    d.hair = h;
+    d.slot = 0;
+    assert_eq(SrHairPipeline_render_shadows(p, ctx, map, &d, 1, 0), 0, "rendered");
+    var got = fl_alloc(16384);
+    gpu_render_target_read(ctx, load64(map), got, 16384);
+    var bad = 0;
+    var i = 0;
+    while (i < 4096) {
+        var v: f64 = f32_to(load32(got + i * 4));
+        var want: f64 = 1.0;
+        if (i % 64 >= 12 && i % 64 < 20) {
+            var down: f64 = (f64_from(i / 64) + 0.5) / 64.0;
+            want = z0 + (z1 - z0) * down;
+        }
+        if (_sr_abs64(v - want) > 0.000003814697265625) { bad = bad + 1; }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "every texel within 2^-18: no bias");
+    d.slot = 63;
+    assert_eq(SrHairPipeline_render_shadows(p, ctx, map, &d, 1, 1), 0, "again from slot 63, the map kept");
+    gpu_render_target_read(ctx, load64(map), got, 16384);
+    bad = 0;
+    i = 0;
+    while (i < 4096) {
+        var inside = i % 64 >= 12 && i % 64 < 28;
+        if (((load32(got + i * 4) & 0xFFFFFFFF) != 0x3F800000) != inside) { bad = bad + 1; }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "both are there, side by side");
+    d.slot = 64;
+    assert_eq(SrHairPipeline_render_shadows(p, ctx, map, &d, 1, 0), SR_ERR_OTHER, "slot 64 refused");
+    # A hair a quarter of a texel broad shades a quarter of its texels, in a map of another size too.
+    var small = SrShadowMap_new(ctx, 32);
+    ha_point(0, 0.015625, 1.5, 0.5, 0.0078125);
+    ha_point(1, 0.015625, 0.0 - 1.5, 0.5, 0.0078125);
+    SrHair_update(h, ctx, _ha_rows, 1, 2);
+    d.slot = 0;
+    var size = 64;
+    var sums: i64[2];
+    while (size >= 32) {
+        var m = map;
+        if (size == 32) { m = small; }
+        assert_eq(SrHairPipeline_render_shadows(p, ctx, m, &d, 1, 0), 0, "a thin hair");
+        gpu_render_target_read(ctx, load64(m), got, size * size * 4);
+        var n = 0;
+        i = 0;
+        while (i < size * size) {
+            if ((load32(got + i * 4) & 0xFFFFFFFF) != 0x3F800000) { n = n + 1; }
+            i = i + 1;
+        }
+        sums[size / 64] = n;
+        size = size / 2;
+    }
+    assert(sums[1] >= 13 && sums[1] <= 19, "a quarter of 64 texels");
+    assert(sums[0] >= 2 && sums[0] <= 7, "an eighth of 32");
+    fl_free(got);
+    SrHair_drop(ctx, h);
+    SrShadowMap_drop(ctx, small);
+    SrShadowMap_drop(ctx, map);
+    assert(gs_clean() == 1, "no error");
+
+    # The cascades: a hair along the wall, white, under one light, that is dark behind anything at all.
+    var u: u8[192];
+    assert_eq(SrHairPipeline_update_camera_at(p, ctx, 11, cas_camera(&u), 16, 16), 0, "the cascades' camera");
+    ha_point(0, 0.0 - 1.17, 0.0, 0.0 - 0.85, 4.0);
+    ha_point(1, 0.0 - 1.0, 0.0, 0.0 - 1.0, 4.0);
+    ha_point(2, 16.0, 0.0, 0.0 - 16.0, 70.0);
+    ha_point(3, 17.7, 0.0, 0.0 - 17.5, 80.0);
+    _ha_wall = ha_hair(1, 4);
+    var look: u8[64];
+    ha_white(&look);
+    store32(&look + 28, 0x7149F2CA);               # a fade of 10^30
+    assert_eq(SrHair_update_look(_ha_wall, ctx, &look), 0, "no light at all behind something");
+    var la: u8[544];
+    memset(&la, 0, 544);
+    store32(&la + 16, 0x3F800000);
+    store32(&la + 40, 0xBF800000);
+    store32(&la + 64, 0x3F800000);
+    store32(&la + 68, 0x3F800000);
+    store32(&la + 72, 0x3F800000);
+    store32(&la + 76, 0x40000000);
+    assert_eq(SrHairPipeline_update_lights(p, ctx, &la), 0, "one light");
+    var rt = _ha_rt;
+    var depth = _ha_depth;
+    _ha_rt = gpu_render_target_create(ctx, 16, 16, MABDA_TEXFMT_RGBA16F, 1);
+    _ha_depth = SrDepthBuffer_new(ctx, 16, 16);
+    cas_draw_fn = &ha_cas_draw;
+    cas_use_fn = &ha_cas_use;
+    var st, sp = SrShadowPipeline_new(ctx);
+    if (is_ok(st) == 1) {
+        cas_scenes(ctx, sp);
+        SrShadowPipeline_drop(ctx, sp);
+    }
+    SrDepthBuffer_drop(ctx, _ha_depth);
+    gpu_render_target_release(ctx, _ha_rt);
+    _ha_rt = rt;
+    _ha_depth = depth;
+    SrHair_drop(ctx, _ha_wall);
+    ha_lights(p, 0x3F800000);
+    return 0;
+}
+
+# A pass of a mesh and hair, in this order when hair_last is 1 or the other way round; either may be 0. What is drawn
+# goes to _ha_img: 0, or an error.
+fn ha_both(mp, md, h, hair_last): i64 {
+    var ctx = _ha_ctx;
+    var pd = gpu_pass_desc_new();
+    var zero: u8[32];
+    memset(&zero, 0, 32);
+    var one: f64 = 1.0;
+    gpu_pass_desc_color(pd, _ha_rt, GPU_LOAD_CLEAR, &zero);
+    gpu_pass_desc_depth(pd, load64(_ha_depth), GPU_LOAD_CLEAR, one);
+    var pass = gpu_render_pass_begin_desc(ctx, pd);
+    var d: SrHairDraw;
+    d.hair = h;
+    d.slot = 0;
+    var bad = 0;
+    var k = 0;
+    while (k < 2) {
+        if (k == hair_last) {
+            if (h != 0) {
+                bad = bad + SrHairPipeline_draw_into_pass(_ha_p, ctx, pass, &d, _ha_shadow, load64(_ha_sky));
+            }
+        } elif (md != 0) {
+            bad = bad + SrModelPipeline_draw_into_pass(mp, ctx, pass, md, _ha_shadow, load64(_ha_sky));
+        }
+        k = k + 1;
+    }
+    bad = bad + gpu_render_pass_end(ctx, pass);
+    gpu_pass_desc_free(pd);
+    memset(_ha_img, 0x55, 32768);
+    return bad + gpu_render_target_read(ctx, _ha_rt, _ha_img, 32768);
+}
+
+# Meshes and hair in one pass, with one sample and with four.
+fn ha_among_meshes(samples) {
+    var ctx = _ha_ctx;
+    test_group("cyrius: class G, a mesh and hair in one pass: the nearer one, and every other byte of the mesh");
+    _ha_p = _ha_p1;
+    if (samples == 4) { _ha_p = _ha_p4; }
+    var rt = _ha_rt;
+    var depth = _ha_depth;
+    _ha_rt = gpu_render_target_create(ctx, 64, 64, MABDA_TEXFMT_RGBA16F, samples);
+    _ha_depth = SrDepthBuffer_new_samples(ctx, 64, 64, samples);
+    var mt, mp = SrModelPipeline_new_samples(ctx, MABDA_TEXFMT_RGBA16F, samples);
+    assert(is_ok(mt) == 1 && _ha_rt != 0 && _ha_depth != 0, "a model pipeline and targets of as many samples");
+    var cam: u8[192];
+    SrCameraUniforms_default(&cam);
+    store32(&cam + 136, 0x53800000);
+    SrModelPipeline_update_camera_at(mp, ctx, 0, &cam);
+    var la: u8[544];
+    memset(&la, 0, 544);
+    store32(&la + 12, 0x3F000000);
+    SrModelPipeline_update_lights(mp, ctx, &la);
+    var u: u8[64];
+    SrModelMaterialUniforms_default(&u);
+    store32(&u, 0x3F000000);
+    store32(&u + 36, 0x3F000000);
+    var pics: i64[5];
+    memset(&pics, 0, 40);
+    var t, mat = SrModelMaterial_new(mp, ctx, &u, &pics, 0);
+    # A triangle across the picture, leaning from depth ¼ to ¾, so that hair at ½ is before it above and behind it
+    # below.
+    var v: u8[144];
+    memset(&v, 0, 144);
+    var ix: u8[12];
+    var k = 0;
+    while (k < 3) {
+        var q = &v + k * 48;
+        store32(q, 0xBF666666);
+        store32(q + 4, 0xBF4CCCCD);
+        store32(q + 8, 0x3E800000);
+        if (k == 1) { store32(q, 0x3F59999A); }
+        if (k == 2) {
+            store32(q, 0x3E19999A);
+            store32(q + 4, 0x3F666666);
+            store32(q + 8, 0x3F400000);
+        }
+        store32(q + 20, 0x3F800000);
+        store32(q + 32, 0x3F800000);
+        store32(q + 36, 0x3F800000);
+        store32(q + 40, 0x3F800000);
+        store32(q + 44, 0x3F800000);
+        store32(&ix + k * 4, k);
+        k = k + 1;
+    }
+    var mesh = SrMesh_new(ctx, &v, 3, &ix, 3);
+    var md: SrModelDraw;
+    md.mesh = mesh;
+    md.material = mat;
+    md.slot = 0;
+    md.figure = 0 - 1;
+    # Upright, lying and slanting hairs, broad and thin.
+    k = 0;
+    while (k < 16) {
+        ha_pixel(2 * k, 4.0 + 3.7 * f64_from(k), 2.0, 0.3 + 0.2 * f64_from(k));
+        ha_pixel(2 * k + 1, 8.0 + 3.1 * f64_from(k), 60.0, 0.3 + 0.2 * f64_from(k));
+        k = k + 1;
+    }
+    var h = ha_hair(16, 2);
+    assert_eq(ha_both(mp, &md, 0, 1), 0, "the mesh alone");
+    var mesh_only = ha_keep();
+    assert_eq(ha_both(mp, 0, h, 1), 0, "the hair alone");
+    var hair_only = ha_keep();
+    assert_eq(ha_both(mp, &md, h, 1), 0, "the mesh, then the hair");
+    var both = ha_keep();
+    var bad = 0;
+    var front = 0;
+    var back = 0;
+    k = 0;
+    while (k < 4096) {
+        var m = load64(mesh_only + k * 8);
+        var a = load64(hair_only + k * 8);
+        var b = load64(both + k * 8);
+        if (a == 0 && b != m) { bad = bad + 1; }
+        if (m == 0 && b != a) { bad = bad + 1; }
+        if (samples == 1 && b != a && b != m) { bad = bad + 1; }
+        if (a != 0 && m != 0 && a != m) {
+            if (b == a) { front = front + 1; }
+            if (b == m) { back = back + 1; }
+        }
+        k = k + 1;
+    }
+    assert_eq(bad, 0, "where there is one of them alone it is as it was, byte for byte");
+    assert(front > 40 && back > 40, "of what both cover the hair has some and the mesh some");
+    assert_eq(ha_both(mp, &md, h, 0), 0, "the hair, then the mesh");
+    assert_eq(ha_is(both), 1, "the same picture");
+    fl_free(mesh_only);
+    fl_free(hair_only);
+    fl_free(both);
+    SrHair_drop(ctx, h);
+    SrMesh_drop(ctx, mesh);
+    SrModelMaterial_drop(ctx, mat);
+    SrModelPipeline_drop(ctx, mp);
+    SrDepthBuffer_drop(ctx, _ha_depth);
+    gpu_render_target_release(ctx, _ha_rt);
+    _ha_rt = rt;
+    _ha_depth = depth;
+    _ha_p = _ha_p1;
+    assert(gs_clean() == 1, "no error");
+    return 0;
+}
+
+# The launcher's entry. Exit code: failed assertions, or 77 without an adapter.
+fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
+    wgpu_ffi_init_table(fn_table_ptr);
+    if (preinit_ptr == 0) {
+        println("gpu_hair: no adapter");
+        return 77;
+    }
+    var rt0, ctx = gpu_context_from_preinit(preinit_ptr);
+    if (ctx == 0) {
+        println("gpu_hair: no context");
+        return 77;
+    }
+    _ha_ctx = ctx;
+    _gs_ctx = ctx;
+    test_group("cyrius: SrHairPipeline::new for one sample and for four; what is refused");
+    gpu_error_clear();
+    var t1, p1 = SrHairPipeline_new(ctx, MABDA_TEXFMT_RGBA16F, 1);
+    var t4, p4 = SrHairPipeline_new(ctx, MABDA_TEXFMT_RGBA16F, 4);
+    assert(is_ok(t1) == 1 && is_ok(t4) == 1, "two pipelines");
+    if (is_ok(t1) != 1 || is_ok(t4) != 1) {
+        print(gpu_last_error_message(), strlen(gpu_last_error_message()));
+        println("");
+        return assert_summary();
+    }
+    var t2, p2 = SrHairPipeline_new(ctx, MABDA_TEXFMT_RGBA16F, 2);
+    assert(is_err_result(t2) == 1 && p2 == SR_ERR_PIPELINE, "two samples: Err(Pipeline)");
+    _ha_p1 = p1;
+    _ha_p4 = p4;
+    _ha_p = p1;
+    _ha_rt = gpu_render_target_create(ctx, 64, 64, MABDA_TEXFMT_RGBA16F, 1);
+    _ha_depth = SrDepthBuffer_new(ctx, 64, 64);
+    _ha_rows = fl_alloc(65536);
+    _ha_img = fl_alloc(32768);
+    var one: i64[3];
+    one[0] = 0x3C00;
+    one[1] = 0x3C00;
+    one[2] = 0x3C00;
+    _ha_sky = ha_ibl(&one);
+    # The shadow group is the model pipeline's: groups made for the one fit the other.
+    var mt, mp = SrModelPipeline_new(ctx, MABDA_TEXFMT_RGBA16F);
+    var map = SrShadowMap_new(ctx, 1);
+    var st, sg = SrModelPipeline_create_shadow_bind_group(mp, ctx, map);
+    _ha_shadow = sg;
+    assert(is_ok(mt) == 1 && is_ok(st) == 1 && _ha_sky != 0 && _ha_rt != 0 && _ha_depth != 0, "every object");
+    var cam: u8[192];
+    var k = 0;
+    while (k < 2) {
+        var p = p1;
+        if (k == 1) { p = p4; }
+        SrCameraUniforms_default(&cam);
+        store32(&cam + 136, 0x53800000);
+        assert_eq(SrHairPipeline_update_camera_at(p, ctx, 0, &cam, 64, 64), 0, "slot 0's camera");
+        assert_eq(ha_lights(p, 0x3F800000), 0, "no light but the sky's");
+        k = k + 1;
+    }
+    var look: u8[64];
+    SrHairLook_default(&look);
+    var et, e = SrHair_new(p1, ctx, &look, 0, 5);
+    assert(is_err_result(et) == 1 && e == SR_ERR_OTHER, "room for no hair: Err(Other)");
+    et, e = SrHair_new(p1, ctx, &look, 0xFFFFFFFF, 2);
+    assert(is_err_result(et) == 1 && e == SR_ERR_OTHER, "for more than can be counted");
+    et, e = SrHair_new(p1, ctx, &look, 9000000, 1);
+    assert(is_err_result(et) == 1 && e == SR_ERR_OTHER, "for more than can be bound: 144 MB");
+    gpu_error_clear();
+    et, e = SrHair_new(p1, ctx, &look, 8388608, 1);
+    assert(is_ok(et) == 1, "128 MiB can");
+    if (is_ok(et) == 1) { SrHair_drop(ctx, e); }
+    assert_eq(SrHair_drop(ctx, 0) + SrHairPipeline_drop(ctx, 0), 0, "dropping none");
+    assert(gs_clean() == 1, "no error");
+
+    ha_broad_scenes();
+    ha_far_scenes();
+    ha_thin_scenes();
+    ha_many_scenes();
+    ha_lit_scenes();
+    ha_shadow_scenes();
+    ha_among_meshes(1);
+    ha_among_meshes(4);
+
+    SrModelPipeline_drop(ctx, mp);
+    SrHairPipeline_drop(ctx, p1);
+    SrHairPipeline_drop(ctx, p4);
+    gpu_context_release(ctx);
+    return assert_summary();
+}

@@ -8,10 +8,14 @@
 # rows, each level the exact average of the decoded face, encoded once). Each face differs, so a face written to the
 # wrong layer shows.
 #
+# **Filtered environments** (src/prefilter.cyr, 2.3.0) against the mathematics of tests/prefilter_cases.cyr
+# (scripts/oracle/gen_prefilter.py): a sky of a constant, a direction and a product of two of them stays one, each part
+# times a number that the integral of the microfacets gives; and one small light becomes their distribution itself.
+#
 # **The bind group** is drawn with (class G, analytic, as tests/gpu_mesh.cyr): HDR environment maps of zeros and a zero
-# LUT make every image-based lighting term an exact 0 (each sampled value an exact 0: a filtered sum of zeros), and with
-# no lights pbr.wgsl's colour is exactly (0, 0, 0), its alpha base_color.a, 1 here. So a covered pixel is opaque black
-# and the rest the white clear.
+# LUT make every image-based lighting term an exact 0 (each sampled value an exact 0: a filtered sum of zeros), and
+# with no lights pbr.wgsl's colour is exactly (0, 0, 0), its alpha base_color.a, 1 here. So a covered pixel is opaque
+# black and the rest the white clear.
 
 include "tests/lib.cyr"
 include "src/compute.cyr"
@@ -20,6 +24,9 @@ include "src/sprite_pipeline.cyr"
 include "src/mesh_pipeline.cyr"
 include "src/shadow.cyr"
 include "src/environment.cyr"
+include "src/hdr.cyr"
+include "src/prefilter.cyr"
+include "tests/prefilter_cases.cyr"
 
 var _ge_ctx = 0;
 
@@ -343,6 +350,255 @@ fn ge_bind_groups() {
     return 0;
 }
 
+# Where texel (x, y) of face f of a cube with n texels a side is, as a unit vector of 3 f64 at out (WebGPU's cube maps:
+# u to the right and v down, seen from inside).
+fn ge_way(f, x, y, n, out) {
+    var u: f64 = f64_from(2 * x + 1 - n) / f64_from(n);
+    var v: f64 = f64_from(2 * y + 1 - n) / f64_from(n);
+    var nu: f64 = 0.0 - u;
+    var nv: f64 = 0.0 - v;
+    var one: f64 = 1.0;
+    var none: f64 = 0.0 - 1.0;
+    var d: f64[3];
+    d[0] = one;
+    d[1] = nv;
+    d[2] = nu;
+    if (f == 1) {
+        d[0] = none;
+        d[2] = u;
+    }
+    if (f == 2) {
+        d[0] = u;
+        d[1] = one;
+        d[2] = v;
+    }
+    if (f == 3) {
+        d[0] = u;
+        d[1] = none;
+        d[2] = nv;
+    }
+    if (f == 4) {
+        d[0] = u;
+        d[2] = one;
+    }
+    if (f == 5) {
+        d[0] = nu;
+        d[2] = none;
+    }
+    var len: f64 = f64_sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+    d[0] = d[0] / len;
+    d[1] = d[1] / len;
+    d[2] = d[2] / len;
+    memcpy(out, &d, 24);
+    return out;
+}
+
+# The even sky: 2 and x in red, 2 and 0.6 y − 0.8 z in green, 2 and 1.5 x z in blue, the parts of degree 1 times a and
+# that of degree 2 times b, at the unit vector w, into the 3 f64 at out.
+fn ge_even(w: *f64, a: f64, b: f64, out: *f64) {
+    var two: f64 = 2.0;
+    out[0] = two + a * w[0];
+    out[1] = two + a * (0.6 * w[1] - 0.8 * w[2]);
+    out[2] = two + b * (1.5 * w[0] * w[2]);
+    return 0;
+}
+
+# An environment of side n: the even sky, or, when sun isn't below 0, a black one but for the texel number sun (of the
+# 6 n²), which is 1,000. Its buffers come from a.
+fn ge_sky(n, sun, a): i64 {
+    var buf = alloc_via(a, 6 * n * n * 8);
+    var faces: u8[96];
+    var w: f64[3];
+    var c: f64[3];
+    var one: f64 = 1.0;
+    var i = 0;
+    while (i < 6 * n * n) {
+        var f = i / (n * n);
+        ge_way(f, i % n, i / n % n, n, &w);
+        ge_even(&w, one, one, &c);
+        var k = 0;
+        while (k < 3) {
+            if (sun >= 0) {
+                c[k] = 0.0;
+                if (i == sun) { c[k] = 1000.0; }
+            }
+            store16(buf + i * 8 + k * 2, f16_from(f32_from(c[k])));
+            k = k + 1;
+        }
+        store16(buf + i * 8 + 6, 0x3C00);
+        store64(&faces + f * 16, buf + f * n * n * 8);
+        store64(&faces + f * 16 + 8, n * n * 8);
+        i = i + 1;
+    }
+    var t, e = SrEnvironmentMap_from_faces_hdr(_ge_ctx, &faces, n, a);
+    if (is_ok(t) != 1) { return 0; }
+    return e;
+}
+
+# How far level level (side n) of the cube of e is from what surface k (0 a mirror, else tests/prefilter_cases.cyr's)
+# makes of the sky: the largest difference over all faces and channels, relative to 2, or for a sun relative to its
+# largest value; 9 when it can't be read.
+fn ge_far(e, level, n, k, env, sun, a): f64 {
+    var ctx = _ge_ctx;
+    var worst: f64 = 0.0;
+    var one: f64 = 1.0;
+    var m: f64[3];
+    m[0] = one;
+    m[1] = one;
+    if (k > 0) { pfc_case(k, &m); }
+    var got = alloc_via(a, n * n * 8);
+    var s: f64[3];
+    if (sun >= 0) { ge_way(sun / (env * env), sun % env, sun / env % env, env, &s); }
+    var f = 0;
+    while (f < 6) {
+        var view = gpu_texture_view_create(ctx, load64(e), GPU_VIEW_2D, level, 1, f, 1);
+        if (gpu_texture_read(ctx, view, got, n * n * 8) != 0) { return 9.0; }
+        gpu_texture_view_release(ctx, view);
+        var i = 0;
+        while (i < n * n) {
+            var w: f64[3];
+            var c: f64[3];
+            ge_way(f, i % n, i / n, n, &w);
+            ge_even(&w, m[0], m[1], &c);
+            var scale: f64 = 2.0;
+            if (sun >= 0) {
+                # L · w · K(c)/(2π · its integral), K by GGX's own formula; the texel's part of the sky is 4/n² of the
+                # cube's face, less the further it is from the face's middle.
+                var cosine: f64 = w[0] * s[0] + w[1] * s[1] + w[2] * s[2];
+                var a2: f64 = f64_from(k) / 4.0;
+                a2 = a2 * a2 * a2 * a2;
+                var big: f64 = _sr_abs64(s[0]);
+                if (_sr_abs64(s[1]) > big) { big = _sr_abs64(s[1]); }
+                if (_sr_abs64(s[2]) > big) { big = _sr_abs64(s[2]); }
+                var part: f64 = 4.0 / f64_from(env * env) * big * big * big;
+                var h2: f64 = (one + cosine) / 2.0;
+                var den: f64 = h2 * (a2 - one) + one;
+                var pi: f64 = 3.141592653589793;
+                var d: f64 = a2 / (pi * den * den);
+                if (k == 5) { d = one; }
+                scale = 1000.0 * part / (2.0 * pi * m[2]);
+                var v: f64 = scale * d * cosine;
+                if (cosine <= 0.0) { v = 0.0; }
+                c[0] = v;
+                c[1] = v;
+                c[2] = v;
+                if (k < 5) { scale = scale / (pi * a2); }
+            }
+            var ch = 0;
+            while (ch < 3) {
+                var g: f64 = f32_to(f16_to(load16(got + i * 8 + ch * 2)));
+                var off: f64 = _sr_abs64(g - c[ch]);       # its bits: typed first, then divided
+                off = off / scale;
+                if (off > worst) { worst = off; }
+                ch = ch + 1;
+            }
+            i = i + 1;
+        }
+        f = f + 1;
+    }
+    return worst;
+}
+
+# Filtered environments.
+fn ge_filtered() {
+    var ctx = _ge_ctx;
+    var a = arena_allocator_growable(1 << 20);
+    test_group("cyrius: an even sky, as rough surfaces mirror it and as a matt one sees it (2.3.0)");
+    var sky = ge_sky(64, 0 - 1, a);
+    assert(sky != 0, "a sky of 64");
+    var pt, pre = SrEnvironmentMap_prefiltered(ctx, sky, 64);
+    var it, irr = SrEnvironmentMap_irradiance(ctx, sky, 16);
+    assert(is_ok(pt) == 1 && is_ok(it) == 1, "the two maps");
+    if (is_ok(pt) != 1 || is_ok(it) != 1) { return 0; }
+    assert(load64(pre + 16) == 64 && load64(irr + 16) == 16, "of the sizes asked for");
+    # An f16's steps from 2 on are 2^-9, and a store may take either neighbour: 2^-10 relative to 2. Then 2^-14 for the
+    # sky's own texels, which are f16 too, and for adding up thousands of f32.
+    var step: f64 = 0.00103759765625;
+    var k = 0;
+    while (k < 5) {
+        var off: f64 = ge_far(pre, k, 64 >> k, k, 64, 0 - 1, a);
+        assert(off <= step, "every texel within one f16 of the integral");
+        k = k + 1;
+    }
+    var offm: f64 = ge_far(irr, 0, 16, 5, 64, 0 - 1, a);
+    assert(offm <= step, "the matt one's too");
+    SrEnvironmentMap_drop(ctx, pre);
+    SrEnvironmentMap_drop(ctx, irr);
+    SrEnvironmentMap_drop(ctx, sky);
+    assert(ge_clean() == 1, "no error");
+
+    test_group("cyrius: one small light, near a corner of the cube: the microfacets' own distribution, over the edges");
+    var sun = 4 * 4096 + 61 * 64 + 60;             # on +Z, two texels from its lower edge, three from its right one
+    var dark = ge_sky(64, sun, a);
+    pt, pre = SrEnvironmentMap_prefiltered(ctx, dark, 32);
+    it, irr = SrEnvironmentMap_irradiance(ctx, dark, 32);
+    assert(is_ok(pt) == 1 && is_ok(it) == 1, "the two maps");
+    k = 1;
+    while (k < 5) {
+        var offs: f64 = ge_far(pre, k, 32 >> k, k, 64, sun, a);
+        assert(offs < 0.002, "every texel within 0.2 % of the peak");
+        k = k + 1;
+    }
+    var offi: f64 = ge_far(irr, 0, 32, 5, 64, sun, a);
+    assert(offi < 0.002, "the matt one's too");
+    SrEnvironmentMap_drop(ctx, pre);
+    SrEnvironmentMap_drop(ctx, irr);
+    SrEnvironmentMap_drop(ctx, dark);
+
+    test_group("cyrius: other sizes, an even colour, what is refused, and how long it takes");
+    var c4: u8[4];
+    store32(&c4, 0xFF80FF00);                      # sRGB (0, 255, 128): 0, 1 and 0.2158605
+    var st, solid = SrEnvironmentMap_solid_color(ctx, &c4);
+    pt, pre = SrEnvironmentMap_prefiltered(ctx, solid, 16);
+    assert(is_ok(st) == 1 && is_ok(pt) == 1, "a sky of one texel a side, for a map of 16");
+    var px: u8[2048];
+    k = 0;
+    var bad = 0;
+    while (k < 5) {
+        var n = 16 >> k;
+        var view = gpu_texture_view_create(ctx, load64(pre), GPU_VIEW_2D, k, 1, k, 1);
+        gpu_texture_read(ctx, view, &px, n * n * 8);
+        gpu_texture_view_release(ctx, view);
+        var i = 0;
+        while (i < n * n) {
+            var b: f64 = f32_to(f16_to(load16(&px + i * 8 + 4)));
+            if (load16(&px + i * 8) != 0 || load16(&px + i * 8 + 6) != 0x3C00) { bad = bad + 1; }
+            if (load16(&px + i * 8 + 2) < 0x3BFF || load16(&px + i * 8 + 2) > 0x3C01) { bad = bad + 1; }
+            if (_sr_abs64(b - 0.21586050011389926) > 0.0003) { bad = bad + 1; }
+            i = i + 1;
+        }
+        k = k + 1;
+    }
+    assert_eq(bad, 0, "as bright as it was, at every roughness");
+    SrEnvironmentMap_drop(ctx, pre);
+    pt, pre = SrEnvironmentMap_prefiltered(ctx, solid, 15);
+    assert(is_err_result(pt) == 1 && pre == SR_ERR_TEXTURE, "15 is too small for five levels");
+    pt, pre = SrEnvironmentMap_prefiltered(ctx, solid, 16384);
+    assert(is_err_result(pt) == 1 && pre == SR_ERR_TEXTURE, "and 16384 too large");
+    pt, pre = SrEnvironmentMap_irradiance(ctx, solid, 0);
+    assert(is_err_result(pt) == 1 && pre == SR_ERR_TEXTURE, "0 for the matt one");
+    SrEnvironmentMap_drop(ctx, solid);
+    assert(ge_clean() == 1, "no error");
+    sky = ge_sky(128, 0 - 1, a);
+    var px8: u8[8];
+    var t0 = clock_now_ns();
+    pt, pre = SrEnvironmentMap_prefiltered(ctx, sky, 128);
+    var last = gpu_texture_view_create(ctx, load64(pre), GPU_VIEW_2D, 4, 1, 5, 1);
+    var tiny: u8[512];
+    gpu_texture_read(ctx, last, &tiny, 512);
+    var t1 = clock_now_ns();
+    gpu_texture_view_release(ctx, last);
+    print("    128 from 128, ms: ", 22);
+    print_num((t1 - t0) / 1000000);
+    println("");
+    var off8: f64 = ge_far(pre, 1, 64, 1, 128, 0 - 1, a);
+    assert(is_ok(pt) == 1 && off8 <= step, "its first rough level within an f16 of the integral");
+    SrEnvironmentMap_drop(ctx, pre);
+    SrEnvironmentMap_drop(ctx, sky);
+    assert(ge_clean() == 1, "no error");
+    return 0;
+}
+
 # The launcher's entry. Exit code: failed assertions, or 77 without an adapter.
 fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
     wgpu_ffi_init_table(fn_table_ptr);
@@ -360,6 +616,7 @@ fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
     ge_uploads();
     ge_sampled();
     ge_bind_groups();
+    ge_filtered();
     gpu_context_release(ctx);
     return assert_summary();
 }

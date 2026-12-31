@@ -22,7 +22,11 @@ include "src/mesh_pipeline.cyr"
 include "src/shadow.cyr"
 include "src/model_pipeline.cyr"
 include "src/environment.cyr"
+include "src/hdr.cyr"
+include "src/ssao.cyr"
+include "src/normal_pipeline.cyr"
 include "tests/shadow_scene.cyr"
+include "tests/cascade_scene.cyr"
 include "tests/model_cases.cyr"
 
 var _mo_ctx = 0;
@@ -148,8 +152,8 @@ fn mo_quad(x0, y0, x1, y1, z8, cw, mir, skinned): i64 {
     return SrMesh_new(_mo_ctx, &v, 4, &ix, 6);
 }
 
-# A material that is what it emits: black, rough, r, g and b (f32 bits) of light, alpha mode mode with a cutoff of ½ and
-# alpha the factor's (f32 bits), base its base colour picture or 0.
+# A material that is what it emits: black, rough, r, g and b (f32 bits) of light, alpha mode mode with a cutoff of ½
+# and alpha the factor's (f32 bits), base its base colour picture or 0.
 fn mo_glow(r, g, b, mode, alpha, base, two_sided): i64 {
     var u: u8[64];
     SrModelMaterialUniforms_default(&u);
@@ -470,6 +474,16 @@ fn mo_placed_scenes() {
     mo_expect(0, 0, 4, 4, 0x3C00, 0, 0);
     mo_expect(5, 0, 9, 4, 0, 0x3800, 0);
     assert(mo_as_expected() == 1, "both stay where the mesh and the slot put them");
+    # A mesh that bones bend takes new points as any other (2.3.0): the arm's become those of the half-way quad.
+    mo_bones(1, 0, one, 0);
+    var limb = mo_quad(8, 8, 12, 12, 4, 0, 0, 1);
+    var pts: u8[384];
+    assert_eq(gpu_buffer_read(ctx, load64(mid), 0, &pts, 384), 0, "the points of the quad that is half way");
+    assert_eq(SrMesh_update(limb, ctx, &pts, 4), 0, "given to another");
+    assert_eq(mo_pass(mo_draw(&d, 0, limb, red, 0, 0), 1, _mo_black), 0, "drawn");
+    mo_expect(5, 0, 9, 4, 0x3C00, 0, 0);
+    assert(mo_as_expected() == 1, "it is there, bones and all");
+    assert_eq(SrMesh_update(limb, ctx, &pts, 5), SR_ERR_OTHER, "a fifth refused");
     # The left side by joint 0 and the right by joint 1: the quad is stretched.
     mo_bones(0, 0, one, 0);
     store32(&_mo_bones + 32, 1);
@@ -604,6 +618,298 @@ fn mo_placed_scenes() {
     assert_eq(bad, 0, "dark on the left, lit on the right");
     memset(&sp, 0, 64);
     SrModelPipeline_update_shadow_pass(p, ctx, &sp);
+    assert(gs_clean() == 1, "no error");
+    return 0;
+}
+
+# The cascades' scene (tests/cascade_scene.cyr) for the model pipeline: its one draw.
+var _mo_wall: u8[32];
+
+# Draws the wall and reads its picture to out.
+fn mo_cas_draw(out): i64 {
+    if (mo_pass(&_mo_wall, 1, _mo_black) != 0) { return 1; }
+    return gpu_render_target_read(_mo_ctx, _mo_rt, out, 2048);
+}
+
+# Has the model pipeline read the cascades c.
+fn mo_cas_use(c): i64 { return SrModelPipeline_update_cascades(_mo_p, _mo_ctx, c); }
+
+# The scene, with case 0's material and light (tests/model_cases.cyr), but the light straight at the wall.
+fn mo_cascades() {
+    var ctx = _mo_ctx;
+    var p = _mo_p;
+    var c: u8[640];
+    moc_case(0, &c);
+    store64(&c + 16 * 8, 0);
+    store64(&c + 17 * 8, 0);
+    store64(&c + 18 * 8, 0xBF800000);
+    mo_lights(&c);
+    var u: u8[192];
+    var i = 0;
+    while (i < 16) {
+        store32(&u + i * 4, load64(&c + i * 8));
+        i = i + 1;
+    }
+    store64(&u + 48, 0);
+    var pics: i64[5];
+    memset(&pics, 0, 40);
+    var t, m = SrModelMaterial_new(p, ctx, &u, &pics, 0);
+    assert_eq(SrModelPipeline_update_camera_at(p, ctx, 9, cas_camera(&u)), 0, "the camera");
+    var wall = cas_wall(ctx);
+    mo_draw(&_mo_wall, 0, wall, m, 9, 0 - 1);
+    cas_draw_fn = &mo_cas_draw;
+    cas_use_fn = &mo_cas_use;
+    var st, sp = SrShadowPipeline_new(ctx);
+    if (is_ok(t) == 1 && is_ok(st) == 1) {
+        cas_scenes(ctx, sp);
+        SrShadowPipeline_drop(ctx, sp);
+    }
+    SrMesh_drop(ctx, wall);
+    SrModelMaterial_drop(ctx, m);
+    return 0;
+}
+
+# 1 when the channels r, g and b of pixel (x, y) of the 16 × 16 rgba16float picture at got are the vector (a, b, c),
+# stored as (v + 1)/2, within `off`.
+fn mo_faces(got, x, y, a: f64, b: f64, c: f64, off: f64): i64 {
+    var q = got + (y * 16 + x) * 8;
+    var one: f64 = 1.0;
+    var two: f64 = 2.0;
+    var r: f64 = f32_to(f16_to(load16(q)));
+    var g: f64 = f32_to(f16_to(load16(q + 2)));
+    var u: f64 = f32_to(f16_to(load16(q + 4)));
+    if (_sr_abs64(r - (a + one) / two) > off) { return 0; }
+    if (_sr_abs64(g - (b + one) / two) > off) { return 0; }
+    if (_sr_abs64(u - (c + one) / two) > off) { return 0; }
+    return load16(q + 6) == 0x3C00;
+}
+
+# How light the 64 × 64 rgba16float occlusion picture at target has the floor of mo_normal_scenes' room, where it is
+# open and at the foot of the wall, on the average: f64 at open and at foot.
+fn mo_floor(target, open, foot) {
+    var pic = fl_alloc(32768);
+    gpu_render_target_read(_mo_ctx, target, pic, 32768);
+    var sum: f64[2];
+    sum[0] = 0.0;
+    sum[1] = 0.0;
+    var n: i64[2];
+    n[0] = 0;
+    n[1] = 0;
+    var r = 33;
+    while (r < 64) {
+        # Row r looks down by (r + ½)/32 − 1 for each metre away: it sees the floor that far off, or the wall.
+        var down: f64 = (f64_from(r) + 0.5) / 32.0 - 1.0;
+        var away: f64 = 1.0 / down;
+        var k = 0 - 1;
+        if (away < 3.2) { k = 0; }
+        if (away > 3.75 && away < 4.0) { k = 1; }
+        var c = 8;
+        while (c < 56 && k >= 0) {
+            sum[k] = sum[k] + f32_to(f16_to(load16(pic + (r * 64 + c) * 8)));
+            n[k] = n[k] + 1;
+            c = c + 1;
+        }
+        r = r + 1;
+    }
+    fl_free(pic);
+    var a: f64 = sum[0] / f64_from(n[0]);
+    var b: f64 = sum[1] / f64_from(n[1]);
+    print("    the open floor and the foot of the wall, thousandths: ", 58);
+    print_num(f64_to(a * 1000.0));
+    print(", ", 2);
+    print_num(f64_to(b * 1000.0));
+    println("");
+    store64(open, load64(&a));
+    store64(foot, load64(&b));
+    return 0;
+}
+
+# The normals and depths for SSAO (src/normal_pipeline.cyr, 2.3.0): which way each surface faces, as the camera has it,
+# and what SSAO makes of them.
+fn mo_normal_scenes() {
+    var ctx = _mo_ctx;
+    var p = _mo_p;
+    var one = 0x3F800000;
+    var none = 0 - 1;
+    var d: u8[256];
+    var got: u8[2048];
+    var deep: u8[1024];
+    test_group("cyrius: class G, normals: a surface, its back, a bent one, one with bumps, one cut out");
+    var nt, np = SrNormalPipeline_new(ctx, p);
+    var fb = SrHdrFramebuffer_new(ctx, 16, 16);
+    var db = SrDepthBuffer_new(ctx, 16, 16);
+    assert(is_ok(nt) == 1 && fb != 0 && db != 0, "a normal pipeline and its targets");
+    if (is_ok(nt) != 1) { return 0; }
+    # A camera that looks along −x: its right is −z, up is y, and x comes to the eye. (x, y, z) is (−z, y, x) to it.
+    var view: u8[64];
+    memset(&view, 0, 64);
+    store32(&view + 8, one);
+    store32(&view + 20, one);
+    store32(&view + 32, 0xBF800000);
+    store32(&view + 60, one);
+    var px: u8[8];
+    store32(&px, 0x7F000000);
+    store32(&px + 4, 0x80000000);
+    var leaf = mo_texture(&px, 2, 1);
+    store32(&px, 0xFF8080FF);                      # a bump that leans the whole way along u: (1, 0, 0) and a 255th
+    var bump = mo_texture(&px, 1, 0);
+    var plain = mo_glow(0, 0, 0, SR_ALPHA_MODE_OPAQUE, one, 0, 0);
+    var both = mo_glow(0, 0, 0, SR_ALPHA_MODE_OPAQUE, one, 0, 1);
+    var cut = mo_glow(0, 0, 0, SR_ALPHA_MODE_MASK, one, leaf, 0);
+    var u: u8[64];
+    SrModelMaterialUniforms_default(&u);
+    var pics: i64[5];
+    memset(&pics, 0, 40);
+    pics[2] = bump;
+    var bt, bumpy = SrModelMaterial_new(p, ctx, &u, &pics, 0);
+    mo_normal(0, 0x3F19999A, 0x3F4CCCCD);          # (0, 0.6, 0.8)
+    var flat = mo_quad(0, 0, 4, 4, 4, 0, 0, 0);
+    var away = mo_quad(0, 0, 4, 4, 2, 1, 0, 0);
+    mo_bones(0, 0, one, 0);
+    var arm = mo_quad(0, 0, 4, 4, 4, 0, 0, 1);
+    mo_normal(0, 0, one);
+    var wall = mo_quad(0, 0, 4, 4, 4, 0, 0, 0);
+    var behind = mo_quad(0, 0, 4, 4, 6, 0, 0, 0);
+    assert(mo_camera(0, 0, 0) == 0 && mo_camera(1, 5, 0) == 0 && mo_camera(2, 10, 0) == 0 && mo_camera(3, 0, 5) == 0 &&
+      mo_camera(4, 5, 5) == 0, "five slots");
+    var js: u8[8208];
+    SrJointUniforms_default(&js);
+    store32(&js, one);
+    store32(&js + 16 + 40, 0x40800000);            # 4 times as deep, about depth ½
+    store32(&js + 16 + 56, 0xBFC00000);
+    assert_eq(SrModelPipeline_update_figure_at(p, ctx, 6, &js), 0, "a joint that stretches along z");
+    mo_draw(&d, 0, flat, plain, 0, none);
+    mo_draw(&d, 1, away, both, 1, none);
+    mo_draw(&d, 2, arm, plain, 2, 6);
+    mo_draw(&d, 3, wall, bumpy, 3, none);
+    mo_draw(&d, 4, wall, cut, 4, none);
+    mo_draw(&d, 5, behind, plain, 0, none);
+    assert_eq(SrNormalPipeline_render(np, ctx, &view, fb, db, &d, 6), 0, "drawn, and last one behind the first");
+    assert_eq(gpu_render_target_read(ctx, load64(fb), &got, 2048), 0, "read back");
+    assert_eq(gpu_render_target_read(ctx, load64(db), &deep, 1024), 0, "and the depths");
+    var bad = 0;
+    var i = 0;
+    while (i < 256) {
+        var x = i % 16;
+        var y = i / 16;
+        var z: f64 = 1.0;                          # nothing: a normal to the eye, the largest depth
+        var ok = 0;
+        if (x < 4 && y < 4) {
+            ok = mo_faces(&got, x, y, 0.0 - 0.8, 0.6, 0.0, 0.0006);
+            z = 0.5;
+        } elif (x >= 5 && x < 9 && y < 4) {
+            ok = mo_faces(&got, x, y, 0.8, 0.0 - 0.6, 0.0, 0.0006);
+            z = 0.25;
+        } elif (x >= 10 && x < 14 && y < 4) {
+            # (0, 0.6, 0.8 / 4), made a unit.
+            ok = mo_faces(&got, x, y, 0.0 - 0.31622776601683794, 0.9486832980505138, 0.0, 0.0006);
+            z = 0.5;
+        } elif (x < 4 && y >= 5 && y < 9) {
+            ok = mo_faces(&got, x, y, 0.0, 0.0, 1.0, 0.003);
+            z = 0.5;
+        } elif (x >= 7 && x < 9 && y >= 5 && y < 9) {
+            ok = mo_faces(&got, x, y, 0.0 - 1.0, 0.0, 0.0, 0.0006);
+            z = 0.5;
+        } else {
+            ok = mo_faces(&got, x, y, 0.0, 0.0, 1.0, 0.0);
+        }
+        var zd: f64 = f32_to(load32(&deep + i * 4));
+        if (_sr_abs64(zd - z) > 0.00000095367431640625) { ok = 0; }
+        if (ok == 0) { bad = bad + 1; }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "all 256 pixels, their normals and their depths");
+    assert_eq(SrNormalPipeline_render(np, ctx, &view, fb, db, mo_draw(&d, 0, flat, plain, 64, none), 1), SR_ERR_OTHER,
+      "slot 64 refused");
+    assert(gs_clean() == 1, "no error");
+
+    test_group("cyrius: class G, SSAO of a floor and a wall on it, from these normals");
+    # The camera stands at 0 and looks along −z, 90 degrees wide. The floor is 1 below it, the wall 4 away.
+    var su: u8[144];
+    SrSsaoUniforms_new(0x3F000000, 0x3CCCCCCD, one, 64, &su);
+    var near: f64 = 0.5;
+    var far: f64 = 32.0;
+    sr_perspective_90(f32_from(near), f32_from(far), &su + 16);
+    var a: f64 = f32_to(load32(&su + 16 + 40));
+    var b: f64 = f32_to(load32(&su + 16 + 56));
+    var unit: f64 = 1.0;
+    memset(&su + 80, 0, 64);
+    store32(&su + 80, load32(&su + 16));
+    store32(&su + 80 + 20, load32(&su + 16 + 20));
+    store32(&su + 80 + 44, f32_from(unit / b));
+    store32(&su + 80 + 56, 0xBF800000);
+    store32(&su + 80 + 60, f32_from(a / b));
+    var cam: u8[192];
+    SrCameraUniforms_default(&cam);
+    memcpy(&cam, &su + 16, 64);
+    assert_eq(SrModelPipeline_update_camera_at(p, ctx, 0, &cam), 0, "the camera");
+    var v: u8[384];
+    var ix: u8[48];
+    memset(&v, 0, 384);
+    i = 0;
+    while (i < 8) {
+        var q = &v + i * 48;
+        var right = (i & 3) == 1 || (i & 3) == 2;
+        var second = (i & 3) >= 2;
+        var qx: f64 = 0.0 - 40.0;
+        if (right == 1) { qx = 40.0; }
+        var qy: f64 = 0.0 - 1.0;
+        var qz: f64 = 0.0 - 0.6;
+        if (i < 4) {
+            if (second == 1) { qz = 0.0 - 30.0; }
+            store32(q + 16, one);
+        } else {
+            qz = 0.0 - 4.0;
+            if (second == 1) { qy = 0.5; }
+            store32(q + 20, one);
+        }
+        store32(q, f32_from(qx));
+        store32(q + 4, f32_from(qy));
+        store32(q + 8, f32_from(qz));
+        store32(q + 44, one);
+        i = i + 1;
+    }
+    i = 0;
+    while (i < 12) {
+        store32(&ix + i * 4, (0x030200020100 >> (i % 6 * 8) & 0xFF) + i / 6 * 4);
+        i = i + 1;
+    }
+    var room = SrMesh_new(ctx, &v, 8, &ix, 12);
+    var big = SrHdrFramebuffer_new(ctx, 64, 64);
+    var bigd = SrDepthBuffer_new(ctx, 64, 64);
+    assert_eq(SrNormalPipeline_render(np, ctx, SR_IDENTITY_MAT4, big, bigd, mo_draw(&d, 0, room, plain, 0, none), 1), 0,
+      "the room");
+    var smp = gpu_sampler_object_create(ctx, GPU_FILTER_NEAREST, GPU_ADDRESS_CLAMP, GPU_COMPARE_NONE);
+    var at, ao = SrSsaoPipeline_new(ctx, MABDA_TEXFMT_RGBA16F);
+    var gt, group = SrSsaoPipeline_create_bind_group(ao, ctx, load64(bigd), smp, load64(big), smp);
+    var out = gpu_render_target_create(ctx, 64, 64, MABDA_TEXFMT_RGBA16F, 1);
+    assert(is_ok(at) == 1 && is_ok(gt) == 1 && out != 0, "SSAO");
+    assert_eq(SrSsaoPipeline_update_uniforms(ao, ctx, &su), 0, "its uniforms");
+    assert_eq(SrSsaoPipeline_render(ao, ctx, out, group), 0, "rendered");
+    var open: f64 = 0.0;
+    var foot: f64 = 0.0;
+    mo_floor(out, &open, &foot);
+    assert(open > 0.97, "an open floor is as light as can be, but for the grain");
+    assert(foot < 0.85, "and darker at the foot of the wall");
+    # The same depths with normals that all look at the eye, as a picture without draws has them.
+    assert_eq(SrNormalPipeline_render(np, ctx, SR_IDENTITY_MAT4, big, db, &d, 0), SR_ERR_OTHER, "targets of two sizes");
+    gpu_error_clear();
+    var spare = SrDepthBuffer_new(ctx, 64, 64);
+    assert_eq(SrNormalPipeline_render(np, ctx, SR_IDENTITY_MAT4, big, spare, &d, 0), 0, "no draws");
+    assert_eq(SrSsaoPipeline_render(ao, ctx, out, group), 0, "rendered");
+    var wrong: f64 = 0.0;
+    mo_floor(out, &wrong, &foot);
+    assert(wrong < open - 0.05, "then the floor shades itself");
+    SrDepthBuffer_drop(ctx, spare);
+    assert_eq(mo_camera(0, 0, 0), 0, "slot 0 as it was");
+    SrNormalPipeline_drop(ctx, np);
+    SrSsaoPipeline_drop(ctx, ao);
+    SrMesh_drop(ctx, room);
+    SrHdrFramebuffer_drop(ctx, big);
+    SrDepthBuffer_drop(ctx, bigd);
+    SrHdrFramebuffer_drop(ctx, fb);
+    SrDepthBuffer_drop(ctx, db);
+    SrModelMaterial_drop(ctx, bumpy);
     assert(gs_clean() == 1, "no error");
     return 0;
 }
@@ -792,6 +1098,8 @@ fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
     assert(gs_clean() == 1, "no error");
     mo_lit_scenes();
     mo_placed_scenes();
+    mo_cascades();
+    mo_normal_scenes();
     mo_mirror_scenes();
     mo_file_scene();
     SrModelPipeline_drop(ctx, p);

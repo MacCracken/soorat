@@ -84,11 +84,12 @@ fn _sr_em_slice(cells, nx, ny, ox: f64, oy: f64, spacing: f64, y_pos, params, a,
     return _sr_xz_mesh(nx, ny, y_pos & 0xFFFFFFFF, &_sr_xq_edge, &ectx, &_sr_em_color, &ctx, a, out);
 }
 
-# The heatmap mesh of slice (a bijli BjFieldSlice2D) into out (an SrMeshData) from the allocator a: a +Y quad per cell
-# on the XZ plane at height y_pos (f32 bits), the simulation's x along X and its y along Z, coloured by params' mode (an
-# SrEmVisParams): Magnitude by |v| over the largest, Signed by v over the largest |v|, red above zero and blue below. A
-# non-finite value takes the zero colour. Empty when the values don't cover nx · ny (warning). out, or 0 when an
-# allocation fails. Mirrors `field_slice_2d_to_mesh`.
+# The heatmap mesh of slice (a bijli BjFieldSlice2D) into out (an SrMeshData) from the allocator a: a +Y quad around
+# each point of the slice, origin + (ix, iy) · spacing, where an arrow of the same field starts, half a spacing to each
+# side (ADR 0002 #98), on the XZ plane at height y_pos (f32 bits), the simulation's x along X and its y along Z,
+# coloured by params' mode (an SrEmVisParams): Magnitude by |v| over the largest, Signed by v over the largest |v|, red
+# above zero and blue below. A non-finite value takes the zero colour. Empty when the values don't cover nx · ny
+# (warning). out, or 0 when an allocation fails. Mirrors `field_slice_2d_to_mesh`.
 fn sr_field_slice_2d_to_mesh(slice, y_pos, params, a, out) {
     var s: *BjFieldSlice2D = _sr_bj_slice2(slice);
     var dims[16];

@@ -275,6 +275,137 @@ fn gm_draw_d(m, clear_color, load_depth): i64 {
     return SrMeshPipeline_draw(_gm_p, _gm_ctx, &params);
 }
 
+# Reads the target's colours to out (512 bytes a row of 32, 16 rows: 2048), and the depths behind them (another 2048).
+fn gm_take(out) {
+    memset(out, 0x55, 4096);
+    gpu_render_target_read(_gm_ctx, _gm_rt, out, 2048);
+    gpu_render_target_read(_gm_ctx, load64(_gm_depth), out + 2048, 2048);
+    return 0;
+}
+
+# 1 when a and b, each gm_take's, are the same bytes.
+fn gm_alike(a, b): i64 { return memeq(a, b, 4096); }
+
+# A mesh that changes (2.3.0): what it draws after an update is what a mesh made of the same points draws.
+fn gm_changes() {
+    var ctx = _gm_ctx;
+    var v: u8[384];
+    var ix: u8[48];
+    var was: u8[4096];
+    var now: u8[4096];
+    var img: u8[2048];
+    var blue: u8[16];
+    SrColor_new(0, 0, 0x3F800000, 0x3F800000, &blue);
+
+    test_group("cyrius: class G, a mesh whose points change (2.3.0), byte for byte one made of them");
+    _gm_nq = 0;
+    gm_quad(&v, &ix, 0, 5, 3, 17, 13, 2, 1, 0);
+    var made = SrMesh_new(ctx, &v, 4, &ix, 6);
+    assert_eq(gm_draw(made, &blue), 0, "a quad where it was made");
+    gm_take(&was);
+    _gm_nq = 0;
+    gm_quad(&v, &ix, 0, 20, 1, 24, 5, 6, 1, 0);
+    var m = SrMesh_new(ctx, &v, 4, &ix, 6);
+    assert_eq(gm_draw(m, &blue), 0, "another somewhere else");
+    gm_take(&now);
+    assert_eq(gm_alike(&was, &now), 0, "is another picture");
+    _gm_nq = 0;
+    gm_quad(&v, &ix, 0, 5, 3, 17, 13, 2, 1, 0);
+    assert_eq(SrMesh_update(m, ctx, &v, 4), 0, "moved to where the first one is");
+    assert_eq(gm_draw(m, &blue), 0, "drawn");
+    gm_take(&now);
+    assert_eq(gm_alike(&was, &now), 1, "the same picture and the same depths");
+    gm_fill(&img, 512, 0xFFFF0000);
+    gm_model(&img, _GM_W, _GM_H);
+    assert_eq(gm_image_is(_gm_rt, &img), 1, "and the one it should be");
+
+    test_group("cyrius: class G, triangles taken away and given back");
+    assert_eq(SrMesh_update_indices(m, ctx, &ix, 3), 0, "one of the two triangles");
+    assert_eq(gm_draw(m, &blue), 0, "drawn");
+    gm_take(&now);
+    var black = 0;
+    var i = 0;
+    while (i < 512) {
+        if ((load32(&now + i * 4) & 0xFFFFFFFF) == 0xFF000000) { black = black + 1; }
+        i = i + 1;
+    }
+    assert(black > 40 && black < 80, "about half of the quad's 120 pixels");
+    assert_eq(SrMesh_update_indices(m, ctx, &ix, 0), 0, "none");
+    assert_eq(gm_draw(m, &blue), 0, "drawn");
+    gm_fill(&img, 512, 0xFFFF0000);
+    assert_eq(gm_image_is(_gm_rt, &img), 1, "nothing but the clear");
+    assert_eq(SrMesh_update_indices(m, ctx, &ix, 6), 0, "both again");
+    assert_eq(gm_draw(m, &blue), 0, "drawn");
+    gm_take(&now);
+    assert_eq(gm_alike(&was, &now), 1, "the first picture");
+
+    test_group("cyrius: what is refused changes nothing");
+    var vb = load64(m);
+    var ib = load64(m + 8);
+    var big: u8[384];
+    memset(&big, 0, 384);
+    assert_eq(SrMesh_update(m, ctx, &big, 5), SR_ERR_OTHER, "5 vertices in a mesh of 4");
+    assert_eq(SrMesh_update_indices(m, ctx, &big, 7), SR_ERR_OTHER, "7 indices in a mesh of 6");
+    assert_eq(gm_draw(m, &blue), 0, "drawn");
+    gm_take(&now);
+    assert_eq(gm_alike(&was, &now), 1, "the first picture");
+    assert(gm_clean() == 1, "and mabda never asked");
+
+    test_group("cyrius: 1,000 updates, the same two buffers");
+    var bad = 0;
+    i = 0;
+    while (i < 1000) {
+        _gm_nq = 0;
+        gm_quad(&v, &ix, 0, i % 20, i % 7, i % 20 + 8, i % 7 + 6, 1 + i % 6, 1, 0);
+        bad = bad + SrMesh_update(m, ctx, &v, 4) + SrMesh_update_indices(m, ctx, &ix, 6);
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "all taken");
+    assert(load64(m) == vb && load64(m + 8) == ib, "the same buffers");
+    assert_eq(gm_draw(m, &blue), 0, "drawn");
+    gm_fill(&img, 512, 0xFFFF0000);
+    gm_model(&img, _GM_W, _GM_H);
+    assert_eq(gm_image_is(_gm_rt, &img), 1, "the last of them");
+
+    test_group("cyrius: SrMesh_new_room, and an update that counts for what was recorded before it");
+    var r = SrMesh_new_room(ctx, 8, 12);
+    assert(r != 0 && load64(r) != 0 && load64(r + 8) != 0, "room for two quads");
+    assert_eq(gm_draw(r, &blue), 0, "drawn empty");
+    gm_fill(&img, 512, 0xFFFF0000);
+    assert_eq(gm_image_is(_gm_rt, &img), 1, "nothing but the clear");
+    _gm_nq = 0;
+    gm_quad(&v, &ix, 0, 2, 2, 10, 10, 4, 1, 0);
+    gm_quad(&v, &ix, 1, 14, 4, 30, 14, 6, 1, 0);
+    assert_eq(SrMesh_update(r, ctx, &v, 8), 0, "its 8 vertices");
+    assert_eq(SrMesh_update_indices(r, ctx, &ix, 12), 0, "its 12 indices");
+    assert_eq(gm_draw(r, &blue), 0, "drawn full");
+    gm_fill(&img, 512, 0xFFFF0000);
+    gm_model(&img, _GM_W, _GM_H);
+    assert_eq(gm_image_is(_gm_rt, &img), 1, "both quads");
+    assert_eq(SrMesh_update(r, ctx, &v, 9), SR_ERR_OTHER, "a ninth vertex refused");
+    var pd = gpu_pass_desc_new();
+    var blue64: u8[32];
+    SrColor_to_wgpu(&blue, &blue64);
+    gpu_pass_desc_color(pd, _gm_rt, GPU_LOAD_CLEAR, &blue64);
+    gpu_pass_desc_depth(pd, load64(_gm_depth), GPU_LOAD_CLEAR, 0x3FF0000000000000);
+    var pass = gpu_render_pass_begin_desc(ctx, pd);
+    assert_eq(SrMeshPipeline_draw_into_pass(_gm_p, ctx, pass, r, _gm_mat, _gm_shadow, _gm_ibl), 0, "recorded");
+    _gm_nq = 0;
+    gm_quad(&v, &ix, 0, 12, 0, 16, 9, 4, 1, 0);
+    gm_quad(&v, &ix, 1, 18, 7, 26, 15, 6, 1, 0);
+    assert_eq(SrMesh_update(r, ctx, &v, 8), 0, "then changed");
+    assert_eq(gpu_render_pass_end(ctx, pass), 0, "then submitted");
+    gm_fill(&img, 512, 0xFFFF0000);
+    gm_model(&img, _GM_W, _GM_H);
+    assert_eq(gm_image_is(_gm_rt, &img), 1, "drawn with the later points, as the comment says");
+    gpu_pass_desc_free(pd);
+    assert(gm_clean() == 1, "no error");
+    SrMesh_drop(ctx, r);
+    SrMesh_drop(ctx, m);
+    SrMesh_drop(ctx, made);
+    return 0;
+}
+
 # The scenes.
 fn gm_scenes() {
     var ctx = _gm_ctx;
@@ -487,6 +618,8 @@ fn gm_scenes() {
     assert_eq(SrMeshPipeline_update_lights_at(_gm_p, ctx, 0 - 1, &lights), SR_ERR_OTHER, "lights slot -1 refused");
     assert_eq(SrMeshPipeline_update_shadow_pass_at(_gm_p, ctx, 64, &sp), SR_ERR_OTHER, "shadow slot 64 refused");
     assert(gm_clean() == 1, "no error");
+
+    gm_changes();
 
     test_group("cyrius: create_terrain_mesh uploads exactly the generated vertices and indices");
     var ta = arena_allocator_growable(1 << 16);

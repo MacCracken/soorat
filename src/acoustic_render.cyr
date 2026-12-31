@@ -1778,8 +1778,9 @@ fn _sr_pm_color(ctx, ix, iz, out) {
 }
 
 # The mesh of slice y_index of pressure (a goonj PressureMap) into out (an SrMeshData) from the allocator a: a +Y
-# quad per cell of the XZ plane at origin.y + y_index · spacing, its edges origin + i·spacing from goonj's f64 values
-# (each exact, rounded once: src/viz.cyr's _sr_xq_edge), coloured by params' mode (an SrAcousticVisParams):
+# quad around each point, (origin.x + ix · spacing, origin.z + iz · spacing), half a spacing to each side (ADR 0002
+# #98), at the height origin.y + y_index · spacing, from goonj's f64 values (each edge exact, rounded once:
+# src/viz.cyr's _sr_xq_edge), coloured by params' mode (an SrAcousticVisParams):
 # Pressure and Energy normalize over the slice's finite min … max, SignedPressure is centred on zero, and a
 # non-finite value takes the zero colour. Empty when the grid is empty, y_index is out of range, or the values don't
 # cover nx · ny · nz (warning). out, or 0 when an allocation fails. Mirrors `pressure_map_slice`.

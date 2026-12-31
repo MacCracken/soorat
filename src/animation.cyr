@@ -2450,7 +2450,11 @@ fn _sr_lerp_inside(va: f64, vb: f64, tv: f64, ta: f64, tb: f64): i64 {
     var df: f64 = tb - ta;
     var q: f64 = sf / df;
     var r = f32_from(q);
-    var ap: f64 = ((_sr_abs64(p1) + _sr_abs64(p2)) + _sr_abs64(p3)) + _sr_abs64(p4);
+    var a1: f64 = _sr_abs64(p1);                       # each its bits: typed before any sum
+    var a2: f64 = _sr_abs64(p2);
+    var a3: f64 = _sr_abs64(p3);
+    var a4: f64 = _sr_abs64(p4);
+    var ap: f64 = ((a1 + a2) + a3) + a4;
     var adf: f64 = _sr_abs64(df);
     var aq: f64 = _sr_abs64(q);
     var e: f64 = ((ap / adf) + aq) * _SR_VIZ_SLACK;

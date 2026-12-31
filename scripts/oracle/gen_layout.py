@@ -24,6 +24,7 @@ every size and offset against the model. The written files:
 Stdlib only.
 """
 import os
+import re
 import sys
 
 ROOT = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else ".")
@@ -61,6 +62,10 @@ TABLE = [
      [("base_color_factor", "SrV4", 0), ("emissive_factor", "SrV3", 0), ("alpha_cutoff", "f32", 0),
       ("metallic", "f32", 0), ("roughness", "f32", 0), ("normal_scale", "f32", 0), ("occlusion_strength", "f32", 0),
       ("alpha_mode", "u32", 0), ("_pad0", "f32", 0), ("_pad1", "f32", 0), ("_pad2", "f32", 0)]),
+    ("HairLook", None,
+     [("root_color", "SrV3", 0), ("variation", "f32", 0), ("tip_color", "SrV3", 0), ("fade", "f32", 0),
+      ("shine_color", "SrV3", 0), ("shine", "f32", 0), ("hardness", "f32", 0), ("hairs", "u32", 0),
+      ("points", "u32", 0), ("_pad0", "f32", 0)]),
     ("SsaoUniforms", "ssao", [("params", "SrV4", 0), ("projection", "SrM4", 0), ("inv_projection", "SrM4", 0)]),
     ("CameraUniforms", "mesh_pipeline",
      [("view_proj", "SrM4", 0), ("model", "SrM4", 0), ("camera_pos", "SrV4", 0), ("normal_matrix_0", "SrV4", 0),
@@ -83,14 +88,14 @@ TABLE = [
 SIZES = {"f32": 4, "u32": 4}
 
 # The types soorat added to Rust's: their ADR 0002 rows.
-CYRIUS_ONLY = {"ModelMaterialUniforms": 90, "ColorGrading": 91}
+CYRIUS_ONLY = {"ModelMaterialUniforms": 90, "ColorGrading": 91, "HairLook": 95}
 
 # ── The correct layout (ADR 0003): WGSL's memory layout, and the vertex formats ─────────────────────────────────────
 
 # The shader structs each uniform or storage type is bound to: (shader file, struct) → its members (name, WGSL type),
-# copied from the shaders (shaders/*.wgsl, rust-old/src's until M6 ports each; checked against them). LightUniforms
-# and CascadeUniforms are bound by no shader there: their members are their Rust fields' WGSL types ([f32; 4] a
-# vec4<f32>, [f32; 16] a mat4x4<f32>, [[f32; 16]; 4] an array<mat4x4<f32>, 4>), file None.
+# copied from the shaders (shaders/*.wgsl, rust-old/src's until M6 ports each; checked against them). LightUniforms is
+# bound by no shader there: its members are its Rust fields' WGSL types ([f32; 4] a vec4<f32>, [f32; 16] a mat4x4<f32>),
+# file None.
 SHADER_STRUCTS = {
     ("gpu_particles.wgsl", "Particle"): [("position", "vec4<f32>"), ("velocity", "vec4<f32>"), ("color", "vec4<f32>")],
     ("gpu_particles.wgsl", "SimParams"): [("delta_time", "f32"), ("gravity_y", "f32"), ("damping", "f32"),
@@ -111,6 +116,9 @@ SHADER_STRUCTS = {
                                          ("alpha_cutoff", "f32"), ("metallic", "f32"), ("roughness", "f32"),
                                          ("normal_scale", "f32"), ("occlusion_strength", "f32"), ("alpha_mode", "u32"),
                                          ("_pad0", "f32"), ("_pad1", "f32"), ("_pad2", "f32")],
+    ("hair.wgsl", "HairLook"): [("root_color", "vec3<f32>"), ("variation", "f32"), ("tip_color", "vec3<f32>"),
+                                ("fade", "f32"), ("shine_color", "vec3<f32>"), ("shine", "f32"), ("hardness", "f32"),
+                                ("hairs", "u32"), ("points", "u32"), ("_pad0", "f32")],
     ("model.wgsl", "JointUniforms"): [("joint_count", "vec4<f32>"), ("joints", "array<mat4x4<f32>, 128>")],
     ("ssao.wgsl", "SsaoUniforms"): [("params", "vec4<f32>"), ("projection", "mat4x4<f32>"),
                                     ("inv_projection", "mat4x4<f32>")],
@@ -121,7 +129,7 @@ SHADER_STRUCTS = {
                               ("light_color", "vec4<f32>"), ("light_view_proj", "mat4x4<f32>")],
     ("pbr.wgsl", "ShadowUniforms"): [("light_view_proj", "mat4x4<f32>"), ("shadow_map_size", "vec4<f32>")],
     ("shadow.wgsl", "ShadowUniforms"): [("light_view_proj", "mat4x4<f32>"), ("model", "mat4x4<f32>")],
-    (None, "CascadeUniforms"): [("splits", "vec4<f32>"), ("matrices", "array<mat4x4<f32>, 4>")],
+    ("pbr.wgsl", "CascadeUniforms"): [("splits", "vec4<f32>"), ("matrices", "array<mat4x4<f32>, 4>")],
 }
 
 # Each vertex type's attributes in shader-location order, (field, WebGPU format, attribute count), and the shader
@@ -154,12 +162,13 @@ MODEL = {
     "LightArrayUniforms": ("uniform", ("pbr.wgsl", "LightArrayUniforms")),
     "MaterialUniforms": ("uniform", ("pbr.wgsl", "MaterialUniforms")),
     "ModelMaterialUniforms": ("uniform", ("model.wgsl", "MaterialUniforms")),
+    "HairLook": ("uniform", ("hair.wgsl", "HairLook")),
     "SsaoUniforms": ("uniform", ("ssao.wgsl", "SsaoUniforms")),
     "CameraUniforms": ("uniform", ("pbr.wgsl", "CameraUniforms")),
     "LightUniforms": ("uniform", (None, "LightUniforms")),
     "ShadowPassUniforms": ("uniform", ("pbr.wgsl", "ShadowUniforms")),
     "ShadowUniforms": ("uniform", ("shadow.wgsl", "ShadowUniforms")),
-    "CascadeUniforms": ("uniform", (None, "CascadeUniforms")),
+    "CascadeUniforms": ("uniform", ("pbr.wgsl", "CascadeUniforms")),
     "Vertex2D": ("vertex", None),
     "Vertex3D": ("vertex", None),
     "SkinnedVertex3D": ("vertex", None),
@@ -243,6 +252,33 @@ def vertex_layout(name, problems):
         offs.append(at)
         at += FORMAT_SIZE[fmt] * n
     return _round_up(4, at), offs
+
+
+# What several shaders share is one text in all of them (WGSL has no include): the first's is what the others must have.
+SHARED = [
+    (("pbr.wgsl", "model.wgsl"),
+     ("struct CascadeUniforms", "fn sample_cascade", "fn sample_cascades", "fn first_shadow", "fn distribution_ggx",
+      "fn geometry_schlick_ggx", "fn geometry_smith", "fn fresnel_schlick", "fn fresnel_schlick_roughness")),
+    (("pbr.wgsl", "hair.wgsl"), ("struct CascadeUniforms", "struct GpuLight", "struct LightArrayUniforms",
+                                 "struct ShadowUniforms")),
+]
+
+
+def shared_problems(shaders):
+    """The functions and structs of SHARED whose text (its comments aside) isn't the first shader's."""
+    def text(file, name):
+        with open(os.path.join(shaders, file), encoding="utf-8") as f:
+            body = "\n".join(ln.split("//")[0].rstrip() for ln in f)
+        at = re.search(rf"^{name}\b.*?^}}", body, re.M | re.S)
+        return at and re.sub(r"\n+", "\n", at.group(0))
+    out = []
+    for files, names in SHARED:
+        for name in names:
+            first = text(files[0], name)
+            if first is None:
+                out.append(f"{files[0]}: no {name}")
+            out += [f"{f}: {name} isn't {files[0]}'s" for f in files[1:] if text(f, name) != first]
+    return out
 
 
 def _wgsl_members(path, struct):
@@ -417,7 +453,7 @@ def first_scalar(t):
 
 def check_table():
     rows, problems = model_rows()
-    problems += self_test() + check_shaders()
+    problems += self_test() + check_shaders() + shared_problems(os.path.join(ROOT, "shaders"))
     rows = {k: (v[0], v[1]) for k, v in rows.items()}
     names = [t for t, _m, _f in TABLE]
     if sorted(names) != sorted(rows):

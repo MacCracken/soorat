@@ -207,6 +207,35 @@ fn _lp_ModelMaterialUniforms(out): i64 {
     return 11;
 }
 
+# Measures `SrHairLook`.
+fn _lp_HairLook(out): i64 {
+    var t: SrHairLook;
+    var base = &t;
+    memset(base, 0, sizeof(SrHairLook));
+    t.root_color.x = _lp_mk(1);
+    t.variation = _lp_mk(2);
+    t.tip_color.x = _lp_mk(3);
+    t.fade = _lp_mk(4);
+    t.shine_color.x = _lp_mk(5);
+    t.shine = _lp_mk(6);
+    t.hardness = _lp_mk(7);
+    t.hairs = 1007;
+    t.points = 1008;
+    t._pad0 = _lp_mk(10);
+    store64(out, sizeof(SrHairLook));
+    store64(out + 8, _lp_find(base, sizeof(SrHairLook), _lp_mk(1)));
+    store64(out + 16, _lp_find(base, sizeof(SrHairLook), _lp_mk(2)));
+    store64(out + 24, _lp_find(base, sizeof(SrHairLook), _lp_mk(3)));
+    store64(out + 32, _lp_find(base, sizeof(SrHairLook), _lp_mk(4)));
+    store64(out + 40, _lp_find(base, sizeof(SrHairLook), _lp_mk(5)));
+    store64(out + 48, _lp_find(base, sizeof(SrHairLook), _lp_mk(6)));
+    store64(out + 56, _lp_find(base, sizeof(SrHairLook), _lp_mk(7)));
+    store64(out + 64, _lp_find(base, sizeof(SrHairLook), 1007));
+    store64(out + 72, _lp_find(base, sizeof(SrHairLook), 1008));
+    store64(out + 80, _lp_find(base, sizeof(SrHairLook), _lp_mk(10)));
+    return 10;
+}
+
 # Measures `SrSsaoUniforms`.
 fn _lp_SsaoUniforms(out): i64 {
     var t: SrSsaoUniforms;
@@ -381,6 +410,7 @@ fn _lp_measure(fp, fl, out): i64 {
     if (_lp_name_is(fp, fl, "layout::LightArrayUniforms") == 1) { return _lp_LightArrayUniforms(out); }
     if (_lp_name_is(fp, fl, "layout::MaterialUniforms") == 1) { return _lp_MaterialUniforms(out); }
     if (_lp_name_is(fp, fl, "layout::ModelMaterialUniforms") == 1) { return _lp_ModelMaterialUniforms(out); }
+    if (_lp_name_is(fp, fl, "layout::HairLook") == 1) { return _lp_HairLook(out); }
     if (_lp_name_is(fp, fl, "layout::SsaoUniforms") == 1) { return _lp_SsaoUniforms(out); }
     if (_lp_name_is(fp, fl, "layout::CameraUniforms") == 1) { return _lp_CameraUniforms(out); }
     if (_lp_name_is(fp, fl, "layout::LightUniforms") == 1) { return _lp_LightUniforms(out); }

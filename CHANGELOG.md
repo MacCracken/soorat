@@ -5,6 +5,74 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.0] - 2026-12-30
+
+Hair, and meshes whose points change, both at tawami's request; and what was left of Rust 1.1.0's backlog: shadow
+cascades that the shaders read, reflections filtered as rough surfaces need them, the normals SSAO asks for, and heat maps
+that lie on their points. One repair matters to a game: **a mirrored model that was also turned or stretched could be drawn
+inside out**. No signature and no default changes. The toolchain and the dependency versions are 2.2.0's.
+
+### Added
+- **Hair** (every profile with the GPU half; tawami's request,
+  [archived](docs/development/issues/archived/2026-12-30-draw-strands-of-hair.md)): `SrHairPipeline` draws rows of points,
+  each x, y, z and how broad the hair is there, as ribbons that face whoever looks. tawami's `tawami_hair_drawn` writes
+  such rows. `SrHair_new` makes room for a head once, `SrHair_update` writes it anew in each frame, `SrHairLook` says how
+  it looks. ADR 0002 #95.
+  - Hairs thinner than a pixel, the usual case, keep just as much of it as they are broad, by a pattern along the hair:
+    nothing has to be sorted, and nothing flickers when a hair moves sideways.
+  - The light of hair by Kajiya and Kay (1989): a colour at the root and one at the end, a shine, and a difference from
+    hair to hair. The lights, the shadow map, the cascades and the light from all sides are `SrModelPipeline`'s, and the
+    bind groups made for one fit the other.
+  - Hair throws shadows, and light fades in it with the depth instead of stopping at the first hair.
+- **Passes with four samples in each pixel**, for smooth edges on models and hair: `SrHdrFramebuffer_new_samples`,
+  `SrDepthBuffer_new_samples`, `SrModelPipeline_new_samples`, and the last argument of `SrHairPipeline_new`.
+- **A mesh whose points change** (tawami's request,
+  [archived](docs/development/issues/archived/2026-12-30-change-the-points-of-a-mesh.md)): `SrMesh_new_room`,
+  `SrMesh_update` and `SrMesh_update_indices` write new vertices and triangles into the buffers there are, also those of
+  meshes that bones bend. More than there is room for is refused. ADR 0002 #93.
+- **Shadow cascades** (`SrMeshPipeline_update_cascades`, `SrModelPipeline_update_cascades`,
+  `SrHairPipeline_update_cascades`): fine shadows near the camera and coarser ones further off, from the
+  `SrCascadedShadowMap` that was there and that no shader read. ADR 0002 #94.
+- **Reflections of rough surfaces, and the light on matt ones**: `SrEnvironmentMap_prefiltered` and
+  `SrEnvironmentMap_irradiance` make the two maps of `SrIblBindGroup_new` from one environment, by GGX and by the cosine,
+  over all of the sky and across the cube's edges. Before, a rough surface showed plain averages of single faces. A game
+  that gives the environment itself for both can now do without that. ADR 0002 #97.
+- **The normals for SSAO**: `SrNormalPipeline` draws what `SrModelPipeline` draws as normals and depths. With them an open
+  floor keeps 99 % of its light and the foot of a wall 71 %; without, the open floor had 71 % as well. ADR 0002 #96.
+
+### Changed
+- **Heat maps lie on their points.** A value that ushma, goonj or bijli took at a point now colours the square around it,
+  and no longer the one that begins there. So `sr_thermal_grid_to_mesh`, `sr_pressure_map_slice` and
+  `sr_field_slice_2d_to_mesh` and `_3d_` give meshes that lie half a cell nearer to the origin, and arrows and lines of the
+  same data start in the middle of their patches. `sr_xz_heatmap_mesh`, whose grid is given by cells, is as it was.
+  ADR 0002 #98.
+- `SrMesh`, `SrDepthBuffer`, `SrHdrFramebuffer`, `SrMeshPipeline` and `SrModelPipeline` are longer: what is new comes after
+  the fields they had. Records that soorat's own functions make, as all of these should be, are right by themselves.
+
+### Fixed
+- **A mirrored model is drawn from its right side.** `SrModelPipeline` says by the matrix whether a model is mirrored.
+  Its bound for rounding errors multiplied bit patterns instead of numbers, so that it was garbage for all but the
+  simplest matrices: of 1,700 turned models 347 got the wrong answer, about two in five of the mirrored ones, and of
+  those that are mirrored and stretched along the axes one in four. They were seen inside out, in the colours and in the
+  shadows. A plain mirror of 1 and −1 was right, which is all that was tested. Since 2.1.2.
+- The same slip in the animation sampler's fast path for positions and sizes: it was never taken. The results were
+  right (none differs in 3 million), but slow (below).
+
+### Performance
+Measured on the development machine (a Ryzen 7 5800H and its built-in Radeon), the best of several runs:
+- `animation/sample_translation_64x32` (new): 79 → 12 µs (−85 %).
+- Hair: 10,000 of 17 points each at 1080p, with their shadows, cost about 5 ms from a metre away and 10 with four samples;
+  4 and 5 from three metres. Writing them takes 0.8 ms (2.7 MB).
+- `SrEnvironmentMap_prefiltered` of 128 from 128: 0.6 s, once for each environment.
+- **The first recorded run since 2.0.1** (2026-12-30, on an idle machine; 2.2.0's code): every bench but one takes 0.2 to
+  0.86 of what it did. `color_optics/from_temperature` takes twice as long, as prakash rounds it correctly since 2.16.0.
+
+### Tests, CI
+- `scripts/float_operands.py` finds sums and products of f64 that Cyrius takes for whole numbers, as the two above; CI runs
+  it.
+- `gen_layout.py` compares the text that several shaders share.
+- Twenty GPU programs, the newest `tests/gpu_hair.cyr`. The new tests were each tried on shaders broken on purpose.
+
 ## [2.2.0] - 2026-12-30
 
 Colour grading in a frame's last step, electromagnetic fields to look at (the last part of Rust 1.2.0 that was missing),

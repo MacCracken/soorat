@@ -47,6 +47,15 @@ We are porting **away from Rust to Cyrius**.
   paths' bounds at 2^-20, which sends them down the exact paths; a constant written as bits was wrong three times (an
   exponent of 0x27… for 0x37…), so compare such a one with its comment by machine. kiran's `UPSTREAM(L54)` and `(L56)`
   can go when it moves its pin.
+- **2.3.0 (2026-12-30):** CHANGELOG `[2.3.0]`; ADR 0002 #93–#98. New files: `src/hair.cyr`, `src/normal_pipeline.cyr`,
+  `src/prefilter.cyr`, `shaders/hair.wgsl` and `prefilter.wgsl`, `scripts/oracle/gen_hair.py` and `gen_prefilter.py` with
+  their `tests/*_cases.cyr`, `tests/gpu_hair.cyr`, `hair.tcyr`, `prefilter.tcyr`, `tests/cascade_scene.cyr` (shared by
+  three GPU programs) and `scripts/float_operands.py`. Patterns worth keeping: **a new shader's test is tried on the
+  shader broken on purpose**, in copies of the tree, several at a time; two tests had been passing whatever they measured,
+  one through `_sr_abs64(x) / y`, and the search for that found two such lines in the library. To see where a bench spends
+  its time, build it with `CYRIUS_SYMS=file` and give `perf record`'s addresses their names from that file. The cascades'
+  maps are in the pipelines' own group 0 because the shadow group's layout is public. kiran can drop its own write into
+  a mesh's buffer (`card.cyr`) for `SrMesh_update` when it moves its pin.
 - **Rust 1.2.0** (tag `1.2.0`) is frozen in `rust-old/` as the functionality reference.
 - **The Cyrius port (2.0.0) has M0–M8 ported: the CPU track, the GPU core, shadows with image-based lighting, and
   post-processing, particles and screenshots. Part 0 is complete** (2026-12-03). M9 is complete too. The

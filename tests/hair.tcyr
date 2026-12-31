@@ -1,0 +1,134 @@
+# hair.tcyr — the hair pipeline's checks that need no device (src/hair.cyr; Cyrius only, 2.3.0, ADR 0002 #95): the
+# records, the brown look, how much broader a model makes a hair, and that without a device or without memory everything
+# is refused and nothing stays behind. tests/gpu_hair.cyr draws with it on a device.
+
+include "tests/lib.cyr"
+include "src/compute.cyr"
+include "src/texture.cyr"
+include "src/sprite_pipeline.cyr"
+include "src/mesh_pipeline.cyr"
+include "src/shadow.cyr"
+include "src/model_pipeline.cyr"
+include "src/hair.cyr"
+include "tests/support.cyr"
+
+# The matrix of 16 small whole numbers over `under`, given row by row, into out (column by column, f32).
+fn put_rows(out, under, a, b, c, d, e, f, g, h, i) {
+    var v: i64[9];
+    v[0] = a;
+    v[1] = b;
+    v[2] = c;
+    v[3] = d;
+    v[4] = e;
+    v[5] = f;
+    v[6] = g;
+    v[7] = h;
+    v[8] = i;
+    memset(out, 0, 64);
+    var k = 0;
+    while (k < 9) {
+        var x: f64 = f64_from(v[k]) / f64_from(under);
+        store32(out + (k % 3 * 4 + k / 3) * 4, f32_from(x));
+        k = k + 1;
+    }
+    store32(out + 48, 0x42C80000);                 # a move of 100, which changes nothing
+    store32(out + 60, 0x3F800000);
+    return out;
+}
+
+# Runs the checks.
+fn main() {
+    alloc_init();
+    var one = 0x3F800000;
+
+    test_group("records");
+    assert(sizeof(SrHairLook) == 64 && offsetof(SrHairLook, hairs) == _SR_HA_LOOK,
+      "a look, and where its counts begin");
+    assert(sizeof(SrHair) == 48 && sizeof(SrHairDraw) == 16, "hair, a draw");
+    assert(offsetof(SrHairPipeline, depth) == 0 && offsetof(SrHairPipeline, color) == 8 &&
+      offsetof(SrHairPipeline, cast) == 16, "the pipelines, in the order the draws take them");
+    assert_eq(offsetof(SrHairPipeline, no_cascade), sizeof(SrHairPipeline) - 8, "the cascades' two words come last");
+    assert(_SR_HA_CAMERA <= SR_DRAW_SLOT_STRIDE && _SR_HA_CASTER <= SR_DRAW_SLOT_STRIDE, "a slot has room for each");
+    assert(memeq(SR_WGSL_HAIR(), "// Hair shader", 14) == 1, "the shader");
+    assert(sizeof(SrDepthBuffer) == 16, "a depth buffer knows its samples");
+
+    test_group("the brown look");
+    var u: u8[72];
+    memset(&u, 0x5A, 72);
+    assert_eq(SrHairLook_default(&u), &u, "out");
+    var k: *SrHairLook = &u;
+    assert(load32(&u) == 0x3E99999A && load32(&u + 4) == 0x3E2E147B && load32(&u + 8) == 0x3DAE147B,
+      "0.3, 0.17, 0.085");
+    assert_eq(memeq(&u, &u + 16, 12), 1, "the end as the root");
+    assert(load32(&u + 12) == 0x3E19999A && load32(&u + 28) == 0x42B40000, "0.15 from hair to hair; 90 a metre");
+    assert(load32(&u + 32) == one && load32(&u + 36) == 0x3F666666 && load32(&u + 40) == 0x3F4CCCCD, "1, 0.9, 0.8");
+    assert(load32(&u + 44) == 0x3E800000 && load32(&u + 48) == 0x42700000, "a shine of 1/4, hard as 60");
+    assert(load64(&u + 52) == 0 && load32(&u + 60) == 0 && load64(&u + 64) == 0x5A5A5A5A5A5A5A5A,
+      "and no byte past it");
+
+    test_group("how much broader a model makes a hair");
+    var m: u8[64];
+    assert_eq(_sr_ha_scale(SR_IDENTITY_MAT4), one, "the identity: 1");
+    assert_eq(_sr_ha_scale(put_rows(&m, 1, 3, 0, 0, 0, 3, 0, 0, 0, 3)), 0x40400000, "three times as large: 3");
+    assert_eq(_sr_ha_scale(put_rows(&m, 4, 0 - 3, 0, 0, 0, 3, 0, 0, 0, 3)), 0x3F400000, "3/4, mirrored: 3/4");
+    assert_eq(_sr_ha_scale(put_rows(&m, 1, 0, 0 - 1, 0, 1, 0, 0, 0, 0, 1)), one, "a turn by a right angle: 1");
+    # (2, −1, 2), (2, 2, −1), (−1, 2, 2) are at right angles and 3 long: a turn and 3/8 of the size.
+    assert_eq(_sr_ha_scale(put_rows(&m, 8, 2, 0 - 1, 2, 2, 2, 0 - 1, 0 - 1, 2, 2)), 0x3EC00000, "a turn, and 3/8: 3/8");
+    assert_eq(_sr_ha_scale(put_rows(&m, 1, 1, 0, 0, 0, 8, 0, 0, 0, 1)), 0x40000000, "8 times as high alone: 2");
+    assert_eq(_sr_ha_scale(put_rows(&m, 1, 2, 0, 0, 0, 1, 0, 0, 0, 1)), 0x3FA14518, "twice: the cube root of 2");
+    assert_eq(_sr_ha_scale(put_rows(&m, 1, 1, 2, 3, 2, 4, 6, 0, 0, 1)), 0, "flat: no breadth left");
+    store32(&m, 0x7F800000);
+    assert_eq(_sr_ha_scale(&m), one, "infinite: 1");
+    store32(&m, 0x7FC00000);
+    assert_eq(_sr_ha_scale(&m), one, "no number: 1");
+
+    test_group("without a device");
+    fl_poison_enable();
+    var live = fl_live_count();
+    var t, p = SrHairPipeline_new(0, MABDA_TEXFMT_RGBA16F, 1);
+    assert(is_err_result(t) == 1 && p == SR_ERR_SHADER, "no pipeline: Err(Shader)");
+    t, p = SrHairPipeline_new(0, MABDA_TEXFMT_RGBA16F, 3);
+    assert(is_err_result(t) == 1 && p == SR_ERR_PIPELINE, "three samples: Err(Pipeline)");
+    var z: SrHairPipeline;
+    memset(&z, 0, sizeof(SrHairPipeline));
+    var ht, h = SrHair_new(&z, 0, &u, 10, 3);
+    assert(is_err_result(ht) == 1 && h == SR_ERR_OTHER, "no hair: Err(Other)");
+    ht, h = SrHair_new(&z, 0, &u, 0, 3);
+    assert(is_err_result(ht) == 1 && h == SR_ERR_OTHER, "room for none");
+    ht, h = SrHair_new(&z, 0, &u, 3, 0 - 1);
+    assert(is_err_result(ht) == 1 && h == SR_ERR_OTHER, "for -1 points");
+    ht, h = SrHair_new(&z, 0, &u, 0x100000000, 1);
+    assert(is_err_result(ht) == 1 && h == SR_ERR_OTHER, "for more than a u32 counts");
+    var f: SrHair;
+    memset(&f, 0, sizeof(SrHair));
+    f.room = 30;
+    f.hairs = 10;
+    f.points = 3;
+    var was: u8[48];
+    memcpy(&was, &f, 48);
+    assert_eq(SrHair_update(&f, 0, &u, 11, 3), SR_ERR_OTHER, "a hair too many");
+    assert_eq(SrHair_update(&f, 0, &u, 6, 5), SR_ERR_OTHER, "no device: refused");
+    assert_eq(SrHair_update(&f, 0, &u, 0, 0), SR_ERR_OTHER, "even for none");
+    assert_eq(SrHair_update(&f, 0, &u, 1, 0 - 1), SR_ERR_OTHER, "-1 points");
+    assert_eq(SrHair_update(&f, 0, &u, 0x7FFFFFFFFFFFFFFF, 0x7FFFFFFFFFFFFFFF), SR_ERR_OTHER,
+      "more than there are numbers");
+    assert_eq(SrHair_update_look(&f, 0, &u), SR_ERR_OTHER, "no device: refused");
+    assert_eq(memeq(&was, &f, 48), 1, "after each, the hair as it was");
+    var cam: u8[192];
+    SrCameraUniforms_default(&cam);
+    assert_eq(SrHairPipeline_update_camera_at(&z, 0, 0, &cam, 8, 8), SR_ERR_OTHER, "a camera");
+    assert_eq(SrHairPipeline_update_caster_at(&z, 0, 0, &cam), SR_ERR_OTHER, "a light's view");
+    assert_eq(SrHairPipeline_update_lights(&z, 0, &cam), SR_ERR_OTHER, "lights");
+    assert_eq(SrHairPipeline_update_shadow_pass(&z, 0, &cam), SR_ERR_OTHER, "a shadow pass");
+    assert_eq(SrHairPipeline_update_cascades(&z, 0, 0), SR_ERR_OTHER, "cascades");
+    assert_eq(SrHair_drop(0, 0) + SrHairPipeline_drop(0, 0), 0, "dropping none");
+    assert_eq(fl_live_count(), live, "nothing left behind");
+    fl_poison_disable();
+    assert(gpu_last_error() != GPU_ERR_NONE, "mabda says why");
+    gpu_error_clear();
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

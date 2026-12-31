@@ -90,6 +90,35 @@ fn main(): i64 {
     }
     bench_batch_stop(bs, 5000);
     bench_report(bs);
+
+    # The same clip moving its joints instead: 64 channels × 32 keys, key k at (k·0.05, 0.3·k·0.05, 1 − k·0.05).
+    j = 0;
+    while (j < 64) {
+        var ks = alloc(32 * 40);
+        var ps = alloc(32 * 12);
+        var m = 0;
+        while (m < 32) {
+            var at = _sr_f32_mul(f32_from(f64_from(m)), c005);
+            store32(ps + m * 12, at);
+            store32(ps + m * 12 + 4, _sr_f32_mul(at, 0x3E99999A));
+            store32(ps + m * 12 + 8, _sr_f32_sub(0x3F800000, at));
+            _sr_key_set(ks + m * 40, _sr_f32_div(f32_from(f64_from(m)), c31), ps + m * 12, 3);
+            m = m + 1;
+        }
+        store64(chs + j * 40 + 8, SR_ANIMATION_PROPERTY_TRANSLATION);
+        store64(chs + j * 40 + 16, ks);
+        j = j + 1;
+    }
+    var bt = bench_new("animation/sample_translation_64x32");
+    bench_batch_start(bt);
+    i = 0;
+    while (i < 5000) {
+        SrAnimationClip_sample(clip, sk, 0x3EDFBE77);
+        _sink = load32(load64(sk) + 72);
+        i = i + 1;
+    }
+    bench_batch_stop(bt, 5000);
+    bench_report(bt);
     return 0;
 }
 

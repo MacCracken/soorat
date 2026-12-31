@@ -1,0 +1,266 @@
+# cascade_scene.cyr — which of four shadow cascades a pixel reads (2.3.0; ADR 0002 #94), for tests/gpu_lit.cyr (the mesh
+# pipeline) and tests/gpu_model_pipeline.cyr (the model pipeline), after tests/shadow_scene.cyr.
+#
+# **The scene.** A wall that runs away from the camera fills a 16 × 16 rgba16float target: at its left edge it is 1
+# away, at its right edge 16. The camera's clip space is (x, y, w/2, w) with w = −z, so at column px, with t = (px +
+# ½)/16, the depth in the view is w = 1/((1 − t) + t/16) exactly (1/w is what runs evenly over the picture): from 1.03
+# in column 0 to 10.9 in column 15, the same in every row. Every normal is +Z, the eye 2^40 away and one light shines
+# straight at it, so that but for the shadow every pixel is as bright.
+#
+# **The cascades** are maps that are dark all over (one quad before everything) or light all over (nothing in them).
+# Cascade i's matrix puts w = 0 … r_i across its map, so that it has a pixel when w ≤ r_i, and its split s_i says how
+# far it is to be read. One at a time is dark: then just the pixels that read it are, and the model below says which
+# these are: the first i with w ≤ s_i and w ≤ r_i. No w comes nearer than 2^-6 of itself to an s_i or r_i, the
+# interpolation of the target's class G (ADR 0003 #7) stays within 2^-19.
+#
+# A dark pixel is 0, or the few subnormals a division by 9 may leave (scripts/oracle/gen_lit.py's shadowed receiver); a
+# light one is what the pipeline draws without a shadow, within one f16 step for the same division.
+
+# The including test's draw: cas_draw_fn(out) draws the wall into its target and reads the 2,048 bytes back to out, 0 or
+# an error; cas_use_fn(c) has its pipeline read the cascades c (0: the one map, whose light sees nothing of the wall).
+var cas_draw_fn = 0;
+var cas_use_fn = 0;
+
+# The camera of the scene, into out (an SrCameraUniforms).
+fn cas_camera(out) {
+    SrCameraUniforms_default(out);
+    memset(out, 0, 64);
+    store32(out, 0x3F800000);                      # x
+    store32(out + 20, 0x3F800000);                 # y
+    store32(out + 40, 0xBF000000);                 # z: −z/2
+    store32(out + 44, 0xBF800000);                 # w: −z
+    store32(out + 136, 0x53800000);                # the eye: (0, 0, 2^40)
+    return out;
+}
+
+# The wall, as an SrMesh: corners (∓w, ±w, −w) at w = 1 on the left and 16 on the right, normal +Z, white.
+fn cas_wall(ctx): i64 {
+    var v: u8[192];
+    var ix: u8[24];
+    memset(&v, 0, 192);
+    var k = 0;
+    while (k < 4) {
+        var q = &v + k * 48;
+        var w = 0x3F800000;
+        var x = 0xBF800000;
+        if (k == 1 || k == 2) {
+            w = 0x41800000;
+            x = w;
+        }
+        var y = w;
+        if (k < 2) { y = w | 0x80000000; }
+        store32(q, x);
+        store32(q + 4, y);
+        store32(q + 8, w | 0x80000000);
+        store32(q + 20, 0x3F800000);
+        store32(q + 32, 0x3F800000);
+        store32(q + 36, 0x3F800000);
+        store32(q + 40, 0x3F800000);
+        store32(q + 44, 0x3F800000);
+        k = k + 1;
+    }
+    store32(&ix, 0);
+    store32(&ix + 4, 1);
+    store32(&ix + 8, 2);
+    store32(&ix + 12, 0);
+    store32(&ix + 16, 2);
+    store32(&ix + 20, 3);
+    return SrMesh_new(ctx, &v, 4, &ix, 6);
+}
+
+# Column px's depth in the view.
+fn cas_depth(px): f64 {
+    var n: f64 = f64_from(2 * px + 1);
+    var d: f64 = 32.0;
+    var one: f64 = 1.0;
+    var t: f64 = n / d;
+    var far: f64 = 16.0;
+    return one / ((one - t) + t / far);
+}
+
+# Cascade i of c: it is to be read as far as split and has w = 0 … reach in its map (tenths each); behind 1 has its
+# matrix say that all lies behind the light.
+fn cas_set(c, i, split, reach, behind) {
+    var ten: f64 = 10.0;
+    var s: f64 = f64_from(split) / ten;
+    var r: f64 = f64_from(reach) / ten;
+    store32(load64(c + 8) + (i + 1) * 4, f32_from(s));
+    var m: u8[64];
+    memset(&m, 0, 64);
+    var two: f64 = 0.0 - 2.0;
+    store32(&m + 32, f32_from(two / r));           # x: 2w/r − 1
+    store32(&m + 48, 0xBF800000);
+    store32(&m + 56, 0x3F000000);                  # z: ½
+    store32(&m + 60, 0x3F800000);
+    if (behind == 1) { store32(&m + 60, 0xBF800000); }
+    SrCascadedShadowMap_set_cascade_matrix(c, i, &m);
+    return 0;
+}
+
+# Which cascade column px reads, by the n (split, reach, behind) in tenths at t (words): 0 to n − 1, or −1 for none.
+fn cas_reads(px, t, n): i64 {
+    var ten: f64 = 10.0;
+    var w: f64 = cas_depth(px) * ten;
+    var i = 0;
+    while (i < n) {
+        var s: f64 = f64_from(load64(t + i * 24));
+        var r: f64 = f64_from(load64(t + i * 24 + 8));
+        if (w <= s && w <= r && load64(t + i * 24 + 16) == 0) { return i; }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+# How many channels of the picture got are not what the model says: with dark the cascade that is dark (−1 none), t and
+# n as cas_reads, lit the picture without a shadow.
+fn cas_wrong(got, lit, dark, t, n): i64 {
+    var bad = 0;
+    var i = 0;
+    while (i < 256) {
+        var is_dark = dark >= 0 && cas_reads(i % 16, t, n) == dark;
+        var ch = 0;
+        while (ch < 4) {
+            var h = load16(got + i * 8 + ch * 2);
+            var l = load16(lit + i * 8 + ch * 2);
+            var ok = h - l <= 1 && l - h <= 1;
+            if (is_dark == 1 && ch < 3) { ok = (h & 0x7FFF) <= 2; }
+            if (ok == 0) { bad = bad + 1; }
+            ch = ch + 1;
+        }
+        i = i + 1;
+    }
+    return bad;
+}
+
+# Every scene, for a pipeline whose light, material and camera are set. sp is an SrShadowPipeline.
+fn cas_scenes(ctx, sp) {
+    var lit: u8[2048];
+    var got: u8[2048];
+    test_group("cyrius: class G, shadow cascades (2.3.0): every pixel reads the first that reaches it and has it");
+    gpu_error_clear();
+    assert_eq(fncall1(cas_draw_fn, &lit), 0, "the wall, no cascades and no shadow");
+    var bright = 0;
+    var i = 0;
+    while (i < 256) {
+        if (load16(&lit + i * 8) > 0x2000 && load16(&lit + i * 8) < 0x7C00) { bright = bright + 1; }
+        i = i + 1;
+    }
+    assert_eq(bright, 256, "is light all over");
+    var su: u8[128];
+    SrShadowPipeline_update_uniforms(sp, ctx, SrShadowUniforms_default(&su));
+    _gs_ctx = ctx;
+    _gs_n = 16;
+    var all = gs_quad(0, 0, 16, 16, 2, 2, 0);
+    var none = SrMesh_new(ctx, 0, 0, 0, 0);
+    var ms: u8[8];
+    # Splits, reaches and what lies behind the light, in tenths, for the cascades of each arrangement.
+    var t: i64[60];
+    var k = 0;
+    while (k < 5) {
+        var q = &t + k * 96;
+        i = 0;
+        while (i < 4) {
+            var bound = (0x51291810 >> (i * 8)) & 0xFF;      # 16, 24, 41, 81
+            store64(q + i * 24, bound);
+            store64(q + i * 24 + 8, 320);
+            store64(q + i * 24 + 16, 0);
+            if (k == 1) {                                    # by their maps alone
+                store64(q + i * 24, 1000);
+                store64(q + i * 24 + 8, bound);
+            }
+            i = i + 1;
+        }
+        k = k + 1;
+    }
+    store64(&t + 192 + 8, 12);                               # 2: the first map is smaller than its split says
+    store64(&t + 288 + 16, 1);                               # 3: the first's all lies behind its light
+    k = 0;
+    while (k < 5) {
+        var n = 4;
+        if (k == 4) { n = 2; }                               # 4: two cascades only
+        var c = SrCascadedShadowMap_new(ctx, n, 16);
+        assert(c != 0, "the cascades");
+        i = 0;
+        while (i < n) {
+            var e = &t + k * 96 + i * 24;
+            cas_set(c, i, load64(e), load64(e + 8), load64(e + 16));
+            i = i + 1;
+        }
+        assert_eq(fncall1(cas_use_fn, c), 0, "given to the pipeline");
+        var dark = 0 - 1;
+        var wrong = 0;
+        var seen = 0;
+        while (dark < n) {
+            i = 0;
+            while (i < n) {
+                store64(&ms, none);
+                if (i == dark) { store64(&ms, all); }
+                wrong = wrong + SrShadowPipeline_render(sp, ctx, load64(load64(c) + i * 8), &ms, 1);
+                i = i + 1;
+            }
+            wrong = wrong + fncall1(cas_draw_fn, &got);
+            wrong = wrong + cas_wrong(&got, &lit, dark, &t + k * 96, n);
+            i = 0;
+            while (i < 16) {
+                if (dark >= 0 && cas_reads(i, &t + k * 96, n) == dark) { seen = seen + 1; }
+                i = i + 1;
+            }
+            dark = dark + 1;
+        }
+        assert_eq(wrong, 0, "each cascade dark in turn, and just its pixels");
+        assert(seen >= 10, "the cascades have 10 columns or more between them");
+        assert_eq(fncall1(cas_use_fn, 0), 0, "none any more");
+        SrCascadedShadowMap_drop(ctx, c);
+        assert_eq(fncall1(cas_draw_fn, &got), 0, "drawn");
+        assert_eq(memeq(&got, &lit, 2048), 1, "the first picture");
+        k = k + 1;
+    }
+    assert(gs_clean() == 1, "no error");
+
+    test_group("cyrius: class G, a cascade's map lies as the one shadow map does");
+    # The matrix is x/16 across and y/16 up, so the wall opens like a fan from the middle of the map to its right edge.
+    # The quad covers the upper right: from texel 10 on, above the middle.
+    var o = SrCascadedShadowMap_new(ctx, 1, 16);
+    var m: u8[64];
+    memset(&m, 0, 64);
+    store32(&m, 0x3D800000);
+    store32(&m + 20, 0x3D800000);
+    store32(&m + 56, 0x3F000000);
+    store32(&m + 60, 0x3F800000);
+    SrCascadedShadowMap_set_cascade_matrix(o, 0, &m);
+    store32(load64(o + 8) + 4, 0x42C80000);
+    var corner = gs_quad(10, 0, 16, 8, 2, 2, 0);
+    store64(&ms, corner);
+    assert_eq(SrShadowPipeline_render(sp, ctx, load64(load64(o)), &ms, 1), 0, "a quad in the upper right of the map");
+    assert_eq(fncall1(cas_use_fn, o), 0, "given to the pipeline");
+    assert_eq(fncall1(cas_draw_fn, &got), 0, "drawn");
+    var bad = 0;
+    var darks = 0;
+    i = 0;
+    while (i < 256) {
+        var w: f64 = cas_depth(i % 16);
+        var nx: f64 = f64_from(2 * (i % 16) + 1 - 16) / 16.0;
+        var ny: f64 = f64_from(16 - 2 * (i / 16) - 1) / 16.0;
+        # Where it lies in the map, in texels from its left and its upper edge; taps and their filters reach 1.5
+        # further.
+        var tx: f64 = 8.0 + nx * w / 2.0;
+        var ty: f64 = 8.0 - ny * w / 2.0;
+        var h = load16(&got + i * 8) & 0x7FFF;
+        var l = load16(&lit + i * 8);
+        if (tx > 11.6 && ty < 6.4) {
+            darks = darks + 1;
+            if (h > 2) { bad = bad + 1; }
+        }
+        if ((tx < 8.4 || ty > 9.6) && (h - l > 1 || l - h > 1)) { bad = bad + 1; }
+        i = i + 1;
+    }
+    assert(darks >= 5, "pixels well inside its shadow");
+    assert_eq(bad, 0, "dark there, light well outside");
+    assert_eq(fncall1(cas_use_fn, 0), 0, "none any more");
+    SrCascadedShadowMap_drop(ctx, o);
+    SrMesh_drop(ctx, corner);
+    SrMesh_drop(ctx, all);
+    SrMesh_drop(ctx, none);
+    assert(gs_clean() == 1, "no error");
+    return 0;
+}

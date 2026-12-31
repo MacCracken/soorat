@@ -7824,7 +7824,7 @@ def m5_heat_extra(module, fn):
 #   own steps, so each output is its exact value rounded once.
 # - ray_paths_to_lines: a segment's colour start.lerp(end, 1 − e) channel by channel, e = Σ energies / 8 clamped to
 #   [0, 1] (0 when not finite) exactly: a + (b − a)·(1 − e) = (8b + (a − b)·Σe)/8.
-# - pressure_map_slice: the slice's height origin.y + y·spacing and its edges origin + i·spacing exact; a colour the
+# - pressure_map_slice: the slice's height origin.y + y·spacing and its edges origin + (i ∓ ½)·spacing exact; a colour the
 #   heat map of unit_t's exact quotient, or signed_rgba of signed_t's exact quotient (its branch on the quotient's
 #   sign: a negative one that rounds to −0 is blue).
 # - portal_to_lines: normal_to_basis's two normalizations exact (portal_exact: a coordinate is a rational part and up to
@@ -7866,7 +7866,7 @@ def ray_exact(src, paths, ca, cb):
 
 
 def pressure_slice_exact(dims, vals, org, sp, y, mode, alpha):
-    """pressure_map_slice at its exact values: y = origin.y + y·spacing and the edges origin + i·spacing exactly
+    """pressure_map_slice at its exact values: y = origin.y + y·spacing and the edges origin + (i ∓ ½)·spacing exactly
     (_th_edges), UVs i/n, a colour the heat map of unit_t's exact quotient (grid_t_exact) or signed_rgba(signed_t)."""
     nx, ny, nz = dims
     n = nx * ny * nz
@@ -8689,7 +8689,7 @@ def network_lines(temps, edges, conds, center, radius, ns, f32, pos):
 # - ushma's values are inputs (f64); the `as f32` casts, the f32 arithmetic on them and soorat's own sub-calls
 #   (unit_t, the heat map, with_alpha, xz_heatmap_mesh) are the functions' own steps, so each output is its exact
 #   value rounded once. A guard tests its exact operand against its threshold in its declared type (f64::EPSILON).
-# - thermal_grid_to_mesh: the cell edges origin + i·spacing and UVs i/n exact; a colour the heat map of the exact
+# - thermal_grid_to_mesh: the cell edges origin + (i ∓ ½)·spacing and UVs i/n exact; a colour the heat map of the exact
 #   clamped t (unit_t's quotient), or alpha = clamp(t·alpha) exactly.
 # - temperature_profile_to_lines: sample i at origin + direction·(i·dx), its segment coloured by the heat map of the
 #   exact mean of the two normalized temperatures.
@@ -8770,10 +8770,10 @@ def grid_t_exact(v, mn, mx):
 
 
 def _th_edges(o, i, d):
-    """Cell i's two edges along one axis from ushma's f64 origin and spacing: origin + i·d and (that) + d, exactly,
-    each rounded once to f32 (an infinity or NaN by IEEE 754 on the exact terms)."""
-    x0 = _th_op('+', _th_z(o), _th_op('*', (_Q(i), 0), _th_z(d)))
-    return _th_out(x0), _th_out(_th_op('+', x0, _th_z(d)))
+    """The two edges along one axis of the cell of value i, which was taken at origin + i·d (ushma's nodes; goonj's layers
+    and bijli's vectors, whose arrows start there): half a spacing to both sides, origin + (i ∓ ½)·d exactly, each rounded once to
+    f32 (an infinity or NaN by IEEE 754 on the exact terms). ADR 0002 #98: 1.2.0's cells begin at the point."""
+    return tuple(_th_out(_th_op('+', _th_z(o), _th_op('*', _z(i + s / 2), _th_z(d)))) for s in (-1, 1))
 
 
 def thermal_grid_exact(dims, vals, org, sp, lo, hi, y, mode, base, alpha):
@@ -9302,7 +9302,7 @@ def check_thermo():
 # ── em (2.2.0, D7) ───────────────────────────────────────────────────────────────────────────────────────────────
 # bijli's values are inputs (f64; a charge's f32), the casts, the f32 steps and soorat's sub-calls the functions' own
 # steps, π exact; each output is its exact value rounded once. The simulation's (x, y, z) is drawn at (x, z, y) (ADR 0002
-# #12). Slices: a cell's edges origin + i·spacing (_th_edges), its colour of |v| or v over the slice's largest. Field
+# #12). Slices: a cell's edges origin + (i ∓ ½)·spacing (_th_edges), its colour of |v| or v over the slice's largest. Field
 # lines: the points narrowed, a piece's colour of the exact magnitude/largest. Charges: circle_ref with the radius
 # magnitude · size_scale exact. The balloon and the arrows: below.
 

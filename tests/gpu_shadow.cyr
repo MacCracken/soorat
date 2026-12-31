@@ -173,6 +173,28 @@ fn gs_pass_scenes(p) {
     SrMesh_drop(ctx, dot1);
     assert(gs_clean() == 1, "no error");
 
+    test_group("cyrius: class G, a mesh whose points changed (2.3.0) throws its shadow from the new ones");
+    _gs_nq = 0;
+    var moves = gs_quad(1, 1, 3, 3, 2, 2, 0);
+    var made = gs_quad(6, 5, 13, 11, 3, 5, 0);
+    var pts: u8[192];
+    assert_eq(gpu_buffer_read(ctx, load64(made), 0, &pts, 192), 0, "another quad's points");
+    assert_eq(SrMesh_update(moves, ctx, &pts, 4), 0, "given to it");
+    store64(&ms, moves);
+    assert_eq(gs_render(p, m, &ms, 1), 0, "rendered");
+    gs_record(6, 5, 13, 11, 3, 5);
+    assert(gs_map_ok(load64(m), 16) == 1, "the shadow is where the other's is");
+    var d0: u8[1024];
+    var d1: u8[1024];
+    gpu_render_target_read(ctx, load64(m), &d0, 1024);
+    store64(&ms, made);
+    assert_eq(gs_render(p, m, &ms, 1), 0, "the other itself");
+    gpu_render_target_read(ctx, load64(m), &d1, 1024);
+    assert_eq(memeq(&d0, &d1, 1024), 1, "byte for byte the same map");
+    SrMesh_drop(ctx, moves);
+    SrMesh_drop(ctx, made);
+    assert(gs_clean() == 1, "no error");
+
     test_group("cyrius: an empty mesh records nothing");
     _gs_nq = 0;
     var e = SrMesh_new(ctx, 0, 0, 0, 0);

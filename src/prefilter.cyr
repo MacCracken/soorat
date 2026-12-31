@@ -1,0 +1,192 @@
+# prefilter.cyr — what image-based lighting reads: an environment as rough surfaces mirror it, and as matt ones see it
+# (Cyrius only, 2.3.0; ADR 0002 #97). Rust 1.2.0 leaves both to the caller, and its mip levels are plain averages of
+# each face, which is what no surface does: a rough one gathers light from around the mirrored ray, across the cube's
+# edges.
+#
+# **OPTIONAL**: the `[lib.gpu]` profile (ADR 0002 #63), after src/environment.cyr and src/hdr.cyr, on mabda's @public
+# API. The shader is shaders/prefilter.wgsl (SR_WGSL_PREFILTER).
+#
+# **Once for each environment**: SrEnvironmentMap_prefiltered makes the map for the reflections,
+# SrEnvironmentMap_irradiance the one for the light from all sides, and SrIblBindGroup_new takes the two in place of
+# the environment itself. Each is a cube map of its own; the environment can go afterwards.
+
+# The levels of a prefiltered map: pbr.wgsl and model.wgsl read level 4 · roughness.
+const SR_PREFILTERED_LEVELS = 5;
+
+# The finest level of the environment that is summed over, by its side: for the first rough level, whose highlight is
+# some 7 degrees across, and for the others and the irradiance.
+const _SR_PF_FINE = 128;
+const _SR_PF_COARSE = 64;
+
+# The first mip level of a cube of size × size whose side is at most `most`.
+#must_use
+fn _sr_pf_level(size, most): i64 {
+    var k = 0;
+    while ((size >> k) > most) { k = k + 1; }
+    return k;
+}
+
+# Writes the job (8 words of 4 bytes) of one face at level level of a map of size × size for the environment's
+# side env, into out: kind 0 a mirror, 1 as rough as level says, 2 matt.
+fn _sr_pf_job(face, kind, size, level, env, out) {
+    var side = size >> level;
+    var most = _SR_PF_COARSE;
+    if (kind == 1 && level == 1) { most = _SR_PF_FINE; }
+    var from_level: f64 = f64_from(_sr_pf_level(env, most));
+    if (kind == 0) {
+        # As many times finer as the environment is, so many levels down; none when it is coarser.
+        from_level = 0.0;
+        if (env > size) { from_level = ganita_f64_log2_cr(f64_from(env) / f64_from(size)); }
+    }
+    var rough: f64 = f64_from(level) / 4.0;
+    var alpha: f64 = rough * rough;
+    store32(out, face);
+    store32(out + 4, kind);
+    store32(out + 8, f32_from_i64(side));
+    store32(out + 12, f32_from(from_level));
+    store32(out + 16, env >> _sr_pf_level(env, most));
+    store32(out + 20, f32_from(alpha * alpha));
+    store64(out + 24, 0);
+    return out;
+}
+
+# The bind group layout of prefilter.wgsl, or 0.
+fn _sr_pf_layout(ctx): i64 {
+    var l = gpu_bind_group_layout_new();
+    if (l == 0) { return 0; }
+    gpu_bgl_uniform(l, 0, GPU_STAGE_FRAGMENT, 1, 32);
+    gpu_bgl_texture(l, 1, GPU_STAGE_FRAGMENT, GPU_SAMPLE_FLOAT, GPU_VIEW_CUBE, 0);
+    gpu_bgl_sampler(l, 2, GPU_STAGE_FRAGMENT, GPU_SAMPLER_FILTERING);
+    gpu_bgl_sampler(l, 3, GPU_STAGE_FRAGMENT, GPU_SAMPLER_FILTERING);
+    return _sr_layout_create(ctx, l);
+}
+
+# In how many strips a face of side × side pixels is drawn that each sum over the six faces of a level of source ×
+# source texels: so many that none is more than 2^27 texels' work, some 30 ms on a card built into a processor. (A card
+# that is busy with one draw for a few seconds is given up by its driver.) A face of 64 from an environment of 128 is
+# three strips.
+#must_use
+fn _sr_pf_strips(side, source): i64 {
+    var n = (side * side * 6 * source * source + 0x7FFFFFF) >> 27;
+    if (n > side) { return side; }
+    return n;
+}
+
+# Draws the jobs' faces, levels levels of six each, the first of size × size, from an environment whose side is env,
+# into the cube tex with the pipeline pipe and the bind group g: 0, or 1 when mabda refuses a step. Each strip is a pass
+# that is submitted by itself.
+fn _sr_pf_draw(ctx, tex, size, levels, env, pipe, g): i64 {
+    var pd = gpu_pass_desc_new();
+    if (pd == 0) { return 1; }
+    var bad = 0;
+    var i = 0;
+    while (i < levels * 6 && bad == 0) {
+        var view = gpu_texture_view_attachment(ctx, tex, i % 6, i / 6);
+        if (view == 0) { bad = 1; }
+        var side = size >> (i / 6);
+        var strips = 1;
+        if (levels == 1 || i >= 6) {
+            var most = _SR_PF_COARSE;
+            if (levels > 1 && i < 12) { most = _SR_PF_FINE; }
+            strips = _sr_pf_strips(side, env >> _sr_pf_level(env, most));
+        }
+        var k = 0;
+        while (k < strips && bad == 0) {
+            var from_row = side * k / strips;
+            var rows = side * (k + 1) / strips - from_row;
+            var zero: f64 = 0.0;
+            var pass = _sr_pass_begin(pd, ctx, view, 0, 0, 0, zero);
+            if (pass == 0) { bad = 1; }
+            if (bad == 0) {
+                var off: u8[4];
+                store32(&off, i * SR_DRAW_SLOT_STRIDE);
+                if (gpu_render_pass_set_pipeline(ctx, pass, pipe) != 0) { bad = 1; }
+                if (gpu_render_pass_set_bind_group(ctx, pass, 0, g, 1, &off) != 0) { bad = 1; }
+                if (gpu_render_pass_set_scissor(ctx, pass, 0, from_row, side, rows) != 0) { bad = 1; }
+                if (gpu_render_pass_draw_vertices(ctx, pass, 3, 1, 0, 0) != 0) { bad = 1; }
+                if (gpu_render_pass_end(ctx, pass) != 0) { bad = 1; }
+            }
+            k = k + 1;
+        }
+        gpu_texture_view_release(ctx, view);
+        i = i + 1;
+    }
+    gpu_pass_desc_free(pd);
+    return bad;
+}
+
+# A map of size × size and levels levels from the environment e, of the jobs of kind 2 (levels 1), or of a mirror and
+# rougher and rougher surfaces: Ok(an SrEnvironmentMap), or an error.
+fn _sr_pf_make(ctx, e, size, levels): Result {
+    var s = size;
+    if (s < 1 << (levels - 1) || s > _sr_max_texture_side(ctx)) { return Err(SR_ERR_TEXTURE); }
+    var m = gpu_shader_module_create(ctx, SR_WGSL_PREFILTER(), SR_WGSL_PREFILTER_len());
+    if (m == 0) { return Err(SR_ERR_SHADER); }
+    var layout = _sr_pf_layout(ctx);
+    var pipe = 0;
+    if (layout != 0) { pipe = _sr_fullscreen_pipeline(ctx, m, "fs_prefilter", MABDA_TEXFMT_RGBA16F, layout, 0); }
+    gpu_shader_module_release(ctx, m);
+    var job: u8[32];
+    var jobs = _sr_slot_buffer(ctx, _sr_pf_job(0, 0, s, 0, 1, &job), 32);
+    var ok = 1;
+    var i = 0;
+    while (i < levels * 6 && jobs != 0) {
+        var kind = 2;
+        if (levels > 1) { kind = i / 6 != 0; }
+        _sr_pf_job(i % 6, kind, s, i / 6, load64(e + 16), &job);
+        if (gpu_buffer_write(ctx, jobs, i * SR_DRAW_SLOT_STRIDE, &job, 32) != 0) { ok = 0; }
+        i = i + 1;
+    }
+    var near = gpu_sampler_object_create(ctx, GPU_FILTER_NEAREST, GPU_ADDRESS_CLAMP, GPU_COMPARE_NONE);
+    var even = gpu_sampler_object_create(ctx, GPU_FILTER_LINEAR, GPU_ADDRESS_CLAMP, GPU_COMPARE_NONE);
+    var tex = gpu_texture_create_cube(ctx, s, MABDA_TEXFMT_RGBA16F, levels);
+    var out = fl_alloc(sizeof(SrEnvironmentMap));
+    var g = 0;
+    if (pipe == 0 || jobs == 0 || near == 0 || even == 0 || tex == 0 || out == 0) { ok = 0; }
+    if (ok == 1) { g = gpu_bind_group_new(layout); }
+    if (g != 0) {
+        gpu_bg_buffer(g, 0, jobs, 0, 32);
+        gpu_bg_texture(g, 1, load64(e));
+        gpu_bg_sampler(g, 2, even);
+        gpu_bg_sampler(g, 3, near);
+        g = _sr_group_create(ctx, g);
+    }
+    if (g == 0) { ok = 0; }
+    if (ok == 1) { ok = _sr_pf_draw(ctx, tex, s, levels, load64(e + 16), pipe, g) == 0; }
+    if (g != 0) { gpu_bind_group_release(ctx, g); }
+    if (near != 0) { gpu_sampler_object_release(ctx, near); }
+    if (jobs != 0) { gpu_buffer_release(ctx, jobs); }
+    if (pipe != 0) { gpu_render_pipeline_release(ctx, pipe); }
+    if (layout != 0) { gpu_bind_group_layout_release(ctx, layout); }
+    if (ok == 0) {
+        if (tex != 0) { gpu_texture_release(ctx, tex); }
+        if (even != 0) { gpu_sampler_object_release(ctx, even); }
+        if (out != 0) { fl_free(out); }
+        return Err(SR_ERR_TEXTURE);
+    }
+    store64(out, tex);
+    store64(out + 8, even);
+    store64(out + 16, s);
+    return Ok(out);
+}
+
+# The environment e (an SrEnvironmentMap, with the mip levels it was made with) as surfaces mirror it, for the
+# reflections of SrMeshPipeline and SrModelPipeline: an HDR cube map of size × size (16 or more) with
+# SR_PREFILTERED_LEVELS levels, level m for a roughness of m/4. Level 0 is the environment as it is; in the others each
+# texel is the light that GGX's microfacets of that roughness throw to an eye that looks along the normal, over all of
+# the sky. 128 is a good size, for which a card built into a processor takes 0.6 s, once; twice the size takes four
+# times as long. Ok(the map, freed with SrEnvironmentMap_drop), Err(SR_ERR_SHADER) when the shader module is refused, or
+# Err(SR_ERR_TEXTURE) for a size below 16 or past the device's limit, or when anything else is refused.
+fn SrEnvironmentMap_prefiltered(ctx, e, size): Result {
+    _sr_debug("soorat::prefilter: prefiltering environment map");
+    return _sr_pf_make(ctx, e, size, SR_PREFILTERED_LEVELS);
+}
+
+# The environment e as a matt surface sees it, for the light from all sides on meshes and hair: an HDR cube map of size
+# × size (1 or more; 16 to 32 are enough, for nothing in it is small) with one level, each texel the mean of the half
+# of the sky that a surface sees which looks that way, by the cosine. An even sky keeps its brightness. As
+# SrEnvironmentMap_prefiltered otherwise.
+fn SrEnvironmentMap_irradiance(ctx, e, size): Result {
+    _sr_debug("soorat::prefilter: making irradiance map");
+    return _sr_pf_make(ctx, e, size, 1);
+}

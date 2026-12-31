@@ -54,7 +54,7 @@ fn main() {
     assert_eq(memeq(SR_WGSL_BLOOM(), "// Bloom post-processing", 24), 1, "its first line");
 
     test_group("cyrius: the records, and every constructor refuses without a context");
-    assert_eq(sizeof(SrHdrFramebuffer), 32, "SrHdrFramebuffer: target, sampler, width, height");
+    assert_eq(sizeof(SrHdrFramebuffer), 40, "SrHdrFramebuffer: target, sampler, width, height, samples");
     assert_eq(sizeof(SrBloomTargets), 48, "SrBloomTargets: six handles");
     assert_eq(sizeof(SrBloomPipeline), 48, "SrBloomPipeline: six words");
     assert_eq(SrHdrFramebuffer_new(0, 16, 16), 0, "HdrFramebuffer::new");

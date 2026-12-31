@@ -1,6 +1,6 @@
 # Draw strands of hair
 
-**Status:** open.
+**Status:** done in 2.3.0 (2026-12-30).
 **Placement:** the next release, by the maintainer's word (2026-12-30).
 **Discovered:** 2026-12-30, hair in tawami (phase 8.5).
 **Severity:** Medium: a gap, and no mistake. Rust 1.x has the same one.
@@ -92,3 +92,41 @@ For a real head, tawami's `docs/examples/hairs.cyr` makes one with 6,000 hairs, 
 ## Related
 
 `2026-12-30-change-the-points-of-a-mesh.md`: a cloth that moves needs a mesh whose points can be changed. It is no part of this, but the two may share how they bring new points to the card.
+
+## Resolution (2.3.0)
+
+All four parts (`src/hair.cyr`, `shaders/hair.wgsl`; ADR 0002 #95). The calls:
+
+```text
+SrHairPipeline_new(ctx, surface_format, samples): Result         # samples: 1, or 4 for smooth edges
+SrHair_new(p, ctx, look, hairs, points): Result                  # room for hairs × points points; made once
+SrHair_update(h, ctx, rows, hairs, points): i64                  # in each frame, before the shadows
+SrHair_update_look(h, ctx, look): i64
+SrHairPipeline_update_camera_at(p, ctx, slot, camera, width, height): i64
+SrHairPipeline_update_caster_at(p, ctx, slot, uniforms): i64
+SrHairPipeline_update_lights, _update_shadow_pass, _update_cascades    # as SrModelPipeline's
+SrHairPipeline_draw_into_pass(p, ctx, pass, draw, shadow_bind_group, ibl_bind_group): i64
+SrHairPipeline_draw(p, ctx, params, draws, count): i64           # the same in a pass of its own
+SrHairPipeline_render_shadows(p, ctx, shadow_map, draws, count, load_depth): i64
+```
+
+1. **Ribbons**, as described. The points before and after give the direction for the light; the corners lie on the line
+   that halves the angle between two pieces, a little further out, so that a hair is as broad in a bend as elsewhere.
+2. **Thin hairs**: the second way, a pattern, and with four samples in a pixel the first as well, by the same pattern. It
+   runs along the hair and not over the picture, so that it is right in every direction to within three rows, and doesn't
+   change while a hair moves sideways. With one sample it is grainy near by; four samples take most of that.
+3. **Light**, as described. The colour is meant like a surface's base colour: a hair straight across the light is as
+   bright as a surface that faces it. `SrHairLook_default` makes brown hair. The light from all sides gives a hair its
+   colour, and no shine yet (roadmap); a white hair under a white sky is as bright as the sky.
+4. **Shade**: `e^(−fade · depth)` behind the first thing that the shadow map has, in metres. 90 for each metre is the
+   default, near to what `picture.cpp` counts for ten thousand hairs. The depth also counts from a surface: a hair right
+   behind a thin wall is still a little lit, for some 2 cm.
+
+How thick hair is in the shadow map follows from its breadth too, so shoulders get as much shade as the hair above them
+covers.
+
+With tawami's own head (`shots.cyr`, 10,000 hairs) at 1080p from a metre away, on the Radeon in a Ryzen 7 5800H: about
+5 ms with 17 points each and 7 with 49, the shadows included; with four samples 10 and 12.
+
+Everything under "How it can be checked" is, in `tests/gpu_hair.cyr`; the light by ranges that
+`scripts/oracle/gen_hair.py` derives from the angles.

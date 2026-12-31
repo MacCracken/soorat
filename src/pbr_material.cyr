@@ -53,3 +53,27 @@ fn SrModelMaterialUniforms_default(out) {
     store64(out + 40, 0x3F8000003F800000);
     return out;
 }
+
+# ── hair ─────────────────────────────────────────────────────────────────────────────
+
+# Brown hair, into out (an SrHairLook: src/hair.cyr says what each number does): (0.3, 0.17, 0.085) at the root and the
+# end, 0.15 lighter or darker from hair to hair, a whitish shine of 0.25 with a hardness of 60, and light that has faded
+# to 1/e at 11 mm within the hair (90 for each metre), which is what 10,000 hairs on a head do to it.
+fn SrHairLook_default(out) {
+    memset(out, 0, sizeof(SrHairLook));
+    var i = 0;
+    while (i < 2) {
+        store32(out + i * 16, 0x3E99999A);
+        store32(out + i * 16 + 4, 0x3E2E147B);
+        store32(out + i * 16 + 8, 0x3DAE147B);
+        i = i + 1;
+    }
+    store32(out + offsetof(SrHairLook, variation), 0x3E19999A);
+    store32(out + offsetof(SrHairLook, fade), 0x42B40000);
+    store32(out + offsetof(SrHairLook, shine_color), 0x3F800000);
+    store32(out + offsetof(SrHairLook, shine_color) + 4, 0x3F666666);
+    store32(out + offsetof(SrHairLook, shine_color) + 8, 0x3F4CCCCD);
+    store32(out + offsetof(SrHairLook, shine), 0x3E800000);
+    store32(out + offsetof(SrHairLook, hardness), 0x42700000);
+    return out;
+}

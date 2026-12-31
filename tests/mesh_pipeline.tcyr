@@ -10,6 +10,9 @@ include "src/sprite_pipeline.cyr"
 include "src/mesh_pipeline.cyr"
 include "tests/support.cyr"
 
+# The address of a mesh as a typed pointer.
+fn as_mesh(p): *SrMesh { return p; }
+
 # Runs the ported tests and soorat's own.
 fn main() {
     alloc_init();
@@ -23,15 +26,15 @@ fn main() {
     assert_eq(_sr_depth_side(0 - 5), 1, "a negative side -> 1");
     assert_eq(_sr_depth_side(1), 1, "1");
     assert_eq(_sr_depth_side(8192), 8192, "8192");
-    assert_eq(sizeof(SrDepthBuffer), 8, "SrDepthBuffer: its target");
+    assert_eq(sizeof(SrDepthBuffer), 16, "SrDepthBuffer: its target and its samples");
     assert_eq(SrDepthBuffer_new(0, 4, 4), 0, "no context: 0, its record freed");
     assert_eq(SrDepthBuffer_drop(0, 0), 0, "dropping 0 is a no-op");
 
     test_group("cyrius: Mesh and MeshPipeline without a device");
-    assert_eq(sizeof(SrMesh), 24, "SrMesh: two buffers and the count");
-    assert_eq(sizeof(SrMeshPipeline), 88, "SrMeshPipeline: eleven words");
+    assert_eq(sizeof(SrMesh), 48, "SrMesh: two buffers and the count, then what it has room for");
+    assert_eq(sizeof(SrMeshPipeline), 104, "SrMeshPipeline: thirteen words");
     assert_eq(sizeof(SrMeshDrawParams), 64, "SrMeshDrawParams: eight words (load_depth, ADR 0002 #8)");
-    assert_eq(SR_WGSL_PBR_len(), 12743, "pbr.wgsl: 12,743 bytes");
+    assert_eq(SR_WGSL_PBR_len(), 15427, "pbr.wgsl: 15,427 bytes");
     assert_eq(memeq(SR_WGSL_PBR(), "// PBR mesh shader", 18), 1, "its first line");
     assert_eq(_sr_mesh_index_count(36), 36, "an index count kept");
     assert_eq(_sr_mesh_index_count(0xFFFFFFFF), 0xFFFFFFFF, "u32::MAX kept");
@@ -42,8 +45,40 @@ fn main() {
     assert(m0 != 0 && load64(m0) == 0 && load64(m0 + 8) == 0 && load64(m0 + 16) == 0, "an empty mesh: no buffers");
     SrMesh_drop(0, m0);
     assert_eq(SrMesh_new(0, &v, 1, &ix, 3), 0, "no context: refused, nothing kept");
-    var z: u8[88];
-    memset(&z, 0, 88);
+
+    test_group("cyrius: a mesh that changes (2.3.0), without a device");
+    assert_eq(offsetof(SrMesh, vertex_buffer) + offsetof(SrMesh, index_buffer) + offsetof(SrMesh, index_count), 24,
+      "the three fields of before are where they were");
+    var fake: SrMesh;                              # no buffers, room for 4 vertices and 6 indices, 6 of them drawn
+    memset(&fake, 0, sizeof(SrMesh));
+    fake.index_count = 6;
+    fake.vertex_size = 48;
+    fake.vertex_room = 4;
+    fake.index_room = 6;
+    var was: u8[48];
+    memcpy(&was, &fake, 48);
+    assert_eq(SrMesh_update(&fake, 0, &v, 5), SR_ERR_OTHER, "a vertex more than there is room for");
+    assert_eq(SrMesh_update(&fake, 0, &v, 0 - 1), SR_ERR_OTHER, "-1 vertices");
+    assert_eq(SrMesh_update(&fake, 0, &v, 4), SR_ERR_OTHER, "no device: refused");
+    assert_eq(SrMesh_update_indices(&fake, 0, &ix, 7), SR_ERR_OTHER, "an index more than there is room for");
+    assert_eq(SrMesh_update_indices(&fake, 0, &ix, 0 - 1), SR_ERR_OTHER, "-1 indices");
+    assert_eq(SrMesh_update_indices(&fake, 0, &ix, 3), SR_ERR_OTHER, "no device: refused");
+    assert_eq(memeq(&was, &fake, 48), 1, "after each, the mesh as it was");
+    assert_eq(SrMesh_update(&fake, 0, 0, 0), 0, "no vertices: nothing to write");
+    assert_eq(SrMesh_update_indices(&fake, 0, 0, 0), 0, "no indices: nothing to write");
+    assert_eq(fake.index_count, 0, "and nothing to draw");
+    var none: *SrMesh = as_mesh(SrMesh_new_room(0, 0, 0));
+    assert(none != 0 && none.vertex_buffer == 0 && none.index_buffer == 0 && none.index_count == 0, "room for nothing");
+    assert_eq(SrMesh_update(none, 0, &v, 1), SR_ERR_OTHER, "takes nothing");
+    SrMesh_drop(0, none);
+    assert_eq(SrMesh_new_room(0, 0 - 1, 3), 0, "room for -1 vertices");
+    assert_eq(SrMesh_new_room(0, 3, 0 - 1), 0, "room for -1 indices");
+    assert_eq(SrMesh_new_room(0, 0x100000000, 3), 0, "for more than a u32 counts");
+    assert_eq(SrMesh_new_room(0, 3, 0x100000000), 0, "the same for indices");
+    assert_eq(SrMesh_new_room(0, 3, 0), 0, "no device: refused");
+    assert_eq(SrMesh_new_room(0, 0, 3), 0, "no device: refused, indices alone");
+    var z: u8[104];
+    memset(&z, 0, 104);
     var t1, v1 = SrMeshPipeline_material_bind_group_layout(&z);
     assert(is_err_result(t1) == 1 && v1 == SR_ERR_PIPELINE, "no layout: Err(Pipeline)");
     assert_eq(SrMeshPipeline_drop(0, 0), 0, "dropping 0 is a no-op");

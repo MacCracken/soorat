@@ -13,8 +13,8 @@
 #
 # **Precision (ADR 0003, ADR 0002 #53, #54).** Each output is its exact value rounded once: ushma's values
 # are inputs, and the `as f32` casts, the f32 arithmetic on them and soorat's own sub-calls (unit_t, the heat map,
-# with_alpha, xz_heatmap_mesh) are the functions' own steps. A grid's edges are origin + i·spacing from ushma's f64
-# values, its colour the heat map of unit_t's exact quotient (or that times alpha); a profile's sample is
+# with_alpha, xz_heatmap_mesh) are the functions' own steps. A grid's edges are origin + (i ∓ ½)·spacing from ushma's
+# f64 values, its colour the heat map of unit_t's exact quotient (or that times alpha); a profile's sample is
 # origin + direction·(i·dx), its colour the heat map of the exact mean place; a diagram point is
 # origin + ((p − min)/range)·scale. Each takes its f64 evaluation where a bound proves it rounds to one f32, else the
 # exact fallbacks (src/viz.cyr's _sr_xq_*, shared with src/acoustic_render.cyr). A guard tests its exact operand (a
@@ -113,8 +113,9 @@ fn _sr_tg_color(ctx, ix, iy, out) {
 }
 
 # The heat-map mesh of grid (a ushma UsGridVisualization) into out (an SrMeshData) from the allocator a: a +Y quad
-# per cell on the XZ plane at y_pos (f32 bits), x from origin_x, z from origin_y, each temperature normalized over
-# min_temp … max_temp (clamped; a non-finite one maps to 0) and coloured by params' mode (an SrThermalVisParams).
+# around each node, (origin_x + ix · dx, origin_y + iy · dy), half a spacing to each side (ADR 0002 #98), on the XZ
+# plane at y_pos (f32 bits), x along X and y along Z, each temperature normalized over min_temp … max_temp (clamped; a
+# non-finite one maps to 0) and coloured by params' mode (an SrThermalVisParams).
 # Empty when the values don't cover nx · ny (warning). out, or 0 when an allocation fails. Mirrors
 # `thermal_grid_to_mesh`.
 fn sr_thermal_grid_to_mesh(grid, y_pos, params, a, out) {

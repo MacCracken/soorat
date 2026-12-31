@@ -4,6 +4,7 @@
 // - fs_main: pbr.wgsl's lights, shadow map and image-based lighting, with a material's five pictures (base colour,
 //   metalness and roughness, normal, occlusion, emission), its alpha mode, and surfaces seen from behind.
 // - vs_shadow, vs_shadow_skinned: the same meshes for the shadow map; fs_shadow leaves out what a picture cuts out.
+// - fs_normal: the same meshes' normals as the camera sees them, for ssao.wgsl (2.3.0; #96).
 //
 // The light functions are pbr.wgsl's. The GGX denominator is never 0 (roughness is at least 0.04), so nothing is added
 // to it.
@@ -51,6 +52,11 @@ struct ShadowUniforms {
     shadow_map_size: vec4<f32>,
 }
 
+struct CascadeUniforms {
+    splits: vec4<f32>,             // how far each cascade reaches, as a depth in the view; below 0: there is none
+    matrices: array<mat4x4<f32>, 4>,
+}
+
 struct JointUniforms {
     joint_count: vec4<f32>,
     joints: array<mat4x4<f32>, 128>,
@@ -79,6 +85,11 @@ struct MaterialUniforms {
 @group(0) @binding(1) var<uniform> light_array: LightArrayUniforms;
 @group(0) @binding(2) var<uniform> shadow_uniforms: ShadowUniforms;
 @group(0) @binding(3) var<uniform> joint_palette: JointUniforms;
+@group(0) @binding(4) var<uniform> cascades: CascadeUniforms;
+@group(0) @binding(5) var t_cascade_0: texture_depth_2d;
+@group(0) @binding(6) var t_cascade_1: texture_depth_2d;
+@group(0) @binding(7) var t_cascade_2: texture_depth_2d;
+@group(0) @binding(8) var t_cascade_3: texture_depth_2d;
 
 // The shadow map's own group 0: what throws the shadow, and the same joints.
 @group(0) @binding(0) var<uniform> caster: CasterUniforms;
@@ -252,6 +263,51 @@ fn sample_shadow(light_clip: vec4<f32>) -> f32 {
     return shadow / 9.0;
 }
 
+// ── Shadow cascades (soorat 2.3.0: ADR 0002 #94) ────────────────────────────
+
+// How much light comes to a place (texture coordinates and a depth) in the shadow map `map`: sample_shadow's 3 × 3
+// taps.
+fn sample_cascade(map: texture_depth_2d, coords: vec3<f32>) -> f32 {
+    let texel_size = 1.0 / vec2<f32>(textureDimensions(map));
+    var shadow = 0.0;
+    for (var x: i32 = -1; x <= 1; x++) {
+        for (var y: i32 = -1; y <= 1; y++) {
+            let offset = vec2<f32>(f32(x), f32(y)) * texel_size;
+            shadow += textureSampleCompareLevel(map, s_shadow_map, coords.xy + offset, coords.z);
+        }
+    }
+    return shadow / 9.0;
+}
+
+// The same from the cascades, for a place `depth` away from the camera (as clip space's w has it): from the first one
+// that reaches so far and has the place in its map. A place in none of them is lit.
+fn sample_cascades(world_pos: vec3<f32>, depth: f32) -> f32 {
+    for (var i = 0u; i < 4u; i++) {
+        if depth <= cascades.splits[i] {
+            let light_clip = cascades.matrices[i] * vec4<f32>(world_pos, 1.0);
+            let ndc = light_clip.xyz / light_clip.w;
+            let coords = vec3<f32>(ndc.x * 0.5 + 0.5, -ndc.y * 0.5 + 0.5, ndc.z);
+            if light_clip.w > 0.0 && all(coords >= vec3<f32>(0.0)) && all(coords <= vec3<f32>(1.0)) {
+                switch i {
+                    case 0u: { return sample_cascade(t_cascade_0, coords); }
+                    case 1u: { return sample_cascade(t_cascade_1, coords); }
+                    case 2u: { return sample_cascade(t_cascade_2, coords); }
+                    default: { return sample_cascade(t_cascade_3, coords); }
+                }
+            }
+        }
+    }
+    return 1.0;
+}
+
+// The first light's shadow: from the cascades when the pipeline was given some, else from the one shadow map.
+fn first_shadow(light_clip: vec4<f32>, world_pos: vec3<f32>, depth: f32) -> f32 {
+    if cascades.splits.x < 0.0 {
+        return sample_shadow(light_clip);
+    }
+    return sample_cascades(world_pos, depth);
+}
+
 // ── Lighting ────────────────────────────────────────────────────────────────
 
 fn compute_light_contribution(
@@ -413,7 +469,7 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0)
         );
         // The first light, when it is a directional one, is what the shadow map is for.
         if i == 0u && light_array.lights[0].position_type.w == LIGHT_DIRECTIONAL {
-            contribution *= sample_shadow(in.shadow_coords);
+            contribution *= first_shadow(in.shadow_coords, in.world_position, 1.0 / in.clip_position.w);
         }
         direct += contribution;
     }
@@ -423,6 +479,30 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0)
     // Linear HDR: the post-process pipeline makes a picture of it. A mirror's highlight can pass the largest number the
     // HDR target holds, and an infinity there would come out of the tone map as no number at all.
     return vec4<f32>(min(ambient_ibl + direct + emissive, vec3<f32>(LARGEST_HALF)), alpha);
+}
+
+// ── Normals (ADR 0002 #96) ──────────────────────────────────────────────────
+
+// The normals' own group 2: the world as the camera has it.
+@group(2) @binding(0) var<uniform> view: mat4x4<f32>;
+
+// The normal fs_main shades with, in the camera's axes (x right, y up, z to the eye), from −1 … 1 to 0 … 1.
+@fragment
+fn fs_normal(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    let base_texel = textureSample(t_base_color, s_base_color, in.tex_coords);
+    let normal_texel = textureSample(t_normal, s_normal, in.tex_coords);
+    let dpx = dpdx(in.world_position);
+    let dpy = dpdy(in.world_position);
+    let dux = dpdx(in.tex_coords);
+    let duy = dpdy(in.tex_coords);
+    let alpha = base_texel.a * in.color.a * material.base_color_factor.a;
+    if material.alpha_mode == ALPHA_MASK && alpha < material.alpha_cutoff {
+        discard;
+    }
+    let facing = turned(normalize(in.world_normal), normal_texel.rgb, dpx, dpy, dux, duy);
+    let n = select(-facing, facing, front);
+    let seen = normalize((view * vec4<f32>(n, 0.0)).xyz);
+    return vec4<f32>(seen * 0.5 + 0.5, 1.0);
 }
 
 // ── Shadow map ──────────────────────────────────────────────────────────────

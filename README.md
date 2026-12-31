@@ -8,8 +8,8 @@ engine, the salai editor and the joshua visualizer. 2D sprites, 3D PBR meshes, s
 animation, debug wireframes, post-processing, terrain, text, UI, particles and scientific visualisation.
 
 **2.0.0 is the Cyrius port** of the Rust crate (1.2.0, the last Rust release, kept in `rust-old/`). The WGSL shaders
-are 1.2.0's, but for one of soorat's own (2.1.2), a colour grading and a corrected highlight (2.2.0); the API is a Cyrius
-library's, and the application now owns the window and the GPU context. Coming from 1.2:
+are 1.2.0's, but for soorat's own (models, hair and filtered skies), a colour grading, a corrected highlight and shadow
+cascades; the API is a Cyrius library's, and the application now owns the window and the GPU context. Coming from 1.2:
 [the migration guide](docs/guides/migration-2.0.md).
 
 ## Features
@@ -21,12 +21,17 @@ library's, and the application now owns the window and the GPU context. Coming f
 - **Models** (2.1.2): glTF materials with five pictures (colour, metalness and roughness, normals, occlusion, emission),
   opaque, cut out or blended, one- or two-sided; meshes bent by up to 128 joints on the card, 64 figures at a time; their
   shadows
-- **Shadows**: directional PCF 3 × 3, cascaded shadow maps (1–4), a shadow atlas
-- **Image-based lighting**: cube environment maps with a CPU mip chain, the BRDF LUT (with `optics`)
+- **Hair** (2.3): thousands of hairs from rows of points, new ones in each frame; the light of Kajiya and Kay, shadows
+  that fade within the hair, and hairs thinner than a pixel that don't break or flicker; grass and fur, too
+- **Meshes that change** (2.3): new points and triangles in the buffers there are, for cloth, water and soft solids
+- **Smooth edges** (2.3): passes of four samples for models and hair
+- **Shadows**: directional PCF 3 × 3, cascaded shadow maps (1–4, read by the shaders since 2.3), a shadow atlas
+- **Image-based lighting**: cube environment maps with a CPU mip chain, reflections filtered by GGX and the irradiance
+  (2.3), the BRDF LUT (with `optics`)
 - **Animation**: skeletons in any joint order, glTF skins, LINEAR / STEP / CUBICSPLINE samplers (the cubic Hermite
   spline), quaternion slerp
-- **Post-processing**: HDR (Rgba16Float), Reinhard and ACES tone mapping, bloom, SSAO, colour grading (brightness,
-  contrast, saturation, vibrance, hue, vignette; 2.2)
+- **Post-processing**: HDR (Rgba16Float), Reinhard and ACES tone mapping, bloom, SSAO with the normals it needs (2.3),
+  colour grading (brightness, contrast, saturation, vibrance, hue, vignette; 2.2)
 - **Particles**: GPU compute simulation, drawn as instanced sprites
 - **Debug**: lines, boxes, circles, spheres, capsules, grids, physics collider wireframes
 - **Terrain**, **text** (bitmap glyph atlas, UTF-8), **UI** panels and labels, **LOD** selection
@@ -50,7 +55,7 @@ names the one it wants in its `cyrius.cyml` and runs `cyrius deps`:
 ```toml
 [deps.soorat]
 git = "https://github.com/MacCracken/soorat.git"
-tag = "2.2.0"
+tag = "2.3.0"
 modules = ["dist/soorat.cyr"]          # or dist/soorat-gpu.cyr, dist/soorat-optics.cyr, …
 ```
 

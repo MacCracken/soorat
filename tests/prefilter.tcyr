@@ -1,0 +1,85 @@
+# prefilter.tcyr — the checks that need no device of two pieces of 2.3.0 (Cyrius only): filtered environments
+# (src/prefilter.cyr, ADR 0002 #97), what each face's job says, and the normals for SSAO (src/normal_pipeline.cyr, #96);
+# and that without a device nothing is made and nothing stays behind. tests/gpu_environment.cyr and
+# tests/gpu_model_pipeline.cyr draw with them on a device.
+
+include "tests/lib.cyr"
+include "src/compute.cyr"
+include "src/texture.cyr"
+include "src/sprite_pipeline.cyr"
+include "src/mesh_pipeline.cyr"
+include "src/shadow.cyr"
+include "src/model_pipeline.cyr"
+include "src/environment.cyr"
+include "src/hdr.cyr"
+include "src/prefilter.cyr"
+include "src/ssao.cyr"
+include "src/normal_pipeline.cyr"
+include "tests/support.cyr"
+
+# 1 when the job of a face says: that face and kind, a picture of side pixels, from level `level` (f32 bits) of the
+# environment, which is source texels wide, and the roughness to the fourth a2 (f32 bits).
+fn says(face, kind, size, level, env, side, from_level, source, a2): i64 {
+    var j: u8[40];
+    memset(&j, 0x5A, 40);
+    _sr_pf_job(face, kind, size, level, env, &j);
+    if (load32(&j) != face || load32(&j + 4) != kind || load32(&j + 8) != f32_from_i64(side)) { return 0; }
+    if (load32(&j + 12) != from_level || load32(&j + 16) != source || load32(&j + 20) != a2) { return 0; }
+    return load64(&j + 24) == 0 && load64(&j + 32) == 0x5A5A5A5A5A5A5A5A;
+}
+
+# Runs the checks.
+fn main() {
+    alloc_init();
+
+    test_group("a face's job");
+    assert(says(0, 0, 128, 0, 128, 128, 0, 64, 0) == 1, "a mirror of the environment's size: its finest level");
+    assert(says(5, 0, 128, 0, 512, 128, 0x40000000, 64, 0) == 1, "of a quarter of it: two levels down");
+    assert(says(2, 0, 128, 0, 32, 128, 0, 32, 0) == 1, "of four times it: the finest there is");
+    assert(says(3, 1, 128, 1, 512, 64, 0x40000000, 128, 0x3B800000) == 1, "roughness 1/4: 128 texels, 2^-8");
+    assert(says(1, 1, 128, 2, 512, 32, 0x40400000, 64, 0x3D800000) == 1, "roughness 1/2: 64 texels, 2^-4");
+    assert(says(1, 1, 128, 3, 64, 16, 0, 64, 0x3EA20000) == 1, "roughness 3/4: 81/256");
+    assert(says(4, 1, 16, 4, 1, 1, 0, 1, 0x3F800000) == 1, "roughness 1 of an environment of one texel");
+    assert(says(4, 2, 16, 0, 100, 16, 0x3F800000, 50, 0) == 1, "a matt surface, of 100: 50 texels");
+    assert(_sr_pf_level(64, 64) == 0 && _sr_pf_level(65, 64) == 1 && _sr_pf_level(8192, 64) == 7,
+      "the first that fits");
+    assert(_sr_pf_strips(32, 64) == 1 && _sr_pf_strips(64, 128) == 3 && _sr_pf_strips(128, 128) == 12,
+      "strips of no more than 2^27 texels");
+    assert(_sr_pf_strips(1, 64) == 1 && _sr_pf_strips(2, 8192) == 2, "and never more than there are rows");
+    assert(sr_mip_level_count(16, 16) == SR_PREFILTERED_LEVELS, "16 is the smallest with five levels");
+    assert(memeq(SR_WGSL_PREFILTER(), "// Filters an environment", 25) == 1, "the shader");
+
+    test_group("records");
+    assert_eq(offsetof(SrNormalPipeline, view_layout), 64, "eight pipelines come first, as the model pipeline's do");
+    assert_eq(offsetof(SrModelPipeline, color_7), 56, "which are eight");
+
+    test_group("without a device");
+    fl_poison_enable();
+    var live = fl_live_count();
+    var env: SrEnvironmentMap;
+    env.texture = 0;
+    env.sampler = 0;
+    env.size = 64;
+    var t, v = SrEnvironmentMap_prefiltered(0, &env, 128);
+    assert(is_err_result(t) == 1 && (v == SR_ERR_SHADER || v == SR_ERR_TEXTURE), "no map of mirrors");
+    t, v = SrEnvironmentMap_irradiance(0, &env, 16);
+    assert(is_err_result(t) == 1 && (v == SR_ERR_SHADER || v == SR_ERR_TEXTURE), "and none of a matt surface");
+    t, v = SrEnvironmentMap_prefiltered(0, &env, 8);
+    assert(is_err_result(t) == 1 && v == SR_ERR_TEXTURE, "8 is too small");
+    var p: SrModelPipeline;
+    memset(&p, 0, sizeof(SrModelPipeline));
+    t, v = SrNormalPipeline_new(0, &p);
+    assert(is_err_result(t) == 1 && v == SR_ERR_SHADER, "no normal pipeline: Err(Shader)");
+    var n: SrNormalPipeline;
+    memset(&n, 0, sizeof(SrNormalPipeline));
+    assert_eq(SrNormalPipeline_render(&n, 0, SR_IDENTITY_MAT4, &env, &env, 0, 0), SR_ERR_OTHER, "nothing drawn");
+    assert_eq(SrNormalPipeline_drop(0, 0), 0, "dropping none");
+    assert_eq(fl_live_count(), live, "nothing left behind");
+    fl_poison_disable();
+    gpu_error_clear();
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

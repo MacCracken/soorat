@@ -16,7 +16,7 @@
 # Rust's tracing events are sakshi events (src/log.cyr), without their fields (ADR 0002 #17).
 
 # An HDR framebuffer: its mabda Rgba16Float render target, its sampler and its size. Mirrors `HdrFramebuffer`.
-struct SrHdrFramebuffer { texture; sampler; width; height; }
+struct SrHdrFramebuffer { texture; sampler; width; height; samples; }
 
 # The HDR framebuffer's format: MABDA_TEXFMT_RGBA16F. Mirrors `HdrFramebuffer::FORMAT` (Rgba16Float).
 const SR_HDR_FRAMEBUFFER_FORMAT = MABDA_TEXFMT_RGBA16F;
@@ -26,12 +26,12 @@ fn _sr_hdr_sampler(ctx): i64 {
     return gpu_sampler_object_create(ctx, GPU_FILTER_LINEAR, GPU_ADDRESS_CLAMP, GPU_COMPARE_NONE);
 }
 
-# Fills fb with a new width × height target (each side at least 1) and sampler: 1, or 0 when mabda refuses either
-# (fb's fields then untouched).
+# Fills fb with a new width × height target (each side at least 1) of its samples, and a sampler: 1, or 0 when mabda
+# refuses either (fb's fields then untouched).
 fn _sr_hdr_make(fb, ctx, width, height): i64 {
     var w = _sr_depth_side(width);
     var h = _sr_depth_side(height);
-    var t = gpu_render_target_create(ctx, w, h, SR_HDR_FRAMEBUFFER_FORMAT, 1);
+    var t = gpu_render_target_create(ctx, w, h, SR_HDR_FRAMEBUFFER_FORMAT, load64(fb + 32));
     if (t == 0) { return 0; }
     var s = _sr_hdr_sampler(ctx);
     if (s == 0) {
@@ -48,10 +48,17 @@ fn _sr_hdr_make(fb, ctx, width, height): i64 {
 # A width × height HDR framebuffer (each side at least 1): the SrHdrFramebuffer, freed with SrHdrFramebuffer_drop, or 0
 # when mabda refuses the target (a side past the device's 8192, where Rust's call would fail wgpu's validation) or the
 # sampler, or memory runs out. Mirrors `HdrFramebuffer::new`.
-fn SrHdrFramebuffer_new(ctx, width, height): i64 {
+fn SrHdrFramebuffer_new(ctx, width, height): i64 { return SrHdrFramebuffer_new_samples(ctx, width, height, 1); }
+
+# SrHdrFramebuffer_new with samples samples in each pixel, 1 or 4, for smooth edges: a pass on it takes an SrDepthBuffer
+# and pipelines of as many (SrDepthBuffer_new_samples, SrModelPipeline_new_samples, SrHairPipeline_new). At the end of
+# each pass a pixel becomes the mean of its samples, and that is what is read, copied and bound. 0 also for any other
+# count. Cyrius only (2.3.0; ADR 0002 #95).
+fn SrHdrFramebuffer_new_samples(ctx, width, height, samples): i64 {
     _sr_debug("soorat::hdr: creating hdr framebuffer");
     var fb = fl_alloc(sizeof(SrHdrFramebuffer));
     if (fb == 0) { return 0; }
+    store64(fb + 32, samples);
     if (_sr_hdr_make(fb, ctx, width, height) == 0) {
         fl_free(fb);
         return 0;

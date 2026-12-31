@@ -11,18 +11,73 @@ include "src/shadow.cyr"
 include "src/model_pipeline.cyr"
 include "tests/support.cyr"
 
+# Models turned every way, stretched, and every second one mirrored: a turn by the quaternion (a, b, c, d) of whole
+# numbers has the determinant (a² + b² + c² + d²)³ when it isn't divided by its length, so the sign of the whole is the
+# one of the three stretches (2.3.0: until then the bound on the error was garbage, and a model could be drawn from the
+# wrong side).
+fn turned_mirrors() {
+    test_group("mirrors, turned every way");
+    var seed = 99;
+    var wrong = 0;
+    var n = 0;
+    var i = 0;
+    while (i < 2000) {
+        var q: i64[7];
+        var k = 0;
+        while (k < 7) {
+            seed = (seed * 1103515245 + 12345) & 0x7FFFFFFF;
+            q[k] = (seed >> 12) % 19 - 9;
+            k = k + 1;
+        }
+        var a = q[0];
+        var b = q[1];
+        var c = q[2];
+        var d = q[3];
+        var r: i64[9];
+        r[0] = a * a + b * b - c * c - d * d;
+        r[1] = 2 * (b * c + a * d);
+        r[2] = 2 * (b * d - a * c);
+        r[3] = 2 * (b * c - a * d);
+        r[4] = a * a - b * b + c * c - d * d;
+        r[5] = 2 * (c * d + a * b);
+        r[6] = 2 * (b * d + a * c);
+        r[7] = 2 * (c * d - a * b);
+        r[8] = a * a - b * b - c * c + d * d;
+        var m: u8[64];
+        memset(&m, 0, 64);
+        var sign = q[4] * q[5] * q[6];
+        if (a == 0 && b == 0 && c == 0 && d == 0) { sign = 0; }
+        k = 0;
+        while (k < 9) {
+            var x: f64 = f64_from(r[k] * q[4 + k / 3]) / 97.0;
+            store32(&m + (k / 3 * 4 + k % 3) * 4, f32_from(x));
+            k = k + 1;
+        }
+        # Divided by 97 each entry is off by less than 2^-24 of itself: too little to turn the determinant's sign.
+        if (sign != 0) {
+            n = n + 1;
+            if (_sr_mo_mirrors(&m) != (sign < 0)) { wrong = wrong + 1; }
+        }
+        i = i + 1;
+    }
+    assert(n > 1500, "most of them have a side to be seen from");
+    assert_eq(wrong, 0, "each mirrored just when an odd number of its stretches is below 0");
+    return 0;
+}
+
 # Runs the checks.
 fn main() {
     alloc_init();
 
     test_group("layouts");
     assert(sizeof(SrModelDraw) == 32 && sizeof(SrModelPassParams) == 48, "a draw, a pass's parameters");
-    assert(sizeof(SrModelMaterial) == 40 && sizeof(SrMesh) == 24, "a material; a mesh as it was");
-    assert(sizeof(SrMeshPipeline) == 88 && sizeof(SrShadowPipeline) == 40, "the older pipelines as they were");
+    assert(sizeof(SrModelMaterial) == 40 && sizeof(SrMesh) == 48, "a material; a mesh");
+    assert(sizeof(SrMeshPipeline) == 104 && sizeof(SrShadowPipeline) == 40, "the older pipelines");
     assert(SR_FIGURE_SLOT_STRIDE >= sizeof(SrJointUniforms) && SR_FIGURE_SLOT_STRIDE % 256 == 0,
       "a figure's slot holds its joints, at an offset WebGPU takes");
     assert(SR_FIGURE_SLOT_STRIDE - sizeof(SrJointUniforms) < 256, "and no more than it must");
-    assert_eq(offsetof(SrModelPipeline, mirrors), sizeof(SrModelPipeline) - 8, "the drop loops' order");
+    assert(offsetof(SrModelPipeline, mirrors) == sizeof(SrModelPipeline) - 24 &&
+      offsetof(SrModelPipeline, no_cascade) == sizeof(SrModelPipeline) - 8, "the drop loops' order");
 
     test_group("what_a_material_uploads");
     var m: SrModelMaterial;
@@ -67,6 +122,8 @@ fn main() {
     assert_eq(_sr_mo_mirrors(&x), 0, "and by a hair not");
     store32(&x, 0x7F800000);
     assert_eq(_sr_mo_mirrors(&x), 0, "an infinity: no");
+
+    turned_mirrors();
 
     test_group("without_a_device");
     fl_poison_enable();

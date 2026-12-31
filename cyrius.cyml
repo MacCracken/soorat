@@ -15,11 +15,12 @@ entry = "src/main.cyr"
 output = "build/soorat"
 dce = true
 
-# The WGSL shaders, Rust 1.2.0's verbatim (port plan §2.6) but for soorat's own model.wgsl (ADR 0002 #90), the colour
-# grading in postprocess.wgsl (#91) and two lines of pbr.wgsl and pbr_skinned.wgsl (#92), each `NAME()` / `NAME_len()`
-# (the cyrius guide, "Embedding data files"), added as each pipeline is ported; a GPU profile carries the ones it calls (`[lib.gpu] embed`). Every
-# compile carries every embed, the CPU tests' too, in cycc's string pool: string literals are not static data, so the
-# 128 KiB advisory doesn't count them. scripts/gpu_test.sh generates the same functions for the GPU programs.
+# The WGSL shaders, Rust 1.2.0's verbatim (port plan §2.6) but for soorat's own model.wgsl, hair.wgsl and prefilter.wgsl
+# (ADR 0002 #90, #95, #97), the colour grading in postprocess.wgsl (#91), two lines of pbr.wgsl and pbr_skinned.wgsl
+# (#92) and the former's shadow cascades (#94), each `NAME()` / `NAME_len()` (the cyrius guide, "Embedding data files"),
+# added as each pipeline is ported; a GPU profile carries the ones it calls (`[lib.gpu] embed`). Every compile carries
+# every embed, the CPU tests' too, in cycc's string pool: string literals are not static data, so the 128 KiB advisory
+# doesn't count them. scripts/gpu_test.sh generates the same functions for the GPU programs.
 # SR_WGSL_PBR_SKINNED is in no profile: no pipeline of Rust 1.2.0's builds pbr_skinned.wgsl; only its smoke test compiles
 # it (tests/gpu_pbr.cyr; ADR 0003 #7's M7 decision).
 [embed]
@@ -33,6 +34,8 @@ SR_WGSL_SSAO = "shaders/ssao.wgsl"
 SR_WGSL_GPU_PARTICLES = "shaders/gpu_particles.wgsl"
 SR_WGSL_PBR_SKINNED = "shaders/pbr_skinned.wgsl"
 SR_WGSL_MODEL = "shaders/model.wgsl"
+SR_WGSL_HAIR = "shaders/hair.wgsl"
+SR_WGSL_PREFILTER = "shaders/prefilter.wgsl"
 
 # stdlib leaves, vendored into lib/ by `cyrius deps` and prepended to every compile:
 #   math / ganita — f64_sqrt and the f32 tier (f32_to / f32_from, ganita_f32_*), port plan §9.1
@@ -583,10 +586,13 @@ modules = [
     "src/line_pipeline.cyr",
     "src/shadow.cyr",
     "src/model_pipeline.cyr",
+    "src/hair.cyr",
     "src/environment.cyr",
     "src/hdr.cyr",
+    "src/prefilter.cyr",
     "src/postprocess.cyr",
     "src/ssao.cyr",
+    "src/normal_pipeline.cyr",
     "src/gpu_particles.cyr",
     "src/selah_enc.cyr",
     "src/screenshot.cyr",
@@ -594,7 +600,8 @@ modules = [
 ]
 embed = [
     "SR_WGSL_SPRITE", "SR_WGSL_LINE", "SR_WGSL_PBR", "SR_WGSL_SHADOW", "SR_WGSL_BLOOM", "SR_WGSL_POSTPROCESS", "SR_WGSL_SSAO",
-    "SR_WGSL_GPU_PARTICLES", "SR_WGSL_MODEL",
+    "SR_WGSL_GPU_PARTICLES", "SR_WGSL_MODEL", "SR_WGSL_HAIR",
+    "SR_WGSL_PREFILTER",
 ]
 
 # `ranga` (ADR 0002 #66): the gpu profile plus Texture::from_pixel_buffer, which src/texture_ranga.cyr includes ranga for.
@@ -644,10 +651,13 @@ modules = [
     "src/line_pipeline.cyr",
     "src/shadow.cyr",
     "src/model_pipeline.cyr",
+    "src/hair.cyr",
     "src/environment.cyr",
     "src/hdr.cyr",
+    "src/prefilter.cyr",
     "src/postprocess.cyr",
     "src/ssao.cyr",
+    "src/normal_pipeline.cyr",
     "src/gpu_particles.cyr",
     "src/selah_enc.cyr",
     "src/screenshot.cyr",
@@ -655,7 +665,8 @@ modules = [
 ]
 embed = [
     "SR_WGSL_SPRITE", "SR_WGSL_LINE", "SR_WGSL_PBR", "SR_WGSL_SHADOW", "SR_WGSL_BLOOM", "SR_WGSL_POSTPROCESS", "SR_WGSL_SSAO",
-    "SR_WGSL_GPU_PARTICLES", "SR_WGSL_MODEL",
+    "SR_WGSL_GPU_PARTICLES", "SR_WGSL_MODEL", "SR_WGSL_HAIR",
+    "SR_WGSL_PREFILTER",
 ]
 
 # `gpu-optics` (M6, the maintainer's call 2026-12-03: a function needing two optional features lives in a combined
@@ -705,10 +716,13 @@ modules = [
     "src/line_pipeline.cyr",
     "src/shadow.cyr",
     "src/model_pipeline.cyr",
+    "src/hair.cyr",
     "src/environment.cyr",
     "src/hdr.cyr",
+    "src/prefilter.cyr",
     "src/postprocess.cyr",
     "src/ssao.cyr",
+    "src/normal_pipeline.cyr",
     "src/gpu_particles.cyr",
     "src/selah_enc.cyr",
     "src/screenshot.cyr",
@@ -719,7 +733,8 @@ modules = [
 ]
 embed = [
     "SR_WGSL_SPRITE", "SR_WGSL_LINE", "SR_WGSL_PBR", "SR_WGSL_SHADOW", "SR_WGSL_BLOOM", "SR_WGSL_POSTPROCESS", "SR_WGSL_SSAO",
-    "SR_WGSL_GPU_PARTICLES", "SR_WGSL_MODEL",
+    "SR_WGSL_GPU_PARTICLES", "SR_WGSL_MODEL", "SR_WGSL_HAIR",
+    "SR_WGSL_PREFILTER",
 ]
 
 # `gpu-gltf` (M6, as `gpu-optics`): the `gpu` profile plus the `gltf` modules and Model / load_model's bridge; a
@@ -769,10 +784,13 @@ modules = [
     "src/line_pipeline.cyr",
     "src/shadow.cyr",
     "src/model_pipeline.cyr",
+    "src/hair.cyr",
     "src/environment.cyr",
     "src/hdr.cyr",
+    "src/prefilter.cyr",
     "src/postprocess.cyr",
     "src/ssao.cyr",
+    "src/normal_pipeline.cyr",
     "src/gpu_particles.cyr",
     "src/selah_enc.cyr",
     "src/screenshot.cyr",
@@ -784,7 +802,8 @@ modules = [
 ]
 embed = [
     "SR_WGSL_SPRITE", "SR_WGSL_LINE", "SR_WGSL_PBR", "SR_WGSL_SHADOW", "SR_WGSL_BLOOM", "SR_WGSL_POSTPROCESS", "SR_WGSL_SSAO",
-    "SR_WGSL_GPU_PARTICLES", "SR_WGSL_MODEL",
+    "SR_WGSL_GPU_PARTICLES", "SR_WGSL_MODEL", "SR_WGSL_HAIR",
+    "SR_WGSL_PREFILTER",
 ]
 
 # `screenshot` (M8 part e; ADR 0003 #7's M8 decision, probes P33 and P35): the `gpu` profile plus the six selah-typed
@@ -835,10 +854,13 @@ modules = [
     "src/line_pipeline.cyr",
     "src/shadow.cyr",
     "src/model_pipeline.cyr",
+    "src/hair.cyr",
     "src/environment.cyr",
     "src/hdr.cyr",
+    "src/prefilter.cyr",
     "src/postprocess.cyr",
     "src/ssao.cyr",
+    "src/normal_pipeline.cyr",
     "src/gpu_particles.cyr",
     "src/selah_enc.cyr",
     "src/screenshot.cyr",
@@ -847,7 +869,8 @@ modules = [
 ]
 embed = [
     "SR_WGSL_SPRITE", "SR_WGSL_LINE", "SR_WGSL_PBR", "SR_WGSL_SHADOW", "SR_WGSL_BLOOM", "SR_WGSL_POSTPROCESS", "SR_WGSL_SSAO",
-    "SR_WGSL_GPU_PARTICLES", "SR_WGSL_MODEL",
+    "SR_WGSL_GPU_PARTICLES", "SR_WGSL_MODEL", "SR_WGSL_HAIR",
+    "SR_WGSL_PREFILTER",
 ]
 
 # `drm` (M9 part b; ADR 0002 #85, probe P36): the core plus drm.rs, src/drm.cyr, which includes agnodrm 1.9.0's

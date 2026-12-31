@@ -140,6 +140,13 @@ may contain Rust. `rust-old/` stays until the port is finished.
        each carry their conversion's bound, and the result leaves by the store's. `scripts/oracle/gen_sprites.py`
        derives every pixel's bytes so (most within 1 to 5 of 256; 485 pixels lie beside an edge that a device may put on
        either side); tests/gpu_grid.cyr checks all 16,384. Not chosen: exact blending, which no text promises.
+     - **Applied to hair, cascades and filtered skies** (2.3.0, 2026-12-30): the same single assumption, 2^-20 for an
+       interpolated value, and no new one. Where hair is follows from plane geometry, and pixels within a 20th of one of
+       an edge aren't checked; which rows of a thin hair are kept is whole-number arithmetic, worked out a second time;
+       its light lies in ranges that `scripts/oracle/gen_hair.py` derives from the angles; a filtered sky is compared with
+       integrals in closed form (`gen_prefilter.py`). **Each of these tests was tried on shaders broken on purpose**
+       (35 changes): two had been passing whatever they measured. An independent review then found four faults in thin
+       hair that no test could see; each has one now.
      - **Skinning** (the maintainer, 2026-12-03): Rust 1.2.0 has no skinned pipeline, only `pbr_skinned.wgsl` and a test
        that compiles it. The port carries the shader and the compile test; the plan's skinned scene has no
        functionality behind it and is dropped. Not chosen: a new skinned pipeline.

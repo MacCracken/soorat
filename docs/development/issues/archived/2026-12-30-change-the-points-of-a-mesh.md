@@ -1,6 +1,6 @@
 # Change the points of a mesh
 
-**Status:** open.
+**Status:** done in 2.3.0 (2026-12-30).
 **Placement:** the next release, beside `2026-12-30-draw-strands-of-hair.md`, if it fits. That one goes first: nothing waits for this before tawami is in the engine.
 **Discovered:** 2026-12-30, hair in tawami (phase 8.5). It has been in tawami's plan since its beginning.
 **Severity:** Low to medium: a gap, and no mistake. Rust 1.x has the same one.
@@ -66,3 +66,20 @@ Parts of a mesh (from which vertex on) aren't needed by tawami, nor places and n
 ## Related
 
 `2026-12-30-draw-strands-of-hair.md` needs new points in each frame as well, but from a storage buffer and in another form. Room that is made once, and an update that is refused when it is too large, are the same in both.
+
+## Resolution (2.3.0)
+
+As proposed: `SrMesh_new_room(ctx, vertex_room, index_room)`, `SrMesh_update(mesh, ctx, vertices, vertex_count)` and
+`SrMesh_update_indices(mesh, ctx, indices, index_count)` (`src/mesh_pipeline.cyr`; ADR 0002 #93).
+
+- `SrMesh` has three more words behind its three, a vertex's size and the two rooms. `SrMesh_new` fills them too, so every
+  mesh can be updated, for as many points as it was made with.
+- `SrMesh_new_skinned`'s meshes know that a vertex of theirs has 96 bytes, and can be updated as well.
+- More than there is room for gives `SR_ERR_OTHER`, and the mesh stays as it was. No indices draw nothing.
+- When it counts stands in the comment of `SrMesh_update`, and a test shows it: a draw that was recorded before the update
+  is drawn with the later points.
+
+Writing to `load64(mesh)` past soorat, as described above, still does what it did.
+
+Checked on the card, as listed above: `tests/gpu_mesh.cyr` (byte for byte, colours and depths), `tests/gpu_shadow.cyr`,
+`tests/gpu_model_pipeline.cyr`; without one in `tests/mesh_pipeline.tcyr`.

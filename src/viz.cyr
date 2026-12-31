@@ -1455,27 +1455,30 @@ fn _sr_xq_heat_x(hs, tl: f64, th: f64, have, z0, out) {
     return _sr_color_set(out, 0x3F800000, g4, 0, 0x3F800000);
 }
 
-# _sr_xz_mesh's edge for f64 origins and spacings (ectx: origin x and z, then dx and dz; ushma's grids, goonj's
-# pressure slices): o + (i + far)·d at its exact value rounded once (_sr_xq_lin; its zero's sign is Rust's
-# x0 + d's too). A non-finite term: IEEE 754 on the exact terms (o's own beside a finite spacing, else Rust's two
-# operations in f64, exact there).
+# _sr_xz_mesh's edge for values that were taken at points (ushma's grids, goonj's pressure slices, bijli's field
+# slices): value i belongs to o + i·d, where an arrow or a line of the same data starts, so its cell reaches half a
+# spacing to both sides, from o + (i − ½)·d to o + (i + ½)·d (2.3.0; ADR 0002 #98: before, it began at the point). ectx
+# holds the origin's x and z, then dx and dz, f64. Each edge is its exact value rounded once (_sr_xq_lin), so that
+# neighbouring cells share theirs bit for bit. A non-finite term: IEEE 754 on the exact terms (o's own beside a finite
+# spacing).
 #must_use
 fn _sr_xq_edge(ectx, axis, i, far): i64 {
     var o: f64 = load64(ectx + axis * 8);
     var d: f64 = load64(ectx + 16 + axis * 8);
     var zero: f64 = 0.0;
+    var half: f64 = 0.5;
+    var k = 2 * (i + far) - 1;
     var fo: f64 = o - o;
     var fd: f64 = d - d;
     if (fd == zero) {
         if (fo == zero) {
-            var one: f64 = 1.0;
-            return _sr_xq_lin(o, one, i + far, d);
+            if (k < 0) { return _sr_xq_lin(o, zero - half, 1, d); }       # it takes no k below 0
+            return _sr_xq_lin(o, half, k, d);
         }
         return f32_from(o);
     }
-    var fi: f64 = f64_from(i);
-    var x: f64 = o + (fi * d);
-    if (far == 1) { x = x + d; }
+    var fk: f64 = f64_from(k);
+    var x: f64 = o + (fk * d);
     return f32_from(x);
 }
 

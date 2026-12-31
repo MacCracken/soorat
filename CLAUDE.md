@@ -23,8 +23,9 @@ status: `docs/development/state.md`. The port's working notes: `docs/development
 
 **Layout.**
 - The **repository root is the Cyrius project**: `cyrius.cyml`, `src/`, `tests/`, and `shaders/` (Rust's WGSL,
-  each embedded by `[embed]`; M6: verbatim but for the colour grading in `postprocess.wgsl` and the GGX term of the two PBR
-  shaders, ADR 0002 #91, #92; and `model.wgsl`, soorat's own since 2.1.2, #90).
+  each embedded by `[embed]`; M6: verbatim but for the colour grading in `postprocess.wgsl`, the GGX term of the two PBR
+  shaders and `pbr.wgsl`'s shadow cascades, ADR 0002 #91, #92, #94; and `model.wgsl`, `hair.wgsl` and `prefilter.wgsl`,
+  soorat's own, #90, #95, #97. What several shaders share is one text in each: `gen_layout.py --check` compares it).
 - **`rust-old/` is the frozen Rust 1.2.0 source: the functionality reference, not the oracle** (ADR 0003).
   - It says *what* to port: the surface, the behaviour, the tests. **Never edit it**, and **never delete it until the
     port is finished.**
@@ -53,7 +54,11 @@ layout rules) through an independent model.
 
 **Rules learned from the M0 probes** (port-parity §1):
 - **f32 arithmetic goes through helpers with `: f32` parameters.** An operator takes its type from its left
-  operand.
+  operand. So does f64's: `_sr_abs64(a) * b` multiplies bit patterns, because `_sr_abs64` returns an i64. Give such a
+  result a variable (`var aa: f64 = _sr_abs64(a);`) before calculating with it. `scripts/float_operands.py .` finds the
+  others (a gate since 2.3.0, after two of them had been in the library).
+- **Break a new shader on purpose** and see its test fail before trusting it: a comparison that is always true looks
+  like a pass.
 - soorat's f32 results are returned as their bits in an i64. The language has `fn f(): f32` since 6.7.23; changing the
   public functions' signatures is for a major version (ledger L8).
 - Write f32 literals as their bits from rustc.

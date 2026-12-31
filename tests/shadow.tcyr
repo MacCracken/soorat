@@ -42,6 +42,51 @@ fn sh_atlas(size, tile_size, columns): i64 {
     return a;
 }
 
+# The cascades as the shaders read them (2.3.0; ADR 0002 #94).
+fn as_the_shaders_read() {
+    test_group("cyrius: cascades as the shaders read them (2.3.0)");
+    var c: SrCascadedShadowMap;
+    var dist: u8[20];
+    var mats: u8[256];
+    var u: u8[280];
+    var k = 0;
+    while (k < 5) {
+        store32(&dist + k * 4, f32_from_i64(k + 1));
+        k = k + 1;
+    }
+    k = 0;
+    while (k < 64) {
+        store32(&mats + k * 4, 0x40000000 + k);
+        k = k + 1;
+    }
+    c.cascades = 0;
+    c.split_distances = &dist;
+    c.view_proj_matrices = &mats;
+    c.count = 3;
+    memset(&u, 0x5A, 280);
+    assert_eq(SrCascadedShadowMap_uniforms(&c, &u), &u, "out");
+    assert(load32(&u) == 0x40000000 && load32(&u + 4) == 0x40400000 && load32(&u + 8) == 0x40800000,
+      "where the three end: 2, 3 and 4, and not where the first begins");
+    assert_eq(load32(&u + 12) & 0xFFFFFFFF, 0xBF800000, "-1: no fourth");
+    assert_eq(memeq(&u + 16, &mats, 192), 1, "their matrices");
+    var id: u8[64];
+    _sr_mat4_set_identity(&id);
+    assert_eq(memeq(&u + 208, &id, 64), 1, "and the identity for the fourth");
+    assert_eq(load64(&u + 272), 0x5A5A5A5A5A5A5A5A, "no byte past its 272");
+    c.count = 4;
+    SrCascadedShadowMap_uniforms(&c, &u);
+    assert(load32(&u + 12) == 0x40A00000 && memeq(&u + 16, &mats, 256) == 1, "all four");
+    SrCascadedShadowMap_uniforms(0, &u);
+    k = 0;
+    var off = 0;
+    while (k < 4) {
+        if ((load32(&u + k * 4) & 0xFFFFFFFF) == 0xBF800000) { off = off + 1; }
+        k = k + 1;
+    }
+    assert_eq(off, 4, "none at all");
+    return 0;
+}
+
 # Runs soorat's checks of the shadow GPU half that need no device.
 fn main() {
     alloc_init();
@@ -55,6 +100,7 @@ fn main() {
     assert_eq(sizeof(SrShadowPipeline), 40, "SrShadowPipeline: five words");
     assert_eq(sizeof(SrCascadedShadowMap), 32, "SrCascadedShadowMap: three arrays and the count");
     assert_eq(sizeof(SrShadowAtlas), 40, "SrShadowAtlas: target, sampler, size, tile_size, columns");
+    as_the_shaders_read();
 
     test_group("cyrius: without a context every constructor refuses");
     assert_eq(SrShadowMap_new(0, 16), 0, "ShadowMap::new");

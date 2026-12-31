@@ -1,0 +1,147 @@
+# normal_pipeline.cyr — the normals and the depths that SSAO reads (Cyrius only, 2.3.0; ADR 0002 #96). ssao.wgsl wants
+# to know which way each surface faces; Rust 1.2.0 has nothing that draws that.
+#
+# **OPTIONAL**: the `[lib.gpu]` profile (ADR 0002 #63), after src/model_pipeline.cyr and src/hdr.cyr, on mabda's @public
+# API. The shader is shaders/model.wgsl, its fs_normal.
+#
+# **What it draws** are the model pipeline's draws (SrModelDraw) with that pipeline's cameras, figures and materials:
+# the same surfaces, bent by the same bones, with the bumps of their normal pictures, from behind where they are
+# two-sided, and without what a picture cuts out. A blended surface counts as a solid one: leave its draws out if it
+# shouldn't. Hair (src/hair.cyr) isn't drawn here: SSAO shades what lies behind it.
+#
+# **A frame.** The model pipeline's slots as for its colours; SrNormalPipeline_render, into an SrHdrFramebuffer and an
+# SrDepthBuffer of one sample; SrSsaoPipeline_render from these two. The colours can then have four samples: SSAO can't
+# read the depths of such a pass, and needn't.
+
+# The render pipelines (by bent + 2 · two-sided + 4 · mirrored, as the model pipeline's colours), the layout, the
+# buffer and the bind group of the camera's matrix, the pass descriptor, and the SrModelPipeline whose draws it takes.
+struct SrNormalPipeline {
+    draw_0; draw_1; draw_2; draw_3; draw_4; draw_5; draw_6; draw_7; view_layout; view_buffer; view_bind_group;
+    pass_desc; model;
+}
+
+# Releases what n holds that is not 0, then n (n may be 0). The model pipeline is the caller's.
+fn SrNormalPipeline_drop(ctx, n) {
+    if (n == 0) { return 0; }
+    if (load64(n + offsetof(SrNormalPipeline, view_bind_group)) != 0) {
+        gpu_bind_group_release(ctx, load64(n + offsetof(SrNormalPipeline, view_bind_group)));
+    }
+    if (load64(n + offsetof(SrNormalPipeline, view_buffer)) != 0) {
+        gpu_buffer_release(ctx, load64(n + offsetof(SrNormalPipeline, view_buffer)));
+    }
+    var k = 0;
+    while (k < offsetof(SrNormalPipeline, view_layout)) {
+        if (load64(n + k) != 0) { gpu_render_pipeline_release(ctx, load64(n + k)); }
+        k = k + 8;
+    }
+    if (load64(n + k) != 0) { gpu_bind_group_layout_release(ctx, load64(n + k)); }
+    gpu_pass_desc_free(load64(n + offsetof(SrNormalPipeline, pass_desc)));
+    fl_free(n);
+    return 0;
+}
+
+# Creates n's eight render pipelines from the shader module m: 1, or 0 when mabda refuses one.
+fn _sr_np_build(ctx, n, m): i64 {
+    var p = load64(n + offsetof(SrNormalPipeline, model));
+    var k = 0;
+    while (k < 8) {
+        var vs = "vs_main";
+        if ((k & 1) != 0) { vs = "vs_skinned"; }
+        var d = gpu_pipeline_desc_new(m, vs);
+        if (d == 0) { return 0; }
+        var rc = gpu_pipeline_desc_fragment(d, m, "fs_normal");
+        if (rc == 0) { rc = _sr_mo_state(d, k & 1, (k >> 1) & 1, k >> 2, GPU_COMPARE_LESS); }
+        if (rc == 0) { rc = gpu_pipeline_desc_target(d, SR_HDR_FRAMEBUFFER_FORMAT, GPU_BLEND_NONE, GPU_WRITE_ALL); }
+        var g = 0;
+        while (g < 3 && rc == 0) {
+            var gl = load64(p + offsetof(SrModelPipeline, uniform_layout) + g * 8);
+            if (g == 2) { gl = load64(n + offsetof(SrNormalPipeline, view_layout)); }
+            rc = gpu_pipeline_desc_bind_group_layout(d, g, gl);
+            g = g + 1;
+        }
+        store64(n + k * 8, _sr_render_pipeline_create(ctx, d, rc));
+        if (load64(n + k * 8) == 0) { return 0; }
+        k = k + 1;
+    }
+    return 1;
+}
+
+# A normal pipeline for the draws of the model pipeline p, which has to outlive it: Ok(an SrNormalPipeline, freed with
+# SrNormalPipeline_drop), Err(SR_ERR_SHADER) when the shader module is refused, or Err(SR_ERR_PIPELINE) when anything
+# else is, or memory runs out.
+fn SrNormalPipeline_new(ctx, p): Result {
+    _sr_debug("soorat::normal_pipeline: creating normal pipeline");
+    var n = fl_alloc(sizeof(SrNormalPipeline));
+    if (n == 0) { return Err(SR_ERR_PIPELINE); }
+    memset(n, 0, sizeof(SrNormalPipeline));
+    store64(n + offsetof(SrNormalPipeline, model), p);
+    var m = gpu_shader_module_create(ctx, SR_WGSL_MODEL(), SR_WGSL_MODEL_len());
+    if (m == 0) {
+        SrNormalPipeline_drop(ctx, n);
+        return Err(SR_ERR_SHADER);
+    }
+    var ok = 0;
+    var l = gpu_bind_group_layout_new();
+    if (l != 0) {
+        gpu_bgl_uniform(l, 0, GPU_STAGE_FRAGMENT, 0, 64);
+        store64(n + offsetof(SrNormalPipeline, view_layout), _sr_layout_create(ctx, l));
+        if (load64(n + offsetof(SrNormalPipeline, view_layout)) != 0) { ok = _sr_np_build(ctx, n, m); }
+    }
+    gpu_shader_module_release(ctx, m);
+    if (ok == 1) {
+        var ub = _sr_uniform_buffer(ctx, SR_IDENTITY_MAT4, 64);
+        store64(n + offsetof(SrNormalPipeline, view_buffer), ub);
+        store64(n + offsetof(SrNormalPipeline, pass_desc), gpu_pass_desc_new());
+        var g = 0;
+        if (ub != 0) { g = gpu_bind_group_new(load64(n + offsetof(SrNormalPipeline, view_layout))); }
+        if (g != 0) {
+            gpu_bg_buffer(g, 0, ub, 0, 0);
+            store64(n + offsetof(SrNormalPipeline, view_bind_group), _sr_group_create(ctx, g));
+        }
+        if (load64(n + offsetof(SrNormalPipeline, view_bind_group)) == 0) { ok = 0; }
+        if (load64(n + offsetof(SrNormalPipeline, pass_desc)) == 0) { ok = 0; }
+    }
+    if (ok == 0) {
+        SrNormalPipeline_drop(ctx, n);
+        return Err(SR_ERR_PIPELINE);
+    }
+    return Ok(n);
+}
+
+# Draws the normals of the count SrModelDraw at draws into target (an SrHdrFramebuffer of one sample) and their depths
+# into depth (an SrDepthBuffer of one), both cleared first: where nothing is, a normal that faces the eye, and depth 1.
+# view (an SrM4) is the camera's view matrix: view_proj is the projection times it, the projection being the one that
+# SSAO's uniforms have. A normal's x, y and z in the camera's axes are stored as (n + 1)/2 in red, green and blue, as
+# SSAO reads them, in 16 bits each. 0, or SR_ERR_OTHER for a slot or figure out of range, a draw without a material or
+# a refused call.
+fn SrNormalPipeline_render(n, ctx, view, target, depth, draws, count): i64 {
+    _sr_debug("soorat::normal_pipeline: rendering normals");
+    if (gpu_buffer_write(ctx, load64(n + offsetof(SrNormalPipeline, view_buffer)), 0, view, 64) != 0) {
+        return SR_ERR_OTHER;
+    }
+    var clear: u8[16];
+    store32(&clear, 0x3F000000);
+    store32(&clear + 4, 0x3F000000);
+    store32(&clear + 8, 0x3F800000);
+    store32(&clear + 12, 0x3F800000);
+    var one: f64 = 1.0;
+    var pd = load64(n + offsetof(SrNormalPipeline, pass_desc));
+    var pass = _sr_pass_begin(pd, ctx, load64(target), &clear, load64(depth), 1, one);
+    if (pass == 0) { return SR_ERR_OTHER; }
+    var bad = 0;
+    var i = 0;
+    while (i < count && bad == 0) {
+        var d = draws + i * sizeof(SrModelDraw);
+        bad = _sr_mo_bind(load64(n + offsetof(SrNormalPipeline, model)), ctx, pass, d, 0, n);
+        if (bad == 0) {
+            var vg = load64(n + offsetof(SrNormalPipeline, view_bind_group));
+            bad = gpu_render_pass_set_bind_group(ctx, pass, 1, load64(load64(d + 8) + 8), 0, 0) != 0 ||
+            gpu_render_pass_set_bind_group(ctx, pass, 2, vg, 0, 0) != 0;
+        }
+        if (bad == 0) { bad = _sr_shp_record(ctx, pass, load64(d)); }
+        i = i + 1;
+    }
+    if (gpu_render_pass_end(ctx, pass) != 0) { bad = 1; }
+    if (bad == 1) { return SR_ERR_OTHER; }
+    return 0;
+}

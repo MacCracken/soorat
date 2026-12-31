@@ -85,6 +85,7 @@ EXTRA = {
     "pbr/brdf_lut_32x32_256": "M4 (`optics`): a 32 × 32 BRDF LUT at 256 samples a texel (prakash's integration); no Rust bench",
     "pbr/from_ior_256": "M4 (`optics`): 256 materials from an index of refraction, 1 to 4 (F0 at its correct f64, narrowed); no Rust bench",
     "lod/select_from_positions_1000": "M1: a 4-level chain, 1,000 objects selected from their positions (the exact squared distance); no Rust bench",
+    "animation/sample_translation_64x32": "2.3.0: 64 joints moved by 32 keys each, sampled once (rotations have Rust's bench); no Rust bench",
     "mesh/set_model_1000": "M6: 1,000 compose_trs models through CameraUniforms::set_model (the normal matrix exactly rounded); no Rust bench",
     "texture/cache_lookup_1000": "M6 (`gpu`): 1,000 bind-group lookups in a TextureCache of 256 ids, every one a hit; no Rust bench",
     # The acoustic renderers (M5 part a, the `acoustics` profile) have no Rust bench.

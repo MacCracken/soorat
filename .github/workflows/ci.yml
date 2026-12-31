@@ -71,6 +71,9 @@ jobs:
       - name: Lint (any warning fails)
         run: printf '%s\n' $SOURCES | xargs -P "$(nproc)" -n 8 cyrius lint --exit-with-count
 
+      - name: No f64 is worked out with whole-number operators
+        run: python3 -I -B scripts/float_operands.py .
+
       - name: Docs (every function has its comment)
         run: cyrius doc --check src/*.cyr tests/*.cyr tests/*.tcyr tests/*.bcyr tests/*.fcyr
 

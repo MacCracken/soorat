@@ -22,7 +22,7 @@
 # panics). Rust's tracing events are sakshi events (src/log.cyr).
 
 # A depth buffer: its mabda depth render target. Mirrors `DepthBuffer`.
-struct SrDepthBuffer { texture; }
+struct SrDepthBuffer { texture; samples; }
 
 # The depth buffer's format: MABDA_TEXFMT_DEPTH32F. Mirrors `DepthBuffer::FORMAT` (Depth32Float).
 const SR_DEPTH_BUFFER_FORMAT = MABDA_TEXFMT_DEPTH32F;
@@ -37,22 +37,30 @@ fn _sr_depth_side(n): i64 {
 # A width × height depth buffer (each side at least 1): the SrDepthBuffer, freed with SrDepthBuffer_drop, or 0 when
 # mabda refuses the target (a side past the device's 8192: Rust's call would fail wgpu's validation there) or memory
 # runs out. Mirrors `DepthBuffer::new`.
-fn SrDepthBuffer_new(ctx, width, height): i64 {
+fn SrDepthBuffer_new(ctx, width, height): i64 { return SrDepthBuffer_new_samples(ctx, width, height, 1); }
+
+# SrDepthBuffer_new with samples samples in each pixel, 1 or 4: for a pass on a colour target that has as many, with
+# pipelines that do (SrHdrFramebuffer_new_samples, SrModelPipeline_new_samples, SrHairPipeline_new). SSAO can't read one
+# of 4. 0 also for any other count. Cyrius only (2.3.0; ADR 0002 #95).
+fn SrDepthBuffer_new_samples(ctx, width, height, samples): i64 {
     var d = fl_alloc(sizeof(SrDepthBuffer));
     if (d == 0) { return 0; }
-    var t = gpu_render_target_create(ctx, _sr_depth_side(width), _sr_depth_side(height), SR_DEPTH_BUFFER_FORMAT, 1);
+    var w = _sr_depth_side(width);
+    var t = gpu_render_target_create(ctx, w, _sr_depth_side(height), SR_DEPTH_BUFFER_FORMAT, samples);
     if (t == 0) {
         fl_free(d);
         return 0;
     }
     store64(d, t);
+    store64(d + 8, samples);
     return d;
 }
 
-# Replaces d's target by a width × height one (each side at least 1): 0, or SR_ERR_TEXTURE when mabda refuses it (d
-# then keeps its old target). Mirrors `DepthBuffer::resize`.
+# Replaces d's target by a width × height one (each side at least 1) of as many samples: 0, or SR_ERR_TEXTURE when mabda
+# refuses it (d then keeps its old target). Mirrors `DepthBuffer::resize`.
 fn SrDepthBuffer_resize(d, ctx, width, height): i64 {
-    var t = gpu_render_target_create(ctx, _sr_depth_side(width), _sr_depth_side(height), SR_DEPTH_BUFFER_FORMAT, 1);
+    var w = _sr_depth_side(width);
+    var t = gpu_render_target_create(ctx, w, _sr_depth_side(height), SR_DEPTH_BUFFER_FORMAT, load64(d + 8));
     if (t == 0) { return SR_ERR_TEXTURE; }
     gpu_render_target_release(ctx, load64(d));
     store64(d, t);
@@ -69,8 +77,10 @@ fn SrDepthBuffer_drop(ctx, d) {
 
 # ── Mesh ──────────────────────────────────────────────────────────────────────────────
 
-# A mesh's GPU buffers: vertices (SrVertex3D), u32 indices and the index count. Mirrors `Mesh`.
-struct SrMesh { vertex_buffer; index_buffer; index_count; }
+# A mesh's GPU buffers: vertices (SrVertex3D, or SrSkinnedVertex3D), u32 indices and the index count. Mirrors `Mesh`.
+# Then, Cyrius only (2.3.0; ADR 0002 #93): a vertex's bytes (48 or 96), and how many vertices and indices the buffers
+# have room for, for SrMesh_update and SrMesh_update_indices.
+struct SrMesh { vertex_buffer; index_buffer; index_count; vertex_size; vertex_room; index_room; }
 
 # Releases m's buffers (m may be 0) and m. Rust's Drop.
 fn SrMesh_drop(ctx, m) {
@@ -113,23 +123,80 @@ fn _sr_mesh_buffer(ctx, data, n, usage, ok): i64 {
 # The SrMesh, freed with SrMesh_drop, or 0 when memory runs out or mabda refuses a buffer. Mirrors `Mesh::new`.
 fn SrMesh_new(ctx, vertices, vertex_count, indices, index_count): i64 {
     _sr_debug("soorat::mesh_pipeline: creating mesh");
-    return _sr_mesh_new(ctx, vertices, vertex_count * 48, indices, index_count);
+    return _sr_mesh_new(ctx, vertices, vertex_count, 48, indices, index_count);
 }
 
-# SrMesh_new for the nbytes of vertices at vertices, whatever their layout.
-fn _sr_mesh_new(ctx, vertices, nbytes, indices, index_count): i64 {
+# SrMesh_new for the vertex_count vertices of size bytes each at vertices.
+fn _sr_mesh_new(ctx, vertices, vertex_count, size, indices, index_count): i64 {
     var m = fl_alloc(sizeof(SrMesh));
     if (m == 0) { return 0; }
     memset(m, 0, sizeof(SrMesh));
     var ok = 1;
-    store64(m, _sr_mesh_buffer(ctx, vertices, nbytes, GPU_BUFFER_USAGE_VERTEX, &ok));
+    store64(m, _sr_mesh_buffer(ctx, vertices, vertex_count * size, GPU_BUFFER_USAGE_VERTEX, &ok));
     store64(m + 8, _sr_mesh_buffer(ctx, indices, index_count * 4, GPU_BUFFER_USAGE_INDEX, &ok));
     if (ok == 0) {
         SrMesh_drop(ctx, m);
         return 0;
     }
     store64(m + 16, _sr_mesh_index_count(index_count));
+    store64(m + 24, size);
+    store64(m + 32, vertex_count);
+    store64(m + 40, index_count);
     return m;
+}
+
+# ── A mesh that changes (Cyrius only, 2.3.0; ADR 0002 #93) ────────────────────────────
+
+# An empty mesh with room for vertex_room SrVertex3D and index_room u32 indices (each 0 to u32::MAX), to be filled by
+# SrMesh_update and SrMesh_update_indices, as a cloth or a sheet of water is in each frame. It draws nothing until it
+# has indices. The SrMesh, freed with SrMesh_drop, or 0 for a room out of range, or when memory runs out or mabda
+# refuses a buffer.
+fn SrMesh_new_room(ctx, vertex_room, index_room): i64 {
+    if (vertex_room < 0 || vertex_room > 0xFFFFFFFF || index_room < 0 || index_room > 0xFFFFFFFF) { return 0; }
+    var m = fl_alloc(sizeof(SrMesh));
+    if (m == 0) { return 0; }
+    memset(m, 0, sizeof(SrMesh));
+    store64(m + 24, 48);
+    store64(m + 32, vertex_room);
+    store64(m + 40, index_room);
+    var usage = GPU_BUFFER_USAGE_VERTEX | GPU_BUFFER_USAGE_COPY_DST;
+    if (vertex_room > 0) { store64(m, gpu_buffer_create(ctx, vertex_room * 48, usage)); }
+    usage = GPU_BUFFER_USAGE_INDEX | GPU_BUFFER_USAGE_COPY_DST;
+    if (index_room > 0) { store64(m + 8, gpu_buffer_create(ctx, index_room * 4, usage)); }
+    if ((vertex_room > 0 && load64(m) == 0) || (index_room > 0 && load64(m + 8) == 0)) {
+        SrMesh_drop(ctx, m);
+        return 0;
+    }
+    return m;
+}
+
+# Replaces mesh's first vertex_count vertices by those at vertices, of the kind it was made with (SrVertex3D, or
+# SrSkinnedVertex3D for SrMesh_new_skinned's); its triangles stay. 0, or SR_ERR_OTHER with mesh as it was for more
+# vertices than it has room for (SrMesh_new and SrMesh_new_skinned leave room for as many as they were given), or a
+# refused write.
+#
+# **It counts for every draw that is submitted after it**, also for one that was recorded earlier in a pass that is
+# still open. So update a mesh once in a frame, before the first pass that draws it: the shadows and the colours then
+# come from the same points. On mabda's native backends a write waits for what the card still has to do: do them all
+# together.
+fn SrMesh_update(mesh, ctx, vertices, vertex_count): i64 {
+    if (vertex_count < 0 || vertex_count > load64(mesh + 32)) { return SR_ERR_OTHER; }
+    if (vertex_count == 0) { return 0; }
+    var n = vertex_count * load64(mesh + 24);
+    if (gpu_buffer_write(ctx, load64(mesh), 0, vertices, n) != 0) { return SR_ERR_OTHER; }
+    return 0;
+}
+
+# Gives mesh the index_count u32 indices at indices in place of all it had: these are drawn, by draws recorded from now
+# on. 0 indices draw nothing. 0, or SR_ERR_OTHER with mesh as it was for more indices than it has room for, or a refused
+# write. When it counts, SrMesh_update says.
+fn SrMesh_update_indices(mesh, ctx, indices, index_count): i64 {
+    if (index_count < 0 || index_count > load64(mesh + 40)) { return SR_ERR_OTHER; }
+    if (index_count > 0) {
+        if (gpu_buffer_write(ctx, load64(mesh + 8), 0, indices, index_count * 4) != 0) { return SR_ERR_OTHER; }
+    }
+    store64(mesh + 16, _sr_mesh_index_count(index_count));
+    return 0;
 }
 
 # The terrain mesh of config over the n heights at heights, generated (src/terrain.cyr's sr_generate_terrain: its
@@ -146,11 +213,11 @@ fn sr_create_terrain_mesh(ctx, config, heights, n, a): i64 {
 # ── MeshPipeline ──────────────────────────────────────────────────────────────────────
 
 # The PBR mesh pipeline: the render pipeline, its four bind group layouts, the camera, light-array, material and
-# shadow-pass uniform buffers, their group-0 bind group, and the pass descriptor `draw` fills (`gpu_pass_desc_new`'s).
-# Mirrors `MeshPipeline`.
+# shadow-pass uniform buffers, their group-0 bind group, and the pass descriptor `draw` fills (`gpu_pass_desc_new`'s);
+# then the cascades' (below). Mirrors `MeshPipeline`.
 struct SrMeshPipeline {
     pipeline; uniform_layout; material_layout; shadow_layout; ibl_layout; camera_buffer; light_buffer;
-    material_buffer; shadow_buffer; uniform_bind_group; pass_desc;
+    material_buffer; shadow_buffer; uniform_bind_group; pass_desc; cascade_buffer; no_cascade;
 }
 
 # draw's parameters: the colour target, the depth buffer (an SrDepthBuffer), the mesh (an SrMesh), the material, shadow
@@ -195,6 +262,92 @@ fn _sr_slots_buffer(ctx, data, n, stride): i64 {
     return ub;
 }
 
+# ── Shadow cascades (Cyrius only, 2.3.0; ADR 0002 #94) ────────────────────────────────
+#
+# One shadow map over all that a camera sees is coarse where one looks. An SrCascadedShadowMap (src/shadow.cyr) is up to
+# four: a small one near the camera, larger ones further off. The mesh, the model and the hair pipeline read them in
+# place of the one map, once they are given by SrMeshPipeline_update_cascades or its like. They keep them in the bind
+# group they own (group 0), so that the shadow bind group (group 2) stays what it was: a caller that builds one by hand
+# still can, and its sampler is the one for the cascades too.
+#
+# Two words of such a pipeline, side by side: the uniform buffer (an SrCascadeUniforms) and a depth target of 1 × 1,
+# which stands where there is no cascade. A split below 0 says so to the shader.
+
+# Adds the cascades' entries to the bind group layout descriptor l from binding b on: the uniform and four depth maps.
+fn _sr_cas_layout(l, b) {
+    gpu_bgl_uniform(l, b, GPU_STAGE_FRAGMENT, 0, sizeof(SrCascadeUniforms));
+    var i = 1;
+    while (i <= 4) {
+        gpu_bgl_texture(l, b + i, GPU_STAGE_FRAGMENT, GPU_SAMPLE_DEPTH, GPU_VIEW_2D, 0);
+        i = i + 1;
+    }
+    return l;
+}
+
+# c (an SrCascadedShadowMap, or 0 for none) as the shaders read it, into out (an SrCascadeUniforms): how far each
+# cascade reaches (c's split distances but the first, which is where the nearest one begins), −1 for those that aren't
+# there; and their matrices.
+fn SrCascadedShadowMap_uniforms(c, out) {
+    var n = 0;
+    if (c != 0) { n = load64(c + 24); }
+    var i = 0;
+    while (i < 4) {
+        store32(out + i * 4, 0xBF800000);
+        _sr_mat4_set_identity(out + 16 + i * 64);
+        if (i < n) {
+            store32(out + i * 4, load32(load64(c + 8) + (i + 1) * 4));
+            memcpy(out + 16 + i * 64, load64(c + 16) + i * 64, 64);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+# Makes the two words at at, holding no cascades: 1, or 0.
+fn _sr_cas_new(ctx, at): i64 {
+    var u: u8[272];
+    store64(at, _sr_uniform_buffer(ctx, SrCascadedShadowMap_uniforms(0, &u), 272));
+    store64(at + 8, gpu_render_target_create(ctx, 1, 1, SR_DEPTH_BUFFER_FORMAT, 1));
+    if (load64(at) == 0 || load64(at + 8) == 0) { return 0; }
+    return 1;
+}
+
+# Releases what the two words at at hold.
+fn _sr_cas_drop(ctx, at) {
+    if (load64(at) != 0) { gpu_buffer_release(ctx, load64(at)); }
+    if (load64(at + 8) != 0) { gpu_render_target_release(ctx, load64(at + 8)); }
+    return 0;
+}
+
+# Adds the entries of _sr_cas_layout to the bind group descriptor g from binding b on: the words at at, and the maps of
+# c (an SrCascadedShadowMap, or 0).
+fn _sr_cas_entries(g, b, at, c) {
+    gpu_bg_buffer(g, b, load64(at), 0, 0);
+    var i = 0;
+    while (i < 4) {
+        var map = load64(at + 8);
+        if (c != 0 && i < load64(c + 24)) { map = load64(load64(load64(c) + i * 8)); }
+        gpu_bg_texture(g, b + 1 + i, map);
+        i = i + 1;
+    }
+    return g;
+}
+
+# Has a pipeline read the cascades c (or none, 0): writes the uniform of the words at at and puts bg (its new group 0,
+# with c's maps) in the place of the one at group. 0, or SR_ERR_OTHER with all as it was when bg is 0 or the write is
+# refused.
+fn _sr_cas_use(ctx, at, group, bg, c): i64 {
+    if (bg == 0) { return SR_ERR_OTHER; }
+    var u: u8[272];
+    if (gpu_buffer_write(ctx, load64(at), 0, SrCascadedShadowMap_uniforms(c, &u), 272) != 0) {
+        gpu_bind_group_release(ctx, bg);
+        return SR_ERR_OTHER;
+    }
+    gpu_bind_group_release(ctx, load64(group));
+    store64(group, bg);
+    return 0;
+}
+
 # SrMeshPipeline field offsets.
 const _SR_MP_PIPELINE = 0;
 const _SR_MP_ULAYOUT = 8;
@@ -207,6 +360,7 @@ const _SR_MP_MATERIAL = 56;
 const _SR_MP_SHADOW = 64;
 const _SR_MP_UBG = 72;
 const _SR_MP_PASS = 80;
+const _SR_MP_CASCADES = 88;                      # the two words of _sr_cas_new
 
 # Releases what p holds that is not 0, then p itself.
 fn _sr_mp_free(ctx, p) {
@@ -222,6 +376,7 @@ fn _sr_mp_free(ctx, p) {
         if (load64(p + k) != 0) { gpu_bind_group_layout_release(ctx, load64(p + k)); }
         k = k + 8;
     }
+    _sr_cas_drop(ctx, p + _SR_MP_CASCADES);
     gpu_pass_desc_free(load64(p + _SR_MP_PASS));
     fl_free(p);
     return 0;
@@ -267,6 +422,7 @@ fn _sr_mp_layouts(ctx, p): i64 {
     gpu_bgl_uniform(l0, 1, GPU_STAGE_FRAGMENT, 1, 544);                 # light array
     gpu_bgl_uniform(l0, 2, GPU_STAGE_FRAGMENT, 1, 32);                  # material
     gpu_bgl_uniform(l0, 3, vf, 1, 80);                                  # shadow pass
+    _sr_cas_layout(l0, 4);
     gpu_bgl_texture(l1, 0, GPU_STAGE_FRAGMENT, GPU_SAMPLE_FLOAT, GPU_VIEW_2D, 0);
     gpu_bgl_sampler(l1, 1, GPU_STAGE_FRAGMENT, GPU_SAMPLER_FILTERING);
     gpu_bgl_texture(l2, 0, GPU_STAGE_FRAGMENT, GPU_SAMPLE_DEPTH, GPU_VIEW_2D, 0);
@@ -316,6 +472,14 @@ fn _sr_mp_uniforms(ctx, p): i64 {
     store64(p + _SR_MP_LIGHTS, _sr_slots_buffer(ctx, &lights, 544, _SR_LIGHT_SLOT_STRIDE));
     store64(p + _SR_MP_MATERIAL, _sr_slot_buffer(ctx, SrMaterialUniforms_default(&mat), 32));
     store64(p + _SR_MP_SHADOW, _sr_slot_buffer(ctx, SrShadowPassUniforms_default(&shadow), 80));
+    if (_sr_cas_new(ctx, p + _SR_MP_CASCADES) == 0) { return 0; }
+    store64(p + _SR_MP_UBG, _sr_mp_group(ctx, p, 0));
+    if (load64(p + _SR_MP_UBG) == 0) { return 0; }
+    return 1;
+}
+
+# p's group 0 of its uniform buffers and the cascades c (an SrCascadedShadowMap, or 0 for none), or 0.
+fn _sr_mp_group(ctx, p, c): i64 {
     var g = gpu_bind_group_new(load64(p + _SR_MP_ULAYOUT));
     if (g == 0) { return 0; }
     var b = 0;
@@ -332,9 +496,7 @@ fn _sr_mp_uniforms(ctx, p): i64 {
         gpu_bg_buffer(g, b, ub, 0, window);
         b = b + 1;
     }
-    store64(p + _SR_MP_UBG, _sr_group_create(ctx, g));
-    if (load64(p + _SR_MP_UBG) == 0) { return 0; }
-    return 1;
+    return _sr_group_create(ctx, _sr_cas_entries(g, 4, p + _SR_MP_CASCADES, c));
 }
 
 # A PBR mesh pipeline rendering into the colour format surface_format (MABDA_TEXFMT_*) with a SR_DEPTH_BUFFER_FORMAT
@@ -416,6 +578,18 @@ fn SrMeshPipeline_update_lights(p, ctx, lights): i64 {
 # `MeshPipeline::update_shadow_pass`.
 fn SrMeshPipeline_update_shadow_pass(p, ctx, shadow): i64 {
     return _sr_mp_update(p, ctx, _SR_MP_SHADOW, 0, shadow, 80);
+}
+
+# Has p's meshes take the first light's shadow from the cascades c (an SrCascadedShadowMap: its maps rendered, its
+# splits and matrices set), in place of the shadow bind group's map and update_shadow_pass's matrix; or from these again
+# when c is 0. A pixel reads the first cascade that reaches as far as it is away (its depth in the view, clip space's w:
+# the split distances are such depths) and has it in its map; one that lies in none is lit. Under an orthographic camera
+# w is 1 everywhere: give every split 1 or more, and a pixel reads the first cascade that has it in its map. The shadow
+# bind group is still bound, and lends its sampler: that of any of the cascades will do. Call it when a split or a
+# matrix has changed, between two passes; draws recorded in a pass that is still open keep their maps and read the new
+# splits. Release c only once p has others, or none. 0, or SR_ERR_OTHER with p as it was.
+fn SrMeshPipeline_update_cascades(p, ctx, c): i64 {
+    return _sr_cas_use(ctx, p + _SR_MP_CASCADES, p + _SR_MP_UBG, _sr_mp_group(ctx, p, c), c);
 }
 
 # Writes the material (an SrMaterialUniforms, 32 bytes): 0, or SR_ERR_OTHER. Mirrors `MeshPipeline::update_material`.

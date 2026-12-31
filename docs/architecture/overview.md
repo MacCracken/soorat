@@ -21,8 +21,8 @@ the application ──── owns the window (Wayland) and the mabda GPU context
 The core computes everything the GPU consumes, as bytes in WGSL's layouts: vertices, indices, uniform blocks, mip
 chains, the render graph's order. The GPU half uploads those bytes through mabda's public API (`gpu_*`, never its
 internal wgpu layer) and records the passes. The WGSL shaders in `shaders/`, embedded at build time (`[embed]`), are
-1.2.0's, but for soorat's own `model.wgsl`, the colour grading that ends `postprocess.wgsl`, and the GGX term of the two
-PBR shaders (ADR 0002 #90–#92).
+1.2.0's, but for soorat's own `model.wgsl`, `hair.wgsl` and `prefilter.wgsl`, the colour grading that ends
+`postprocess.wgsl`, the GGX term of the two PBR shaders and `pbr.wgsl`'s shadow cascades (ADR 0002 #90–#97).
 
 ## The core (`dist/soorat.cyr`, 33 modules)
 
@@ -46,7 +46,7 @@ PBR shaders (ADR 0002 #90–#92).
 | `serde` | `json` | bayan |
 | `gltf` | `gltf`, `gltf_check` (the glTF 2.0 validity rules), `gltf_scene` (a file as a whole model) | bayan |
 | `physics-debug` | `debug_collider` | impetus |
-| `gpu` | `compute`, `gpu_error`, `capabilities`, `texture`, `material`, `sprite_pipeline`, `mesh_pipeline` (PBR, per-draw slots), `line_pipeline`, `shadow`, `model_pipeline` (glTF materials, bones and their shadows), `environment` (IBL), `hdr`, `postprocess`, `ssao`, `gpu_particles`, `selah_enc` and `screenshot` (encoders), `surface` (SrWindow) | mabda, chitra |
+| `gpu` | `compute`, `gpu_error`, `capabilities`, `texture`, `material`, `sprite_pipeline`, `mesh_pipeline` (PBR, per-draw slots), `line_pipeline`, `shadow`, `model_pipeline` (glTF materials, bones and their shadows), `hair` (rows of points as hair), `environment` (IBL), `hdr`, `prefilter` (reflections and irradiance from an environment), `postprocess`, `ssao`, `normal_pipeline` (the normals SSAO reads), `gpu_particles`, `selah_enc` and `screenshot` (encoders), `surface` (SrWindow) | mabda, chitra |
 | `ranga` | the GPU half plus `texture_ranga` | ranga |
 | `gpu-optics` | the GPU half with `optics` plus `pbr_optics_gpu` (the BRDF LUT texture) | prakash |
 | `gpu-gltf` | the GPU half with `gltf` plus `gltf_model` (`load_model`) | bayan |
@@ -59,6 +59,18 @@ PBR shaders (ADR 0002 #90–#92).
 `SrModelPipeline_update_figure_at` uploads it, `SrModelPipeline_render_shadows` and `SrModelPipeline_draw` draw it, and
 the post-process pipeline makes a picture of it. `tests/gpu_model_pipeline.cyr`'s `mo_file_scene` is all of that in
 code.
+
+**Hair from rows to screen** (2.3): `SrHair_new` makes room for a head's rows of (x, y, z, breadth), `SrHair_update`
+writes them anew in each frame. `SrHairPipeline_render_shadows` puts their shadows into the map the meshes' are in, with
+`load_depth` 1, and `SrHairPipeline_draw_into_pass` draws them in the meshes' pass. The lights, the shadow pass or the
+cascades and the sky are given to the hair pipeline as to the model pipeline, and its bind groups fit both. For smooth
+edges the pass has four samples: `SrHdrFramebuffer_new_samples`, `SrDepthBuffer_new_samples`,
+`SrModelPipeline_new_samples` and `SrHairPipeline_new` with 4. The head of `src/hair.cyr` says more.
+
+**Shadows from near to far** (2.3): an `SrCascadedShadowMap`'s maps are rendered one after the other, each with its own
+light matrix in the casters' slots; `SrModelPipeline_update_cascades` then has the surfaces read the first that reaches
+them. **What a surface mirrors:** `SrEnvironmentMap_prefiltered` and `SrEnvironmentMap_irradiance`, made once from an
+environment, are the two maps of `SrIblBindGroup_new`.
 
 **The last step of a frame**, `SrPostProcessPipeline`: exposure, bloom, the tone map, then the colour grading
 (`SrColorGrading`), which works on the colours as the target keeps them, encoded ones for an sRGB format.

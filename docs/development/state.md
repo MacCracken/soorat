@@ -14,7 +14,9 @@
   end of a glTF file's narrow indices (CHANGELOG `[2.1.1]`). **2.1.2** (2026-12-30) answers kiran's six issues: two
   repairs, and new functions beside what there was: a glTF file as a whole model, and the model pipeline (CHANGELOG
   `[2.1.2]`). **2.2.0** (2026-12-30) has colour grading in the last step, the `em` profile, slots for each of a mesh
-  draw's uniforms, and the PBR shaders' highlights put right (CHANGELOG `[2.2.0]`). `VERSION` is the single source;
+  draw's uniforms, and the PBR shaders' highlights put right (CHANGELOG `[2.2.0]`). **2.3.0** (2026-12-30) has hair,
+  meshes whose points change, passes of four samples, shadow cascades in the shaders, filtered environments and the
+  normals for SSAO (CHANGELOG `[2.3.0]`). `VERSION` is the single source;
   `cyrius.cyml` reads it through `${file:VERSION}`. Open work: [roadmap.md](roadmap.md).
 
 ## Port progress
@@ -56,6 +58,7 @@ Decisions: [ADR 0001](../adr/0001-cyrius-port-with-rust-oracle.md),
 | 2.0.1: the P(-1) audit and repairs | ✅ 2026-12-04. Four reviews; H1–H4, M1–M8, L1–L10 fixed with regression tests (the glTF bounds, decode leak, memory amplification and quadratic walks; size products; kept draw buffers; the decay curve's overflow; the portal's allocation failures; the rest); mabda's leaks filed (L41, ADR 0002 #88 new); the roadmap rewritten to open work |
 | 2.1.2: kiran's six issues | ✅ 2026-12-30 ([archived](issues/archived/)). Tightly packed vertex bytes read, no crash without memory in the exact numbers, more than 64 shadow casters, `sr_load_gltf_model`, and `SrModelPipeline` (bones, five pictures, two-sided, cut-out; ADR 0002 #90) with class G by `gen_model.py`. New API in a patch release, at the maintainer's request |
 | 2.2.0: colour grading, `em_render`, per-draw slots | ✅ 2026-12-30. kiran's grading issue ([archived](issues/archived/); ADR 0002 #91); `em_render` on bijli 2.1.0, everything on the ground (#12), so nothing of Rust 1.2.0 is deferred any more; #7's slots for lights, material and shadow pass; `pbr.wgsl`'s GGX term (#92); the corpus scene `sprite_grid` by Direct3D's bounds (ADR 0003 #7); fuzz harnesses; CI with a job per platform |
+| 2.3.0: hair, changing meshes, and 1.1.0's backlog | ✅ 2026-12-30. tawami's two issues ([archived](issues/archived/); ADR 0002 #93, #95); cascades read by the shaders (#94), SSAO's normals (#96), GGX-filtered reflections and irradiance (#97), heat maps centred on their points (#98); mirrored models put right; the slow benches profiled; a recorded bench run |
 | 2.1.0: cyrius 6.7.24 and the upstream fixes | ✅ 2026-12-26. ganita's correctly rounded functions, prakash's allocation-free colours, mabda's R8 and R16F targets, limits and size queries, agnodrm's connector and render-node queries, bayan's options: each in place of its stand-in; the 25 pending golden rows replay; `sr_list_render_nodes` and `sr_list_connectors` are new; module state moved off the bump heap |
 
 The milestone notes below are as they were written: a version, a count or a "waits on" is of that date.

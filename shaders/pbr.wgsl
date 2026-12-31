@@ -2,7 +2,7 @@
 // Multi-light support (up to 8), shadow mapping on primary directional.
 // Ported from prakash (f64 CPU) to WGSL (f32 GPU).
 // Rust 1.2.0's but for two lines (soorat 2.2.0; ADR 0002 #92): nothing is added to the GGX denominator, and the colour
-// is held at what a 16-bit float can be.
+// is held at what a 16-bit float can be; and the first light's shadow, which can come from cascades (2.3.0; #94).
 
 const PI: f32 = 3.14159265358979323846;
 const MAX_LIGHTS: u32 = 8u;
@@ -54,10 +54,20 @@ struct ShadowUniforms {
     shadow_map_size: vec4<f32>,    // x = size
 }
 
+struct CascadeUniforms {
+    splits: vec4<f32>,             // how far each cascade reaches, as a depth in the view; below 0: there is none
+    matrices: array<mat4x4<f32>, 4>,
+}
+
 @group(0) @binding(0) var<uniform> camera: CameraUniforms;
 @group(0) @binding(1) var<uniform> light_array: LightArrayUniforms;
 @group(0) @binding(2) var<uniform> material: MaterialUniforms;
 @group(0) @binding(3) var<uniform> shadow_uniforms: ShadowUniforms;
+@group(0) @binding(4) var<uniform> cascades: CascadeUniforms;
+@group(0) @binding(5) var t_cascade_0: texture_depth_2d;
+@group(0) @binding(6) var t_cascade_1: texture_depth_2d;
+@group(0) @binding(7) var t_cascade_2: texture_depth_2d;
+@group(0) @binding(8) var t_cascade_3: texture_depth_2d;
 
 @group(1) @binding(0) var t_base_color: texture_2d<f32>;
 @group(1) @binding(1) var s_base_color: sampler;
@@ -183,6 +193,51 @@ fn sample_shadow(light_clip: vec4<f32>) -> f32 {
     return shadow / 9.0;
 }
 
+// ── Shadow cascades (soorat 2.3.0: ADR 0002 #94) ────────────────────────────
+
+// How much light comes to a place (texture coordinates and a depth) in the shadow map `map`: sample_shadow's 3 × 3
+// taps.
+fn sample_cascade(map: texture_depth_2d, coords: vec3<f32>) -> f32 {
+    let texel_size = 1.0 / vec2<f32>(textureDimensions(map));
+    var shadow = 0.0;
+    for (var x: i32 = -1; x <= 1; x++) {
+        for (var y: i32 = -1; y <= 1; y++) {
+            let offset = vec2<f32>(f32(x), f32(y)) * texel_size;
+            shadow += textureSampleCompareLevel(map, s_shadow_map, coords.xy + offset, coords.z);
+        }
+    }
+    return shadow / 9.0;
+}
+
+// The same from the cascades, for a place `depth` away from the camera (as clip space's w has it): from the first one
+// that reaches so far and has the place in its map. A place in none of them is lit.
+fn sample_cascades(world_pos: vec3<f32>, depth: f32) -> f32 {
+    for (var i = 0u; i < 4u; i++) {
+        if depth <= cascades.splits[i] {
+            let light_clip = cascades.matrices[i] * vec4<f32>(world_pos, 1.0);
+            let ndc = light_clip.xyz / light_clip.w;
+            let coords = vec3<f32>(ndc.x * 0.5 + 0.5, -ndc.y * 0.5 + 0.5, ndc.z);
+            if light_clip.w > 0.0 && all(coords >= vec3<f32>(0.0)) && all(coords <= vec3<f32>(1.0)) {
+                switch i {
+                    case 0u: { return sample_cascade(t_cascade_0, coords); }
+                    case 1u: { return sample_cascade(t_cascade_1, coords); }
+                    case 2u: { return sample_cascade(t_cascade_2, coords); }
+                    default: { return sample_cascade(t_cascade_3, coords); }
+                }
+            }
+        }
+    }
+    return 1.0;
+}
+
+// The first light's shadow: from the cascades when the pipeline was given some, else from the one shadow map.
+fn first_shadow(light_clip: vec4<f32>, world_pos: vec3<f32>, depth: f32) -> f32 {
+    if cascades.splits.x < 0.0 {
+        return sample_shadow(light_clip);
+    }
+    return sample_cascades(world_pos, depth);
+}
+
 // ── Lighting ────────────────────────────────────────────────────────────────
 
 fn compute_light_contribution(
@@ -306,7 +361,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
         // Apply shadow to primary directional light (index 0)
         if i == 0u && light_array.lights[0].position_type.w == LIGHT_DIRECTIONAL {
-            contribution *= sample_shadow(in.shadow_coords);
+            contribution *= first_shadow(in.shadow_coords, in.world_position, 1.0 / in.clip_position.w);
         }
 
         direct += contribution;

@@ -30,6 +30,8 @@ include "src/mesh_pipeline.cyr"
 include "src/shadow.cyr"
 include "src/environment.cyr"
 include "tests/lit_cases.cyr"
+include "tests/shadow_scene.cyr"
+include "tests/cascade_scene.cyr"
 
 var _gli_ctx = 0;
 
@@ -423,6 +425,56 @@ fn gli_ibl_scene(k, p, mat_bg, shadow_bg) {
     return 0;
 }
 
+# The cascades' scene (tests/cascade_scene.cyr) for the mesh pipeline: what a draw takes, and the wall.
+var _gli_pp: u8[64];
+var _gli_p = 0;
+var _gli_rt = 0;
+
+# Draws the wall and reads its picture to out.
+fn gli_cas_draw(out): i64 {
+    if (SrMeshPipeline_draw(_gli_p, _gli_ctx, &_gli_pp) != 0) { return 1; }
+    return gpu_render_target_read(_gli_ctx, _gli_rt, out, 2048);
+}
+
+# Has the mesh pipeline read the cascades c.
+fn gli_cas_use(c): i64 { return SrMeshPipeline_update_cascades(_gli_p, _gli_ctx, c); }
+
+# The scene, with case 0's material and light, but the light straight at the wall; cam is the camera to put back.
+fn gli_cascades(p, rt, depth, groups, cam) {
+    var ctx = _gli_ctx;
+    var c: u8[192];
+    gli_case(0, &c);
+    store64(&c + 72, 0);
+    store64(&c + 80, 0);
+    store64(&c + 88, 0xBF800000);
+    gli_uniforms(p, &c, 0, 0);
+    var u: u8[192];
+    assert_eq(SrMeshPipeline_update_camera(p, ctx, cas_camera(&u)), 0, "the camera");
+    var wall = cas_wall(ctx);
+    var clear: u8[16];
+    memset(&clear, 0, 16);
+    store64(&_gli_pp, rt);
+    store64(&_gli_pp + 8, depth);
+    store64(&_gli_pp + 16, wall);
+    store64(&_gli_pp + 24, load64(groups));
+    store64(&_gli_pp + 32, load64(groups + 8));
+    store64(&_gli_pp + 40, load64(groups + 16));
+    store64(&_gli_pp + 48, &clear);
+    store64(&_gli_pp + 56, 0);
+    _gli_p = p;
+    _gli_rt = rt;
+    cas_draw_fn = &gli_cas_draw;
+    cas_use_fn = &gli_cas_use;
+    var st, sp = SrShadowPipeline_new(ctx);
+    if (is_ok(st) == 1) {
+        cas_scenes(ctx, sp);
+        SrShadowPipeline_drop(ctx, sp);
+    }
+    SrMesh_drop(ctx, wall);
+    assert_eq(SrMeshPipeline_update_camera(p, ctx, cam), 0, "the camera as it was");
+    return 0;
+}
+
 # Every lit case again, each from per-draw slots of its own (ADR 0002 #7): all are written first, a different slot for
 # each uniform, then each is drawn; slot 0 holds the last case. cam and sp are the scene's camera and shadow pass.
 fn gli_slots(p, rt, depth, groups, cam, sp) {
@@ -541,6 +593,7 @@ fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
     store64(&groups + 8, shadow_bg);
     store64(&groups + 16, ibl_bg);
     gli_slots(p, rt, depth, &groups, &cam, &sp);
+    gli_cascades(p, rt, depth, &groups, &cam);
     gli_shadow_scene(p, rt, depth, mat_bg, ibl_bg);
     var g = 0;
     while (g < gib_count()) {

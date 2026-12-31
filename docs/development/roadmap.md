@@ -7,7 +7,8 @@ the audit's repairs; 2.1.0 moved to cyrius 6.7.24 and to the dependencies that a
 stand-ins those had needed, and completed the `drm` surface; 2.1.1 repairs a read past the end of narrow glTF indices;
 2.1.2 answers kiran's six issues, new functions among them; 2.2.0 adds colour grading, the electromagnetic renderers
 (with which every part of Rust 1.2.0 that is carried is ported) and slots for all of a mesh draw's uniforms, and puts the
-PBR shaders' highlights right. The Rust crate is frozen at 1.2.0 in `rust-old/`, the
+PBR shaders' highlights right; 2.3.0 draws hair and meshes that change, at tawami's request, and does what was left of
+Rust 1.1.0's backlog. The Rust crate is frozen at 1.2.0 in `rust-old/`, the
 functionality reference (ADR 0003). What is done lives in the CHANGELOG (Rust's 1.x releases, and 2.0.0's summary) and
 in [port-log.md](port-log.md) (the port's milestones); this file holds open work only.
 
@@ -15,21 +16,16 @@ in [port-log.md](port-log.md) (the port's milestones); this file holds open work
 cleanliness check on three targets, and gets a CHANGELOG entry. A behaviour that differs from 1.2.0 gets an ADR 0002
 row. A gap in a dependency is filed upstream with soorat's numbers and tracked in the port plan's §10 ledger.
 
-## 2.2.x — patch releases (fixes, no new API)
+## 2.3.x — patch releases (fixes, no new API)
 
-- [ ] **The slow benches** (measured, not gated; `docs/benchmarks-rust-v-cyrius.md`). What is left is mostly the price of
-  exact results: `color/lerp`'s fast path is already as short as its proof allows, some 13 ns a channel. The rest
-  need a profile before a fix. The factor over Rust is the record's, 2.0.1's run; the last number is 2.2.0's time on
-  the development machine, not idle:
-  - `sprite/center_bounds` 113× (29 ns), 18 ns;
-  - `color/lerp` 79× (83 ns), 53 ns;
-  - `animation/compute_joints_64` 36× (41 µs), 23 µs;
-  - `shadow/cascade_splits_4` 23× (0.92 µs), 0.60 µs;
-  - `screenshot/encode_png_256` 19× (9.0 ms), 3.4 ms on sankoch's faster deflate; M8's profile had the other half in
-    selah's row filter;
-  - `animation/sample_rotation_64x32` 16× (55 µs), 36 µs.
-- [ ] **A recorded bench run.** The machine has been too busy for one since 2.0.1, so `bench-history.csv` ends with its.
-  Run CLAUDE.md's *Benchmarks* steps when it is idle; the four `em/` benches (2.2.0) have no entry before that.
+Nothing is known to be wrong. The slow benches were profiled for 2.3.0, and none has a part that stands out:
+- `animation/compute_joints_64` (23 µs) spreads over the local transforms, two products and the rounding of each joint,
+  each with the proof that its result is exact; `sample_rotation_64x32` (36 µs) over the arc cosine and two sines of a
+  slerp; `shadow/cascade_splits_4` (0.6 µs, once a frame) over ganita's power; `color/lerp` (13 ns a
+  channel) is as short as its proof allows, and `sprite/center_bounds` (18 ns) is six calls of one or two operations.
+- `screenshot/encode_png_256` (3.3 ms) spends 64 % in selah's row filter, whose copy soorat carries until 3.0 (below).
+- `color_optics/from_temperature` went from 446 to 932 ns with prakash 2.16.0, which rounds it correctly now.
+- The search did find `sample_translation_64x32`, a bench that wasn't there: 79 µs, and 12 since its fast path works.
 
 ## 3.0 — the next major (changed signatures)
 
@@ -44,12 +40,12 @@ Carried from Rust 1.x's Sprints 4–8, without the items the port finished. Done
 (ADR 0002 #7), depth load/clear control (#8), CUBICSPLINE tangents (#13). Done in 2.0.1: the debug-draw buffer
 reuse. Each item is new behaviour, checked against reference tests (plan §13).
 
-**From 1.1.0's backlog** (plan §13):
-- [ ] GGX-prefiltered environment mips (the mips are box-filtered now);
-- [ ] cascade selection in `pbr.wgsl` and `model.wgsl` (`CascadeUniforms`, `ShadowAtlas` and `PointShadowMap` have no
-  shader consumer);
-- [ ] node-centred heatmaps (samples render as cells starting at the node, half a cell from the arrows);
-- [ ] an SSAO normals pass (no pass writes the view-space normals SSAO reads).
+**Hair** (2.3.0 has Kajiya and Kay's light):
+- [ ] Marschner and others' light ("Light Scattering from Human Hair Fibers", 2003), and the sky's shine on hair;
+- [ ] the hairs between the strands made on the card (tawami's ADR 0040 says what that needs).
+
+**Shadows:**
+- [ ] `ShadowAtlas` and `PointShadowMap` have no shader that reads them (cascades have since 2.3.0).
 
 **Performance:**
 - [ ] depth pre-pass, reusing the shadow depth shader with the main camera;
@@ -60,12 +56,13 @@ reuse. Each item is new behaviour, checked against reference tests (plan §13).
 - [ ] render-graph auto-profiling (GPU timestamps per pass, into mabda's profiler).
 
 **Visual quality:**
-- [ ] temporal anti-aliasing (jitter, motion vectors, history resolve);
+- [ ] temporal anti-aliasing (jitter, motion vectors, history resolve), which would take the grain from thin hair drawn
+  with one sample;
 - [ ] GTAO in place of the hemisphere-sampling SSAO;
 - [ ] IBL in `pbr_skinned.wgsl` (no pipeline has that shader; bent meshes have image-based light in the model pipeline
   since 2.1.2);
-- [ ] shader permutations (`pbr.wgsl`, `pbr_skinned.wgsl` and `model.wgsl` from one source; the last has bent and rigid
-  meshes, image-based light for both, and shares its light functions' text with the first);
+- [ ] shader permutations (`pbr.wgsl`, `pbr_skinned.wgsl`, `model.wgsl` and `hair.wgsl` from one source; what they share
+  is one text in each, which `gen_layout.py` compares);
 - [ ] an algebraic hash in SSAO in place of the sin-based one (banding on mobile GPUs).
 
 **Scientific visualization** (joshua):
@@ -95,7 +92,7 @@ reuse. Each item is new behaviour, checked against reference tests (plan §13).
 ## Native backends
 
 - [ ] **Render through mabda's native backends** (ledger L7): once mabda has a render-capable shader path (a WGSL
-  front end, on its v5 roadmap), soorat's ten shaders move to it and leave the wgpu-on-AMD route. This is soorat's
+  front end, on its v5 roadmap), soorat's twelve shaders move to it and leave the wgpu-on-AMD route. This is soorat's
   part of mabda's v5.1 retirement gate (plan §13).
 
 ## Downstream
@@ -130,7 +127,7 @@ every row without it.
 ## Dependency map
 
 ```
-soorat 2.1 (Cyrius)
+soorat 2.3 (Cyrius)
   ├── the Cyrius stdlib          alloc, freelist, ganita, sakshi, …                      [core]
   ├── mabda 4.5.4                GPU layer (wgpu-native; native AMD / NVIDIA)             [gpu]
   ├── chitra 1.4.2               image decode (PNG, JPEG, BMP, GIF)                       [gpu]
@@ -140,6 +137,7 @@ soorat 2.1 (Cyrius)
   ├── goonj 2.4.0, hisab         acoustics (ray paths, pressure, modes, balloons)         [acoustics]
   ├── ushma 2.1.0                thermodynamics (grids, flux, networks, cycles)           [thermo]
   ├── pravash 2.1.0              fluids (particles, shallow water)                        [fluids]
+  ├── bijli 2.1.0                electromagnetism (slices, lines, charges, patterns)      [em]
   ├── ranga 2.5.0                pixel buffers                                            [ranga]
   ├── selah 1.1.0                screenshot annotate, redact, clipboard                   [screenshot]
   └── agnodrm 1.9.0              DRM queries                                              [drm]
@@ -155,5 +153,5 @@ Soorat is consumed by:
 - **salai**: the editor viewport (the `draw_into_pass` forms);
 - **joshua**: scientific visualization.
 
-Start at [handoff.md](handoff.md) and [state.md](state.md). The numbers: 66 source files in `src/`, 61 test files, 22
-bench files, 19 GPU programs, 10 WGSL shaders, the correctness corpus in `tests/golden/` (over 25,000 rows).
+Start at [handoff.md](handoff.md) and [state.md](state.md). The numbers: 71 source files in `src/`, 65 test files,
+23 bench files, 20 GPU programs, 12 WGSL shaders, the correctness corpus in `tests/golden/` (over 29,000 rows).
