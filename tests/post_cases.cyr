@@ -27,7 +27,8 @@ fn gpo_inputs(out) {
 }
 
 # Scene s (0 reinhard, 1 aces, 2 composite, 3 bloom's bright target, 4 its blur temp, 5 its output, 6 SSAO's flat
-# plane, the same in both regions) in region r (1 or 2) into out, 8 words: the f16 range (lo, hi) of r, g, b, a.
+# plane, the same in both regions, 7 + k the grading gpo_grading's k says) in region r (1 or 2) into out, 8 words:
+# the f16 range (lo, hi) of r, g, b, a.
 fn gpo_range(s, r, out) {
     if (s == 0 && r == 1) {
         # reinhard, region 1: exact 0.75, 0.4285714, 0.2727273
@@ -195,6 +196,585 @@ fn gpo_range(s, r, out) {
         store64(out + 40, 0x3C01);
         store64(out + 48, 0x3C00);
         store64(out + 56, 0x3C00);
+        return out;
+    }
+    if (s == 7 && r == 1) {
+        # graded: brightness, region 1: exact 0.85, 0.5285714, 0.3727273
+        store64(out + 0, 0x3ACC);
+        store64(out + 8, 0x3ACD);
+        store64(out + 16, 0x383A);
+        store64(out + 24, 0x383B);
+        store64(out + 32, 0x35F6);
+        store64(out + 40, 0x35F7);
+        store64(out + 48, 0x3C00);
+        store64(out + 56, 0x3C00);
+        return out;
+    }
+    if (s == 7 && r == 2) {
+        # graded: brightness, region 2: exact 0.6294118, 0.9181818, 0.7923077
+        store64(out + 0, 0x3908);
+        store64(out + 8, 0x390A);
+        store64(out + 16, 0x3B58);
+        store64(out + 24, 0x3B59);
+        store64(out + 32, 0x3A56);
+        store64(out + 40, 0x3A57);
+        store64(out + 48, 0x3C00);
+        store64(out + 56, 0x3C00);
+        return out;
+    }
+    if (s == 8 && r == 1) {
+        # graded: contrast, region 1: exact 0.8740196, 0.3918768, 0.1581105
+        store64(out + 0, 0x3AFD);
+        store64(out + 8, 0x3AFF);
+        store64(out + 16, 0x3645);
+        store64(out + 24, 0x3646);
+        store64(out + 32, 0x310F);
+        store64(out + 40, 0x3110);
+        store64(out + 48, 0x3C00);
+        store64(out + 56, 0x3C00);
+        return out;
+    }
+    if (s == 8 && r == 2) {
+        # graded: contrast, region 2: exact 0.5431373, 0.9762923, 0.7874811
+        store64(out + 0, 0x3858);
+        store64(out + 8, 0x3859);
+        store64(out + 16, 0x3BCF);
+        store64(out + 24, 0x3BD0);
+        store64(out + 32, 0x3A4C);
+        store64(out + 40, 0x3A4D);
+        store64(out + 48, 0x3C00);
+        store64(out + 56, 0x3C00);
+        return out;
+    }
+    if (s == 9 && r == 1) {
+        # graded: saturation, region 1: exact 0.5676843, 0.4873271, 0.4483661
+        store64(out + 0, 0x388A);
+        store64(out + 8, 0x388B);
+        store64(out + 16, 0x37CC);
+        store64(out + 24, 0x37CD);
+        store64(out + 32, 0x372C);
+        store64(out + 40, 0x372D);
+        store64(out + 48, 0x3C00);
+        store64(out + 56, 0x3C00);
+        return out;
+    }
+    if (s == 9 && r == 2) {
+        # graded: saturation, region 2: exact 0.6704704, 0.7426629, 0.7111944
+        store64(out + 0, 0x395D);
+        store64(out + 8, 0x395E);
+        store64(out + 16, 0x39F0);
+        store64(out + 24, 0x39F1);
+        store64(out + 32, 0x39B0);
+        store64(out + 40, 0x39B1);
+        store64(out + 48, 0x3C00);
+        store64(out + 56, 0x3C00);
+        return out;
+    }
+    if (s == 10 && r == 1) {
+        # graded: vibrance, region 1: exact 0.8162966, 0.4072057, 0.2088586
+        store64(out + 0, 0x3A87);
+        store64(out + 8, 0x3A88);
+        store64(out + 16, 0x3683);
+        store64(out + 24, 0x3684);
+        store64(out + 32, 0x32AE);
+        store64(out + 40, 0x32B0);
+        store64(out + 48, 0x3C00);
+        store64(out + 56, 0x3C00);
+        return out;
+    }
+    if (s == 10 && r == 2) {
+        # graded: vibrance, region 2: exact 0.4381385, 0.867047, 0.6800869
+        store64(out + 0, 0x3702);
+        store64(out + 8, 0x3703);
+        store64(out + 16, 0x3AEF);
+        store64(out + 24, 0x3AF0);
+        store64(out + 32, 0x3970);
+        store64(out + 40, 0x3971);
+        store64(out + 48, 0x3C00);
+        store64(out + 56, 0x3C00);
+        return out;
+    }
+    if (s == 11 && r == 1) {
+        # graded: hue 100, region 1: exact 0.275974, 0.75, 0.2727273
+        store64(out + 0, 0x346A);
+        store64(out + 8, 0x346B);
+        store64(out + 16, 0x39FF);
+        store64(out + 24, 0x3A01);
+        store64(out + 32, 0x345C);
+        store64(out + 40, 0x345E);
+        store64(out + 48, 0x3C00);
+        store64(out + 56, 0x3C00);
+        return out;
+    }
+    if (s == 11 && r == 2) {
+        # graded: hue 100, region 2: exact 0.596051, 0.5294118, 0.8181818
+        store64(out + 0, 0x38C4);
+        store64(out + 8, 0x38C5);
+        store64(out + 16, 0x383C);
+        store64(out + 24, 0x383D);
+        store64(out + 32, 0x3A8B);
+        store64(out + 40, 0x3A8C);
+        store64(out + 48, 0x3C00);
+        store64(out + 56, 0x3C00);
+        return out;
+    }
+    if (s == 12 && r == 1) {
+        # graded: hue −400, region 1: exact 0.75, 0.2727273, 0.4350649
+        store64(out + 0, 0x39FF);
+        store64(out + 8, 0x3A01);
+        store64(out + 16, 0x345C);
+        store64(out + 24, 0x345E);
+        store64(out + 32, 0x36F5);
+        store64(out + 40, 0x36F7);
+        store64(out + 48, 0x3C00);
+        store64(out + 56, 0x3C00);
+        return out;
+    }
+    if (s == 12 && r == 2) {
+        # graded: hue −400, region 2: exact 0.5590292, 0.8181818, 0.5294118
+        store64(out + 0, 0x3878);
+        store64(out + 8, 0x387A);
+        store64(out + 16, 0x3A8B);
+        store64(out + 24, 0x3A8C);
+        store64(out + 32, 0x383C);
+        store64(out + 40, 0x383D);
+        store64(out + 48, 0x3C00);
+        store64(out + 56, 0x3C00);
+        return out;
+    }
+    if (s == 13 && r == 1) {
+        # graded: cut off, region 1: exact 0.9903035, 0.9903035, 0.2927213
+        store64(out + 0, 0x3BEC);
+        store64(out + 8, 0x3BED);
+        store64(out + 16, 0x3BEC);
+        store64(out + 24, 0x3BED);
+        store64(out + 32, 0x34AE);
+        store64(out + 40, 0x34B0);
+        store64(out + 48, 0x3C00);
+        store64(out + 56, 0x3C00);
+        return out;
+    }
+    if (s == 13 && r == 2) {
+        # graded: cut off, region 2: exact 1, 1, 1
+        store64(out + 0, 0x3BFF);
+        store64(out + 8, 0x3C00);
+        store64(out + 16, 0x3BFF);
+        store64(out + 24, 0x3C00);
+        store64(out + 32, 0x3BFF);
+        store64(out + 40, 0x3C00);
+        store64(out + 48, 0x3C00);
+        store64(out + 56, 0x3C00);
+        return out;
+    }
+    if (s == 14 && r == 1) {
+        # graded: cut off before the contrast, region 1: exact 0.7509804, 0.7152661, 0.637344
+        store64(out + 0, 0x3A01);
+        store64(out + 8, 0x3A03);
+        store64(out + 16, 0x39B8);
+        store64(out + 24, 0x39B9);
+        store64(out + 32, 0x3919);
+        store64(out + 40, 0x391A);
+        store64(out + 48, 0x3C00);
+        store64(out + 56, 0x3C00);
+        return out;
+    }
+    if (s == 14 && r == 2) {
+        # graded: cut off before the contrast, region 2: exact 0.7509804, 0.7509804, 0.7509804
+        store64(out + 0, 0x3A01);
+        store64(out + 8, 0x3A03);
+        store64(out + 16, 0x3A01);
+        store64(out + 24, 0x3A03);
+        store64(out + 32, 0x3A01);
+        store64(out + 40, 0x3A03);
+        store64(out + 48, 0x3C00);
+        store64(out + 56, 0x3C00);
+        return out;
+    }
+    if (s == 15 && r == 1) {
+        # graded: cut off below before the contrast, region 1: exact 0.3759804, 0.2509804, 0.2509804
+        store64(out + 0, 0x3603);
+        store64(out + 8, 0x3605);
+        store64(out + 16, 0x3403);
+        store64(out + 24, 0x3405);
+        store64(out + 32, 0x3403);
+        store64(out + 40, 0x3405);
+        store64(out + 48, 0x3C00);
+        store64(out + 56, 0x3C00);
+        return out;
+    }
+    if (s == 15 && r == 2) {
+        # graded: cut off below before the contrast, region 2: exact 0.2656863, 0.4100713, 0.3471342
+        store64(out + 0, 0x3440);
+        store64(out + 8, 0x3441);
+        store64(out + 16, 0x368F);
+        store64(out + 24, 0x3690);
+        store64(out + 32, 0x358D);
+        store64(out + 40, 0x358E);
+        store64(out + 48, 0x3C00);
+        store64(out + 56, 0x3C00);
+        return out;
+    }
+    if (s == 16 && r == 1) {
+        # graded: cut off before the saturation, region 1: exact 0.7106664, 0.3148681, 0.2106664
+        store64(out + 0, 0x39AF);
+        store64(out + 8, 0x39B0);
+        store64(out + 16, 0x3509);
+        store64(out + 24, 0x350A);
+        store64(out + 32, 0x32BD);
+        store64(out + 40, 0x32BE);
+        store64(out + 48, 0x3C00);
+        store64(out + 56, 0x3C00);
+        return out;
+    }
+    if (s == 16 && r == 2) {
+        # graded: cut off before the saturation, region 2: exact 0.7478412, 0.9419588, 0.9419588
+        store64(out + 0, 0x39FB);
+        store64(out + 8, 0x39FC);
+        store64(out + 16, 0x3B89);
+        store64(out + 24, 0x3B8A);
+        store64(out + 32, 0x3B89);
+        store64(out + 40, 0x3B8A);
+        store64(out + 48, 0x3C00);
+        store64(out + 56, 0x3C00);
+        return out;
+    }
+    if (s == 17 && r == 1) {
+        # graded: cut off before the vibrance, region 1: exact 0.996232, 0.3436011, 0.01880323
+        store64(out + 0, 0x3BF8);
+        store64(out + 8, 0x3BF9);
+        store64(out + 16, 0x357F);
+        store64(out + 24, 0x3580);
+        store64(out + 32, 0x24CE);
+        store64(out + 40, 0x24D2);
+        store64(out + 48, 0x3C00);
+        store64(out + 56, 0x3C00);
+        return out;
+    }
+    if (s == 17 && r == 2) {
+        # graded: cut off before the vibrance, region 2: exact 0.3910909, 0.892235, 0.6737876
+        store64(out + 0, 0x3641);
+        store64(out + 8, 0x3643);
+        store64(out + 16, 0x3B23);
+        store64(out + 24, 0x3B24);
+        store64(out + 32, 0x3963);
+        store64(out + 40, 0x3964);
+        store64(out + 48, 0x3C00);
+        store64(out + 56, 0x3C00);
+        return out;
+    }
+    if (s == 18 && r == 1) {
+        # graded: all, region 1: exact 0.863994, 0.7640852, 0.2880496
+        store64(out + 0, 0x3AE9);
+        store64(out + 8, 0x3AEA);
+        store64(out + 16, 0x3A1C);
+        store64(out + 24, 0x3A1E);
+        store64(out + 32, 0x349B);
+        store64(out + 40, 0x349D);
+        store64(out + 48, 0x3C00);
+        store64(out + 56, 0x3C00);
+        return out;
+    }
+    if (s == 18 && r == 2) {
+        # graded: all, region 2: exact 0.580812, 0.9444472, 0.9693537
+        store64(out + 0, 0x38A5);
+        store64(out + 8, 0x38A6);
+        store64(out + 16, 0x3B8D);
+        store64(out + 24, 0x3B8F);
+        store64(out + 32, 0x3BC1);
+        store64(out + 40, 0x3BC2);
+        store64(out + 48, 0x3C00);
+        store64(out + 56, 0x3C00);
+        return out;
+    }
+    return 0;
+}
+
+# The grading k (0 to 11; scene 7 + k of gpo_range) into out, 6 words (f32 bits): brightness, contrast,
+# saturation, vibrance, the hue's turn in degrees, and no vignette.
+fn gpo_grading(k, out) {
+    store64(out + 40, 0);
+    if (k == 0) {
+        # brightness
+        store64(out + 0, 0x3DCCCCCD);
+        store64(out + 8, 0x3F800000);
+        store64(out + 16, 0x3F800000);
+        store64(out + 24, 0x00000000);
+        store64(out + 32, 0x00000000);
+        return out;
+    }
+    if (k == 1) {
+        # contrast
+        store64(out + 0, 0x00000000);
+        store64(out + 8, 0x3FC00000);
+        store64(out + 16, 0x3F800000);
+        store64(out + 24, 0x00000000);
+        store64(out + 32, 0x00000000);
+        return out;
+    }
+    if (k == 2) {
+        # saturation
+        store64(out + 0, 0x00000000);
+        store64(out + 8, 0x3F800000);
+        store64(out + 16, 0x3E800000);
+        store64(out + 24, 0x00000000);
+        store64(out + 32, 0x00000000);
+        return out;
+    }
+    if (k == 3) {
+        # vibrance
+        store64(out + 0, 0x00000000);
+        store64(out + 8, 0x3F800000);
+        store64(out + 16, 0x3F800000);
+        store64(out + 24, 0x3F400000);
+        store64(out + 32, 0x00000000);
+        return out;
+    }
+    if (k == 4) {
+        # hue 100
+        store64(out + 0, 0x00000000);
+        store64(out + 8, 0x3F800000);
+        store64(out + 16, 0x3F800000);
+        store64(out + 24, 0x00000000);
+        store64(out + 32, 0x42C80000);
+        return out;
+    }
+    if (k == 5) {
+        # hue −400
+        store64(out + 0, 0x00000000);
+        store64(out + 8, 0x3F800000);
+        store64(out + 16, 0x3F800000);
+        store64(out + 24, 0x00000000);
+        store64(out + 32, 0xC3C80000);
+        return out;
+    }
+    if (k == 6) {
+        # cut off
+        store64(out + 0, 0x3E800000);
+        store64(out + 8, 0x40800000);
+        store64(out + 16, 0x40000000);
+        store64(out + 24, 0xBF000000);
+        store64(out + 32, 0x00000000);
+        return out;
+    }
+    if (k == 7) {
+        # cut off before the contrast
+        store64(out + 0, 0x3F000000);
+        store64(out + 8, 0x3F000000);
+        store64(out + 16, 0x3F800000);
+        store64(out + 24, 0x00000000);
+        store64(out + 32, 0x00000000);
+        return out;
+    }
+    if (k == 8) {
+        # cut off below before the contrast
+        store64(out + 0, 0xBF000000);
+        store64(out + 8, 0x3F000000);
+        store64(out + 16, 0x3F800000);
+        store64(out + 24, 0x00000000);
+        store64(out + 32, 0x00000000);
+        return out;
+    }
+    if (k == 9) {
+        # cut off before the saturation
+        store64(out + 0, 0x00000000);
+        store64(out + 8, 0x40800000);
+        store64(out + 16, 0x3F000000);
+        store64(out + 24, 0x00000000);
+        store64(out + 32, 0x00000000);
+        return out;
+    }
+    if (k == 10) {
+        # cut off before the vibrance
+        store64(out + 0, 0x00000000);
+        store64(out + 8, 0x3F800000);
+        store64(out + 16, 0x40066666);
+        store64(out + 24, 0xBF000000);
+        store64(out + 32, 0x00000000);
+        return out;
+    }
+    if (k == 11) {
+        # all
+        store64(out + 0, 0x3D4CCCCD);
+        store64(out + 8, 0x3FA00000);
+        store64(out + 16, 0x3F4CCCCD);
+        store64(out + 24, 0x3F000000);
+        store64(out + 32, 0x41F00000);
+        return out;
+    }
+    return 0;
+}
+
+# The bytes (lo, hi) of r, g, b in region r (1 or 2) with grading 11 at exposure 0.25 into an sRGB target,
+# into out, 6 words.
+fn gpo_graded_bytes(r, out) {
+    if (r == 1) {
+        # exact 178.637, 155.446, 70.1548
+        store64(out + 0, 179);
+        store64(out + 8, 179);
+        store64(out + 16, 155);
+        store64(out + 24, 156);
+        store64(out + 32, 70);
+        store64(out + 40, 70);
+        return out;
+    }
+    if (r == 2) {
+        # exact 118.662, 204.648, 204.274
+        store64(out + 0, 119);
+        store64(out + 8, 119);
+        store64(out + 16, 205);
+        store64(out + 24, 205);
+        store64(out + 32, 204);
+        store64(out + 40, 204);
+        return out;
+    }
+    return 0;
+}
+
+# The vignette (0.75) on a 32 × 16 picture of C1 at exposure 1.5: pixel k (0 to 11) into out, 8 words: x, y,
+# and the f16 range (lo, hi) of r, g, b.
+fn gpo_vignetted(k, out) {
+    if (k == 0) {
+        # exact 0.2288086, 0.1307478, 0.08320313
+        store64(out, 0);
+        store64(out + 8, 0);
+        store64(out + 16, 0x3352);
+        store64(out + 24, 0x3353);
+        store64(out + 32, 0x302F);
+        store64(out + 40, 0x3030);
+        store64(out + 48, 0x2D53);
+        store64(out + 56, 0x2D54);
+        return out;
+    }
+    if (k == 1) {
+        # exact 0.2288086, 0.1307478, 0.08320313
+        store64(out, 31);
+        store64(out + 8, 0);
+        store64(out + 16, 0x3352);
+        store64(out + 24, 0x3353);
+        store64(out + 32, 0x302F);
+        store64(out + 40, 0x3030);
+        store64(out + 48, 0x2D53);
+        store64(out + 56, 0x2D54);
+        return out;
+    }
+    if (k == 2) {
+        # exact 0.2288086, 0.1307478, 0.08320313
+        store64(out, 0);
+        store64(out + 8, 15);
+        store64(out + 16, 0x3352);
+        store64(out + 24, 0x3353);
+        store64(out + 32, 0x302F);
+        store64(out + 40, 0x3030);
+        store64(out + 48, 0x2D53);
+        store64(out + 56, 0x2D54);
+        return out;
+    }
+    if (k == 3) {
+        # exact 0.2288086, 0.1307478, 0.08320313
+        store64(out, 31);
+        store64(out + 8, 15);
+        store64(out + 16, 0x3352);
+        store64(out + 24, 0x3353);
+        store64(out + 32, 0x302F);
+        store64(out + 40, 0x3030);
+        store64(out + 48, 0x2D53);
+        store64(out + 56, 0x2D54);
+        return out;
+    }
+    if (k == 4) {
+        # exact 0.6506836, 0.3718192, 0.2366122
+        store64(out, 15);
+        store64(out + 8, 0);
+        store64(out + 16, 0x3934);
+        store64(out + 24, 0x3935);
+        store64(out + 32, 0x35F2);
+        store64(out + 40, 0x35F4);
+        store64(out + 48, 0x3392);
+        store64(out + 56, 0x3393);
+        return out;
+    }
+    if (k == 5) {
+        # exact 0.6506836, 0.3718192, 0.2366122
+        store64(out, 16);
+        store64(out + 8, 15);
+        store64(out + 16, 0x3934);
+        store64(out + 24, 0x3935);
+        store64(out + 32, 0x35F2);
+        store64(out + 40, 0x35F4);
+        store64(out + 48, 0x3392);
+        store64(out + 56, 0x3393);
+        return out;
+    }
+    if (k == 6) {
+        # exact 0.3272461, 0.1869978, 0.1189986
+        store64(out, 0);
+        store64(out + 8, 7);
+        store64(out + 16, 0x353C);
+        store64(out + 24, 0x353D);
+        store64(out + 32, 0x31FB);
+        store64(out + 40, 0x31FC);
+        store64(out + 48, 0x2F9D);
+        store64(out + 56, 0x2F9E);
+        return out;
+    }
+    if (k == 7) {
+        # exact 0.3272461, 0.1869978, 0.1189986
+        store64(out, 31);
+        store64(out + 8, 8);
+        store64(out + 16, 0x353C);
+        store64(out + 24, 0x353D);
+        store64(out + 32, 0x31FB);
+        store64(out + 40, 0x31FC);
+        store64(out + 48, 0x2F9D);
+        store64(out + 56, 0x2F9E);
+        return out;
+    }
+    if (k == 8) {
+        # exact 0.7491211, 0.4280692, 0.2724077
+        store64(out, 15);
+        store64(out + 8, 7);
+        store64(out + 16, 0x39FE);
+        store64(out + 24, 0x39FF);
+        store64(out + 32, 0x36D9);
+        store64(out + 40, 0x36DA);
+        store64(out + 48, 0x345B);
+        store64(out + 56, 0x345C);
+        return out;
+    }
+    if (k == 9) {
+        # exact 0.7491211, 0.4280692, 0.2724077
+        store64(out, 16);
+        store64(out + 8, 8);
+        store64(out + 16, 0x39FE);
+        store64(out + 24, 0x39FF);
+        store64(out + 32, 0x36D9);
+        store64(out + 40, 0x36DA);
+        store64(out + 48, 0x345B);
+        store64(out + 56, 0x345C);
+        return out;
+    }
+    if (k == 10) {
+        # exact 0.6295898, 0.3597656, 0.2289418
+        store64(out, 8);
+        store64(out + 8, 4);
+        store64(out + 16, 0x3909);
+        store64(out + 24, 0x390A);
+        store64(out + 32, 0x35C1);
+        store64(out + 40, 0x35C2);
+        store64(out + 48, 0x3353);
+        store64(out + 56, 0x3354);
+        return out;
+    }
+    if (k == 11) {
+        # exact 0.6295898, 0.3597656, 0.2289418
+        store64(out, 23);
+        store64(out + 8, 11);
+        store64(out + 16, 0x3909);
+        store64(out + 24, 0x390A);
+        store64(out + 32, 0x35C1);
+        store64(out + 40, 0x35C2);
+        store64(out + 48, 0x3353);
+        store64(out + 56, 0x3354);
         return out;
     }
     return 0;

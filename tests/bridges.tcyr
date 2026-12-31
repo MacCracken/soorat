@@ -1,5 +1,5 @@
 # bridges.tcyr — soorat's library bridges in one program: a consumer may take the `optics`, `physics-debug`,
-# `acoustics`, `thermo`, `gpu`, `ranga`, `screenshot` and `drm` features together. hisab before 3.6.0 defined
+# `acoustics`, `thermo`, `em`, `gpu`, `ranga`, `screenshot` and `drm` features together. hisab before 3.6.0 defined
 # `srgb_to_linear`, `linear_to_srgb`, `premultiply_alpha` and `unpremultiply_alpha`, as ranga does, so `ranga` or
 # `screenshot` didn't compile beside `acoustics` or `thermo`, and where only one definition was kept the other library's
 # callers got the wrong function. Here each library answers through its own.
@@ -28,6 +28,7 @@ include "src/pbr_optics.cyr"
 include "src/debug_collider.cyr"
 include "src/acoustic_render.cyr"
 include "src/thermo_render.cyr"
+include "src/em_render.cyr"
 include "src/drm.cyr"
 include "tests/support.cyr"
 
@@ -69,6 +70,21 @@ fn main() {
     SrColor_from_temperature(0x45CB2000, &col);          # 6,500 K
     assert(_sr_f32_le(0x3F666666, load32(&col)) == 1, "optics: 6,500 K is near white (red ≥ 0.9)");
     assert_eq(sr_supports_prime("/dev/dri/card999"), 0, "drm: no such card");
+    var lb = SrLineBatch_new();
+    var v: f64[3];
+    v[0] = 0.0;
+    v[1] = 1.0;
+    v[2] = 0.0;
+    var f: BjVectorFieldSample;
+    f.vectors = &v;
+    f.vectors_len = 1;
+    f.dimensions = (1, 1, 1);
+    f.origin = (0.0, 0.0, 0.0);
+    f.spacing = 1.0;
+    f.max_magnitude = 1.0;
+    sr_vector_field_to_arrows(&f, 0x3F800000, lb);
+    assert_eq(load32(load64(lb) + 28 + 8), 0x3F800000, "em: the simulation's y is the world's Z");
+    SrLineBatch_drop(lb);
     var px: u8[16];
     memset(&px, 0x7F, 16);
     var len = 0;

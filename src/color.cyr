@@ -35,15 +35,6 @@ var _SR_LUMA_NG: f64 = 7152.0;
 var _SR_LUMA_NB: f64 = 722.0;
 var _SR_LUMA_K: f64 = 10000.0;
 
-# One lerp component, x + (y − x)·t: native f32 (typed parameters), one rounding per operation, Rust's sequence.
-# PART0(animation, acoustic_render): not the correct value (see `_sr_color_lerp1`). src/animation.cyr's linear tracks
-# and `_sr_color_lerp_f32seq` keep it until Part 0c re-derives those rows, recorded from Rust (ADR 0003).
-#must_use
-fn _sr_f32_lerp(x: f32, y: f32, t: f32): i64 {
-    var r: f32 = x + ((y - x) * t);
-    return r;
-}
-
 # One lerp component, x + (y − x)·t for t in [0, 1] (f32 bits), correctly rounded: Rust's formula in f64 with an error
 # bound, and where that can't decide, x + y·t − x·t through `_sr_cr_sum3_f32` (each product exact in f64). A zero
 # result takes the formula's IEEE 754 sign (the f64 evaluation's, exact when the result is 0 because its operands
@@ -242,18 +233,6 @@ fn SrColor_lerp(a, b, t, out) {
     var g = _sr_color_lerp1(load32(a + 4), load32(b + 4), tc);
     var bl = _sr_color_lerp1(load32(a + 8), load32(b + 8), tc);
     var al = _sr_color_lerp1(load32(a + 12), load32(b + 12), tc);
-    return _sr_color_set(out, r, g, bl, al);
-}
-
-# PART0(acoustic_render): Rust's lerp, a + (b − a)·t per component in its f32 sequence, which is up to 4 ulp off the
-# correct value (ADR 0002 #33), into out. src/acoustic_render.cyr's ray and decay colours keep it until Part 0c
-# re-derives the `acoustic_render` rows, recorded from Rust (ADR 0003).
-fn _sr_color_lerp_f32seq(a, b, t, out) {
-    var tc = f32_clamp(t, _SR_C0, _SR_C1);
-    var r = _sr_f32_lerp(load32(a), load32(b), tc);
-    var g = _sr_f32_lerp(load32(a + 4), load32(b + 4), tc);
-    var bl = _sr_f32_lerp(load32(a + 8), load32(b + 8), tc);
-    var al = _sr_f32_lerp(load32(a + 12), load32(b + 12), tc);
     return _sr_color_set(out, r, g, bl, al);
 }
 

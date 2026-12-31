@@ -1,4 +1,5 @@
 commit	838157b9b35ecabd06db3717f121c2e71f120126	agnodrm	https://github.com/MacCracken/agnodrm.git	1.9.0
+commit	8fe75915934c8f78d44a39dcdb1f42577a15aaa4	bijli	https://github.com/MacCracken/bijli.git	2.1.0
 commit	a74dbdf78048ddc53f75337f67fde7157a0b15d5	chitra	https://github.com/MacCracken/chitra.git	1.4.2
 commit	c6418ec607b4bf8033d91e7236012326290b39aa	goonj	https://github.com/MacCracken/goonj.git	2.4.0
 commit	4b40cacf67983dd81f7924e778f89d68f6d5d1ac	hisab	https://github.com/MacCracken/hisab.git	3.6.0
@@ -25,6 +26,7 @@ ef9668aa1fdbe57f295a33213764a09891404c7d7f4d076493cb6068e6305363  lib/assert.cyr
 41b08d4cf09e3622ce57e9d4b89c884d92c7845edf79b7d58053cc3bfb02013c  lib/atomic.cyr
 23370d016875106218809a89e8115ba5079137bcebe8ba07ffa54f33bbe90cf9  lib/bayan.cyr
 61c67b1412ccde920c02ecc3112c0dd27ce1b749201b2e7f6e0a03c23b1b7446  lib/bench.cyr
+1f20a61ccb0ea023349096e6913deae7a07a04e29b82179e58efd9b080c0e6be  lib/bijli.cyr
 b99081e633d572569ee63c6a915fe4aa39b3ac4ff5665c08cc4c9416ed2f6928  lib/boxed.cyr
 09c4d27912d9cd18e36a0e24b6d5d1771aecd8b57661813d3886844494e2c2be  lib/callback.cyr
 715e1039f5327c307ac263b360b94f022d19032bbc28c1c3b4e064d86bb4a304  lib/chitra.cyr

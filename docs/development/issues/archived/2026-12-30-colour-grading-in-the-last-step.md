@@ -1,6 +1,6 @@
 # Colour grading in the last step
 
-**Status:** open.
+**Status:** ✅ **RESOLVED** in 2.2.0 (2026-12-30). See Resolution at the end.
 **Placement:** unpinned.
 **Discovered:** 2026-12-30, colour grading in kiran (phase 8.2).
 **Severity:** Medium: a gap, and no mistake.
@@ -27,3 +27,34 @@ Six more numbers in `SrPostProcessUniforms`, behind the present four, and a few 
 6. vignette `g`: `c * (1 - g * d²)`, where `d` is how far a pixel's middle is from that of the picture, as a part of half the diagonal.
 
 Each is cut off to 0 to 1 before the next. What is neutral is 0 for all but contrast and saturation, which are 1. So that callers of today see no difference, a function of its own should set them, and `SrPostProcessUniforms_new` should begin with what is neutral.
+
+## Resolution
+
+**2.2.0.** The six steps are in the shader after the curve, in this order and by these formulas, on the encoded colours. A
+caller sets them with
+
+```text
+var g: SrColorGrading;
+SrColorGrading_default(&g);                 # what changes nothing
+g.saturation = 0.4;
+g.vignette = 0.5;
+SrPostProcessPipeline_update_grading(post, ctx, &g);
+```
+
+Until it is called, and with the default, every byte of a picture is what it was before.
+
+**Two things are other than asked:**
+
+- The numbers are a record of their own (`SrColorGrading`, 32 bytes) in a uniform buffer of their own, and not six more
+  behind the present four. `SrPostProcessPipeline_update_uniforms` takes 16 bytes from its caller; with a longer record it
+  would read past the end of the one that every caller has today.
+- *On the encoded colours* depends on the target. An sRGB format gets linear light and encodes it as it stores, so for the
+  two sRGB formats the shader encodes, grades and decodes again. For any other format what the curve gives is what a screen
+  shows, and that is graded.
+
+A hue may be any number of degrees, also below 0 or many turns, and a number that isn't finite counts as neutral.
+kiran's `exposure` stays where it was, in `SrPostProcessUniforms_new`.
+
+Tests: `tests/gpu_post.cyr` compares each of the six, cut-offs, five of them at once (also into sRGB targets) and the
+vignette on a picture that isn't square with the values `scripts/oracle/gen_post.py` derives from these formulas; and a
+neutral grading byte for byte with none.

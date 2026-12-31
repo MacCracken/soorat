@@ -109,8 +109,9 @@ fn gli_quad(nrm): i64 {
     return SrMesh_new(_gli_ctx, &v, 4, &ix, 6);
 }
 
-# Uploads case c's material (factor, metallic, roughness) and light array (ambient 0, one directional light).
-fn gli_uniforms(p, c) {
+# Uploads case c's material (factor, metallic, roughness) and light array (ambient 0, one directional light) into the
+# slots ms and ls.
+fn gli_uniforms(p, c, ms, ls) {
     var ctx = _gli_ctx;
     var mat: u8[32];
     memset(&mat, 0, 32);
@@ -121,7 +122,7 @@ fn gli_uniforms(p, c) {
     }
     store32(&mat + 16, load64(c));
     store32(&mat + 20, load64(c + 8));
-    assert_eq(SrMeshPipeline_update_material(p, ctx, &mat), 0, "update_material");
+    assert_eq(SrMeshPipeline_update_material_at(p, ctx, ms, &mat), 0, "update_material_at");
     var la: u8[544];
     memset(&la, 0, 544);
     store32(&la + 16, 0x3F800000);                # light_count.x = 1
@@ -132,7 +133,7 @@ fn gli_uniforms(p, c) {
     store32(&la + 68, load64(c + 104));
     store32(&la + 72, load64(c + 112));
     store32(&la + 76, load64(c + 120));
-    assert_eq(SrMeshPipeline_update_lights(p, ctx, &la), 0, "update_lights");
+    assert_eq(SrMeshPipeline_update_lights_at(p, ctx, ls, &la), 0, "update_lights_at");
     return 0;
 }
 
@@ -224,7 +225,7 @@ fn gli_shadow_scene(p, rt, depth, mat_bg, ibl_bg) {
     test_group("cyrius: class G, the shadowed receiver: lit and shadowed pixels in their derived f16 ranges");
     var c: u8[192];
     gli_case(0, &c);
-    gli_uniforms(p, &c);
+    gli_uniforms(p, &c, 0, 0);
     var m = SrShadowMap_new(ctx, 64);
     var st, sp = SrShadowPipeline_new(ctx);
     var occ = gli_band(0xBF800000, 0, 0x3E800000);
@@ -422,6 +423,53 @@ fn gli_ibl_scene(k, p, mat_bg, shadow_bg) {
     return 0;
 }
 
+# Every lit case again, each from per-draw slots of its own (ADR 0002 #7): all are written first, a different slot for
+# each uniform, then each is drawn; slot 0 holds the last case. cam and sp are the scene's camera and shadow pass.
+fn gli_slots(p, rt, depth, groups, cam, sp) {
+    var ctx = _gli_ctx;
+    var n = gli_count();
+    test_group("cyrius: class G, the lit cases from per-draw slots, each uniform's its own, in the same ranges");
+    # Slot 0's shadow pass puts the quad behind the map's nearest depth, 0: a draw that read it would be black.
+    var dark: u8[80];
+    assert_eq(SrMeshPipeline_update_shadow_pass(p, ctx, SrShadowPassUniforms_default(&dark)), 0, "slot 0 in shadow");
+    var c: u8[192];
+    var k = 0;
+    while (k < n) {
+        gli_case(k, &c);
+        gli_uniforms(p, &c, 63 - k, 10 + k);
+        assert_eq(SrMeshPipeline_update_camera_at(p, ctx, 1 + k, cam), 0, "update_camera_at");
+        assert_eq(SrMeshPipeline_update_shadow_pass_at(p, ctx, 30 + k, sp), 0, "update_shadow_pass_at");
+        k = k + 1;
+    }
+    var zero: u8[32];
+    memset(&zero, 0, 32);
+    var one: f64 = 1.0;
+    var pd = gpu_pass_desc_new();
+    gpu_pass_desc_color(pd, rt, GPU_LOAD_CLEAR, &zero);
+    gpu_pass_desc_depth(pd, load64(depth), GPU_LOAD_CLEAR, one);
+    var sl: SrDrawSlots;
+    k = 0;
+    while (k < n) {
+        gli_case(k, &c);
+        var mesh = gli_quad(&c + 48);
+        sl.camera = 1 + k;
+        sl.lights = 10 + k;
+        sl.material = 63 - k;
+        sl.shadow = 30 + k;
+        var pass = gpu_render_pass_begin_desc(ctx, pd);
+        assert_eq(SrMeshPipeline_draw_into_pass_slots(p, ctx, pass, &sl, mesh, load64(groups), load64(groups + 8),
+            load64(groups + 16)), 0, "draw");
+        assert_eq(gpu_render_pass_end(ctx, pass), 0, "the pass ended");
+        assert_eq(gli_misses(rt, &c), 0, "all 256 pixels, all four channels");
+        SrMesh_drop(ctx, mesh);
+        k = k + 1;
+    }
+    gpu_pass_desc_free(pd);
+    assert_eq(SrMeshPipeline_update_shadow_pass(p, ctx, sp), 0, "slot 0 as it was");
+    assert(gli_clean() == 1, "no error");
+    return 0;
+}
+
 # The launcher's entry. Exit code: failed assertions, or 77 without an adapter.
 fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
     wgpu_ffi_init_table(fn_table_ptr);
@@ -470,7 +518,7 @@ fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
     while (k < gli_count()) {
         test_group("cyrius: class G, a lit case, every pixel inside its derived f16 range");
         gli_case(k, &c);
-        gli_uniforms(p, &c);
+        gli_uniforms(p, &c, 0, 0);
         var mesh = gli_quad(&c + 48);
         var params: u8[64];
         store64(&params, rt);
@@ -488,6 +536,11 @@ fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
         k = k + 1;
     }
 
+    var groups: u8[24];
+    store64(&groups, mat_bg);
+    store64(&groups + 8, shadow_bg);
+    store64(&groups + 16, ibl_bg);
+    gli_slots(p, rt, depth, &groups, &cam, &sp);
     gli_shadow_scene(p, rt, depth, mat_bg, ibl_bg);
     var g = 0;
     while (g < gib_count()) {

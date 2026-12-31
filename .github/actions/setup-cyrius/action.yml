@@ -1,0 +1,20 @@
+name: Set up the pinned Cyrius toolchain
+description: >-
+  Installs the cyrius release that cyrius.cyml's [package].cyrius names, the one place its version is written, and
+  checks that it is the one in use.
+runs:
+  using: composite
+  steps:
+    - name: Install the toolchain that cyrius.cyml names
+      shell: bash
+      run: |
+        set -euo pipefail
+        version="$(sed -n 's/^cyrius = "\(.*\)"$/\1/p' cyrius.cyml | head -1)"
+        test -n "$version" || { echo "::error::cyrius.cyml has no [package].cyrius"; exit 1; }
+        curl -sSf --retry 5 --retry-all-errors -o "$RUNNER_TEMP/install.sh" \
+          https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh
+        CYRIUS_VERSION="$version" sh "$RUNNER_TEMP/install.sh"
+        echo "$HOME/.cyrius/bin" >> "$GITHUB_PATH"
+        "$HOME/.cyrius/bin/cyrius" version | tee "$RUNNER_TEMP/version.txt"
+        grep -qx "manifest-pin: $version" "$RUNNER_TEMP/version.txt" || {
+          echo "::error::the installed toolchain is not $version"; exit 1; }

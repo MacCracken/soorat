@@ -1,0 +1,126 @@
+# em.bcyr — the electromagnetic renderers (2.2.0, the `em` profile, bijli). Rust 1.2.0 has no bench for them, so these
+# are extras: a 32 × 32 field slice's heatmap, an 8 × 8 × 8 vector field's arrows, a radiation pattern of 36 angles as a
+# 32 × 64 balloon, and 20 field lines of 50 points.
+
+include "tests/lib.cyr"
+include "src/em_render.cyr"
+
+var _sink = 0;
+var _seed = 0x9E3779B97F4A7C15;
+
+# A pseudo-random f64 in −1 … 1.
+fn rnd(): f64 {
+    _seed = _seed ^ (_seed << 13);
+    _seed = _seed ^ (_seed >> 7);
+    _seed = _seed ^ (_seed << 17);
+    var x: f64 = f64_from((_seed >> 12) & 0xFFFFFFFF);
+    return (x / 2147483648.0) - 1.0;
+}
+
+# n f64 of rnd.
+fn rnds(n): i64 {
+    var b = alloc(n * 8);
+    var i = 0;
+    while (i < n) {
+        store64(b + i * 8, rnd());
+        i = i + 1;
+    }
+    return b;
+}
+
+# Runs the em benches.
+fn main(): i64 {
+    alloc_init();
+    var A = arena_allocator_growable(1 << 20);
+    var M = alloc(48);
+    var p: SrEmVisParams;
+    SrEmVisParams_default(&p);
+    var s: BjFieldSlice2D;
+    memset(&s, 0, sizeof(BjFieldSlice2D));
+    s.values = rnds(1024);
+    s.values_len = 1024;
+    s.dimensions = (32, 32);
+    s.spacing = 0.1;
+    var b1 = bench_new("em/slice_32x32");
+    bench_batch_start(b1);
+    var i = 0;
+    while (i < 500) {
+        reset_via(A);
+        _sink = sr_field_slice_2d_to_mesh(&s, 0, &p, A, M);
+        i = i + 1;
+    }
+    bench_batch_stop(b1, 500);
+    bench_report(b1);
+
+    var lb = SrLineBatch_new();
+    var f: BjVectorFieldSample;
+    f.vectors = rnds(1536);
+    f.vectors_len = 512;
+    f.dimensions = (8, 8, 8);
+    f.origin = (0.5, 0.25, 0.125);
+    f.spacing = 0.7;
+    f.max_magnitude = 1.6;
+    var b2 = bench_new("em/arrows_8x8x8");
+    bench_batch_start(b2);
+    i = 0;
+    while (i < 500) {
+        SrLineBatch_clear(lb);
+        _sink = sr_vector_field_to_arrows(&f, 0x3F000000, lb);
+        i = i + 1;
+    }
+    bench_batch_stop(b2, 500);
+    bench_report(b2);
+
+    var r: BjRadiationPattern;
+    r.angles = alloc(36 * 8);
+    r.angles_len = 36;
+    r.pattern = rnds(36);
+    r.pattern_len = 36;
+    r.max_gain = 1.0;
+    i = 0;
+    while (i < 36) {
+        var k: f64 = f64_from(i);
+        store64(r.angles + i * 8, k * 0.17453292519943295);
+        i = i + 1;
+    }
+    var c: u8[12];
+    memset(&c, 0, 12);
+    var b3 = bench_new("em/pattern_32x64");
+    bench_batch_start(b3);
+    i = 0;
+    while (i < 200) {
+        reset_via(A);
+        _sink = sr_radiation_pattern_to_mesh(&r, &c, 0x3F000000, 0x3F800000, 32, 64, A, M);
+        i = i + 1;
+    }
+    bench_batch_stop(b3, 200);
+    bench_report(b3);
+
+    var v: BjFieldLineVisualization;
+    v.lines_len = 20;
+    v.lines = alloc(20 * sizeof(BjFieldLine));
+    i = 0;
+    while (i < 20) {
+        var l: *BjFieldLine = _sr_bj_line(v.lines + i * sizeof(BjFieldLine));
+        l.points = rnds(150);
+        l.points_len = 50;
+        l.magnitudes = rnds(50);
+        l.magnitudes_len = 50;
+        i = i + 1;
+    }
+    var b4 = bench_new("em/lines_20x50");
+    bench_batch_start(b4);
+    i = 0;
+    while (i < 500) {
+        SrLineBatch_clear(lb);
+        _sink = sr_field_lines_to_lines(&v, lb);
+        i = i + 1;
+    }
+    bench_batch_stop(b4, 500);
+    bench_report(b4);
+    SrLineBatch_drop(lb);
+    return 0;
+}
+
+var exit_code = main();
+sys_exit_group(exit_code);

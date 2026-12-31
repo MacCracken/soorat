@@ -60,6 +60,10 @@
 | `color_optics/from_prakash` | M1 (`optics`): a prakash Rgb clamped and narrowed to a Color; no Rust bench | 19.17 ns |
 | `color_optics/from_temperature` | M1 (`optics`): a blackbody colour through prakash's fit; no Rust bench | 446.00 ns |
 | `color_optics/from_wavelength` | M1 (`optics`): a spectral colour through prakash; no Rust bench | 59.22 ns |
+| `em/arrows_8x8x8` | 2.2.0 (`em`): an 8 × 8 × 8 bijli vector field as arrows (4 lines each); no Rust bench | — |
+| `em/lines_20x50` | 2.2.0 (`em`): 20 field lines of 50 points; no Rust bench | — |
+| `em/pattern_32x64` | 2.2.0 (`em`): a radiation pattern of 36 angles as a 32 × 64 balloon; no Rust bench | — |
+| `em/slice_32x32` | 2.2.0 (`em`): a 32 × 32 bijli field slice as a heat-map mesh; no Rust bench | — |
 | `env/face_mip_chain_128_srgb` | M4: a 128 × 128 sRGB face's CPU mip chain (decode, 7 box filters, encodes); no Rust bench | 1.62 ms |
 | `fluid/particles_billboards_1000` | M5 (`fluids`): 1,000 pravash particles as camera-facing billboards; no Rust bench | 462.48 µs |
 | `fluid/particles_quads_1000` | M5 (`fluids`): 1,000 pravash particles as velocity-coloured XZ quads; no Rust bench | 323.19 µs |

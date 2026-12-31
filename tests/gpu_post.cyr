@@ -8,6 +8,8 @@
 #   checkerboard of two regions split at column 16 and row 16, every checked pixel's channels within the f16 range
 #   scripts/oracle/gen_post.py derives (tests/post_cases.cyr, generated). The checked columns and rows are where every
 #   sample and its filter neighbour lie on decided texels of one region (gen_post.py's docstring).
+# - **Colour grading** (2.2.0, ADR 0002 #91): Reinhard's scene with each number of an SrColorGrading set, and with five,
+#   in gen_post.py's ranges, also into sRGB targets; a neutral grading leaves every byte as it was.
 # - HdrFramebuffer's clamp and resize, and the bloom pipeline's and post pipeline's objects.
 # - **SSAO** (M8 part b): class G's flat plane (ADR 0003 #7's M8 decision): a depth of ½ and the normal (0, 0, 1) give
 #   an occlusion of exactly 0 whatever the sample hash returns (gen_post.py's docstring), so every pixel holds 1 within
@@ -215,6 +217,182 @@ fn gpp_tone_scenes() {
     SrHdrFramebuffer_drop(ctx, fb);
     SrHdrFramebuffer_drop(ctx, bfb);
     SrHdrFramebuffer_drop(ctx, out);
+    return 0;
+}
+
+# The grading that gpo_grading's six words at w say, into g.
+fn gpp_grading(w, g): i64 {
+    SrColorGrading_default(g);
+    var i = 0;
+    while (i < 6) {
+        store32(g + i * 4, load64(w + i * 8));
+        i = i + 1;
+    }
+    return g;
+}
+
+# 1 when the 32 × 32 Rgba16Float target t holds the 8192 bytes at want.
+fn gpp_same(t, want): i64 {
+    var got: u8[8192];
+    if (gpu_render_target_read(_gpp_ctx, t, &got, 8192) != 0) { return 0; }
+    return memeq(&got, want, 8192);
+}
+
+# Class G: the colour grading of the finished picture (postprocess.wgsl's `graded`), and that a neutral one is none.
+fn gpp_graded_scenes() {
+    var ctx = _gpp_ctx;
+    var inp: u8[136];
+    gpo_inputs(&inp);
+    var fb = gpp_two_regions(&inp, &inp + 32);
+    var bfb = gpp_two_regions(&inp + 64, &inp + 64);
+    var out = SrHdrFramebuffer_new(ctx, 32, 32);
+    var pt, post = SrPostProcessPipeline_new(ctx, SR_HDR_FRAMEBUFFER_FORMAT);
+    assert(fb != 0 && bfb != 0 && out != 0 && is_ok(pt) == 1, "the two-region input, the bloom input, the output");
+    if (is_ok(pt) != 1) { return 0; }
+    assert_eq(SrPostProcessPipeline_set_input(post, ctx, load64(fb), load64(fb + 8)), 0, "set_input");
+    var u: u8[16];
+    var w: u8[48];
+    var g: SrColorGrading;
+    var plain: u8[8192];
+
+    test_group("cyrius: class G, colour grading: each number, a turn past a whole one, cut-offs, five at once");
+    SrPostProcessUniforms_new(load64(&inp + 96), SR_TONE_MAP_MODE_REINHARD, &u);
+    assert_eq(SrPostProcessPipeline_update_uniforms(post, ctx, &u), 0, "update_uniforms");
+    assert_eq(SrPostProcessPipeline_render(post, ctx, load64(out)), 0, "render, no grading set");
+    assert_eq(gpp_misses(load64(out), 0, 14, 17, 14, 17), 0, "Reinhard's ranges");
+    assert_eq(gpu_render_target_read(ctx, load64(out), &plain, 8192), 0, "its bytes kept");
+    var k = 0;
+    while (gpo_grading(k, &w) != 0) {
+        assert_eq(SrPostProcessPipeline_update_grading(post, ctx, gpp_grading(&w, &g)), 0, "update_grading");
+        assert_eq(SrPostProcessPipeline_render(post, ctx, load64(out)), 0, "render");
+        assert_eq(gpp_misses(load64(out), 7 + k, 14, 17, 14, 17), 0, "columns and rows 0–14 and 17–31, every channel");
+        k = k + 1;
+    }
+    assert_eq(k, 12, "twelve gradings");
+    assert(gpp_clean() == 1, "no error");
+
+    test_group("cyrius: the bloom pipeline grades too; a neutral grading leaves every byte as it was");
+    assert_eq(SrPostProcessPipeline_set_bloom(post, ctx, load64(bfb), load64(bfb + 8)), 0, "set_bloom, intensity 0");
+    assert_eq(SrPostProcessPipeline_render(post, ctx, load64(out)), 0, "render");
+    assert_eq(gpp_misses(load64(out), 18, 14, 17, 14, 17), 0, "the last grading's ranges through fs_main");
+    assert_eq(SrPostProcessPipeline_update_grading(post, ctx, SrColorGrading_default(&g)), 0, "neutral");
+    assert_eq(SrPostProcessPipeline_render(post, ctx, load64(out)), 0, "render");
+    assert_eq(gpp_same(load64(out), &plain), 1, "through fs_main");
+    SrPostProcessPipeline_clear_bloom(post, ctx);
+    assert_eq(SrPostProcessPipeline_render(post, ctx, load64(out)), 0, "render");
+    assert_eq(gpp_same(load64(out), &plain), 1, "through fs_no_bloom");
+    g.hue_shift = 720.0;
+    assert_eq(SrPostProcessPipeline_update_grading(post, ctx, &g), 0, "two whole turns");
+    assert_eq(SrPostProcessPipeline_render(post, ctx, load64(out)), 0, "render");
+    assert_eq(gpp_same(load64(out), &plain), 1, "are none");
+    # A colour below 0, which every step of a grading would cut off: −¼ · 1.5 through Reinhard's curve is −0.6.
+    var i = 0;
+    while (i < 4096) {
+        store16(&plain + i * 2, 0xB400);
+        i = i + 1;
+    }
+    var dark = SrHdrFramebuffer_new(ctx, 32, 32);
+    assert_eq(gpu_texture_write(ctx, load64(dark), &plain, 8192), 0, "a picture of −¼");
+    assert_eq(SrPostProcessPipeline_set_input(post, ctx, load64(dark), load64(dark + 8)), 0, "set_input");
+    assert_eq(SrPostProcessPipeline_update_grading(post, ctx, SrColorGrading_default(&g)), 0, "neutral");
+    assert_eq(SrPostProcessPipeline_render(post, ctx, load64(out)), 0, "render");
+    assert_eq(gpu_render_target_read(ctx, load64(out), &plain, 8192), 0, "read");
+    var low = gpp_key(load16(&plain)) - gpp_key(0xB8CD);
+    assert(low >= 0 - 1 && low <= 1, "−0.6 (or a neighbour): nothing was cut off");
+    assert(gpp_clean() == 1, "no error");
+
+    test_group("cyrius: class G, the vignette on a 32 × 16 picture: twelve pixels in range");
+    var wide = SrHdrFramebuffer_new(ctx, 32, 16);
+    var seen = SrHdrFramebuffer_new(ctx, 32, 16);
+    assert(wide != 0 && seen != 0, "the input and the output");
+    i = 0;
+    while (i < 2048) {
+        store16(&plain + i * 2, load64(&inp + (i % 4) * 8));
+        i = i + 1;
+    }
+    assert_eq(gpu_texture_write(ctx, load64(wide), &plain, 4096), 0, "one colour");
+    assert_eq(SrPostProcessPipeline_set_input(post, ctx, load64(wide), load64(wide + 8)), 0, "set_input");
+    SrColorGrading_default(&g);
+    g.vignette = 0.75;
+    assert_eq(SrPostProcessPipeline_update_grading(post, ctx, &g), 0, "update_grading");
+    assert_eq(SrPostProcessPipeline_render(post, ctx, load64(seen)), 0, "render");
+    assert_eq(gpu_render_target_read(ctx, load64(seen), &plain, 4096), 0, "read");
+    var v: u8[64];
+    k = 0;
+    while (gpo_vignetted(k, &v) != 0) {
+        var px = &plain + (load64(&v + 8) * 32 + load64(&v)) * 8;
+        var ch = 0;
+        var good = 1;
+        while (ch < 3) {
+            var got = gpp_key(load16(px + ch * 2));
+            if (got < gpp_key(load64(&v + 16 + ch * 16)) || got > gpp_key(load64(&v + 24 + ch * 16))) { good = 0; }
+            ch = ch + 1;
+        }
+        assert_eq(good, 1, "a pixel's three channels");
+        k = k + 1;
+    }
+    assert_eq(k, 12, "twelve pixels");
+    assert(gpp_clean() == 1, "no error");
+    SrPostProcessPipeline_drop(ctx, post);
+    SrHdrFramebuffer_drop(ctx, wide);
+    SrHdrFramebuffer_drop(ctx, seen);
+    SrHdrFramebuffer_drop(ctx, dark);
+    SrHdrFramebuffer_drop(ctx, bfb);
+    SrHdrFramebuffer_drop(ctx, out);
+    gpp_graded_srgb(fb);
+    SrHdrFramebuffer_drop(ctx, fb);
+    return 0;
+}
+
+# Class G: the five at once into sRGB targets, where the shader grades the encoded colours: the two regions of fb.
+fn gpp_graded_srgb(fb) {
+    var ctx = _gpp_ctx;
+    test_group("cyrius: class G, graded into the two sRGB formats: the encoded colours are what is graded");
+    var w: u8[48];
+    var g: SrColorGrading;
+    var u: u8[16];
+    var got: u8[4096];
+    var r: u8[48];
+    gpo_grading(11, &w);
+    var f = 0;
+    while (f < 2) {
+        var fmt = MABDA_TEXFMT_RGBA8_SRGB;
+        if (f == 1) { fmt = MABDA_TEXFMT_BGRA8_SRGB; }
+        var t = gpu_render_target_create(ctx, 32, 32, fmt, 1);
+        var pt, post = SrPostProcessPipeline_new(ctx, fmt);
+        assert(t != 0 && is_ok(pt) == 1, "the target and the pipeline");
+        if (is_ok(pt) != 1) { return 0; }
+        assert_eq(SrPostProcessPipeline_set_input(post, ctx, load64(fb), load64(fb + 8)), 0, "set_input");
+        SrPostProcessUniforms_new(0x3E800000, SR_TONE_MAP_MODE_REINHARD, &u);
+        assert_eq(SrPostProcessPipeline_update_uniforms(post, ctx, &u), 0, "update_uniforms, exposure ¼");
+        assert_eq(SrPostProcessPipeline_update_grading(post, ctx, gpp_grading(&w, &g)), 0, "update_grading");
+        assert_eq(SrPostProcessPipeline_render(post, ctx, t), 0, "render");
+        assert_eq(gpu_render_target_read(ctx, t, &got, 4096), 0, "read");
+        var bad = 0;
+        var i = 0;
+        while (i < 1024) {
+            var x = i % 32;
+            var y = i / 32;
+            if (gpp_on(x, 14, 17) == 1 && gpp_on(y, 14, 17) == 1) {
+                gpo_graded_bytes(gpp_region(x, y), &r);
+                var ch = 0;
+                while (ch < 3) {
+                    var at = ch;
+                    if (f == 1) { at = 2 - ch; }
+                    var b = load8(&got + i * 4 + at);
+                    if (b < load64(&r + ch * 16) || b > load64(&r + ch * 16 + 8)) { bad = bad + 1; }
+                    ch = ch + 1;
+                }
+                if (load8(&got + i * 4 + 3) != 255) { bad = bad + 1; }
+            }
+            i = i + 1;
+        }
+        assert_eq(bad, 0, "every channel's byte in range, alpha 255");
+        SrPostProcessPipeline_drop(ctx, post);
+        gpu_render_target_release(ctx, t);
+        f = f + 1;
+    }
+    assert(gpp_clean() == 1, "no error");
     return 0;
 }
 
@@ -543,6 +721,7 @@ fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
     gpu_error_clear();
     gpp_rust_composite();
     gpp_tone_scenes();
+    gpp_graded_scenes();
     gpp_bloom_scene();
     gpp_framebuffer();
     gpp_ssao_scene();

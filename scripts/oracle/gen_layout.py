@@ -44,6 +44,9 @@ TABLE = [
     ("SimParams", "gpu_particles",
      [("delta_time", "f32", 0), ("gravity_y", "f32", 0), ("damping", "f32", 0), ("particle_count", "u32", 0)]),
     ("PostProcessUniforms", "postprocess", [("params", "SrV4", 0)]),
+    ("ColorGrading", None, [("brightness", "f32", 0), ("contrast", "f32", 0), ("saturation", "f32", 0),
+                            ("vibrance", "f32", 0), ("hue_shift", "f32", 0), ("vignette", "f32", 0), ("_changes", "u32", 0),
+                            ("_encodes", "u32", 0)]),
     ("JointUniforms", "animation", [("joint_count", "SrV4", 0), ("joints", "SrM4", 128)]),
     ("BloomUniforms", "hdr", [("params", "SrV4", 0), ("texel_size", "SrV4", 0)]),
     ("LineVertex", "debug_draw", [("position", "SrV3", 0), ("color", "SrV4", 0)]),
@@ -79,6 +82,9 @@ TABLE = [
 
 SIZES = {"f32": 4, "u32": 4}
 
+# The types soorat added to Rust's: their ADR 0002 rows.
+CYRIUS_ONLY = {"ModelMaterialUniforms": 90, "ColorGrading": 91}
+
 # ── The correct layout (ADR 0003): WGSL's memory layout, and the vertex formats ─────────────────────────────────────
 
 # The shader structs each uniform or storage type is bound to: (shader file, struct) → its members (name, WGSL type),
@@ -90,6 +96,9 @@ SHADER_STRUCTS = {
     ("gpu_particles.wgsl", "SimParams"): [("delta_time", "f32"), ("gravity_y", "f32"), ("damping", "f32"),
                                           ("particle_count", "u32")],
     ("postprocess.wgsl", "PostProcessUniforms"): [("params", "vec4<f32>")],
+    ("postprocess.wgsl", "ColorGrading"): [("brightness", "f32"), ("contrast", "f32"), ("saturation", "f32"),
+                                           ("vibrance", "f32"), ("hue_shift", "f32"), ("vignette", "f32"),
+                                           ("changes", "u32"), ("encodes", "u32")],
     ("pbr_skinned.wgsl", "JointUniforms"): [("joint_count", "vec4<f32>"), ("joints", "array<mat4x4<f32>, 128>")],
     ("bloom.wgsl", "BloomUniforms"): [("params", "vec4<f32>"), ("texel_size", "vec4<f32>")],
     ("pbr.wgsl", "GpuLight"): [("position_type", "vec4<f32>"), ("direction_range", "vec4<f32>"),
@@ -137,6 +146,7 @@ MODEL = {
     "GpuParticle": ("storage", ("gpu_particles.wgsl", "Particle")),
     "SimParams": ("uniform", ("gpu_particles.wgsl", "SimParams")),
     "PostProcessUniforms": ("uniform", ("postprocess.wgsl", "PostProcessUniforms")),
+    "ColorGrading": ("uniform", ("postprocess.wgsl", "ColorGrading")),
     "JointUniforms": ("storage", ("pbr_skinned.wgsl", "JointUniforms")),
     "BloomUniforms": ("uniform", ("bloom.wgsl", "BloomUniforms")),
     "LineVertex": ("vertex", None),
@@ -487,7 +497,7 @@ def layout_cyr():
         out += wrap_struct(name, [f"{f}: {t}" for f, t in fields])
     out.append("")
     for name, mod, fields in TABLE:
-        what = f"Rust `{mod}::{name}`" if mod else f"`{name}`, Cyrius only (ADR 0002 #90)"
+        what = f"Rust `{mod}::{name}`" if mod else f"`{name}`, Cyrius only (ADR 0002 #{CYRIUS_ONLY[name]})"
         out.append(f"# {what}: {size_of('Sr' + name)} bytes.")
         out += wrap_struct("Sr" + name, cyrius_fields(fields))
     return "\n".join(out) + "\n"

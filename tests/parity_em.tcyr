@@ -1,0 +1,214 @@
+# parity_em.tcyr — replays the `em` feature's golden module, `em_render` (src/em_render.cyr, bijli; 2.2.0), twice: as it
+# is, and with the fast paths' bounds at 2^-20, which sends most values down their exact paths.
+#
+# It compiles what a consumer of dist/soorat-em.cyr compiles: the library and the renderers on bijli. It is a harness of
+# its own, as the other features' are (port-parity §6.1, §6.5). Format and rules: scripts/oracle/README.md; the
+# machinery: tests/parity_core.cyr. Every row is class A against the correct value (ADR 0003).
+
+include "tests/lib.cyr"
+include "src/em_render.cyr"
+include "tests/ulp.cyr"
+
+alloc_init();
+
+include "tests/parity_core.cyr"
+
+var _par_em_arena = 0;
+var _par_em_mesh = alloc(48);
+
+# ── hooks ────────────────────────────────────────────────────────────────────────────
+
+# The Rust variant name of an `SR_ERR_*` code.
+#must_use
+fn _par_error_name(code): i64 {
+    return sr_error_name(code);
+}
+
+# The words of the sequence at input token *kw (`v:n` then n tokens) as a block of n words, *nw = n, *kw past it.
+fn _par_block(kw, nw): i64 {
+    var k = load64(kw);
+    var n = _par_in(k) & 0xFFFFFFFF;
+    var b = alloc(n * 8 + 8);
+    var i = 0;
+    while (i < n) {
+        store64(b + i * 8, _par_in(k + 1 + i));
+        i = i + 1;
+    }
+    store64(nw, n);
+    store64(kw, k + 1 + n);
+    return b;
+}
+
+# The f64 at input token *kw, which moves on.
+fn _par_next(kw): f64 {
+    var x: f64 = _par_in(load64(kw));
+    store64(kw, load64(kw) + 1);
+    return x;
+}
+
+# Appends the mesh: its vertices as v:12n f32, then its indices as v:m u32.
+fn _par_got_mesh(m) {
+    _par_got_g32s(load64(m), load64(m + 8) * 12);
+    var n = load64(m + 24);
+    _par_got_seq(n);
+    var i = 0;
+    while (i < n) {
+        _par_got_i(load32(load64(m + 16) + i * 4) & 0xFFFFFFFF);
+        i = i + 1;
+    }
+    return 0;
+}
+
+# The parameters at input tokens k (the mode) and k + 1 (alpha) into prm.
+fn _par_em_params(k, prm) {
+    SrEmVisParams_default(prm);
+    store64(prm, _par_in(k));
+    store32(prm + 24, _par_in(k + 1));
+    return prm;
+}
+
+# Fills the got list for a mesh row; 0 for another fn.
+fn _par_em_mesh_row(fp, fl): i64 {
+    if (_par_em_arena == 0) { _par_em_arena = arena_allocator_growable(1 << 20); }
+    reset_via(_par_em_arena);
+    var a = _par_em_arena;
+    var m = _par_em_mesh;
+    var kw[8];
+    var nw[8];
+    var prm: SrEmVisParams;
+    if (_par_eq(fp, fl, "field_slice_2d_to_mesh") == 1) {
+        var s: BjFieldSlice2D;
+        memset(&s, 0, sizeof(BjFieldSlice2D));
+        s.dimensions = (_par_in(0), _par_in(1));
+        store64(&kw, 2);
+        s.values = _par_block(&kw, &nw);
+        s.values_len = load64(&nw);
+        var ox: f64 = _par_next(&kw);
+        var oy: f64 = _par_next(&kw);
+        s.origin = (ox, oy);
+        s.spacing = _par_next(&kw);
+        var k = load64(&kw);
+        if (sr_field_slice_2d_to_mesh(&s, _par_in(k), _par_em_params(k + 1, &prm), a, m) == 0) { return 0 - 1; }
+        _par_got_mesh(m);
+        return 1;
+    }
+    if (_par_eq(fp, fl, "field_slice_3d_to_mesh") == 1) {
+        var v: BjFieldSlice3D;
+        memset(&v, 0, sizeof(BjFieldSlice3D));
+        v.dimensions = (_par_in(0), _par_in(1), _par_in(2));
+        store64(&kw, 3);
+        v.values = _par_block(&kw, &nw);
+        v.values_len = load64(&nw);
+        var qx: f64 = _par_next(&kw);
+        var qy: f64 = _par_next(&kw);
+        var qz: f64 = _par_next(&kw);
+        v.origin = (qx, qy, qz);
+        v.spacing = _par_next(&kw);
+        var j = load64(&kw);
+        if (sr_field_slice_3d_to_mesh(&v, _par_in(j), _par_in(j + 1), _par_em_params(j + 2, &prm), a, m) == 0) {
+            return 0 - 1;
+        }
+        _par_got_mesh(m);
+        return 1;
+    }
+    if (_par_eq(fp, fl, "radiation_pattern_to_mesh") == 1) {
+        var p: BjRadiationPattern;
+        store64(&kw, 0);
+        p.angles = _par_block(&kw, &nw);
+        p.angles_len = load64(&nw);
+        p.pattern = _par_block(&kw, &nw);
+        p.pattern_len = load64(&nw);
+        p.max_gain = _par_next(&kw);
+        var c[16];
+        var g = _par_in_g32s(load64(&kw), &c);
+        var lat = _par_in(g + 2);
+        if (sr_radiation_pattern_to_mesh(&p, &c, _par_in(g), _par_in(g + 1), lat, _par_in(g + 3), a, m) == 0) {
+            return 0 - 1;
+        }
+        _par_got_mesh(m);
+        return 1;
+    }
+    return 0;
+}
+
+# Fills the got list for a line row (into lb); 0 for another fn.
+fn _par_em_lines(fp, fl, lb): i64 {
+    var kw[8];
+    var nw[8];
+    if (_par_eq(fp, fl, "field_lines_to_lines") == 1) {
+        var v: BjFieldLineVisualization;
+        v.lines_len = _par_in(0);
+        v.lines = alloc(v.lines_len * sizeof(BjFieldLine) + 8);
+        store64(&kw, 1);
+        var i = 0;
+        while (i < v.lines_len) {
+            var l: *BjFieldLine = _sr_bj_line(v.lines + i * sizeof(BjFieldLine));
+            l.points = _par_block(&kw, &nw);
+            l.points_len = load64(&nw) / 3;
+            l.magnitudes = _par_block(&kw, &nw);
+            l.magnitudes_len = load64(&nw);
+            i = i + 1;
+        }
+        if (sr_field_lines_to_lines(&v, lb) == 0) { return 0 - 1; }
+        return 1;
+    }
+    if (_par_eq(fp, fl, "charges_to_lines") == 1) {
+        var c: BjChargeVisualization;
+        store64(&kw, 0);
+        var b = _par_block(&kw, &nw);
+        c.charges_len = load64(&nw) / 5;
+        c.charges = alloc(load64(&nw) * 4 + 8);
+        var j = 0;
+        while (j < load64(&nw)) {
+            store32(c.charges + j * 4, load64(b + j * 8));
+            j = j + 1;
+        }
+        if (sr_charges_to_lines(&c, _par_in(load64(&kw)), _par_in(load64(&kw) + 1), lb) == 0) { return 0 - 1; }
+        return 1;
+    }
+    if (_par_eq(fp, fl, "vector_field_to_arrows") == 1) {
+        var f: BjVectorFieldSample;
+        f.dimensions = (_par_in(0), _par_in(1), _par_in(2));
+        store64(&kw, 3);
+        f.vectors = _par_block(&kw, &nw);
+        f.vectors_len = load64(&nw) / 3;
+        var ox: f64 = _par_next(&kw);
+        var oy: f64 = _par_next(&kw);
+        var oz: f64 = _par_next(&kw);
+        f.origin = (ox, oy, oz);
+        f.spacing = _par_next(&kw);
+        f.max_magnitude = _par_next(&kw);
+        if (sr_vector_field_to_arrows(&f, _par_in(load64(&kw)), lb) == 0) { return 0 - 1; }
+        return 1;
+    }
+    return 0;
+}
+
+fn _par_dispatch(mp, ml, fp, fl): i64 {
+    _par_got_n = 0;
+    if (_par_eq(mp, ml, "em_render") == 0) { return 0; }
+    var r = _par_em_mesh_row(fp, fl);
+    if (r != 0) { return r; }
+    var lb = SrLineBatch_new();
+    if (lb == 0) { return 0 - 1; }
+    r = _par_em_lines(fp, fl, lb);
+    if (r == 1) { _par_got_g32s(load64(lb), SrLineBatch_vertex_count(lb) * 7); }
+    SrLineBatch_drop(lb);
+    return r;
+}
+
+fn _par_module_done(mp, ml) {
+    return 0;
+}
+
+# Only the `em_render` module: the other harnesses replay the rest.
+#must_use
+fn _par_skip(mp, ml): i64 {
+    if (_par_eq(mp, ml, "em_render") == 1) { return 0; }
+    return 1;
+}
+
+var exit_code = _par_main();
+_sr_xq_slack = 0x3EB0000000000000;                 # 2^-20
+exit_code = exit_code | _par_main();
+sys_exit_group(exit_code);

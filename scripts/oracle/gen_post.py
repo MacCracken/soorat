@@ -46,6 +46,16 @@ only absolutely (2^-21), so k = pow(0.98, ~1) is uncertain by a few ulps a step,
 velocities into the positions: the ranges reach about 125 f32 ulps (the self-check refuses past 256), still far inside
 what a wrong formula would move.
 
+**Colour grading** (`postprocess.wgsl`'s `graded`; soorat 2.2.0, ADR 0002 #91): the Reinhard scene once more with one
+number of the grading set at a time, with a turn of more than a whole one backwards, with steps that cut off, and with
+five set at once; the ranges follow the shader's steps, and which channel is the largest and on which side of a bound a
+value lies must be decided by the intervals (the generator refuses a scene where it is not). The five at once also into
+an sRGB target, where the shader encodes, grades and decodes, and the store encodes again, to within 0.6 of the exact byte
+(gen_grid.py's rule). The vignette on a 32 × 16 picture of one colour, at twelve pixels, so a distance that ignores the
+picture's proportions shows; tex_coords there is within 2^-18 of the pixel's centre: twice 2^-20 for the triangle's 0
+to 2, and the vertex shader's division. The exact values are the six formulas of the issue in rationals, the hue's
+through HSL as ranga writes it, not as the shader does.
+
 **The rules** are gen_lit.py's (its docstring): WGSL's accuracy table (correctly rounded ops to either neighbouring f32,
 `/` 2.5 ULP, literals either neighbour, reassociation bounded), the stores to either neighbouring f16, no blending (the
 pipelines write their colour). Each scene also carries its exact value (real arithmetic, the literals exact), which its
@@ -57,6 +67,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from gen_lit import (I, Q, DELTA, rnd, widen, lit, chain, add_all, sub, div, clamp, f16_down, f16_up, f16_bits,  # noqa
                      ulp16, _mul, pow_, f32_down, f32_up, bits32, ulp32)
+import gen_grid
 import struct
 from decimal import Decimal, getcontext
 
@@ -74,6 +85,11 @@ INTENSITY = Q(1, 4)                   # the composite's bloom intensity
 THRESHOLD, SOFT = Q(1), Q(1, 2)
 SSAO_COUNT, SSAO_INTENSITY = 16, Q(1)          # SSAO's flat plane: the default sample count, intensity 1
 WEIGHTS = ["0.227027", "0.1945946", "0.1216216", "0.054054", "0.016216"]
+
+
+def f32q(x):
+    """The f32 nearest the float x, as an exact rational."""
+    return Q(struct.unpack("<f", struct.pack("<f", x))[0])
 
 
 def sampled(c):
@@ -148,6 +164,195 @@ def exact_bloom(c):
     return bright, temp, [v * wsum for v in temp]
 
 
+# ── colour grading ───────────────────────────────────────────────────────────────────
+
+GREY = [Q(299, 1000), Q(587, 1000), Q(114, 1000)]
+MIDDLE = Q(128, 255)
+KNEE_E, KNEE_D = Q("0.0031308"), Q("0.04045")
+
+
+# (name, brightness, contrast, saturation, vibrance, hue in degrees)
+GRADINGS = [("brightness", f32q(0.1), Q(1), Q(1), Q(0), Q(0)), ("contrast", Q(0), Q(3, 2), Q(1), Q(0), Q(0)),
+            ("saturation", Q(0), Q(1), Q(1, 4), Q(0), Q(0)), ("vibrance", Q(0), Q(1), Q(1), Q(3, 4), Q(0)),
+            ("hue 100", Q(0), Q(1), Q(1), Q(0), Q(100)), ("hue −400", Q(0), Q(1), Q(1), Q(0), Q(-400)),
+            ("cut off", Q(1, 4), Q(4), Q(2), Q(-1, 2), Q(0)),
+            ("cut off before the contrast", Q(1, 2), Q(1, 2), Q(1), Q(0), Q(0)),
+            ("cut off below before the contrast", Q(-1, 2), Q(1, 2), Q(1), Q(0), Q(0)),
+            ("cut off before the saturation", Q(0), Q(4), Q(1, 2), Q(0), Q(0)),
+            ("cut off before the vibrance", Q(0), Q(1), f32q(2.1), Q(-1, 2), Q(0)),
+            ("all", f32q(0.05), Q(5, 4), f32q(0.8), Q(1, 2), Q(30))]
+ALL = GRADINGS[-1]
+VIGNETTE = Q(3, 4)
+SRGB_EXPOSURE = Q(1, 4)               # the sRGB target's scene: encoded, 1.5 would cut two channels off at 1
+VW, VH = 32, 16
+VPIX = [(0, 0), (31, 0), (0, 15), (31, 15), (15, 0), (16, 15), (0, 7), (31, 8), (15, 7), (16, 8), (8, 4), (23, 11)]
+
+
+def _unit(a):
+    return clamp(a, 0, 1)
+
+
+def _side(a, bound):
+    """1 when the whole of a lies above bound, 0 when none of it does; refused when undecided."""
+    assert a.lo > bound.hi or a.hi < bound.lo, f"undecided at {float(bound.lo)}: {a}"
+    return a.lo > bound.hi
+
+
+def srgb_encode(x):
+    if not _side(x, lit(KNEE_E)):
+        return rnd(_mul(x, lit(Q("12.92"))))
+    p = pow_(x, div(I(1), lit(Q("2.4"))))
+    return sub(rnd(_mul(lit(Q("1.055")), p)), lit(Q("0.055")))
+
+
+def srgb_decode(x):
+    if not _side(x, lit(KNEE_D)):
+        return div(x, lit(Q("12.92")))
+    return pow_(div(add_all([x, lit(Q("0.055"))]), lit(Q("1.055"))), lit(Q("2.4")))
+
+
+def _grey(c):
+    return add_all([rnd(_mul(c[i], lit(GREY[i]))) for i in range(3)])
+
+
+def _apart(c, s):
+    y = _grey(c)
+    return [_unit(add_all([y, rnd(_mul(s, sub(v, y)))])) for v in c]
+
+
+def _order(c):
+    """The channels' indices, largest first; refused unless the intervals decide it."""
+    o = sorted(range(3), key=lambda i: -c[i].lo)
+    assert c[o[0]].lo > c[o[1]].hi and c[o[1]].lo > c[o[2]].hi, f"undecided order: {c}"
+    return o
+
+
+def turned(c, sixths):
+    o = _order(c)
+    largest, rang = c[o[0]], sub(c[o[0]], c[o[2]])
+    r, g, b = c
+    h = [div(sub(g, b), rang), add_all([div(sub(b, r), rang), I(2)]), add_all([div(sub(r, g), rang), I(4)])][o[0]]
+    out = []
+    for n in (5, 3, 1):
+        k = add_all([I(n), h, sixths])
+        turns = {(v.numerator // v.denominator) for v in (div(k, I(6)).lo, div(k, I(6)).hi)}
+        assert len(turns) == 1, f"undecided turn: {k}"
+        w = sub(k, I(6 * turns.pop()))
+        low = I(min(w.lo, 4 - w.hi), min(w.hi, 4 - w.lo))
+        out.append(sub(largest, rnd(_mul(rang, _unit(rnd(low))))))
+    return out
+
+
+def grade(c, g, encodes=False, vignette=None):
+    """postprocess.wgsl's `graded` of the colour intervals c; vignette the interval of (strength · d²)."""
+    _, bright, contrast, sat, vib, hue = g
+    c = [_unit(v) for v in c]
+    if encodes:
+        c = [srgb_encode(v) for v in c]
+    c = [_unit(add_all([v, I(bright)])) for v in c]
+    mid = div(I(128), I(255))
+    c = [_unit(add_all([rnd(_mul(sub(v, mid), I(contrast))), mid])) for v in c]
+    c = _apart(c, I(sat))
+    largest = I(max(v.lo for v in c), max(v.hi for v in c))
+    smallest = I(min(v.lo for v in c), min(v.hi for v in c))
+    assert largest.lo > Q(1, 1000)
+    strong = div(sub(largest, smallest), largest)
+    c = _apart(c, add_all([I(1), rnd(_mul(I(vib), sub(I(1), strong)))]))
+    if hue != 0:
+        c = turned(c, rnd(I((hue % 360) / 60)))
+    if vignette is not None:
+        c = [_unit(rnd(_mul(v, sub(I(1), vignette)))) for v in c]
+    return [srgb_decode(v) for v in c] if encodes else c
+
+
+def _exact_hue(c, deg):
+    """c turned by deg degrees through HSL (ranga's hsl_to_srgba and _c_hue_to_rgb, in rationals)."""
+    mx, mn = max(c), min(c)
+    l = (mx + mn) / 2
+    if mx == mn:
+        return c
+    d = mx - mn
+    s = d / (2 - mx - mn) if l > Q(1, 2) else d / (mx + mn)
+    if mx == c[0]:
+        h = (c[1] - c[2]) / d % 6
+    elif mx == c[1]:
+        h = (c[2] - c[0]) / d + 2
+    else:
+        h = (c[0] - c[1]) / d + 4
+    h = (h * 60 + deg) % 360 / 360
+    q = l * (1 + s) if l < Q(1, 2) else l + s - l * s
+    p = 2 * l - q
+
+    def one(t):
+        t = t + 1 if t < 0 else t - 1 if t > 1 else t
+        if t < Q(1, 6):
+            return p + (q - p) * 6 * t
+        if t < Q(1, 2):
+            return q
+        return p + (q - p) * (Q(2, 3) - t) * 6 if t < Q(2, 3) else p
+    return [one(h + Q(1, 3)), one(h), one(h - Q(1, 3))]
+
+
+def exact_grade(c, g, vignette=Q(0)):
+    """The issue's six formulas, one after the other, each cut off to 0..1, in rationals."""
+    cut = lambda c: [min(max(v, Q(0)), Q(1)) for v in c]
+    _, bright, contrast, sat, vib, hue = g
+    c = cut([v + bright for v in cut(c)])
+    c = cut([(v - MIDDLE) * contrast + MIDDLE for v in c])
+    y = sum(v * w for v, w in zip(c, GREY))
+    c = cut([y + sat * (v - y) for v in c])
+    y = sum(v * w for v, w in zip(c, GREY))
+    s = 1 + vib * (1 - ((max(c) - min(c)) / max(c) if max(c) > 0 else 0))
+    c = cut([y + s * (v - y) for v in c])
+    c = cut(_exact_hue(c, hue))
+    return cut([v * (1 - vignette) for v in c])
+
+
+def _exact_encode(q):
+    """sRGB(q) in 60 digits, as a rational."""
+    return q * Q("12.92") if q <= KNEE_E else Q("1.055") * _dpow(q, Q(5, 12)) - Q("0.055")
+
+
+def graded_bytes(problems):
+    """The five at once, at SRGB_EXPOSURE, into an sRGB target: per region and channel the bytes a store may
+    write, and the exact value."""
+    out = []
+    for region, c in ((1, C1), (2, C2)):
+        got = grade(tone(sampled(c), SRGB_EXPOSURE, False), ALL, encodes=True)
+        exact = exact_grade([_exact_encode(v) for v in exact_tone(c, SRGB_EXPOSURE, False)], ALL)
+        row = []
+        for ch in range(3):
+            lo, hi = gen_grid.byte_range(got[ch].lo, got[ch].hi, problems, f"graded sRGB region {region} channel {ch}")
+            if not lo <= round(exact[ch] * 255) <= hi or hi - lo > 1:
+                problems.append(f"graded sRGB region {region} channel {ch}: exact {float(exact[ch] * 255)}, [{lo}, {hi}]")
+            row.append((lo, hi, exact[ch] * 255))
+        out.append(row)
+    return out
+
+
+def vignetted(problems):
+    """The vignette's pixels on the VW × VH picture of C1: (x, y, the f16 ranges, the exact values)."""
+    out = []
+    none = ("vignette", Q(0), Q(1), Q(1), Q(0), Q(0))
+    slack = Q(1, 2 ** 18)
+    for x, y in VPIX:
+        off = []
+        for v, n in ((x, VW), (y, VH)):
+            t = widen(I(Q(2 * v + 1, 2 * n)), slack)
+            off.append(rnd(_mul(sub(t, I(Q(1, 2))), I(n))))
+        sq = [rnd(I(Q(0) if o.lo <= 0 <= o.hi else min(o.lo ** 2, o.hi ** 2), max(o.lo ** 2, o.hi ** 2))) for o in off]
+        d2 = div(rnd(_mul(I(4), add_all(sq))), I(VW * VW + VH * VH))
+        got = [stored(v) for v in grade(tone(sampled(C1), EXPOSURE, False), none, vignette=rnd(_mul(I(VIGNETTE), d2)))]
+        e2 = Q((2 * x + 1 - VW) ** 2 + (2 * y + 1 - VH) ** 2, VW * VW + VH * VH)
+        exact = exact_grade(exact_tone(C1, EXPOSURE, False), none, VIGNETTE * e2)
+        for ch in range(3):
+            lo, hi = got[ch]
+            if not lo <= exact[ch] <= hi or (hi - lo) / ulp16(hi) > 6:
+                problems.append(f"vignette pixel {x}, {y} channel {ch}: exact {float(exact[ch])}, [{float(lo)}, {float(hi)}]")
+        out.append((x, y, got, exact))
+    return out
+
+
 def scenes():
     """Each scene's per-region f16 ranges (r, g, b, a) and exact values; problems if one misses its exact value."""
     out, problems = {}, []
@@ -169,6 +374,9 @@ def scenes():
         comp = [add_all([s, rnd(_mul(b, I(INTENSITY)))]) for s, b in zip(sampled(c), sampled(BLOOM))]
         put("composite", region, [stored(v) for v in tone(comp, EXPOSURE, False)],
             exact_tone(c, EXPOSURE, False, BLOOM, INTENSITY))
+        for g in GRADINGS:
+            put(f"graded: {g[0]}", region, [stored(v) for v in grade(tone(sampled(c), EXPOSURE, False), g)],
+                exact_grade(exact_tone(c, EXPOSURE, False), g))
         bright, _ = threshold(sampled(c))
         b_st = [stored(v) for v in bright]
         t_st = [stored(v) for v in blur([as_interval(r) for r in b_st])]
@@ -185,15 +393,10 @@ def scenes():
     return out, problems
 
 
-NAMES = ["reinhard", "aces", "composite", "bright", "temp", "output", "ssao"]
+NAMES = ["reinhard", "aces", "composite", "bright", "temp", "output", "ssao"] + [f"graded: {g[0]}" for g in GRADINGS]
 
 
 # ── particles ────────────────────────────────────────────────────────────────────────
-
-def f32q(x):
-    """The f32 nearest the float x, as an exact rational."""
-    return Q(struct.unpack("<f", struct.pack("<f", x))[0])
-
 
 DT60 = f32q(1.0 / 60.0)                # Rust's `1.0 / 60.0`: 1/60 rounded once (SimParams' default)
 GRAVITY, DAMPING = f32q(-9.81), f32q(0.98)
@@ -310,7 +513,8 @@ def render(out):
         lines.append(f"    store64(out + {(12 + i) * 8}, 0x{f32b(q):08X});")
     lines += ["    return out;", "}", "",
               "# Scene s (0 reinhard, 1 aces, 2 composite, 3 bloom's bright target, 4 its blur temp, 5 its output, 6 SSAO's flat",
-              "# plane, the same in both regions) in region r (1 or 2) into out, 8 words: the f16 range (lo, hi) of r, g, b, a.",
+              "# plane, the same in both regions, 7 + k the grading gpo_grading's k says) in region r (1 or 2) into out, 8 words:",
+              "# the f16 range (lo, hi) of r, g, b, a.",
               "fn gpo_range(s, r, out) {"]
     for si, name in enumerate(NAMES):
         for region in (1, 2):
@@ -353,15 +557,55 @@ def render_particles(damp, ranges):
     return "\n".join(lines)
 
 
+def render_grading(rows, pixels):
+    lines = [f"# The grading k (0 to {len(GRADINGS) - 1}; scene 7 + k of gpo_range) into out, 6 words (f32 bits): brightness, contrast,",
+             "# saturation, vibrance, the hue's turn in degrees, and no vignette.",
+             "fn gpo_grading(k, out) {",
+             "    store64(out + 40, 0);"]
+    for k, g in enumerate(GRADINGS):
+        lines.append(f"    if (k == {k}) {{")
+        lines.append(f"        # {g[0]}")
+        for i, v in enumerate(g[1:]):
+            lines.append(f"        store64(out + {i * 8}, 0x{f32b(v):08X});")
+        lines += ["        return out;", "    }"]
+    lines += ["    return 0;", "}", "",
+              f"# The bytes (lo, hi) of r, g, b in region r (1 or 2) with grading {len(GRADINGS) - 1} at exposure {float(SRGB_EXPOSURE)} into an sRGB target,",
+              "# into out, 6 words.",
+              "fn gpo_graded_bytes(r, out) {"]
+    for region, row in enumerate(rows, 1):
+        lines.append(f"    if (r == {region}) {{")
+        lines.append("        # exact " + ", ".join(f"{float(e):.6g}" for _, _, e in row))
+        for ch, (lo, hi, _) in enumerate(row):
+            lines.append(f"        store64(out + {ch * 16}, {lo});")
+            lines.append(f"        store64(out + {ch * 16 + 8}, {hi});")
+        lines += ["        return out;", "    }"]
+    lines += ["    return 0;", "}", "",
+              f"# The vignette ({float(VIGNETTE)}) on a {VW} × {VH} picture of C1 at exposure 1.5: pixel k (0 to {len(pixels) - 1}) into out, 8 words: x, y,",
+              "# and the f16 range (lo, hi) of r, g, b.",
+              "fn gpo_vignetted(k, out) {"]
+    for k, (x, y, got, exact) in enumerate(pixels):
+        lines.append(f"    if (k == {k}) {{")
+        lines.append("        # exact " + ", ".join(f"{float(e):.7g}" for e in exact))
+        lines.append(f"        store64(out, {x});")
+        lines.append(f"        store64(out + 8, {y});")
+        for ch, (lo, hi) in enumerate(got):
+            lines.append(f"        store64(out + {16 + ch * 16}, 0x{f16_bits(lo):04X});")
+            lines.append(f"        store64(out + {24 + ch * 16}, 0x{f16_bits(hi):04X});")
+        lines += ["        return out;", "    }"]
+    lines += ["    return 0;", "}", ""]
+    return "\n".join(lines)
+
+
 def main():
     out, problems = scenes()
+    rows, pixels = graded_bytes(problems), vignetted(problems)
     damp, pranges, pproblems = particles()
     problems += pproblems
     for p in problems:
         print("gen_post:", p)
     if problems:
         return 1
-    text = render(out) + "\n" + render_particles(damp, pranges)
+    text = render(out) + "\n" + render_grading(rows, pixels) + "\n" + render_particles(damp, pranges)
     if CHECK:
         with open(OUT, encoding="utf-8") as f:
             if f.read() != text:

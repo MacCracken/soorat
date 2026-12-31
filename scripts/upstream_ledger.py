@@ -53,7 +53,7 @@ NO_STANDIN = {
     "L13": "soorat calls memcpy as it is; the frame arena (§9.4) is the design; resolved in cyrius 6.7.19",
     "L14": "the repairs are docs and the manifest (state.md), not code",
     "L15": "none needed by 2.0 (D5: the application owns the window)",
-    "L16": "D7, applied at M5's close: bijli 2.0 had not shipped. It has since, and em_render is open; no stand-in code",
+    "L16": "none: em_render came in 2.2.0, on bijli 2.1.0 (src/em_render.cyr)",
     "L17": "none: a launcher change in mabda, landed with L2–L6 in 4.3.0",
     "L23": "bayan's JSON verdicts where serde_json's differ (ADR 0002 #14): resolved in bayan 1.11.2, no stand-in code",
     "L24": "none: resolved in mabda 4.3.0, before soorat's profiler arrives with mabda at M6",

@@ -1356,6 +1356,26 @@ fn _par_thermo(fp, fl): i64 {
     return 0;
 }
 
+# ── em (src/em.cyr: the core half of em_render) ──────────────────────────────────────
+
+# Fills the got list for one `em` row: the heat map and the parameters' defaults.
+fn _par_em(fp, fl): i64 {
+    if (_par_eq(fp, fl, "em_heat_map") == 1) {
+        _par_got_g32s(sr_em_heat_map(_par_in(0), _par_gr), 4);
+        return 1;
+    }
+    if (_par_eq(fp, fl, "EmVisParams::default") == 1) {
+        var u: SrEmVisParams;
+        SrEmVisParams_default(&u);
+        if (load64(&u) == SR_EM_COLOR_MODE_MAGNITUDE) { _par_got_e("EmColorMode.Magnitude"); }
+        else { _par_got_e("EmColorMode.Other"); }
+        _par_got_g32s(&u + 8, 4);
+        _par_got_g(load32(&u + 24));
+        return 1;
+    }
+    return 0;
+}
+
 # ── fluid (src/fluid.cyr: the core half of fluid_render) ─────────────────────────────
 
 # Fills the got list for one `fluid` row: the heat map and the particle colour parameters' defaults.
@@ -1471,6 +1491,20 @@ fn _par_post(fp, fl): i64 {
     if (_par_eq(fp, fl, "PostProcessUniforms::with_bloom_intensity") == 1) {
         SrPostProcessUniforms_default(u);
         _par_got_g32s(SrPostProcessUniforms_with_bloom_intensity(u, _par_in(0)), 4);
+        return 1;
+    }
+    if (_par_eq(fp, fl, "ColorGrading::default") == 1) {
+        _par_got_g32s(SrColorGrading_default(u), 8);
+        return 1;
+    }
+    if (_par_eq(fp, fl, "ColorGrading::uniforms") == 1) {
+        var g: u8[32];
+        var i = 0;
+        while (i < 6) {
+            store32(&g + i * 4, _par_in(i));
+            i = i + 1;
+        }
+        _par_got_g32s(_sr_grading_fill(&g, _par_in(6), u), 8);
         return 1;
     }
     if (_par_eq(fp, fl, "SsaoUniforms::new") == 1) {
@@ -1853,6 +1887,7 @@ fn _par_dispatch(mp, ml, fp, fl): i64 {
     if (_par_eq(mp, ml, "render_graph") == 1) { return _par_rg(fp, fl); }
     if (_par_eq(mp, ml, "acoustic") == 1) { return _par_acoustic(fp, fl); }
     if (_par_eq(mp, ml, "thermo") == 1) { return _par_thermo(fp, fl); }
+    if (_par_eq(mp, ml, "em") == 1) { return _par_em(fp, fl); }
     if (_par_eq(mp, ml, "fluid") == 1) { return _par_fluid(fp, fl); }
     return 0;
 }
@@ -1869,6 +1904,7 @@ fn _par_skip(mp, ml): i64 {
     if (_par_eq(mp, ml, "color_optics") == 1 || _par_eq(mp, ml, "debug_collider") == 1) { return 1; }
     if (_par_eq(mp, ml, "pbr_optics") == 1 || _par_eq(mp, ml, "acoustic_render") == 1) { return 1; }
     if (_par_eq(mp, ml, "thermo_render") == 1 || _par_eq(mp, ml, "fluid_render") == 1) { return 1; }
+    if (_par_eq(mp, ml, "em_render") == 1) { return 1; }
     return 0;
 }
 

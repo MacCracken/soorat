@@ -23,8 +23,8 @@ status: `docs/development/state.md`. The port's working notes: `docs/development
 
 **Layout.**
 - The **repository root is the Cyrius project**: `cyrius.cyml`, `src/`, `tests/`, and `shaders/` (Rust's WGSL,
-  verbatim, each embedded by `[embed]` as its pipeline is ported; M6; and `model.wgsl`, soorat's own since 2.1.2, ADR
-  0002 #90).
+  each embedded by `[embed]`; M6: verbatim but for the colour grading in `postprocess.wgsl` and the GGX term of the two PBR
+  shaders, ADR 0002 #91, #92; and `model.wgsl`, soorat's own since 2.1.2, #90).
 - **`rust-old/` is the frozen Rust 1.2.0 source: the functionality reference, not the oracle** (ADR 0003).
   - It says *what* to port: the surface, the behaviour, the tests. **Never edit it**, and **never delete it until the
     port is finished.**
@@ -38,13 +38,17 @@ transcendentals) and rounded once to the output type; non-numeric behaviour foll
 layout rules) through an independent model.
 
 **Cyrius cleanliness check** (every work-loop step that says "cleanliness check"):
-- `cyrius deps --locked --features optics,physics-debug,acoustics,thermo,fluids,gpu,ranga,screenshot,drm` (the tests use every feature),
+- `cyrius deps --locked --features optics,physics-debug,acoustics,thermo,fluids,em,gpu,ranga,screenshot,drm` (the tests use every feature),
   `cyrius build`, `cyrius distlib --check` (every bundle);
-- `CYRIUS_DCE=1 cyrius test --bounds`, with **zero warnings**: the f32 and f64 type diagnostics appear only there.
+- `CYRIUS_DCE=1 cyrius test --bounds` (`scripts/test_all.sh --bounds` is that, several files at a time), with **zero
+  warnings**: the f32 and f64 type diagnostics appear only there.
   `CYRIUS_DCE=1` drops what a test never calls. Without it the tests that include several of the optional libraries pass
   the 128 KiB static-data advisory, which is a warning (`[build] dce` in the manifest covers `cyrius build` only);
 - `cyrius fmt --check`, `cyrius lint`;
-- `cyrius audit`, run directly and not through a pipe, so its exit status counts.
+- `cyrius audit`, run directly and not through a pipe, so its exit status counts;
+- `cyrius fuzz --poison=ab` when a reader of files changed (glTF, JSON, images, text: `tests/*.fcyr`);
+- the other platforms when arithmetic or a reader changed: `scripts/test_all.sh --aarch64` and `--win`. CI runs all
+  three on every push.
 - on the dev box, from M6: `sh scripts/gpu_test.sh`, the GPU programs (`tests/gpu_*.cyr`) on the device; it logs first.
 
 **Rules learned from the M0 probes** (port-parity §1):
@@ -70,13 +74,13 @@ layout rules) through an independent model.
   the GpuContext), never its `@internal` wgpu layer (`wgpu_*`), so the GPU half runs on every mabda backend (M6).
 - **Optional dependencies are profiles** (M1): the code is a file outside `[lib]`, bundled by `[lib.<feature>]`
   (`optics`: prakash; `serde` and `gltf`: bayan; `physics-debug`: impetus; `acoustics`: goonj and hisab; `thermo`:
-  ushma, hisab and bayan; `fluids`: pravash, bayan and thread; `gpu`: mabda and chitra, ADR 0002 #63; `ranga`: ranga,
+  ushma, hisab and bayan; `fluids`: pravash, bayan and thread; `em`: bijli; `gpu`: mabda and chitra, ADR 0002 #63; `ranga`: ranga,
   over `gpu`, ADR 0002 #66; `gpu-optics` and `gpu-gltf`: `gpu` plus the `optics` or `gltf` modules and a bridge file, for
   the functions that need two features, `create_brdf_lut_texture` and `load_model`, ADR 0002 #75; `screenshot`: `gpu`
   plus ranga and selah's core bundle, `dist/selah-core.cyr`, ADR 0002 #83; `drm`: the core plus agnodrm's core bundle,
   ADR 0002 #85). Their versions are in `cyrius.cyml`. All but `fluids` compile together (tests/bridges.tcyr); `fluids`
   with `acoustics` warns of a duplicate `logging_init` (ledger L20).
-  Each of `acoustics`, `thermo` and `fluids` has its own replay harness. Measure a new stdlib leaf's binary cost before
+  Each of `acoustics`, `thermo`, `fluids` and `em` has its own replay harness. Measure a new stdlib leaf's binary cost before
   making it a production dependency.
 - **A top-level bare `var g[N]` is N i64 slots** (N × 8 bytes); a local one is N bytes. Write `var g: u8[N]` for an
   N-byte static buffer. Static data counts against the compiler's 128 KiB advisory, which is a gate warning.

@@ -1,6 +1,8 @@
 // PBR mesh shader — Cook-Torrance/GGX/Fresnel-Schlick.
 // Multi-light support (up to 8), shadow mapping on primary directional.
 // Ported from prakash (f64 CPU) to WGSL (f32 GPU).
+// Rust 1.2.0's but for two lines (soorat 2.2.0; ADR 0002 #92): nothing is added to the GGX denominator, and the colour
+// is held at what a 16-bit float can be.
 
 const PI: f32 = 3.14159265358979323846;
 const MAX_LIGHTS: u32 = 8u;
@@ -9,6 +11,9 @@ const MAX_LIGHTS: u32 = 8u;
 const LIGHT_DIRECTIONAL: f32 = 0.0;
 const LIGHT_POINT: f32 = 1.0;
 const LIGHT_SPOT: f32 = 2.0;
+
+// The largest finite number of a 16-bit float.
+const LARGEST_HALF: f32 = 65504.0;
 
 // ── Uniforms ────────────────────────────────────────────────────────────────
 
@@ -134,7 +139,9 @@ fn distribution_ggx(n_dot_h: f32, roughness: f32) -> f32 {
     let a2 = a * a;
     let ndh = clamp(n_dot_h, 0.0, 1.0);
     let denom = ndh * ndh * (a2 - 1.0) + 1.0;
-    return a2 / (PI * denom * denom + 1e-7);
+    // Never 0: roughness is at least 0.04. Rust 1.2.0 adds 1e-7, beside which PI * denom * denom is not large on a smooth
+    // surface: its highlight came out thousands of times too dark.
+    return a2 / (PI * denom * denom);
 }
 
 fn geometry_schlick_ggx(n_dot_v: f32, roughness: f32) -> f32 {
@@ -308,5 +315,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let color = ambient_ibl + direct;
 
     // Output linear HDR — tone mapping handled by PostProcessPipeline
-    return vec4<f32>(color, base_color.a);
+    // A mirror's highlight can pass the largest number the HDR target holds, and an infinity there would come out of the
+    // tone map as no number at all.
+    return vec4<f32>(min(color, vec3<f32>(LARGEST_HALF)), base_color.a);
 }

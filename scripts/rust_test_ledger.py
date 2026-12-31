@@ -80,8 +80,7 @@ FILES = {
     "src/acoustic_render.rs": ("M5", ["tests/acoustic_render.tcyr"]),
     "src/thermo_render.rs": ("M5", ["tests/thermo_render.tcyr"]),
     "src/fluid_render.rs": ("M5", ["tests/fluid_render.tcyr"]),
-    # em_render: D7 deferred it at M5's close (bijli 2.0 had not shipped), and it is planned for 2.2.0: WHOLE_FILE, EM.
-    "src/em_render.rs": ("—", []),
+    "src/em_render.rs": ("M5", ["tests/em_render.tcyr"]),       # in 2.2.0 (D7: at M5's close bijli 2.0 had not shipped)
     "src/texture.rs": ("M6", ["tests/texture.tcyr"]),
     "src/render_target.rs": ("M6", ["tests/render_target.tcyr"]),
     "src/compute.rs": ("M6", ["tests/compute.tcyr"]),
@@ -189,10 +188,7 @@ REASONS = {
                                                      "namespace (ADR 0002 #3)",
 }
 # Rust file -> the reason for each of its tests (the whole file has no port).
-EM = ("deferred: D7, applied at M5's close (2026-11-15): bijli 2.0.0, whose M7 carries the visualization types "
-      "em_render reads, had not shipped, so soorat went out without the `em` feature. It has shipped since; em_render "
-      "is open (the roadmap)")
-WHOLE_FILE = {"src/egui_bridge.rs": EGUI, "src/em_render.rs": EM, "tests/oracle.rs": ORACLE, "tests/shaders.rs": NAGA}
+WHOLE_FILE = {"src/egui_bridge.rs": EGUI, "tests/oracle.rs": ORACLE, "tests/shaders.rs": NAGA}
 
 # Code fence info strings rustdoc compiles or lists as a test; any other tag is another language.
 RUST_TAGS = {"rust", "ignore", "no_run", "should_panic", "compile_fail", "edition2015", "edition2018",

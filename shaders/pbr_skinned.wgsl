@@ -1,5 +1,5 @@
 // PBR skinned mesh shader — vertex skinning + normal mapping.
-// Extends pbr.wgsl with joint palette and TBN normal mapping.
+// Extends pbr.wgsl with joint palette and TBN normal mapping. As there, two lines are not Rust 1.2.0's (ADR 0002 #92).
 
 const PI: f32 = 3.14159265358979323846;
 const MAX_LIGHTS: u32 = 8u;
@@ -8,6 +8,9 @@ const MAX_JOINTS: u32 = 128u;
 const LIGHT_DIRECTIONAL: f32 = 0.0;
 const LIGHT_POINT: f32 = 1.0;
 const LIGHT_SPOT: f32 = 2.0;
+
+// The largest finite number of a 16-bit float.
+const LARGEST_HALF: f32 = 65504.0;
 
 // ── Uniforms ────────────────────────────────────────────────────────────────
 
@@ -163,7 +166,7 @@ fn distribution_ggx(n_dot_h: f32, roughness: f32) -> f32 {
     let a2 = a * a;
     let ndh = clamp(n_dot_h, 0.0, 1.0);
     let denom = ndh * ndh * (a2 - 1.0) + 1.0;
-    return a2 / (PI * denom * denom + 1e-7);
+    return a2 / (PI * denom * denom);
 }
 
 fn geometry_schlick_ggx(n_dot_v: f32, roughness: f32) -> f32 {
@@ -302,5 +305,5 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     }
 
     let color = ambient + direct;
-    return vec4<f32>(color, base_color.a);
+    return vec4<f32>(min(color, vec3<f32>(LARGEST_HALF)), base_color.a);
 }

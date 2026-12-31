@@ -1,0 +1,31 @@
+name: Set up a platform to run on
+description: >-
+  What an x86_64 Linux runner needs to run another platform's programs: qemu for aarch64 Linux, wine for x86_64 Windows,
+  nothing for its own.
+inputs:
+  platform:
+    description: linux-x86_64, linux-aarch64 or windows-x86_64
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: qemu (cyrius runs an aarch64 test through /usr/bin/qemu-aarch64)
+      if: inputs.platform == 'linux-aarch64'
+      shell: bash
+      run: |
+        sudo apt-get update -qq
+        sudo apt-get install -y -qq --no-install-recommends qemu-user
+        test -x /usr/bin/qemu-aarch64
+
+    - name: wine (the kernel hands a PE program to it, by a binfmt entry for its first two bytes)
+      if: inputs.platform == 'windows-x86_64'
+      shell: bash
+      run: |
+        sudo apt-get update -qq
+        sudo apt-get install -y -qq --no-install-recommends wine
+        mountpoint -q /proc/sys/fs/binfmt_misc || sudo mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc
+        [ -e /proc/sys/fs/binfmt_misc/DOSWin ] || echo ':DOSWin:M::MZ::/usr/bin/wine:' \
+          | sudo tee /proc/sys/fs/binfmt_misc/register
+        echo "WINEDEBUG=-all" >> "$GITHUB_ENV"
+        WINEDEBUG=-all wineboot --init                 # its first-run messages, here and not in a test's output
+        if command -v wineserver > /dev/null; then wineserver -w; fi

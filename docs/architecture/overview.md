@@ -20,10 +20,11 @@ the application ──── owns the window (Wayland) and the mabda GPU context
 
 The core computes everything the GPU consumes, as bytes in WGSL's layouts: vertices, indices, uniform blocks, mip
 chains, the render graph's order. The GPU half uploads those bytes through mabda's public API (`gpu_*`, never its
-internal wgpu layer) and records the passes. The WGSL shaders in `shaders/` are 1.2.0's, and soorat's
-own `model.wgsl`, embedded at build time (`[embed]`).
+internal wgpu layer) and records the passes. The WGSL shaders in `shaders/`, embedded at build time (`[embed]`), are
+1.2.0's, but for soorat's own `model.wgsl`, the colour grading that ends `postprocess.wgsl`, and the GGX term of the two
+PBR shaders (ADR 0002 #90–#92).
 
-## The core (`dist/soorat.cyr`, 32 modules)
+## The core (`dist/soorat.cyr`, 33 modules)
 
 | Area | Modules |
 |---|---|
@@ -31,7 +32,7 @@ own `model.wgsl`, embedded at build time (`[embed]`).
 | Colour and 2D | `color`, `sprite`, `batch` (sprites to vertices), `text` (glyph atlas, UTF-8), `ui`, `debug_geom` (lines, boxes, spheres, grids), `viz` (heatmaps and height fields) |
 | 3D | `lights`, `lod`, `primitives`, `terrain`, `animation` (skeletons, glTF samplers, slerp), `shadow_math` (cascades, atlas, light matrices), `env_cpu` (cube mip chains), `pbr_material`, `mesh_uniforms`, `post_uniforms`, `particle_params` |
 | Frames | `window_config`, `render_graph` |
-| Science data | `acoustic`, `thermo`, `fluid` (the producers' inputs in soorat's types) |
+| Science data | `acoustic`, `thermo`, `fluid`, `em` (the producers' inputs in soorat's types) |
 
 ## The profiles
 
@@ -41,6 +42,7 @@ own `model.wgsl`, embedded at build time (`[embed]`).
 | `acoustics` | `acoustic_render` | goonj, hisab |
 | `thermo` | `thermo_render` | ushma, hisab |
 | `fluids` | `fluid_render` | pravash |
+| `em` | `em_render` (field slices, lines, charges, radiation patterns, arrows) | bijli |
 | `serde` | `json` | bayan |
 | `gltf` | `gltf`, `gltf_check` (the glTF 2.0 validity rules), `gltf_scene` (a file as a whole model) | bayan |
 | `physics-debug` | `debug_collider` | impetus |
@@ -57,6 +59,9 @@ own `model.wgsl`, embedded at build time (`[embed]`).
 `SrModelPipeline_update_figure_at` uploads it, `SrModelPipeline_render_shadows` and `SrModelPipeline_draw` draw it, and
 the post-process pipeline makes a picture of it. `tests/gpu_model_pipeline.cyr`'s `mo_file_scene` is all of that in
 code.
+
+**The last step of a frame**, `SrPostProcessPipeline`: exposure, bloom, the tone map, then the colour grading
+(`SrColorGrading`), which works on the colours as the target keeps them, encoded ones for an sRGB format.
 
 `cyrius distlib --all` writes each as `dist/soorat-<profile>.cyr`, with a sidecar of the stdlib leaves it needs.
 

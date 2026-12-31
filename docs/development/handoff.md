@@ -39,6 +39,14 @@ We are porting **away from Rust to Cyrius**.
   keeping: `nm_loop` in tests/animation.tcyr and `refusals` in tests/gltf_scene.tcyr refuse each allocation in turn; a
   scene that only emits light is exact, so placing, bones and cut-outs are checked bit for bit. The `UPSTREAM(L49)` to
   `(L55)` stand-ins in kiran can go when it moves its pin (L54 too: a model material has numbers of its own).
+- **2.2.0 (2026-12-30):** CHANGELOG `[2.2.0]`; ADR 0002 #7, #12, #91 and #92; ADR 0003 #7's last decision. New files:
+  `src/em.cyr` and `src/em_render.cyr` (with tests/parity_em.tcyr, em_render.tcyr, em.bcyr), `scripts/oracle/gen_sprites.py`
+  with `tests/sprite_grid_cases.cyr`, `tests/*.fcyr` with `fuzz_lib.cyr`, `scripts/test_all.sh`, `zero_warnings.sh`, and
+  `.github/actions/`. The exact signs of a rational and two square roots moved from the acoustic renderer to the end of
+  `src/crsum.cyr` (`_sr_rt_*`). Patterns worth keeping: tests/parity_em.tcyr replays its rows a second time with the fast
+  paths' bounds at 2^-20, which sends them down the exact paths; a constant written as bits was wrong three times (an
+  exponent of 0x27… for 0x37…), so compare such a one with its comment by machine. kiran's `UPSTREAM(L54)` and `(L56)`
+  can go when it moves its pin.
 - **Rust 1.2.0** (tag `1.2.0`) is frozen in `rust-old/` as the functionality reference.
 - **The Cyrius port (2.0.0) has M0–M8 ported: the CPU track, the GPU core, shadows with image-based lighting, and
   post-processing, particles and screenshots. Part 0 is complete** (2026-12-03). M9 is complete too. The
@@ -56,7 +64,7 @@ We are porting **away from Rust to Cyrius**.
     and it stays.
   - Surface: 768 of 912 public items ported (every M1–M9 item), 119 n/a, 25 deferred. Benches: all 35 Rust benches
     twinned, plus the extras. The Rust column is recorded data; no Rust runs.
-- **`em_render` is not ported (D7).** bijli ships what it needs since its 2.0.0. Its tests and items are `deferred` in both ledgers.
+- **`em_render`** waited for bijli (D7) and came in 2.2.0: nothing is `deferred` in either ledger.
 - **mabda: 4.4.0 and 4.5.0 have shipped** (tag 4.5.0 is `506c2cf`; mabda's main is at `d90d61b` "handoff
   clearout"). On 2026-11-18 soorat's GPU probes passed against 4.5.0 (the logs are in
   `scripts/probes/gpu/build/logs/`):
@@ -123,8 +131,7 @@ This is large, so take small bites (CLAUDE.md, *Task Sizing*), each gated.
   - **Rust's colour path, kept by modules not yet re-derived** (the `PART0` markers), each to switch to the correct
     function in its own bite:
     - `env`: `_sr_color_q8_f32seq`, for the face bytes;
-    - `acoustic_render`: `_sr_color_lerp_f32seq`, for the ray and decay colours;
-    - `animation`: `_sr_f32_lerp`, for the linear tracks.
+    - `acoustic_render` and `animation` had their own; both use the correct one, and the old functions are gone (2.2.0).
   - **`math` is measured, not proven** (a follow-up for the maintainer):
     - its f64 methods had 0 misses on 20,000 random inputs per function, beyond the corpus, but an exact value
       within about 2^-29 ulp of a midpoint could still round wrong;
@@ -429,7 +436,7 @@ This is large, so take small bites (CLAUDE.md, *Task Sizing*), each gated.
     gap. `acoustic/mode_pattern_32x32` 155 → 181 µs; the water and terrain unchanged within noise.
   - **M5, bite 8: done 2026-12-02** (`acoustic_render`'s directivity balloons; ADR 0002 #58). π exact; the direction
     as the sphere's; positions in f64 within a bound, else big numbers; a rational product of irrational factors is
-    always a k/4 (Niven's cosines or the pentagon pair, Conway and Jones), named exactly by `_sr_bl_drat`, so a
+    always a k/4 (Niven's cosines or the pentagon pair, Conway and Jones), named exactly by `_sr_circ_drat`, so a
     position on a midpoint rounds to even; the nearest azimuth in f64 with a margin, else by the exact sign of P² −
     cos²m·F, the tie taken when undecided (exact for m = 0 at d·front = 1). Rust wrong on 49 of 51 recorded rows, the
     f64-once port on 49 and all 36 emitted. `acoustic/balloon_32x64` 1.73 → 1.39 ms.
@@ -764,10 +771,11 @@ Break none of them.
 ## How to verify (the gate)
 
 ```bash
-cyrius deps --locked --features optics,physics-debug,acoustics,thermo,fluids,gpu,ranga,screenshot,drm
+cyrius deps --locked --features optics,physics-debug,acoustics,thermo,fluids,em,gpu,ranga,screenshot,drm
 cyrius build
-cyrius distlib --check                       # 14 bundles: the core and 13 profiles
-CYRIUS_DCE=1 cyrius test --bounds            # zero warnings, every file passed
+cyrius distlib --check                       # 15 bundles: the core and 14 profiles
+scripts/test_all.sh --bounds                 # zero warnings, every file passed (also with no flag, --aarch64, --win)
+cyrius fuzz --poison=ab                      # the readers of untrusted input
 cyrius fmt --check src/*.cyr tests/*.cyr tests/*.tcyr tests/*.bcyr
 cyrius audit                                 # directly, not through a pipe
 cyrius vet src/main.cyr
@@ -775,7 +783,7 @@ sh scripts/gpu_test.sh                       # on the dev box (M6 on): the GPU p
 python3 -I -B scripts/oracle/validate.py .
 python3 -I -B scripts/oracle/gen_layout.py . --check
 python3 -I -B scripts/oracle/gen_tables.py . --check
-python3 -I -B scripts/oracle/gen_lit.py . --check       # and gen_model.py, gen_post.py, gen_grid.py, gen_gltf.py
+python3 -I -B scripts/oracle/gen_lit.py . --check       # and the other gen_*.py
 python3 -I -B scripts/surface_parity.py . --check
 python3 -I -B scripts/rust_test_ledger.py . --check     # --write after a test or milestone change
 python3 -I -B scripts/bench_record.py . --check         # regenerate with no flag after recording
@@ -790,11 +798,8 @@ python3 -I -B scripts/vendor_selah_enc.py . --check     # src/selah_enc.cyr is s
   `python3 -I -B scripts/bench_record.py . --append LOG --commit <sha>+wip` and regenerate. A Cyrius-only bench needs
   an `EXTRA` entry in `scripts/bench_record.py`.
 - **At a milestone's close, run the three targets.**
-  - aarch64: `cyrius test --aarch64 --bounds <files>`, under qemu.
-  - x86_64 PE: `cyrius test` has no `--win`. Build a wrapper (`include` `lib/assert.cyr`, `lib/overflow.cyr`,
-    `lib/bayan.cyr`, then the test file) with `cyrius build --win --locked --features <that harness's features>`,
-    and run it under `wine`.
-  - Compare each harness's per-function lines (port-parity §5.7, §6.9).
+  `scripts/test_all.sh --aarch64` (qemu) and `--win` (wine, through the kernel's binfmt entry); CI does it on every push.
+  Two warnings on Windows are mabda's (Linux system calls behind its AMD backend), and the script leaves those out.
 
 ## Gotchas this arc found
 
@@ -837,5 +842,5 @@ upstream and waiting for soorat's own next major.
 - **The release checks: done 2026-12-04** (port-parity §11.4): the bench recorded; the gate clean; 18 GPU programs, 591
   assertions; the mesh and shadow files identical on three targets. The plan's M10 is ✅. **The maintainer tags 2.0.0.**
 - **After 2.0.0** (plan §13): `rust-old/` leaves only on the maintainer's word. The corpus `sprite_grid`'s two bounds
-  are the maintainer's to decide.
+  were the maintainer's to decide, and are Direct3D's since 2.2.0.
 

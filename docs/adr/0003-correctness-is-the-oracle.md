@@ -126,13 +126,20 @@ may contain Rust. `rust-old/` stays until the port is finished.
        - **Corrected at M9 part d** (the maintainer, 2026-12-03): the text above first called the example's grid "the
          `sprite_grid` scene waiting since M6". They differ. The corpus's `sprite_grid` (`scenes.json`) has an sRGB atlas
          with grey and coloured texels, translucent tints and a rotated sprite, so it also needs bounds for sRGB decoding
-         on sampling and for the blend arithmetic, which are not decided. Part d checks the example's grid
-         (`scripts/oracle/gen_grid.py`), offscreen and presented; the corpus scene stays pending until those two are
-         decided.
+         on sampling and for the blend arithmetic, which were not decided then (they are since 2.2.0, below). Part d
+         checks the example's grid (`scripts/oracle/gen_grid.py`), offscreen and presented.
        - **The window:** the end-to-end test and the example open their Wayland window with mabda's client, shipped
          by mabda as a test and example support bundle (L36). Until it ships, the surface glue is checked against
          mabda's backend slots installed as fakes, as mabda's own tests do. Not chosen: the shared window library (L15);
          a test-only client in soorat; no window at all.
+     - **Decided for 2.2.0** (the maintainer, 2026-12-30): **the corpus's `sprite_grid`**, by the bounds that Direct3D
+       11.3's functional specification publishes, as at M9 for sRGB stores. SRGB → FLOAT is within 0.5 ULP on the sRGB
+       side, its ends exact (3.2.3.7); a store within 0.6 (3.2.3.8, 3.2.3.6 for a unorm). For blending it gives no number
+       but a rule (17.5): on a fixed-point target the operations are "at equal or more" precision than the format. Read
+       as: each value that enters may be one of the format's own, so the source colour, its alpha and the destination
+       each carry their conversion's bound, and the result leaves by the store's. `scripts/oracle/gen_sprites.py`
+       derives every pixel's bytes so (most within 1 to 5 of 256; 485 pixels lie beside an edge that a device may put on
+       either side); tests/gpu_grid.cyr checks all 16,384. Not chosen: exact blending, which no text promises.
      - **Skinning** (the maintainer, 2026-12-03): Rust 1.2.0 has no skinned pipeline, only `pbr_skinned.wgsl` and a test
        that compiles it. The port carries the shader and the compile test; the plan's skinned scene has no
        functionality behind it and is dropped. Not chosen: a new skinned pipeline.

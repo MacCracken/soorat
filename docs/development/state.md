@@ -13,8 +13,9 @@
   takes what the dependencies shipped for soorat (CHANGELOG `[2.1.0]`). **2.1.1** (2026-12-29) repairs a read past the
   end of a glTF file's narrow indices (CHANGELOG `[2.1.1]`). **2.1.2** (2026-12-30) answers kiran's six issues: two
   repairs, and new functions beside what there was: a glTF file as a whole model, and the model pipeline (CHANGELOG
-  `[2.1.2]`). `VERSION` is the single source; `cyrius.cyml` reads it
-  through `${file:VERSION}`. Open work: [roadmap.md](roadmap.md).
+  `[2.1.2]`). **2.2.0** (2026-12-30) has colour grading in the last step, the `em` profile, slots for each of a mesh
+  draw's uniforms, and the PBR shaders' highlights put right (CHANGELOG `[2.2.0]`). `VERSION` is the single source;
+  `cyrius.cyml` reads it through `${file:VERSION}`. Open work: [roadmap.md](roadmap.md).
 
 ## Port progress
 
@@ -54,6 +55,7 @@ Decisions: [ADR 0001](../adr/0001-cyrius-port-with-rust-oracle.md),
 | M10: the 2.0.0 release | ✅ 2026-12-04: **M10 complete, 2.0.0 ready to tag.** Decided (CHANGELOG summary and port log, sprite_grid pending, doc examples, ADR 0002 #7 and #8 built); #7 and #8 built with class G; the docs, the migration guide, the CHANGELOG and VERSION 2.0.0; every test file identical on three targets; the gate, 18 GPU programs (591), the bench recorded (port-parity §11) |
 | 2.0.1: the P(-1) audit and repairs | ✅ 2026-12-04. Four reviews; H1–H4, M1–M8, L1–L10 fixed with regression tests (the glTF bounds, decode leak, memory amplification and quadratic walks; size products; kept draw buffers; the decay curve's overflow; the portal's allocation failures; the rest); mabda's leaks filed (L41, ADR 0002 #88 new); the roadmap rewritten to open work |
 | 2.1.2: kiran's six issues | ✅ 2026-12-30 ([archived](issues/archived/)). Tightly packed vertex bytes read, no crash without memory in the exact numbers, more than 64 shadow casters, `sr_load_gltf_model`, and `SrModelPipeline` (bones, five pictures, two-sided, cut-out; ADR 0002 #90) with class G by `gen_model.py`. New API in a patch release, at the maintainer's request |
+| 2.2.0: colour grading, `em_render`, per-draw slots | ✅ 2026-12-30. kiran's grading issue ([archived](issues/archived/); ADR 0002 #91); `em_render` on bijli 2.1.0, everything on the ground (#12), so nothing of Rust 1.2.0 is deferred any more; #7's slots for lights, material and shadow pass; `pbr.wgsl`'s GGX term (#92); the corpus scene `sprite_grid` by Direct3D's bounds (ADR 0003 #7); fuzz harnesses; CI with a job per platform |
 | 2.1.0: cyrius 6.7.24 and the upstream fixes | ✅ 2026-12-26. ganita's correctly rounded functions, prakash's allocation-free colours, mabda's R8 and R16F targets, limits and size queries, agnodrm's connector and render-node queries, bayan's options: each in place of its stand-in; the 25 pending golden rows replay; `sr_list_render_nodes` and `sr_list_connectors` are new; module state moved off the bump heap |
 
 The milestone notes below are as they were written: a version, a count or a "waits on" is of that date.
@@ -200,14 +202,15 @@ so the cross-target builds use `--locked`.
 ## Source
 
 - **Rust reference:** `rust-old/`. 7,649 code lines in 44 modules, plus 9 WGSL shaders, 15,767 lines in all.
-- **Cyrius:** the library is `[lib]` in `cyrius.cyml` (32 modules), bundled as `dist/soorat.cyr`
+- **Cyrius:** the library is `[lib]` in `cyrius.cyml` (33 modules), bundled as `dist/soorat.cyr`
   (`cyrius distlib --all`). Each `[lib.<profile>]` adds the files that need its dependency:
   [the overview](../architecture/overview.md) lists both. `src/layout.cyr` and `src/tables_data.cyr` are generated
   (`scripts/oracle/gen_layout.py`, `gen_tables.py`), and `src/selah_enc.cyr` is vendored
   (`scripts/vendor_selah_enc.py`). `src/main.cyr` is the smoke program.
 - **Port machinery (M0):**
   - `scripts/oracle/`: `validate.py` (the correctness reference, ADR 0003), `gen_layout.py` and `gen_tables.py`. The
-    Rust generator that first recorded the corpus is deleted. `tests/golden/` holds 32 modules and 29,082 rows (`mesh` joined at M6, `post` at M8, `window` at M9),
+    Rust generator that first recorded the corpus is deleted. `tests/golden/` holds 34 modules and 29,283 rows (`mesh` joined at M6, `post` at M8, `window` at M9, `em` and
+    `em_render` in 2.2.0),
     every one class A against the correct value and every header naming its reference, no side table, and the glTF
     fixtures in `tests/golden/gltf/`. Re-derived from correctness: `constants` (18, from its declarations), `math`
     (1,436 rows), `color` (3,439, 42 of them emitted), `lights` (1,077, 11 emitted), `tables` (5,259, 44 emitted),
@@ -216,9 +219,9 @@ so the cross-target builds use `--locked`.
     emitted), `animation` (1,844, 67 emitted), `pbr_material` (69), `env` (218, 21 emitted), `shadow` (7,027, 55
     emitted), `acoustic` (82, 1 emitted), `thermo` (24, 12 emitted), `fluid` (22, 14 emitted), `fluid_render` (169,
     26 emitted), `thermo_render` (309, 73 emitted), `acoustic_render` (879, 127 emitted), `pbr_optics` (132, 18
-    emitted), `layout` (20, from WGSL's layout rules), `render_graph` (435, from its contract), `lod` (776, 6
+    emitted), `layout` (21, from WGSL's layout rules), `render_graph` (435, from its contract), `lod` (776, 6
     emitted), `json` (331, 34 emitted) and `gltf` (1,407 from the glTF 2.0 specification, 1,115 emitted); `mesh` (142, all
-    emitted) joined at M6;
+    emitted) joined at M6; `em` (21) and `em_render` (122) in 2.2.0, all emitted;
   - `tests/parity.tcyr` with `parity_core.cyr`, `ulp.cyr` and the generated `layout_probe.cyr`: the replay;
   - `scripts/render_ref/`: the class-G scene definitions. The Rust renderer is deleted, and its renders in
     `tests/golden/render/` are not an oracle (ADR 0003);
@@ -228,24 +231,22 @@ so the cross-target builds use `--locked`.
 
 - **Rust 1.2.0:** not built or run (ADR 0003). Its 502 tests are the functionality the Rust-test ledger tracks.
 - **Cyrius:**
-  - `CYRIUS_DCE=1 cyrius test`, with `--bounds` and without, passes with zero warnings: 61 test files, holding the 433
-    ported Rust tests, the port's own unit tests, the smoke test, and the five parity replays (core, features,
-    acoustics, thermo, fluids). All 29,082 rows are class A against the correct value and pass bit for bit; none is
-    pending (2026-12-30);
+  - `CYRIUS_DCE=1 cyrius test`, with `--bounds` and without, passes with zero warnings: 63 test files, holding the 470
+    ported Rust tests, the port's own unit tests, the smoke test, and the six parity replays (core, features,
+    acoustics, thermo, fluids, em). All 29,283 rows are class A against the correct value and pass bit for bit; none is
+    pending (2026-12-30). `scripts/test_all.sh` runs them several at a time;
+  - `cyrius fuzz --poison=ab`: four harnesses (glTF, JSON, images, text) find nothing; 4.5 million inputs over three
+    more seeds neither (2026-12-30);
   - `sh scripts/gpu_test.sh` (the dev box): nineteen GPU programs pass on the Radeon, on mabda's public API, with
-    813 assertions (2026-12-30; without a Wayland session `gpu_window` skips its end-to-end frame). Every upload is
+    999 assertions (2026-12-30; without a Wayland session `gpu_window` skips its end-to-end frame). Every upload is
     read back, class G's analytic scenes are compared bit for bit, its lit, shadowed, IBL and post scenes lie within
     derived ranges, and the shadow pass's depths within WebGPU's biased depth;
-  - `cyrius audit` exits 0; `cyrius distlib --check` is current (14 bundles: the core and 13 profiles, `screenshot`
-    and `drm` the newest); `cyrius vet` is clean;
-  - all 59 test files gave the same results and the same per-function rows on x86_64 ELF, aarch64 (qemu) and x86_64 PE
-    (wine) on 2026-12-29, but for `drm`'s kernel queries, which run on Linux only (the earlier passes: port-parity
-    §11.2, §7.12, §6.9). The 8 files 2.1.2 touches or adds, the core replay among them, did so on 2026-12-30.
+  - `cyrius audit` exits 0; `cyrius distlib --check` is current (15 bundles: the core and 14 profiles, `em` the newest); `cyrius vet` is clean;
+  - all 63 test files pass on x86_64 Linux, aarch64 Linux (qemu) and x86_64 Windows (wine), the golden rows bit for bit
+    on each (2026-12-30; `drm`'s kernel queries run on Linux only), here and, since 2.2.0, in CI, a job per platform.
 - **Ledgers:**
-  - surface: 912 public items, 776 ported, 119 n/a, 17 deferred, all `em_render`'s (D7)
-    (`scripts/surface_parity.py`);
-  - Rust tests: 502, 433 ported, 32 n/a, 37 deferred (`em_render`'s, D7), none pending
-    (`docs/development/rust-test-ledger.md`);
+  - surface: 912 public items, 793 ported, 119 n/a, none deferred (`scripts/surface_parity.py`);
+  - Rust tests: 502, 470 ported, 32 n/a, none deferred or pending (`docs/development/rust-test-ledger.md`);
   - benches: all 35 Rust benches twinned, plus the extras (`docs/benchmarks-rust-v-cyrius.md`);
   - upstream: 37 rows (41 ids), 2 with a stand-in marked `UPSTREAM(Ln)` (`scripts/upstream_ledger.py`).
 
@@ -253,7 +254,7 @@ so the cross-target builds use `--locked`.
 
 Declared in `cyrius.cyml`, each with what it is for: the stdlib leaves, and the optional libraries, each behind its
 feature: prakash 2.16.0 (`optics`), impetus 2.1.0 (`physics-debug`), goonj 2.4.0 (`acoustics`) and ushma 2.1.0
-(`thermo`), both with hisab 3.6.0, pravash 2.1.0 (`fluids`), mabda 4.5.4 and chitra 1.4.2 (`gpu`), ranga 2.5.0
+(`thermo`), both with hisab 3.6.0, pravash 2.1.0 (`fluids`), bijli 2.1.0 (`em`), mabda 4.5.4 and chitra 1.4.2 (`gpu`), ranga 2.5.0
 (`ranga`), selah 1.1.0 (`screenshot`) and agnodrm 1.9.0 (`drm`). The `serde` and `gltf` bundles need bayan, which their
 consumers add to their own stdlib leaves. Each bundle's sidecar (`dist/*.deps`) names the stdlib leaves it needs.
 
@@ -263,7 +264,8 @@ L8 (cyrius's f32 returns) and L9 (selah's public encoder) have shipped and wait 
 
 ## Consumers
 
-kiran (rendering) and salai (editor viewport), both still Rust and on soorat 1.2, and joshua (visualization).
+kiran (rendering; its Cyrius port draws through soorat 2.1), salai (editor viewport; still Rust, on soorat 1.2) and
+joshua (visualization).
 
 ## Next
 

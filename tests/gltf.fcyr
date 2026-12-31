@@ -1,0 +1,215 @@
+# gltf.fcyr — glTF files with random damage, given to soorat's three readers (src/gltf.cyr, src/gltf_scene.cyr): each
+# refuses a file or takes it, whatever is in it, and what one takes holds together: every index is of a vertex there is,
+# every joint's parent is another joint of its skeleton, and a file that is taken as a model is taken as shapes and as
+# animations. A GLB's damage is to its bytes, or to its JSON text alone with the container's lengths made right again,
+# so that it reaches what lies behind the first checks.
+
+include "lib/bayan.cyr"                                  # `cyrius run` and `build` take no [test] leaves
+include "tests/lib.cyr"
+include "src/gltf.cyr"
+include "src/gltf_check.cyr"
+include "src/gltf_scene.cyr"
+include "tests/fuzz_lib.cyr"
+
+const _CAP = 32768;
+
+var bad = 0;
+var taken = 0;
+
+# Adds the fixture name.
+fn fixture(name) {
+    var path: u8[128];
+    memcpy(&path, "tests/golden/gltf/", 18);
+    memcpy(&path + 18, name, strlen(name) + 1);
+    if (fz_file(&path, _CAP) == 0) { bad = bad + 1; }
+    return 0;
+}
+
+# A damaged file in a block of its own, its JSON text alone damaged and the container's lengths right (a GLB with its
+# JSON first, else as fz_damaged gives).
+fn damaged_json(b): i64 {
+    _fz_copy(b, _CAP, fz_below(_fz_count));
+    if (FZ_LEN < 20 || load32(b) != 0x46546C67) { return fz_damaged(b, _CAP, 1); }
+    var total = FZ_LEN;
+    var jl = load32(b + 12);
+    if (jl < 0 || 20 + jl > total) { return fz_damaged(b, _CAP, 0); }
+    var rest: u8[32768];                                   # what follows the JSON
+    memcpy(&rest, b + 20 + jl, total - 20 - jl);
+    FZ_LEN = 20 + jl;
+    var n = 1 + fz_below(4);
+    while (n > 0) {
+        _fz_damage(b, _CAP - (total - 20 - jl) - 4, 20, 1);
+        n = n - 1;
+    }
+    while (FZ_LEN % 4 != 0) {
+        store8(b + FZ_LEN, 32);
+        FZ_LEN = FZ_LEN + 1;
+    }
+    store32(b + 12, FZ_LEN - 20);
+    memcpy(b + FZ_LEN, &rest, total - 20 - jl);
+    FZ_LEN = FZ_LEN + total - 20 - jl;
+    store32(b + 8, FZ_LEN);
+    return _fz_exact(b);
+}
+
+# Checks and hashes the meshes and images at m (an SrGltfMeshes).
+fn meshes(m) {
+    fz_word(load64(m + 8));
+    var i = 0;
+    while (i < load64(m + 8)) {
+        var d = load64(m) + i * sizeof(SrMeshData);
+        var nv = load64(d + 8);
+        var ni = load64(d + 24);
+        fz_hash(load64(d), nv * 48);
+        fz_hash(load64(d + 16), ni * 4);
+        fz_word(load64(d + 32));
+        if (ni % 3 != 0) { bad = bad + 1; }
+        var k = 0;
+        while (k < ni) {
+            if ((load32(load64(d + 16) + k * 4) & 0xFFFFFFFF) >= nv) { bad = bad + 1; }
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < load64(m + 24)) {
+        fz_hash(load64(load64(m + 16) + i * 16), load64(load64(m + 16) + i * 16 + 8));
+        i = i + 1;
+    }
+    return 0;
+}
+
+# Checks and hashes the skeletons and clips at m (an SrGltfAnimations).
+fn animations(m) {
+    fz_word(load64(m + 8));
+    fz_word(load64(m + 24));
+    var i = 0;
+    while (i < load64(m + 8)) {
+        var s = load64(m) + i * sizeof(SrSkeleton);
+        var n = load64(s + 8);
+        fz_hash(load64(s), n * sizeof(SrJoint));
+        var j = 0;
+        while (j < n) {
+            var p = load64(load64(s) + j * sizeof(SrJoint));
+            if (p < 0 - 1 || p >= n || p == j) { bad = bad + 1; }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < load64(m + 24)) {
+        var c: *SrAnimationClip = as_clip(load64(m + 16) + i * sizeof(SrAnimationClip));
+        fz_hash(c.name, c.name_len);
+        var k = 0;
+        while (k < c.channel_count) {
+            var h: *SrAnimationChannel = as_channel(c.channels + k * sizeof(SrAnimationChannel));
+            fz_word(h.joint_index);
+            var f = 0;
+            while (f < h.keyframe_count) {
+                var kf: *SrKeyframe = as_keyframe(h.keyframes + f * sizeof(SrKeyframe));
+                fz_hash(kf, 4);
+                fz_hash(kf.value, kf.len * 4);
+                if (kf.in_tangent != 0) { fz_hash(kf.in_tangent, kf.len * 4); }
+                if (kf.out_tangent != 0) { fz_hash(kf.out_tangent, kf.len * 4); }
+                f = f + 1;
+            }
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# Checks and hashes what a model has beyond its shapes and animations.
+fn model(g: *SrGltfModel) {
+    fz_word(g.piece_count);
+    fz_hash(g.pieces, g.piece_count * sizeof(SrGltfPiece));
+    fz_hash(g.materials, g.material_count * sizeof(SrGltfMaterial));
+    var i = 0;
+    while (i < g.piece_count) {
+        var p: *SrGltfPiece = as_piece(g.pieces + i * sizeof(SrGltfPiece));
+        if (p.mesh < 0 || p.mesh >= g.mesh_count) { bad = bad + 1; }
+        if (p.skin < 0 - 1 || p.skin >= g.skeleton_count) { bad = bad + 1; }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < g.mesh_count) {
+        var sk = load64(g.skinned + i * 8);
+        if (sk != 0) { fz_hash(sk, load64(g.meshes + i * sizeof(SrMeshData) + 8) * sizeof(SrSkinnedVertex3D)); }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# The address of a clip as a typed pointer.
+fn as_clip(p): *SrAnimationClip { return p; }
+# The same for a channel.
+fn as_channel(p): *SrAnimationChannel { return p; }
+# The same for a keyframe.
+fn as_keyframe(p): *SrKeyframe { return p; }
+# The same for a model's piece.
+fn as_piece(p): *SrGltfPiece { return p; }
+
+# Runs the harness.
+fn main() {
+    var rounds = fz_start(20000);
+    fixture("spec_ok.glb");
+    fixture("spec_anim.glb");
+    fixture("spec_anim_weights.glb");
+    fixture("spec_mesh_flat.glb");
+    fixture("spec_mesh_layout.glb");
+    fixture("spec_mesh_unorm.glb");
+    fixture("spec_mesh_colors.glb");
+    fixture("spec_mesh_morph_skin.glb");
+    fixture("spec_model_bones.glb");
+    fixture("spec_model_figure.glb");
+    fixture("spec_model_materials.glb");
+    fixture("spec_model_mirrored.glb");
+    fixture("spec_model_places.glb");
+    fixture("spec_model_deep_matrix.glb");
+    fixture("spec_ok_image_uri.glb");
+    fixture("spec_ok_sparse_full_exact.glb");
+    fixture("spec_ok_stride_252.glb");
+    fixture("spec_ok_numbers_past_i64_and_f64.glb");
+    fixture("spec_ok_tangent.glb");
+    fixture("spec_matrix_exact.glb");
+    fixture("spec_text_data_uri.gltf");
+    fixture("spec_text_data_uri_image_pct.gltf");
+    fixture("spec_text_utf8_edges.gltf");
+    fixture("skinned_animation.glb");
+    var b = alloc(_CAP);
+    # A cap on what a file may ask for, as the readers' documentation tells a caller with files it doesn't know.
+    var room = arena_allocator(1 << 24);
+    var i = 0;
+    while (i < rounds) {
+        var x = 0;
+        if (fz_below(3) == 0) { x = fz_damaged(b, _CAP, 0); } else { x = damaged_json(b); }
+        var ms: SrGltfMeshes;
+        var an: SrGltfAnimations;
+        var g: SrGltfModel;
+        reset_via(room);
+        var r1 = sr_load_gltf_meshes(x, FZ_LEN, room, &ms);
+        if (r1 == 0) { meshes(&ms); } elif (r1 != SR_ERR_MODEL || load64(&ms + 8) != 0) { bad = bad + 1; }
+        reset_via(room);
+        var r2 = sr_load_gltf_animations(x, FZ_LEN, room, &an);
+        if (r2 == 0) { animations(&an); } elif (r2 != SR_ERR_MODEL || load64(&an + 8) != 0) { bad = bad + 1; }
+        reset_via(room);
+        var r3 = sr_load_gltf_model(x, FZ_LEN, room, &g);
+        if (r3 == 0) {
+            taken = taken + 1;
+            meshes(&g);
+            animations(&g + offsetof(SrGltfModel, skeletons));
+            model(&g);
+            if (r1 != 0 || r2 != 0) { bad = bad + 1; }
+        } elif (r3 != SR_ERR_MODEL || g.piece_count != 0) {
+            bad = bad + 1;
+        }
+        fz_word(r1 | (r2 << 8) | (r3 << 16));
+        fl_free(x);
+        i = i + 1;
+    }
+    return fz_end("gltf", rounds, taken, bad);
+}
+
+var r = main();
+sys_exit_group(r);

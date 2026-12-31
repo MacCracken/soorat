@@ -5,7 +5,9 @@
 **Where it stands.** soorat 2.0 is the Cyrius port, released 2026-12-04 as 2.0.0; 2.0.1 is its first P(-1) audit and
 the audit's repairs; 2.1.0 moved to cyrius 6.7.24 and to the dependencies that answered soorat's requests, retired the
 stand-ins those had needed, and completed the `drm` surface; 2.1.1 repairs a read past the end of narrow glTF indices;
-2.1.2 answers kiran's six issues, new functions among them. The Rust crate is frozen at 1.2.0 in `rust-old/`, the
+2.1.2 answers kiran's six issues, new functions among them; 2.2.0 adds colour grading, the electromagnetic renderers
+(with which every part of Rust 1.2.0 that is carried is ported) and slots for all of a mesh draw's uniforms, and puts the
+PBR shaders' highlights right. The Rust crate is frozen at 1.2.0 in `rust-old/`, the
 functionality reference (ADR 0003). What is done lives in the CHANGELOG (Rust's 1.x releases, and 2.0.0's summary) and
 in [port-log.md](port-log.md) (the port's milestones); this file holds open work only.
 
@@ -13,43 +15,21 @@ in [port-log.md](port-log.md) (the port's milestones); this file holds open work
 cleanliness check on three targets, and gets a CHANGELOG entry. A behaviour that differs from 1.2.0 gets an ADR 0002
 row. A gap in a dependency is filed upstream with soorat's numbers and tracked in the port plan's §10 ledger.
 
-## 2.1.x — patch releases (fixes, no new API)
+## 2.2.x — patch releases (fixes, no new API)
 
-2.1.2 has new API (additions only), at the maintainer's request.
-
-- [ ] **The shaders' GGX term.** `pbr.wgsl` and `pbr_skinned.wgsl` add 1e-7 to `PI * denom * denom`, which is not small
-  beside it on a smooth surface: at normal incidence (N·H = 1) the highlight's peak is 4,858 times too low at roughness
-  0.04, 4.2 times at 0.1 and 1.2 % at 0.2. The WGSL is 1.2.0's, verbatim by decision, so the repair needs the
-  maintainer's word, and the lit ranges of the GPU tests move with it. `model.wgsl` (2.1.2) is soorat's own and adds
-  nothing there, so until then the two pipelines' highlights differ on surfaces smoother than about 0.2.
-- [ ] **The slow benches** (measured, not gated; `docs/benchmarks-rust-v-cyrius.md`). Exactness costs some of this.
-  Each needs a profile before a fix. The factor over Rust is the record's, 2.0.1's run; the last number is what 2.1.0
-  takes of 2.0.1's time, measured side by side on a busy machine:
-  - `sprite/center_bounds` 113× (29 ns), 0.67;
-  - `color/lerp` 79× (83 ns), 0.90;
-  - `animation/compute_joints_64` 36× (41 µs), 0.53;
-  - `shadow/cascade_splits_4` 23× (0.92 µs), 0.57;
-  - `screenshot/encode_png_256` 19× (9.0 ms), 0.36 on sankoch's faster deflate; M8's profile had the other
-    half in selah's row filter;
-  - `animation/sample_rotation_64x32` 16× (55 µs), 0.61.
-- [ ] **A recorded bench run of 2.1.x.** The machine was too busy for one when 2.1.0 was finished, and again for 2.1.2 (2.0.1's own code ran
-  at 2.1 times its recorded times), so `bench-history.csv` ends with 2.0.1's. Run CLAUDE.md's *Benchmarks* steps when
-  the machine is idle.
-- [ ] **The corpus `sprite_grid` scene** stays pending until its texture-decode and blend bounds are decided (M9's
-  decision; `examples/basic.rs`'s grid is checked under the 0.6 sRGB bound already).
-- [ ] **Fuzz the untrusted-input parsers** (`*.fcyr`): glTF and its JSON, JSON (`serde`), text (UTF-8), image decode.
-  The 2.0.1 audit's highs were all in this surface.
-
-## 2.2.0 — next minor (new API)
-
-- [ ] **`em_render`** (bijli, D7, ledger L16): the `em` feature. bijli ships its visualization surfaces since its 2.0.0,
-  so nothing upstream holds it any more. Rust's 37 `em_render.rs` tests and 15 public items come with it.
-- [ ] **Axis convention** for 2D science data, decided with `em_render`. Rust's EM `vector_field_to_arrows` maps sim
-  y to world Y, while its field slices map sim y to world Z.
-- [ ] **Per-draw slots for the mesh pipeline's other uniforms** (the 2.0.1 audit's L2). ADR 0002 #7's slots cover the
-  camera, model included. The material, lights and shadow-pass uniforms are one buffer each, so draws recorded into
-  one pass read their last write. The model pipeline (2.1.2) needs none for its materials, which have their numbers in a
-  bind group each.
+- [ ] **The slow benches** (measured, not gated; `docs/benchmarks-rust-v-cyrius.md`). What is left is mostly the price of
+  exact results: `color/lerp`'s fast path is already as short as its proof allows, some 13 ns a channel. The rest
+  need a profile before a fix. The factor over Rust is the record's, 2.0.1's run; the last number is 2.2.0's time on
+  the development machine, not idle:
+  - `sprite/center_bounds` 113× (29 ns), 18 ns;
+  - `color/lerp` 79× (83 ns), 53 ns;
+  - `animation/compute_joints_64` 36× (41 µs), 23 µs;
+  - `shadow/cascade_splits_4` 23× (0.92 µs), 0.60 µs;
+  - `screenshot/encode_png_256` 19× (9.0 ms), 3.4 ms on sankoch's faster deflate; M8's profile had the other half in
+    selah's row filter;
+  - `animation/sample_rotation_64x32` 16× (55 µs), 36 µs.
+- [ ] **A recorded bench run.** The machine has been too busy for one since 2.0.1, so `bench-history.csv` ends with its.
+  Run CLAUDE.md's *Benchmarks* steps when it is idle; the four `em/` benches (2.2.0) have no entry before that.
 
 ## 3.0 — the next major (changed signatures)
 

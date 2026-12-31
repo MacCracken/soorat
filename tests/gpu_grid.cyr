@@ -9,6 +9,11 @@
 # range, alpha 255. Coverage is M6's rule (sprites on whole pixels); the colours reach the store unchanged within the
 # interpolation assumption (the script's docstring). The colours themselves are class A: soorat's equal the script's
 # bit for bit. The same grid presented to a window is tests/gpu_window.cyr's.
+#
+# **The corpus scene sprite_grid** (tests/golden/render/scenes.json; decided 2026-12-30): translucent sprites with parts
+# of an sRGB atlas, one of them turned, over each other, each pixel within the bytes scripts/oracle/gen_sprites.py
+# derives from Direct3D 11.3's published bounds for the sRGB decode, the blend and the store
+# (tests/sprite_grid_cases.cyr).
 
 include "tests/lib.cyr"
 include "src/compute.cyr"
@@ -16,6 +21,7 @@ include "src/texture.cyr"
 include "src/sprite_pipeline.cyr"
 include "tests/grid_cases.cyr"
 include "tests/grid_scene.cyr"
+include "tests/sprite_grid_cases.cyr"
 
 var _gg_ctx = 0;
 
@@ -75,6 +81,111 @@ fn gg_grid(fmt, bgra) {
     return 0;
 }
 
+# Sprite k of the corpus scene into s (an SrSprite), built by soorat's own calls: 1, or 0 past the last.
+fn gg_corpus_sprite(k, s): i64 {
+    var w: i64[15];
+    if (sgr_sprite(k, &w) == 0) { return 0; }
+    SrSprite_new(w[0], w[1], w[2], w[3], s);
+    var c: u8[16];
+    var i = 0;
+    while (i < 4) {
+        store32(&c + i * 4, w[4 + i]);
+        i = i + 1;
+    }
+    SrSprite_with_color(s, &c);
+    SrSprite_with_z_order(s, w[8]);
+    SrSprite_with_rotation(s, w[9]);
+    if (w[10] == 1) {
+        var uv: u8[16];
+        SrUvRect_from_pixel_rect(w[11], w[12], w[13], w[14], 4, 4, &uv);
+        SrSprite_with_uv(s, &uv);
+    }
+    return 1;
+}
+
+# The corpus scene drawn into a 128 × 128 RGBA8 sRGB target and checked pixel by pixel.
+fn gg_corpus() {
+    var ctx = _gg_ctx;
+    gpu_error_clear();
+    var rt = gpu_render_target_create(ctx, 128, 128, MABDA_TEXFMT_RGBA8_SRGB, 1);
+    var pt, p = SrSpritePipeline_new(ctx, MABDA_TEXFMT_RGBA8_SRGB);
+    assert(rt != 0 && is_ok(pt) == 1, "a 128 x 128 target and a sprite pipeline in its format");
+    if (rt == 0 || is_ok(pt) != 1) { return 0; }
+    SrSpritePipeline_update_projection(p, ctx, f32_from_i64(128), f32_from_i64(128));
+    var at: u8[80];
+    sgr_atlas(&at);
+    var tt, atlas = SrTexture_from_rgba(ctx, &at, 64, 4, 4);
+    var lt, layout = SrSpritePipeline_texture_bind_group_layout(p);
+    assert(is_ok(tt) == 1 && is_ok(lt) == 1, "the atlas and the texture layout");
+    var bg = SrTexture_bind_group(atlas, ctx, layout);
+    var b = SrSpriteBatch_with_capacity(SGR_SPRITES);
+    var s: u8[68];
+    var k = SGR_SPRITES - 1;                              # the later ones first: the sort is what puts them on top
+    while (k >= 36) {
+        gg_corpus_sprite(k, &s);
+        SrSpriteBatch_push(b, &s);
+        k = k - 1;
+    }
+    k = 0;
+    while (k < 36) {
+        gg_corpus_sprite(k, &s);
+        SrSpriteBatch_push(b, &s);
+        k = k + 1;
+    }
+    SrSpriteBatch_sort_by_z(b);
+    assert_eq(SrSpriteBatch_len(b), 39, "39 sprites");
+    var st: u8[24];
+    assert_eq(SrSpritePipeline_draw(p, ctx, rt, b, bg, &at + 64, &st), 0, "drawn");
+    var px = fl_alloc(65536);
+    assert(px != 0, "a readback buffer");
+    if (px != 0) {
+        memset(px, 0x55, 65536);
+        assert_eq(gpu_render_target_read(ctx, rt, px, 65536), 0, "read back");
+        var bad = 0;
+        var i = 0;
+        var n = 0;
+        var r: i64[7];
+        while (sgr_run(i, &r) != 0) {
+            var m = r[0];
+            while (m > 0 && n < 16384) {
+                var ch = 0;
+                while (ch < 3) {
+                    var v = load8(px + n * 4 + ch);
+                    if (v < r[1 + ch * 2] || v > r[2 + ch * 2]) {
+                        if (bad < 4) {
+                            print("    pixel ", 10);
+                            print_num(n % 128);
+                            print(" ", 1);
+                            print_num(n / 128);
+                            print(" channel ", 9);
+                            print_num(ch);
+                            print(": ", 2);
+                            print_num(v);
+                            println("");
+                        }
+                        bad = bad + 1;
+                    }
+                    ch = ch + 1;
+                }
+                if (load8(px + n * 4 + 3) != 255) { bad = bad + 1; }
+                n = n + 1;
+                m = m - 1;
+            }
+            i = i + 1;
+        }
+        assert_eq(n, 16384, "every pixel has its range");
+        assert_eq(bad, 0, "class G: every channel within its bytes, alpha 255");
+        fl_free(px);
+    }
+    assert(gg_clean() == 1, "no error");
+    SrSpriteBatch_drop(b);
+    gpu_bind_group_release(ctx, bg);
+    SrTexture_drop(ctx, atlas);
+    SrSpritePipeline_drop(ctx, p);
+    gpu_render_target_release(ctx, rt);
+    return 0;
+}
+
 # Runs the grid's checks.
 fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
     wgpu_ffi_init_table(fn_table_ptr);
@@ -94,6 +205,8 @@ fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
     gg_grid(MABDA_TEXFMT_RGBA8_SRGB, 0);
     test_group("cyrius: basic.rs's grid into a BGRA8 sRGB target (the surface's format)");
     gg_grid(MABDA_TEXFMT_BGRA8_SRGB, 1);
+    test_group("cyrius: the corpus scene sprite_grid: an sRGB atlas, translucent tints, three sprites over the others");
+    gg_corpus();
     gpu_context_release(ctx);
     return assert_summary();
 }

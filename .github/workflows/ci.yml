@@ -2,117 +2,183 @@ name: CI
 
 # The Cyrius port (docs/development/soorat-port-plan.md, ADR 0003). No Rust is built or run here: rust-old/ is the
 # frozen 1.2.0 source, read as the functionality reference only, and the tests' oracle is correctness, not Rust.
+#
+# Independent jobs, all at once; release.yml waits for every one of them:
+#   checks      the lock, format, lint, docs, the build, the bundles, the examples in the docs
+#   reference   the expected values derived again from the mathematics and the specifications (Python; no toolchain)
+#   ledgers     what of Rust 1.2.0 is carried over, and the records (Python)
+#   test        the whole suite, one job per platform: Linux x86_64 (plain and bounds-checked), Linux aarch64, Windows x86_64
+#   fuzz        the readers of untrusted input, on damaged files, with poisoned memory
+#   bench       that every bench builds and runs (its numbers are no gate: a shared runner's can't be compared)
+# Together they are what `cyrius audit` runs in one go, which stays the gate on the development machine, with the GPU
+# programs (scripts/gpu_test.sh), which need a graphics card. The committed lib/ is what every job builds against;
+# `checks` proves that it is what cyrius.lock says.
 
 on:
   push:
     branches: [main]
   pull_request:
     branches: [main]
-  workflow_call:   # reusable: release.yml gates on this CI workflow
+  workflow_call:   # release.yml gates on this workflow
+
+permissions:
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+defaults:
+  run:
+    shell: bash   # -eo pipefail: a failure anywhere in a pipe fails its step
+
+env:
+  # Dead-code elimination for the tests and benches too ([build] dce covers `cyrius build` only): see scripts/test_all.sh.
+  CYRIUS_DCE: "1"
+
 jobs:
-  cyrius:
-    name: Cyrius — build, test, audit
+  checks:
+    name: Checks
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     env:
-      # Dead-code elimination for the tests too ([build] dce covers `cyrius build` only): without it a test that includes
-      # several large libraries warns about the static data of what it never calls, and the gate is zero warnings.
-      CYRIUS_DCE: "1"
+      SOURCES: src/*.cyr tests/*.cyr tests/*.tcyr tests/*.bcyr tests/*.fcyr examples/*.cyr   # unquoted: the shell expands it
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4 (pinned — the release-integrity hardening item)
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4 (pinned: the release-integrity hardening item)
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-cyrius
 
-      - name: Install Cyrius toolchain
-        # The cyrius.cyml [package].cyrius pin is the single source of truth for the toolchain version.
+      - name: "cyrius.lock and lib/ (every feature: the repository tests them all)"
+        # Thirteen clones: a second go when the network drops one.
         run: |
-          set -e
-          CYRIUS_VERSION="$(grep '^cyrius = ' cyrius.cyml | head -1 | sed 's/cyrius = "\(.*\)"/\1/')"
-          echo "Installing Cyrius $CYRIUS_VERSION"
-          curl -sSf --retry 5 --retry-all-errors -o "$RUNNER_TEMP/install.sh" \
-            https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh
-          CYRIUS_VERSION="$CYRIUS_VERSION" sh "$RUNNER_TEMP/install.sh"
-          echo "$HOME/.cyrius/bin" >> "$GITHUB_PATH"
-
-      - name: "Resolve dependencies (every feature: the repository tests them all)"
-        # The optional features' tests (tests/color_optics.tcyr, tests/parity_features.tcyr) include prakash and
-        # impetus, optional dependencies, so the default resolve would leave them uncompilable (ranga's CI does the same).
-        run: cyrius deps --locked --features optics,physics-debug,acoustics,thermo,fluids,gpu,ranga,screenshot,drm
+          features=optics,physics-debug,acoustics,thermo,fluids,em,gpu,ranga,screenshot,drm
+          cyrius deps --locked --features "$features" || cyrius deps --locked --features "$features"
+          test -z "$(git status --porcelain -- lib cyrius.lock)" || {
+            git status --short -- lib cyrius.lock; echo "::error::lib/ or cyrius.lock is not what the manifest gives"; exit 1; }
 
       - name: mabda's Wayland client bundle at the pinned tag (the window test and the example include it)
-        # scripts/gpu_test.sh takes it with `git show` from mabda's checkout; here it comes from the clone cyrius deps
-        # made of the same tag (the maintainer's M9 decision: never a [deps.mabda] module). Lint opens includes.
+        # scripts/gpu_test.sh takes it with `git show` from mabda's checkout; here it comes from the clone that cyrius
+        # deps made of the same tag (the maintainer's M9 decision: never a [deps.mabda] module). Lint opens includes.
         run: |
-          TAG=$(sed -n '/^\[deps.mabda\]/,/^$/s/^tag = "\(.*\)"/\1/p' cyrius.cyml)
+          tag=$(sed -n '/^\[deps.mabda\]/,/^$/s/^tag = "\(.*\)"/\1/p' cyrius.cyml)
           mkdir -p build/gpu
-          cp "$HOME/.cyrius/deps/mabda/$TAG/dist/mabda-wlclient.cyr" build/gpu/
+          cp "$HOME/.cyrius/deps/mabda/$tag/dist/mabda-wlclient.cyr" build/gpu/
+
+      - name: Format
+        run: cyrius fmt --check $SOURCES
+
+      - name: Lint (any warning fails)
+        run: printf '%s\n' $SOURCES | xargs -P "$(nproc)" -n 8 cyrius lint --exit-with-count
+
+      - name: Docs (every function has its comment)
+        run: cyrius doc --check src/*.cyr tests/*.cyr tests/*.tcyr tests/*.bcyr tests/*.fcyr
 
       - name: Build
-        run: cyrius build
-
-      - name: Test (includes tests/parity.tcyr, the golden-corpus replay)
-        run: cyrius test
-
-      # The f32 and f64 type diagnostics appear only under --bounds; the gate is zero warnings (CLAUDE.md).
-      - name: Test (bounds-checked)
-        run: cyrius test --bounds
+        run: sh scripts/zero_warnings.sh cyrius build
 
       - name: Bundles current (dist/soorat.cyr from [lib], and each [lib.<feature>] profile's)
         run: cyrius distlib --check
 
+      - name: tests/lib.cyr has [lib]'s modules in [lib]'s order
+        run: |
+          diff <(awk '/^\[lib\]/{f=1; next} /^\[/{f=0} f' cyrius.cyml | grep -oE 'src/[a-z0-9_]+\.cyr') \
+               <(sed -n 's/^include "\(src\/.*\)"$/\1/p' tests/lib.cyr)
+
       - name: Doc examples compiled and run against dist/soorat.cyr (the ```cyrius blocks in README.md and docs/)
         run: python3 -I -B scripts/doc_examples.py . --check
 
-      - name: Golden corpus re-derivation (no Rust needed)
-        run: python3 -I -B scripts/oracle/validate.py .
-
-      - name: Generated layouts current (src/layout.cyr, tests/layout_probe.cyr, against tests/golden/layout.tsv)
-        run: python3 -I -B scripts/oracle/gen_layout.py . --check
-
-      - name: Generated tables current (src/tables_data.cyr, from tests/golden/tables.tsv)
-        run: python3 -I -B scripts/oracle/gen_tables.py . --check
-
-      - name: Lit class G ranges current (tests/lit_cases.cyr, from scripts/oracle/gen_lit.py)
-        run: python3 -I -B scripts/oracle/gen_lit.py . --check
-
-      - name: Model pipeline class G ranges current (tests/model_cases.cyr, from scripts/oracle/gen_model.py)
-        run: python3 -I -B scripts/oracle/gen_model.py . --check
-
-      - name: Post-chain class G ranges current (tests/post_cases.cyr, from scripts/oracle/gen_post.py)
-        run: python3 -I -B scripts/oracle/gen_post.py . --check
-
-      - name: Example grid class G bytes current (tests/grid_cases.cyr, from scripts/oracle/gen_grid.py)
-        run: python3 -I -B scripts/oracle/gen_grid.py . --check
-
-      - name: Screenshot fixtures decode back exactly (tests/golden/screenshot, scripts/oracle/check_screenshots.py)
-        run: python3 -I -B scripts/oracle/check_screenshots.py . --check
-
-      - name: glTF fixtures current (tests/golden/gltf/spec_*, from scripts/oracle/gen_gltf.py)
-        run: python3 -I -B scripts/oracle/gen_gltf.py . --check
-
-      - name: Audit (fmt, lint, docs, tests, bench)
-        # Run directly, not through a pipe, so the job sees audit's own exit status.
-        run: cyrius audit
-
-      - name: Ported examples formatted and lint clean (examples/*.cyr; run by hand, scripts/gpu_test.sh --example)
-        # audit's scope is src/ and tests/. An example needs the wgpu launcher and a compositor, so CI doesn't run it.
-        run: |
-          for f in examples/*.cyr; do
-            cyrius fmt --check "$f" || exit 1
-            out=$(cyrius lint "$f" 2>&1); echo "$out"
-            echo "$out" | grep -q "^0 warnings" || exit 1
-          done
-
-  port-tooling:
-    name: Port tooling — surface, tests, benches, upstream ledger
+  reference:
+    name: Reference (the expected values, derived again)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-      # Milestone "done" comes from the plan's §14 Tracking table (a ✅ in the Status cell).
+        with:
+          persist-credentials: false
+
+      - name: Every golden row
+        run: python3 -I -B scripts/oracle/validate.py .
+
+      - name: What scripts/oracle generates is current (layouts, tables, the GPU scenes' ranges, the glTF fixtures)
+        # Each gen_<what>.py names its files; all are checked before the step fails.
+        run: |
+          bad=0
+          for g in scripts/oracle/gen_*.py; do python3 -I -B "$g" . --check || bad=1; done
+          exit "$bad"
+
+      - name: Screenshot fixtures decode back exactly
+        run: python3 -I -B scripts/oracle/check_screenshots.py . --check
+
+  ledgers:
+    name: Ledgers (surface, Rust's tests, benches, upstream)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      # Milestone "done" comes from the plan's §14 Tracking table (a ✅ in the Status cell). The sibling repositories
+      # aren't checked out here: the upstream ledger's filed paths and selah's vendored encoders report "unverified".
       - run: python3 -I -B scripts/surface_parity.py . --check
       - run: python3 -I -B scripts/rust_test_ledger.py . --check
       - run: python3 -I -B scripts/bench_record.py . --check
-      - run: python3 -I -B scripts/upstream_ledger.py . --check   # sibling repos aren't checked out on CI: filed paths report "unverified"
-      - run: python3 -I -B scripts/vendor_selah_enc.py . --check   # ../selah isn't checked out on CI: reports "unverified"
+      - run: python3 -I -B scripts/upstream_ledger.py . --check
+      - run: python3 -I -B scripts/vendor_selah_enc.py . --check
+
+  test:
+    name: Test · ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false   # each platform's own verdict
+      matrix:
+        # The same inputs give the same bits everywhere (ADR 0003): tests/parity*.tcyr replay every golden row on each.
+        include:
+          - { name: Linux x86_64, platform: linux-x86_64, flags: "" }
+          - { name: "Linux x86_64, bounds-checked", platform: linux-x86_64, flags: --bounds }   # the type warnings' only home
+          - { name: Linux aarch64 (qemu), platform: linux-aarch64, flags: --aarch64 }
+          - { name: Windows x86_64 (wine), platform: windows-x86_64, flags: --win }
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-cyrius
+      - uses: ./.github/actions/setup-platform
+        with:
+          platform: ${{ matrix.platform }}
+      - name: Every test, without a warning
+        run: scripts/test_all.sh ${{ matrix.flags }}
+
+  fuzz:
+    name: Fuzz
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-cyrius
+      # Each harness twice, its memory filled with one byte and then another: an overwrite traps, and a read of memory
+      # nobody wrote makes the two outputs differ.
+      - name: glTF, JSON, images and text, damaged
+        run: sh scripts/zero_warnings.sh cyrius fuzz --poison=ab
+
+  bench:
+    name: Benches run
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-cyrius
+      - name: Every bench
+        run: |
+          sh scripts/zero_warnings.sh cyrius bench | tee "$RUNNER_TEMP/bench.log"
+          {
+            echo "### cyrius bench on a shared runner (no record: that is docs/benchmarks-rust-v-cyrius.md)"
+            echo '```'
+            grep -E ' avg |passed, .* failed' "$RUNNER_TEMP/bench.log" || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

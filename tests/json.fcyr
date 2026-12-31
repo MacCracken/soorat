@@ -1,0 +1,141 @@
+# json.fcyr — JSON documents with random damage, given to the four readers of src/json.cyr (Color, UvRect, Sprite,
+# WindowConfig): each is refused, and the caller's record left alone, or taken; and what is taken, written and read
+# again, is the same (a number past f32's range is infinite, which JSON has no word for: such a record isn't read back).
+
+include "lib/bayan.cyr"                                  # `cyrius run` and `build` take no [test] leaves
+include "tests/lib.cyr"
+include "src/json.cyr"
+include "tests/fuzz_lib.cyr"
+
+const _CAP = 4096;
+
+# Reads the len bytes at x as record kind k into out: 1 taken, 0 refused.
+fn take(k, x, len, out): i64 {
+    if (k == 0) {
+        var t0, v0 = SrColor_from_json(x, len, out);
+        return is_ok(t0);
+    }
+    if (k == 1) {
+        var t1, v1 = SrUvRect_from_json(x, len, out);
+        return is_ok(t1);
+    }
+    if (k == 2) {
+        var t2, v2 = SrSprite_from_json(x, len, out);
+        return is_ok(t2);
+    }
+    var t3, v3 = SrWindowConfig_from_json(x, len, out);
+    return is_ok(t3);
+}
+
+# Writes record kind k at p into the builder sb: 0, or -1.
+fn give(k, p, sb): i64 {
+    if (k == 0) { return SrColor_to_json(p, sb); }
+    if (k == 1) { return SrUvRect_to_json(p, sb); }
+    if (k == 2) { return SrSprite_to_json(p, sb); }
+    return SrWindowConfig_to_json(p, sb);
+}
+
+# The record kind k's bytes that hold numbers, from 0.
+fn size(k): i64 {
+    if (k < 2) { return 16; }
+    if (k == 2) { return sizeof(SrSprite); }
+    return sizeof(SrWindowConfig);
+}
+
+# 1 when one of the n / 4 f32 at p isn't finite.
+fn endless(p, n): i64 {
+    var i = 0;
+    while (i + 4 <= n) {
+        if ((load32(p + i) & 0x7F800000) == 0x7F800000) { return 1; }
+        i = i + 4;
+    }
+    return 0;
+}
+
+# Adds what soorat writes of record kind k at p to the corpus.
+fn written(k, p) {
+    var sb = str_builder_new();
+    give(k, p, sb);
+    var s = str_builder_build(sb);
+    return fz_add(str_data(s), str_len(s));
+}
+
+# Runs the harness.
+fn main() {
+    var rounds = fz_start(60000);
+    fz_text("{\"r\":0.1,\"g\":0.25,\"b\":1.0,\"a\":0.5}");
+    fz_text("[1, 0, 0.5, 1e-3]");
+    fz_text("{\"u_min\":0.0,\"v_min\":0.0,\"u_max\":1.0,\"v_max\":0.5}");
+    fz_text("{\"x\":1.5,\"y\":-2,\"width\":10,\"height\":20,\"rotation\":0.5,"
+      + "\"color\":{\"r\":1,\"g\":1,\"b\":1,\"a\":1},"
+      + "\"texture_id\":7,\"z_order\":-3,\"uv\":{\"u_min\":0,\"v_min\":0,\"u_max\":1,\"v_max\":1}}");
+    fz_text("{\"title\":\"a \\u00e9 \\ud83d\\ude00 \\\"\",\"width\":800,\"height\":600,"
+      + "\"resizable\":true,\"vsync\":false,\"fullscreen\":false}");
+    fz_text("{\"r\":1,\"r\":2,\"g\":[[[{\"x\":null}]]],\"b\":-0,"
+      + "\"a\":123456789012345678901234567890e-20,\"q\":\"\\\\\"}");
+    var c: SrColor;
+    SrColor_new(0x3DCCCCCD, 0x3E4CCCCD, 0x3F19999A, 0x3F800000, &c);
+    written(0, &c);
+    var spr: SrSprite;
+    SrSprite_new(0x3FC00000, 0xC0200000, 0x41200000, 0x41A00000, &spr);
+    written(2, &spr);
+    var cfg: SrWindowConfig;
+    SrWindowConfig_default(&cfg);
+    written(3, &cfg);
+    var room = arena_allocator_growable(1 << 16);
+    var b = alloc(_CAP);
+    var bad = 0;
+    var taken = 0;
+    var i = 0;
+    while (i < rounds) {
+        var x = fz_damaged(b, _CAP, 1);
+        var n = FZ_LEN;
+        var k = 0;
+        while (k < 4) {
+            var one: u8[256];
+            var two: u8[256];
+            memset(&one, 0x5C, 256);
+            memset(&two, 0x5C, 256);
+            if (take(k, x, n, &one) == 0) {
+                if (memeq(&one, &two, 256) == 0) { bad = bad + 1; }
+            } else {
+                taken = taken + 1;
+                if (k < 3) { fz_hash(&one, size(k)); }
+                if (k == 3 || endless(&one, size(k)) == 0) {
+                    reset_via(room);
+                    alloc_push(room);                      # the builders' memory, back with each round
+                    var sb = str_builder_new();
+                    if (give(k, &one, sb) != 0) { bad = bad + 1; }
+                    var s = str_builder_build(sb);
+                    fz_hash(str_data(s), str_len(s));
+                    var sc = str_builder_new();
+                    if (take(k, str_data(s), str_len(s), &two) == 0) {
+                        bad = bad + 1;
+                    } else {
+                        if (k < 3 && memeq(&one, &two, size(k)) == 0) { bad = bad + 1; }
+                        give(k, &two, sc);
+                        var s2 = str_builder_build(sc);
+                        var n2 = str_len(s2);
+                        if (n2 != str_len(s) || memeq(str_data(s2), str_data(s), n2) == 0) { bad = bad + 1; }
+                        if (k == 3) {
+                            # all but the title's address, which is each record's own
+                            var at = offsetof(SrWindowConfig, title);
+                            fl_free(load64(&two + at));
+                            store64(&two + at, load64(&one + at));
+                            if (memeq(&one, &two, size(3)) == 0) { bad = bad + 1; }
+                        }
+                    }
+                    alloc_pop();
+                }
+                if (k == 3) { fl_free(load64(&one + offsetof(SrWindowConfig, title))); }
+            }
+            k = k + 1;
+        }
+        fl_free(x);
+        i = i + 1;
+    }
+    return fz_end("json", rounds, taken, bad);
+}
+
+var r = main();
+sys_exit_group(r);

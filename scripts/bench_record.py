@@ -101,6 +101,11 @@ EXTRA = {
                                  "the largest; no Rust bench",
     "thermo/network_32": "M5 (`thermo`): a 32-node ring network (correctly rounded cos and sin); no Rust bench",
     "thermo/profile_100": "M5 (`thermo`): a 100-sample temperature profile as 99 lines; no Rust bench",
+    # The electromagnetic renderers (2.2.0, the `em` profile) have no Rust bench.
+    "em/slice_32x32": "2.2.0 (`em`): a 32 × 32 bijli field slice as a heat-map mesh; no Rust bench",
+    "em/arrows_8x8x8": "2.2.0 (`em`): an 8 × 8 × 8 bijli vector field as arrows (4 lines each); no Rust bench",
+    "em/pattern_32x64": "2.2.0 (`em`): a radiation pattern of 36 angles as a 32 × 64 balloon; no Rust bench",
+    "em/lines_20x50": "2.2.0 (`em`): 20 field lines of 50 points; no Rust bench",
     "thermo/cycle_2x100": "M5 (`thermo`): a cycle's T-s and P-v diagrams of 100 points each as lines; no Rust bench",
     # The fluid renderers (M5 part d, the `fluids` profile) have no Rust bench.
     "fluid/particles_quads_1000": "M5 (`fluids`): 1,000 pravash particles as velocity-coloured XZ quads; no Rust bench",

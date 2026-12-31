@@ -2,8 +2,9 @@
 # (ToneMapMode and PostProcessUniforms' constructors) is src/post_uniforms.cyr's (core); the layout is src/layout.cyr's.
 #
 # **OPTIONAL**: the `[lib.gpu]` profile (ADR 0002 #63), after src/hdr.cyr (its full-screen pass and layout helpers), on
-# mabda's @public API (#65, #69; ADR 0002 #79). The pipeline is Rust's: Rust's postprocess.wgsl verbatim
-# (shaders/postprocess.wgsl, embedded as SR_WGSL_POSTPROCESS), two pipelines, `fs_no_bloom` (group 0: the input texture,
+# mabda's @public API (#65, #69; ADR 0002 #79). The pipeline is Rust's: Rust's postprocess.wgsl, and after its tone maps
+# the colour grading of soorat 2.2.0 (ADR 0002 #91), which does nothing until it is set (shaders/postprocess.wgsl,
+# embedded as SR_WGSL_POSTPROCESS), two pipelines, `fs_no_bloom` (group 0: the input texture,
 # its sampler and the uniforms) and `fs_main` (group 0 the same, group 1 the bloom texture and its sampler), each
 # drawing three vertices with no vertex buffer into the output it keeps (loaded and stored), no blending. Rust builds
 # group 0's layout once per pipeline from the same entries, and so a group 0 bind group for each; here the two pipelines
@@ -13,10 +14,11 @@
 # Rust's tracing events are sakshi events (src/log.cyr), without their fields (ADR 0002 #17).
 
 # The post-process pipeline: the plain and bloom pipelines, the input and bloom layouts, the uniforms' buffer, the input
-# and bloom bind groups (0 until set), and the pass descriptor `render` fills (`gpu_pass_desc_new`'s). Mirrors
-# `PostProcessPipeline`.
+# and bloom bind groups (0 until set), the pass descriptor `render` fills (`gpu_pass_desc_new`'s), the colour grading's
+# buffer, and whether the output format stores sRGB. Mirrors `PostProcessPipeline`.
 struct SrPostProcessPipeline {
     pipeline; bloom_pipeline; input_layout; bloom_layout; uniform_buffer; input_bind_group; bloom_bind_group; pass_desc;
+    grading_buffer; encodes;
 }
 
 # SrPostProcessPipeline field offsets.
@@ -28,12 +30,15 @@ const _SR_PP_UBUF = 32;
 const _SR_PP_INPUT = 40;
 const _SR_PP_BLOOM = 48;
 const _SR_PP_PASS = 56;
+const _SR_PP_GBUF = 64;
+const _SR_PP_ENC = 72;
 
 # Releases what p holds that is not 0, then p itself.
 fn _sr_pp_free(ctx, p) {
     if (load64(p + _SR_PP_INPUT) != 0) { gpu_bind_group_release(ctx, load64(p + _SR_PP_INPUT)); }
     if (load64(p + _SR_PP_BLOOM) != 0) { gpu_bind_group_release(ctx, load64(p + _SR_PP_BLOOM)); }
     if (load64(p + _SR_PP_UBUF) != 0) { gpu_buffer_release(ctx, load64(p + _SR_PP_UBUF)); }
+    if (load64(p + _SR_PP_GBUF) != 0) { gpu_buffer_release(ctx, load64(p + _SR_PP_GBUF)); }
     if (load64(p + _SR_PP_PIPE) != 0) { gpu_render_pipeline_release(ctx, load64(p + _SR_PP_PIPE)); }
     if (load64(p + _SR_PP_BLOOM_PIPE) != 0) { gpu_render_pipeline_release(ctx, load64(p + _SR_PP_BLOOM_PIPE)); }
     if (load64(p + _SR_PP_ILAYOUT) != 0) { gpu_bind_group_layout_release(ctx, load64(p + _SR_PP_ILAYOUT)); }
@@ -63,7 +68,10 @@ fn SrPostProcessPipeline_new(ctx, output_format): Result {
         _sr_pp_free(ctx, p);
         return Err(SR_ERR_SHADER);
     }
-    store64(p + _SR_PP_ILAYOUT, _sr_input_layout(ctx, 1));
+    if (output_format == MABDA_TEXFMT_RGBA8_SRGB || output_format == MABDA_TEXFMT_BGRA8_SRGB) {
+        store64(p + _SR_PP_ENC, 1);
+    }
+    store64(p + _SR_PP_ILAYOUT, _sr_input_layout(ctx, 2));
     store64(p + _SR_PP_BLAYOUT, _sr_input_layout(ctx, 0));
     var il = load64(p + _SR_PP_ILAYOUT);
     var bl = load64(p + _SR_PP_BLAYOUT);
@@ -73,11 +81,15 @@ fn SrPostProcessPipeline_new(ctx, output_format): Result {
     }
     gpu_shader_module_release(ctx, m);
     var u: u8[16];
+    var g: u8[32];
+    var c: u8[32];
     if (load64(p + _SR_PP_PIPE) != 0 && load64(p + _SR_PP_BLOOM_PIPE) != 0) {
         store64(p + _SR_PP_UBUF, _sr_uniform_buffer(ctx, SrPostProcessUniforms_default(&u), 16));
+        _sr_grading_fill(SrColorGrading_default(&g), load64(p + _SR_PP_ENC), &c);
+        store64(p + _SR_PP_GBUF, _sr_uniform_buffer(ctx, &c, 32));
         store64(p + _SR_PP_PASS, gpu_pass_desc_new());
     }
-    if (load64(p + _SR_PP_UBUF) == 0 || load64(p + _SR_PP_PASS) == 0) {
+    if (load64(p + _SR_PP_UBUF) == 0 || load64(p + _SR_PP_GBUF) == 0 || load64(p + _SR_PP_PASS) == 0) {
         _sr_pp_free(ctx, p);
         return Err(SR_ERR_PIPELINE);
     }
@@ -90,7 +102,8 @@ fn SrPostProcessPipeline_new(ctx, output_format): Result {
 # `PostProcessPipeline::set_input`.
 fn SrPostProcessPipeline_set_input(p, ctx, input_view, sampler): i64 {
     if (load64(p + _SR_PP_ILAYOUT) == 0) { return SR_ERR_PIPELINE; }
-    var g = _sr_input_group(ctx, load64(p + _SR_PP_ILAYOUT), input_view, sampler, load64(p + _SR_PP_UBUF));
+    var g = _sr_input_group(ctx, load64(p + _SR_PP_ILAYOUT), input_view, sampler, load64(p + _SR_PP_UBUF),
+      load64(p + _SR_PP_GBUF));
     if (g == 0) { return SR_ERR_OTHER; }
     if (load64(p + _SR_PP_INPUT) != 0) { gpu_bind_group_release(ctx, load64(p + _SR_PP_INPUT)); }
     store64(p + _SR_PP_INPUT, g);
@@ -102,7 +115,7 @@ fn SrPostProcessPipeline_set_input(p, ctx, input_view, sampler): i64 {
 # mabda refuses the group. Mirrors `PostProcessPipeline::set_bloom`.
 fn SrPostProcessPipeline_set_bloom(p, ctx, bloom_view, sampler): i64 {
     if (load64(p + _SR_PP_BLAYOUT) == 0) { return SR_ERR_PIPELINE; }
-    var g = _sr_input_group(ctx, load64(p + _SR_PP_BLAYOUT), bloom_view, sampler, 0);
+    var g = _sr_input_group(ctx, load64(p + _SR_PP_BLAYOUT), bloom_view, sampler, 0, 0);
     if (g == 0) { return SR_ERR_OTHER; }
     if (load64(p + _SR_PP_BLOOM) != 0) { gpu_bind_group_release(ctx, load64(p + _SR_PP_BLOOM)); }
     store64(p + _SR_PP_BLOOM, g);
@@ -124,8 +137,21 @@ fn SrPostProcessPipeline_update_uniforms(p, ctx, uniforms): i64 {
     return 0;
 }
 
+# Sets the colour grading `render` ends with, after the tone map (an SrColorGrading, 32 bytes, which says what each
+# number does; one that isn't finite counts as neutral): 0, or SR_ERR_OTHER when the write is refused. It is worked out
+# on the colours as the target keeps them: for an sRGB format the encoded ones, for any other what the tone map gives.
+# So a picture on the screen looks as one in memory that ranga has changed. Until it is called, and with a neutral
+# grading, `render` gives what it always gave. Cyrius only (2.2.0; ADR 0002 #91).
+fn SrPostProcessPipeline_update_grading(p, ctx, grading): i64 {
+    var c: u8[32];
+    _sr_grading_fill(grading, load64(p + _SR_PP_ENC), &c);
+    if (gpu_buffer_write(ctx, load64(p + _SR_PP_GBUF), 0, &c, 32) != 0) { return SR_ERR_OTHER; }
+    return 0;
+}
+
 # Renders the full-screen post-process pass into output_view (kept: loaded and stored): exposure and tone mapping of
-# the input, with the bloom composite while a bloom texture is bound. Before `set_input` it does nothing, as Rust's.
+# the input, with the bloom composite while a bloom texture is bound, and the colour grading. Before `set_input` it does
+# nothing, as Rust's.
 # 0, or SR_ERR_OTHER when mabda refuses a step. Mirrors `PostProcessPipeline::render`.
 fn SrPostProcessPipeline_render(p, ctx, output_view): i64 {
     _sr_debug("soorat::postprocess: rendering postprocess pass");

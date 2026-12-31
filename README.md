@@ -8,14 +8,16 @@ engine, the salai editor and the joshua visualizer. 2D sprites, 3D PBR meshes, s
 animation, debug wireframes, post-processing, terrain, text, UI, particles and scientific visualisation.
 
 **2.0.0 is the Cyrius port** of the Rust crate (1.2.0, the last Rust release, kept in `rust-old/`). The WGSL shaders
-are 1.2.0's, but for one of its own (2.1.2); the API is a Cyrius library's, and the application now owns the window and the GPU context. Coming from
-1.2: [the migration guide](docs/guides/migration-2.0.md).
+are 1.2.0's, but for one of soorat's own (2.1.2), a colour grading and a corrected highlight (2.2.0); the API is a Cyrius
+library's, and the application now owns the window and the GPU context. Coming from 1.2:
+[the migration guide](docs/guides/migration-2.0.md).
 
 ## Features
 
 - **2D sprites**: rotation, atlas UV regions, batched multi-texture draws, persistent GPU buffers, u16/u32 indices
 - **3D PBR**: Cook-Torrance (GGX, Smith, Fresnel-Schlick), up to 8 directional, point and spot lights,
-  metallic-roughness materials; several meshes in one pass, each with its own model (2.0)
+  metallic-roughness materials; several meshes in one pass, each with its own model (2.0), material, lights and shadow
+  (2.2)
 - **Models** (2.1.2): glTF materials with five pictures (colour, metalness and roughness, normals, occlusion, emission),
   opaque, cut out or blended, one- or two-sided; meshes bent by up to 128 joints on the card, 64 figures at a time; their
   shadows
@@ -23,12 +25,14 @@ are 1.2.0's, but for one of its own (2.1.2); the API is a Cyrius library's, and 
 - **Image-based lighting**: cube environment maps with a CPU mip chain, the BRDF LUT (with `optics`)
 - **Animation**: skeletons in any joint order, glTF skins, LINEAR / STEP / CUBICSPLINE samplers (the cubic Hermite
   spline), quaternion slerp
-- **Post-processing**: HDR (Rgba16Float), Reinhard and ACES tone mapping, bloom, SSAO
+- **Post-processing**: HDR (Rgba16Float), Reinhard and ACES tone mapping, bloom, SSAO, colour grading (brightness,
+  contrast, saturation, vibrance, hue, vignette; 2.2)
 - **Particles**: GPU compute simulation, drawn as instanced sprites
 - **Debug**: lines, boxes, circles, spheres, capsules, grids, physics collider wireframes
 - **Terrain**, **text** (bitmap glyph atlas, UTF-8), **UI** panels and labels, **LOD** selection
 - **Scientific visualisation**: acoustic ray paths, pressure maps, room modes and directivity (goonj); thermal grids,
-  profiles and cycles (ushma); SPH particles and shallow water (pravash)
+  profiles and cycles (ushma); SPH particles and shallow water (pravash); electromagnetic field slices, field lines,
+  charges, radiation patterns and vector fields (bijli, 2.2)
 - **glTF 2.0**: whole models (pieces in their places, materials, bones) and animations, assets checked against the
   specification and refused when invalid
 - **Screenshots**: PNG, BMP and JPEG encoding; capture, annotation, redaction and the clipboard (selah)
@@ -36,7 +40,7 @@ are 1.2.0's, but for one of its own (2.1.2); the API is a Cyrius library's, and 
 - **DRM**: card and render-node lists, driver version, connectors and PRIME support (Linux; elsewhere the card and node
   lists are empty, PRIME is unsupported, and the driver version and connectors are an error)
 - **Correct to the last bit**: maths and colour conversions are computed exactly and rounded once, checked against a
-  29,082-row corpus derived from the mathematics and the specifications, not from 1.2.0's outputs
+  29,283-row corpus derived from the mathematics and the specifications, not from 1.2.0's outputs
 
 ## Getting soorat
 
@@ -46,7 +50,7 @@ names the one it wants in its `cyrius.cyml` and runs `cyrius deps`:
 ```toml
 [deps.soorat]
 git = "https://github.com/MacCracken/soorat.git"
-tag = "2.1.2"
+tag = "2.2.0"
 modules = ["dist/soorat.cyr"]          # or dist/soorat-gpu.cyr, dist/soorat-optics.cyr, …
 ```
 
@@ -59,7 +63,7 @@ A profile that includes another library expects the consumer to vendor that libr
 | `soorat-serde.cyr` | JSON for `Color` and `WindowConfig` | the stdlib's bayan |
 | `soorat-gltf.cyr` | the glTF 2.0 loaders | the stdlib's bayan |
 | `soorat-physics-debug.cyr` | collider wireframes | impetus 2.1.0 |
-| `soorat-acoustics.cyr`, `-thermo.cyr`, `-fluids.cyr` | the visualisations | goonj 2.4.0 / ushma 2.1.0 (both with hisab 3.6.0) / pravash 2.1.0 |
+| `soorat-acoustics.cyr`, `-thermo.cyr`, `-fluids.cyr`, `-em.cyr` | the visualisations | goonj 2.4.0 / ushma 2.1.0 (both with hisab 3.6.0) / pravash 2.1.0 / bijli 2.1.0 |
 | `soorat-gpu.cyr` | the GPU half and `SrWindow` | mabda 4.5.4, chitra 1.4.2 |
 | `soorat-ranga.cyr`, `-gpu-optics.cyr`, `-gpu-gltf.cyr`, `-screenshot.cyr` | the GPU half with ranga, optics, glTF or selah | as above, plus ranga 2.5.0 / prakash / bayan / selah 1.1.0 (with ranga) |
 | `soorat-drm.cyr` | drm queries | agnodrm 1.9.0 |
@@ -112,9 +116,9 @@ run it from a Wayland session with `sh scripts/gpu_test.sh --example basic`.
 ## Building and testing
 
 ```sh
-cyrius deps --features optics,physics-debug,acoustics,thermo,fluids,gpu,ranga,screenshot,drm
+cyrius deps --features optics,physics-debug,acoustics,thermo,fluids,em,gpu,ranga,screenshot,drm
 cyrius build
-CYRIUS_DCE=1 cyrius test --bounds        # 61 test files, the 29,082-row corpus replay among them
+scripts/test_all.sh --bounds             # 63 test files, the 29,283-row corpus replay among them
 cyrius distlib --all                     # dist/soorat.cyr and the profiles
 sh scripts/gpu_test.sh                   # the GPU programs, on a device (mabda's checkout beside this one)
 ```
@@ -126,8 +130,8 @@ runs Rust.
 
 ## Stats
 
-776 of 1.2.0's 912 public items ported (the rest not carried or deferred, each with its reason); 433 of its 502 tests
-ported; all 35 of its benchmarks twinned; 66 source files; 10 WGSL shaders; 19 GPU test programs.
+793 of 1.2.0's 912 public items ported (the rest not carried, each with its reason); 470 of its 502 tests ported; all 35
+of its benchmarks twinned; 68 source files; 10 WGSL shaders; 19 GPU test programs.
 
 ## License
 

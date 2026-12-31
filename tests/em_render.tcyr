@@ -1,0 +1,550 @@
+# em_render.tcyr — the ported tests of Rust 1.2.0's src/em_render.rs (2.2.0), all 37: the 11 without the `em` feature
+# (heat map, signed colours, the normal's basis, the defaults) and the 26 on bijli's types. Cyrius-only tests check the
+# layouts, that a heatmap, arrows, lines, charges and a pattern of one scene lie on each other (ADR 0002 #12), bijli's
+# own constructors as inputs, and that a refused allocation is reported. The golden rows (tests/golden/em.tsv,
+# em_render.tsv) are replayed by tests/parity.tcyr and tests/parity_em.tcyr.
+
+include "tests/lib.cyr"
+include "src/em_render.cyr"
+include "tests/support.cyr"
+
+var A = 0;
+var M: *SrMeshData = 0;
+
+# A mesh's address as a typed pointer.
+fn as_mesh(p): *SrMeshData { return p; }
+
+# A BjFieldSlice2D of nx × ny values at vals (n of them), origin 0.
+fn slice2(s: *BjFieldSlice2D, vals, n, nx, ny, spacing: f64) {
+    memset(s, 0, sizeof(BjFieldSlice2D));
+    s.values = vals;
+    s.values_len = n;
+    s.dimensions = (nx, ny);
+    s.spacing = spacing;
+    return s;
+}
+
+# A BjFieldSlice3D of n values at vals, origin 0, spacing 1.
+fn slice3(s: *BjFieldSlice3D, vals, n, nx, ny, nz) {
+    memset(s, 0, sizeof(BjFieldSlice3D));
+    s.values = vals;
+    s.values_len = n;
+    s.dimensions = (nx, ny, nz);
+    s.spacing = 1.0;
+    return s;
+}
+
+# A BjFieldLine of n points and nm magnitudes.
+fn fline(l: *BjFieldLine, pts, n, mags, nm) {
+    l.points = pts;
+    l.points_len = n;
+    l.magnitudes = mags;
+    l.magnitudes_len = nm;
+    return l;
+}
+
+# A BjFieldLineVisualization of n lines.
+fn flines(v: *BjFieldLineVisualization, lines, n) {
+    v.lines = lines;
+    v.lines_len = n;
+    return v;
+}
+
+# A BjRadiationPattern of n angles and gains.
+fn rpattern(p: *BjRadiationPattern, angles, gains, n, top: f64) {
+    p.angles = angles;
+    p.angles_len = n;
+    p.pattern = gains;
+    p.pattern_len = n;
+    p.max_gain = top;
+    return p;
+}
+
+# A BjVectorFieldSample of n vectors, origin 0, spacing 1.
+fn vfield(f: *BjVectorFieldSample, vecs, n, nx, ny, nz, top: f64) {
+    f.vectors = vecs;
+    f.vectors_len = n;
+    f.dimensions = (nx, ny, nz);
+    f.origin = (0.0, 0.0, 0.0);
+    f.spacing = 1.0;
+    f.max_magnitude = top;
+    return f;
+}
+
+# |position| of vertex i of M, less center (0).
+fn radius(i): f64 {
+    var p = M.vertices + i * 48;
+    var x: f64 = f32_to(load32(p));
+    var y: f64 = f32_to(load32(p + 4));
+    var z: f64 = f32_to(load32(p + 8));
+    var r: f64 = f64_sqrt(((x * x) + (y * y)) + (z * z));
+    return r;
+}
+
+# The largest radius of M's vertices.
+fn radius_max(): f64 {
+    var m: f64 = 0.0;
+    var i = 0;
+    while (i < M.vertex_count) {
+        var r: f64 = radius(i);
+        if (r > m) { m = r; }
+        i = i + 1;
+    }
+    return m;
+}
+
+# f32 number k of line vertex i of batch.
+fn lv(batch, i, k): f64 {
+    var x: f64 = f32_to(load32(load64(batch) + i * 28 + k * 4));
+    return x;
+}
+
+# The tests of the helpers, which need no bijli.
+fn core_tests() {
+    var c: u8[16];
+    var r: u8[12];
+    var u: u8[12];
+    test_group("heat_map_endpoints");
+    sr_visualization_heat_map(0, &c);
+    assert_eq(load32(&c + 8), 0x3F800000, "cold: b 1");
+    sr_visualization_heat_map(0x3F800000, &c);
+    assert(load32(&c) == 0x3F800000 && load32(&c + 4) == 0, "hot: r 1, g 0");
+    test_group("heat_map_clamps");
+    sr_visualization_heat_map(0xBF800000, &c);
+    assert_eq(load32(&c + 8), 0x3F800000, "below 0: cold");
+    sr_visualization_heat_map(0x40000000, &c);
+    assert_eq(load32(&c), 0x3F800000, "above 1: hot");
+    test_group("heat_map_gradient_smooth");
+    var bad = 0;
+    var i = 0;
+    while (i <= 100) {
+        var t: f64 = f64_from(i);
+        sr_visualization_heat_map(f32_from(t / 100.0), &c);
+        var k = 0;
+        while (k < 3) {
+            var v: f64 = f32_to(load32(&c + k * 4));
+            if (v < 0.0 || v > 1.0) { bad = bad + 1; }
+            k = k + 1;
+        }
+        if (load32(&c + 12) != 0x3F800000) { bad = bad + 1; }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "every channel in 0..1, alpha 1");
+    test_group("signed_field_color_zero");
+    sr_signed_value_color(0, &c);
+    assert(load32(&c) == 0 && load32(&c + 8) == 0, "neither red nor blue");
+    test_group("signed_field_color_positive");
+    sr_signed_value_color(0x3F800000, &c);
+    assert(load32(&c) == 0x3F800000 && load32(&c + 8) == 0, "red");
+    test_group("signed_field_color_negative");
+    sr_signed_value_color(0xBF800000, &c);
+    assert(load32(&c) == 0 && load32(&c + 8) == 0x3F800000, "blue");
+    test_group("em_heat_map_public");
+    sr_em_heat_map(0x3F000000, &c);
+    assert_eq(load32(&c + 4), 0x3F800000, "½: g 1");
+    var n: u8[12];
+    var tol: f64 = 0.01;
+    test_group("normal_to_basis_z_forward");
+    t_set3(&n, 0, 0, 0x3F800000);
+    sr_normal_to_basis(&n, &r, &u);
+    assert(f64_abs(t_dot3(&r, &n)) < tol && f64_abs(t_dot3(&u, &n)) < tol, "right and up across it");
+    test_group("normal_to_basis_y_up");
+    t_set3(&n, 0, 0x3F800000, 0);
+    sr_normal_to_basis(&n, &r, &u);
+    assert(f64_abs(t_dot3(&r, &n)) < tol && f64_abs(t_dot3(&u, &n)) < tol, "right and up across it");
+    test_group("normal_to_basis_orthogonal");
+    t_set3(&n, 0x3F13B646, 0x3F13B646, 0x3F13B646);
+    sr_normal_to_basis(&n, &r, &u);
+    assert(f64_abs(t_dot3(&r, &u)) < tol, "right across up");
+    test_group("em_vis_params_default");
+    var p: SrEmVisParams;
+    SrEmVisParams_default(&p);
+    assert(p.color_mode == SR_EM_COLOR_MODE_MAGNITUDE && load32(&p + 24) == 0x3F800000, "Magnitude, alpha 1");
+    assert_eq(memeq(&p + 8, SR_COLOR_CORNFLOWER_BLUE, 16), 1, "cornflower blue");
+    assert_eq(sizeof(SrEmVisParams), 32, "32 bytes");
+    return 0;
+}
+
+# The tests of the slices.
+fn slice_tests() {
+    var p: SrEmVisParams;
+    SrEmVisParams_default(&p);
+    var s: BjFieldSlice2D;
+    var s3: BjFieldSlice3D;
+    var nan: f64 = 0x7FF8000000000000;
+    var inf: f64 = 0x7FF0000000000000;
+    test_group("field_slice_winding_and_non_finite");
+    var v1: f64[4];
+    v1[0] = nan;
+    v1[1] = -1.0;
+    v1[2] = inf;
+    v1[3] = 1.0;
+    var mode = 0;
+    while (mode < 2) {
+        p.color_mode = mode;
+        assert(sr_field_slice_2d_to_mesh(slice2(&s, &v1, 4, 2, 2, 1.0), 0, &p, A, M) != 0, "a mesh");
+        assert_eq(M.vertex_count, 16, "16 vertices");
+        assert_eq(t_all_finite(M.vertices, 16 * 12), 1, "every number finite");
+        assert_eq(t_winding_ok(M), 1, "wound as its normals say");
+        mode = mode + 1;
+    }
+    p.color_mode = 0;
+    test_group("magnitude_mode_uses_absolute_value");
+    var v2: f64[2];
+    v2[0] = -1.0;
+    v2[1] = 1.0;
+    sr_field_slice_2d_to_mesh(slice2(&s, &v2, 2, 2, 1, 1.0), 0, &p, A, M);
+    assert_eq(memeq(M.vertices + 32, M.vertices + 4 * 48 + 32, 16), 1, "|−1| and |1| share a colour");
+    test_group("field_slice_2d_empty");
+    assert(sr_field_slice_2d_to_mesh(slice2(&s, 0, 0, 0, 0, 1.0), 0, &p, A, M) != 0, "no failure");
+    assert(M.vertex_count == 0 && M.index_count == 0, "an empty mesh");
+    test_group("field_slice_2d_basic");
+    var v3: f64[4];
+    v3[0] = 0.0;
+    v3[1] = 0.5;
+    v3[2] = 0.3;
+    v3[3] = 1.0;
+    sr_field_slice_2d_to_mesh(slice2(&s, &v3, 4, 2, 2, 1.0), 0, &p, A, M);
+    assert(M.vertex_count == 16 && M.index_count == 24, "4 cells of 4 vertices and 6 indices");
+    test_group("field_slice_2d_signed_mode");
+    p.color_mode = SR_EM_COLOR_MODE_SIGNED;
+    sr_field_slice_2d_to_mesh(slice2(&s, &v1, 4, 2, 2, 0.5), 0x3F800000, &p, A, M);
+    assert_eq(M.vertex_count, 16, "16 vertices");
+    assert_eq(load32(M.vertices + 4), 0x3F800000, "at y_pos");
+    p.color_mode = 0;
+    test_group("field_slice_2d_mismatched_dimensions");
+    sr_field_slice_2d_to_mesh(slice2(&s, &v3, 4, 3, 3, 1.0), 0, &p, A, M);
+    assert(M.vertex_count == 0 && M.index_count == 0, "9 cells of 4 values: nothing");
+    sr_field_slice_2d_to_mesh(slice2(&s, 0, 0, 1 << 20, 1 << 20, 1.0), 0, &p, A, M);
+    assert_eq(M.vertex_count, 0, "2^40 cells of none: nothing, and nothing allocated");
+    sr_field_slice_2d_to_mesh(slice2(&s, 0, 0, 1 << 33, 1 << 33, 1.0), 0, &p, A, M);
+    assert_eq(M.vertex_count, 0, "a product past 2^64 too");
+    test_group("field_slice_3d_empty");
+    sr_field_slice_3d_to_mesh(slice3(&s3, 0, 0, 0, 0, 0), 0, 0, &p, A, M);
+    assert(M.vertex_count == 0 && M.index_count == 0, "an empty mesh");
+    var v8: f64[8];
+    memset(&v8, 0, 64);
+    test_group("field_slice_3d_basic");
+    sr_field_slice_3d_to_mesh(slice3(&s3, &v8, 8, 2, 2, 2), 0, 0, &p, A, M);
+    assert(M.vertex_count == 16 && M.index_count == 24, "a layer of 2 × 2");
+    test_group("field_slice_3d_out_of_bounds");
+    sr_field_slice_3d_to_mesh(&s3, 5, 0, &p, A, M);
+    assert_eq(M.vertex_count, 0, "layer 5 of 2: nothing");
+    sr_field_slice_3d_to_mesh(&s3, 0 - 1, 0, &p, A, M);
+    assert_eq(M.vertex_count, 0, "layer −1: nothing");
+    return 0;
+}
+
+# The tests of the field lines and the charges.
+fn line_tests() {
+    var b = SrLineBatch_new();
+    var v: BjFieldLineVisualization;
+    var ls: u8[64];
+    var pts: f64[9];
+    memset(&pts, 0, 72);
+    pts[3] = 1.0;
+    pts[6] = 2.0;
+    pts[7] = 0.5;
+    var m1: f64[3];
+    m1[0] = 1.0;
+    m1[1] = 0.8;
+    m1[2] = 0.5;
+    var m2: f64[2];
+    m2[0] = 10.0;
+    m2[1] = 10.0;
+    test_group("field_lines_share_one_normalization");
+    fline(&ls, &pts, 2, &m1, 2);
+    fline(&ls + sizeof(BjFieldLine), &pts, 2, &m2, 2);
+    assert_eq(sr_field_lines_to_lines(flines(&v, &ls, 2), b), 1, "drawn");
+    assert_eq(memeq(load64(b) + 12, load64(b) + 2 * 28 + 12, 16), 0, "a weak and a strong line look different");
+    SrLineBatch_clear(b);
+    test_group("field_lines_empty");
+    sr_field_lines_to_lines(flines(&v, 0, 0), b);
+    assert_eq(SrLineBatch_line_count(b), 0, "nothing");
+    test_group("field_lines_single");
+    fline(&ls, &pts, 3, &m1, 3);
+    sr_field_lines_to_lines(flines(&v, &ls, 1), b);
+    assert_eq(SrLineBatch_line_count(b), 2, "3 points, 2 pieces");
+    SrLineBatch_clear(b);
+    test_group("field_lines_too_short");
+    fline(&ls, &pts, 1, &m1, 1);
+    sr_field_lines_to_lines(&v, b);
+    assert_eq(SrLineBatch_line_count(b), 0, "one point is no line");
+    var c: BjChargeVisualization;
+    c.charges = 0;
+    c.charges_len = 0;
+    test_group("charges_clamp_segments");
+    assert_eq(sr_charges_to_lines(&c, 0x3F800000, 0xFFFFFFFF, b), 1, "u32::MAX segments");
+    assert_eq(SrLineBatch_line_count(b), 0, "of no charge");
+    test_group("charges_empty");
+    sr_charges_to_lines(&c, 0x3F800000, 8, b);
+    assert_eq(SrLineBatch_line_count(b), 0, "nothing");
+    test_group("charges_positive_negative");
+    var q: f32[10];
+    memset(&q, 0, 40);
+    q[3] = 1.0;
+    q[4] = 1.0;
+    q[5] = 2.0;
+    q[8] = -1.0;
+    q[9] = 1.0;
+    c.charges = &q;
+    c.charges_len = 2;
+    sr_charges_to_lines(&c, 0x3F000000, 8, b);
+    assert_eq(SrLineBatch_line_count(b), 48, "two spheres of 3 · 8 lines");
+    assert(load32(load64(b) + 12) == 0x3F800000 && load32(load64(b) + 48 * 28 + 20) == 0x3F800000, "red, then blue");
+    SrLineBatch_drop(b);
+    return 0;
+}
+
+# The tests of the radiation pattern.
+fn pattern_tests() {
+    var p: BjRadiationPattern;
+    var zero: u8[12];
+    memset(&zero, 0, 12);
+    var pi: f64 = 3.141592653589793;
+    var an: f64[4];
+    an[0] = 0.0;
+    an[1] = pi * 0.5;
+    an[2] = pi;
+    an[3] = pi * 1.5;
+    var g: f64[4];
+    memset(&g, 0, 32);
+    g[3] = 1.0;
+    test_group("radiation_pattern_uses_azimuth_with_wraparound");
+    assert(sr_radiation_pattern_to_mesh(rpattern(&p, &an, &g, 4, 1.0), &zero, 0x3F800000, 0x3F800000, 4, 8, A, M) != 0,
+      "a mesh");
+    assert_eq(t_winding_ok(M), 1, "wound outward");
+    assert_eq(t_near(radius(2 * 9 + 6), 2.0, 0.0001), 1, "the lobe at 3π/2: radius 2");
+    assert_eq(t_near(radius(2 * 9 + 2), 1.0, 0.0001), 1, "none at π/2: radius 1");
+    assert_eq(t_near(radius(2 * 9 + 8), 1.0, 0.0001), 1, "2π is 0 again");
+    test_group("radiation_pattern_bad_max_gain_is_measured");
+    var a2: f64[2];
+    a2[0] = 0.0;
+    a2[1] = 3.0;
+    var g2: f64[2];
+    g2[0] = 4.0;
+    g2[1] = 2.0;
+    sr_radiation_pattern_to_mesh(rpattern(&p, &a2, &g2, 2, 0.0), &zero, 0x3F800000, 0x3F800000, 2, 3, A, M);
+    assert_eq(t_all_finite(M.vertices, M.vertex_count * 12), 1, "finite");
+    assert(radius_max() <= 2.0001, "normalized by the largest there is");
+    test_group("radiation_pattern_empty");
+    sr_radiation_pattern_to_mesh(rpattern(&p, 0, 0, 0, 0.0), &zero, 0x3F800000, 0x3F800000, 4, 6, A, M);
+    assert(M.vertex_count == 0 && M.index_count == 0, "an empty mesh");
+    test_group("radiation_pattern_basic");
+    g[0] = 1.0;
+    g[1] = 0.5;
+    g[2] = 0.2;
+    sr_radiation_pattern_to_mesh(rpattern(&p, &an, &g, 3, 1.0), &zero, 0x3F000000, 0x40000000, 4, 6, A, M);
+    assert(M.vertex_count == 35 && M.index_count == 144, "(4 + 1)(6 + 1) vertices, 4 · 6 · 6 indices");
+    test_group("radiation_pattern_min_segments");
+    sr_radiation_pattern_to_mesh(&p, &zero, 0x3F800000, 0x3F800000, 1, 2, A, M);
+    assert(M.vertex_count == 0 && M.index_count == 0, "1 × 2: an empty mesh");
+    return 0;
+}
+
+# The tests of the arrows.
+fn arrow_tests() {
+    var b = SrLineBatch_new();
+    var f: BjVectorFieldSample;
+    var v: f64[12];
+    memset(&v, 0, 96);
+    v[0] = 100.0;
+    test_group("arrows_bounded_when_max_magnitude_is_stale");
+    assert_eq(sr_vector_field_to_arrows(vfield(&f, &v, 1, 1, 1, 1, 0.0), 0x40000000, b), 1, "drawn");
+    assert_eq(t_near(lv(b, 1, 0), 2.0, 0.00001), 1, "as long as arrow_scale");
+    SrLineBatch_clear(b);
+    test_group("vector_field_empty");
+    sr_vector_field_to_arrows(vfield(&f, 0, 0, 0, 0, 0, 0.0), 0x3F800000, b);
+    assert_eq(SrLineBatch_line_count(b), 0, "nothing");
+    test_group("vector_field_basic");
+    v[0] = 1.0;
+    v[4] = 1.0;
+    v[8] = 1.0;
+    v[9] = 1.0;
+    v[10] = 1.0;
+    sr_vector_field_to_arrows(vfield(&f, &v, 4, 2, 2, 1, 1.4142135623730951), 0x3F800000, b);
+    assert_eq(SrLineBatch_line_count(b), 16, "four arrows of 4 lines");
+    SrLineBatch_clear(b);
+    test_group("vector_field_zero_vectors_skipped");
+    memset(&v, 0, 96);
+    v[3] = 1.0;
+    sr_vector_field_to_arrows(vfield(&f, &v, 2, 2, 1, 1, 1.0), 0x3F800000, b);
+    assert_eq(SrLineBatch_line_count(b), 4, "one arrow");
+    SrLineBatch_clear(b);
+    test_group("vector_field_nan_magnitude");
+    var nan: f64 = 0x7FF8000000000000;
+    v[0] = nan;
+    v[7] = nan;
+    sr_vector_field_to_arrows(vfield(&f, &v, 3, 3, 1, 1, 1.0), 0x3F800000, b);
+    assert_eq(SrLineBatch_line_count(b), 4, "the one that is a vector");
+    SrLineBatch_drop(b);
+    return 0;
+}
+
+# One scene drawn five ways: everything at the simulation's (2, 3, 0.5) is at the world's (2, 0.5, 3) (ADR 0002 #12).
+fn axes_test() {
+    test_group("cyrius: a heatmap, an arrow, a line, a charge and a pattern of one place lie on each other");
+    var b = SrLineBatch_new();
+    var p: SrEmVisParams;
+    SrEmVisParams_default(&p);
+    var cells: f64[1];
+    cells[0] = 1.0;
+    var s: BjFieldSlice2D;
+    slice2(&s, &cells, 1, 1, 1, 1.0);
+    s.origin = (2.0, 3.0);
+    sr_field_slice_2d_to_mesh(&s, 0x3F000000, &p, A, M);
+    var at: u8[12];
+    t_set3(&at, 0x40000000, 0x3F000000, 0x40400000);
+    assert_eq(memeq(M.vertices, &at, 12), 1, "the cell's first corner");
+    var up: f64[3];
+    memset(&up, 0, 24);
+    up[1] = 1.0;
+    var f: BjVectorFieldSample;
+    vfield(&f, &up, 1, 1, 1, 1, 1.0);
+    f.origin = (2.0, 3.0, 0.5);
+    sr_vector_field_to_arrows(&f, 0x3F800000, b);
+    assert_eq(memeq(load64(b), &at, 12), 1, "the arrow's base");
+    assert(lv(b, 1, 0) == 2.0 && lv(b, 1, 1) == 0.5 && lv(b, 1, 2) == 4.0, "its tip, its y along +Z");
+    assert(lv(b, 7, 1) > 0.5 && lv(b, 7, 0) == 2.0, "its head's third line upwards");
+    SrLineBatch_clear(b);
+    var pts: f64[6];
+    pts[0] = 2.0;
+    pts[1] = 3.0;
+    pts[2] = 0.5;
+    pts[3] = 2.0;
+    pts[4] = 3.0;
+    pts[5] = 1.5;
+    var l: BjFieldLine;
+    var v: BjFieldLineVisualization;
+    fline(&l, &pts, 2, &up, 2);
+    sr_field_lines_to_lines(flines(&v, &l, 1), b);
+    assert_eq(memeq(load64(b), &at, 12), 1, "the line's first point");
+    assert(lv(b, 1, 1) == 1.5 && lv(b, 1, 2) == 3.0, "the simulation's z is the height");
+    SrLineBatch_clear(b);
+    var q: f32[5];
+    q[0] = 2.0;
+    q[1] = 3.0;
+    q[2] = 0.5;
+    q[3] = 1.0;
+    q[4] = 1.0;
+    var c: BjChargeVisualization;
+    c.charges = &q;
+    c.charges_len = 1;
+    sr_charges_to_lines(&c, 0x3F800000, 4, b);
+    assert(lv(b, 0, 0) == 3.0 && lv(b, 0, 1) == 0.5 && lv(b, 0, 2) == 3.0, "the charge's sphere, one to its +X");
+    SrLineBatch_drop(b);
+    var an: f64[2];
+    an[0] = 0.0;
+    an[1] = 1.5707963267948966;
+    var g: f64[2];
+    g[0] = 0.0;
+    g[1] = 1.0;
+    var r: BjRadiationPattern;
+    sr_radiation_pattern_to_mesh(rpattern(&r, &an, &g, 2, 1.0), &at, 0x3F800000, 0x3F800000, 2, 4, A, M);
+    var w = M.vertices + (5 + 1) * 48;
+    assert(f32_to(load32(w)) == 2.0 && f32_to(load32(w + 4)) == 0.5 && f32_to(load32(w + 8)) == 5.0,
+      "a pattern's lobe at a quarter turn, the simulation's y: along +Z");
+    return 0;
+}
+
+# bijli's own constructors feed the renderers.
+fn bijli_test() {
+    test_group("cyrius: what bijli makes of its charges is drawn");
+    var q: BjPointCharge;
+    var pos: f64[3];
+    var still: f64[3];
+    memset(&still, 0, 24);
+    pos[0] = 1.0;
+    pos[1] = 2.0;
+    pos[2] = 3.0;
+    var t0, r0 = BjPointCharge_new(-2.0, 1.0, &pos, &still, &q);
+    assert_eq(is_ok(t0), 1, "a charge of −2 C");
+    var v: BjChargeVisualization;
+    var t, r = BjChargeVisualization_from_point_charges(&q, 1, &v);
+    assert_eq(is_ok(t), 1, "from_point_charges");
+    var b = SrLineBatch_new();
+    assert_eq(sr_charges_to_lines(&v, 0x3F000000, 4, b), 1, "drawn");
+    assert_eq(SrLineBatch_line_count(b), 12, "a sphere of 3 · 4 lines");
+    assert(lv(b, 0, 0) == 2.0 && lv(b, 0, 1) == 3.0 && lv(b, 0, 2) == 2.0, "radius 2 · ½ about (1, 3, 2)");
+    assert_eq(load32(load64(b) + 12), 0x3E4CCCCD, "blue: it is negative");
+    BjChargeVisualization_free(&v);
+    SrLineBatch_drop(b);
+    return 0;
+}
+
+# Every big-number allocation of an exact path refused in turn: reported, never followed.
+fn refusal_tests() {
+    var keep: f64 = _sr_xq_slack;
+    var wide: f64 = 0x3EB0000000000000;
+    _sr_xq_slack = wide;
+    var v: f64[3];
+    v[0] = 0.3;
+    v[1] = -0.7;
+    v[2] = 0.2;
+    var f: BjVectorFieldSample;
+    vfield(&f, &v, 1, 1, 1, 1, 1.0);
+    var an: f64[2];
+    an[0] = 0.5;
+    an[1] = -0.5;
+    var g: f64[2];
+    g[0] = 0.3;
+    g[1] = 0.9;
+    var p: BjRadiationPattern;
+    rpattern(&p, &an, &g, 2, 1.0);
+    var at: u8[12];
+    t_set3(&at, 0x3DCCCCCD, 0x3E4CCCCD, 0x3E99999A);
+    var b = SrLineBatch_new();
+    var what = 0;
+    while (what < 2) {
+        if (what == 0) { test_group("cyrius: an arrow whose exact path gets no memory is reported"); }
+        else { test_group("cyrius: a balloon whose exact path gets no memory is empty, and reported"); }
+        var wrong = 0;
+        var k = 0;
+        var done = 0;
+        while (done == 0 && k < 200000) {
+            SrLineBatch_clear(b);
+            _sr_bn_fail_in = k;
+            var r = 0;
+            if (what == 0) {
+                r = sr_vector_field_to_arrows(&f, 0x3F800000, b);
+            } else {
+                reset_via(A);
+                r = sr_radiation_pattern_to_mesh(&p, &at, 0x3F000000, 0x3F800000, 2, 3, A, M);
+            }
+            var hit = 0;
+            if (_sr_bn_fail_in == 0 - 2) { hit = 1; }
+            _sr_bn_fail_in = 0 - 1;
+            if (hit == 0) { done = 1; }
+            if (hit == 1 && r != 0) { wrong = wrong + 1; }
+            if (hit == 1 && what == 1 && M.vertex_count != 0) { wrong = wrong + 1; }
+            if (hit == 0 && r == 0) { wrong = wrong + 1; }
+            k = k + 1;
+        }
+        assert(done == 1 && k > 100, "every point of failure reached");
+        assert_eq(wrong, 0, "0 for each, and 1 with none");
+        what = what + 1;
+    }
+    _sr_xq_slack = keep;
+    SrLineBatch_drop(b);
+    return 0;
+}
+
+# Runs the ported em_render tests and the Cyrius-only ones.
+fn main() {
+    alloc_init();
+    A = arena_allocator_growable(1 << 20);
+    M = as_mesh(alloc(sizeof(SrMeshData)));
+    core_tests();
+    slice_tests();
+    line_tests();
+    pattern_tests();
+    arrow_tests();
+    axes_test();
+    bijli_test();
+    refusal_tests();
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

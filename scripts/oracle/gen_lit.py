@@ -6,7 +6,7 @@ tests/gpu_lit.cyr, derived, never measured. Writes tests/lit_cases.cyr.
     python3 -I -B scripts/oracle/gen_lit.py . --check   # exit 1 if it is stale or a self-check fails
 
 **The scene.** A quad over the whole rgba16float target (NDC corners (±1, ±1), z ½, counter-clockwise), drawn by the
-mesh pipeline with pbr.wgsl (Rust's, verbatim): every vertex the same normal, colour (1, 1, 1, 1) and uv (0, 0); a 1 × 1
+mesh pipeline with pbr.wgsl (Rust's but for its GGX denominator and its limit of 65504, ADR 0002 #92): every vertex the same normal, colour (1, 1, 1, 1) and uv (0, 0); a 1 × 1
 white material texture, sampled nearest; the camera's view_proj and model the identity, its normal-matrix rows the
 identity's, camera_pos (0, 0, 2^40); one directional light; the ambient intensity 0, so the image-based lighting
 (black textures) is a finite value times an exact 0; the shadow pass's light_view_proj all zero, so every shadow
@@ -17,7 +17,7 @@ coordinate's w is 0 and `sample_shadow` returns 1 at once; the target cleared to
   rounded, which WGSL defines as either neighbouring f32 (it sets no rounding mode). `x / y`: 2.5 ULP. `inverseSqrt`:
   2 ULP; `sqrt` inherited from `1.0 / inverseSqrt(x)`; `length` from `sqrt(dot(x, x))`; `normalize` from `x / length(x)`;
   `dot` from the sum of the products; `mix(x, y, z)` from `x * (1.0 - z) + y * z`; `pow(x, y)` from `exp2(y * log2(x))`;
-  `log2`: absolute 2^-21 on [0.5, 2], else 3 ULP; `exp2`: 3 + 2|x| ULP. A literal (PI, 1e-7, 0.04, 0.001) is its value
+  `log2`: absolute 2^-21 on [0.5, 2], else 3 ULP; `exp2`: 3 + 2|x| ULP. A literal (PI, 1e-7, 0.04, 0.001, 65504) is its value
   rounded to either neighbouring f32. An implementation may reassociate: so a chain of products and quotients is
   bounded by its exact value times (1 ± 2^-23) per product and (1 ± 2.5·2^-23) per quotient, and a sum of n terms by
   (n − 1) ULPs of the sum of their magnitudes, whatever the order; fusion is allowed only where at least as accurate.
@@ -71,6 +71,7 @@ OUT = os.path.join(ROOT, "tests", "lit_cases.cyr")   # not tests/gpu_*.cyr: scri
 getcontext().prec = 80
 _PAD = Q(1, 10 ** 70)                     # outward padding of every Decimal root, log and exponential (relative)
 DELTA = Q(1, 2 ** 20)                     # the interpolation assumption
+HALF_MAX = Q(65504)                       # the largest finite f16, where the shader holds its colour
 U32 = Q(1, 2 ** 23)
 
 
@@ -388,7 +389,7 @@ def fs_lit(case, shadow=None):
     a2 = chain([a, a])
     ndh = clamp(n_dot_h, 0, 1)
     denom = add_all([chain([ndh, ndh, sub(a2, I(1))]), I(1)])
-    d = div(a2, add_all([chain([lit_pi(), denom, denom]), lit(Q("1e-7"))]))
+    d = div(a2, chain([lit_pi(), denom, denom]))
     # fresnel_schlick
     ct = clamp(h_dot_v, 0, 1)
     pw = pow_(sub(I(1), ct), I(5))
@@ -416,8 +417,8 @@ def fs_lit(case, shadow=None):
         out = [rnd(I(-2 * c.mag() * shadow.mag(), 2 * c.mag() * shadow.mag())) for c in contrib]
     else:
         out = [chain([add_all([diffuse[k], specular[k]]), radiance[k], n_dot_l, shadow]) for k in range(3)]
-    # × sample_shadow (1.0 exactly, unless given), + vec3(0) and + ambient_ibl (0): exact.
-    return out + [base[3]]
+    # × sample_shadow (1.0 exactly, unless given), + vec3(0) and + ambient_ibl (0): exact. Then held at the largest f16.
+    return [I(min(c.lo, HALF_MAX), min(c.hi, HALF_MAX)) for c in out] + [base[3]]
 
 
 def accepted(case, shadow=None):
@@ -464,7 +465,7 @@ def exact_centre(case):
     ndl, ndh, hdv = max(dt(n, l), D(0)), max(dt(n, h), D(0)), max(dt(h, v), D(0))
     a2 = (rough * rough) ** 2
     denom = ndh * ndh * (a2 - 1) + 1
-    d = a2 / (pi * denom * denom + D("1e-7"))
+    d = a2 / (pi * denom * denom)
     kk = (rough + 1) ** 2 / 8
 
     def ggx(x):
@@ -478,7 +479,7 @@ def exact_centre(case):
         f = f0 + (1 - f0) * fpow
         spec = d * g * f / max(4 * ndv * ndl, D("0.001"))
         diff = (1 - f) * (1 - m) * albedo[k] / pi
-        out.append((diff + spec) * D(case["light_color"][k]) * D(case["intensity"]) * ndl)
+        out.append(min((diff + spec) * D(case["light_color"][k]) * D(case["intensity"]) * ndl, D(int(HALF_MAX))))
     return out + [D(case["factor"][3])]
 
 
@@ -514,7 +515,7 @@ def f32_run(case, p):
     a = r(rough * rough)
     a2 = r(a * a)
     dn = r(r(r(ndh * ndh) * r(a2 - 1.0)) + 1.0)
-    d = r(a2 / r(r(r(PI * dn) * dn) + r(1e-7)))
+    d = r(a2 / r(r(PI * dn) * dn))
     fp = pw(r(1.0 - min(max(hdv, 0.0), 1.0)), 5.0)
     rr = r(rough + 1.0)
     kk = r(r(rr * rr) / 8.0)
@@ -530,7 +531,7 @@ def f32_run(case, p):
         spec = r(r(r(d * g) * f) / max(r(r(4.0 * ndv) * ndl), r(0.001)))
         diff = r(r(r(r(1.0 - f) * r(1.0 - m)) * albedo[k]) / PI)
         rad = r(r(case["light_color"][k] * case["intensity"]) * 1.0)
-        out.append(r(r(r(diff + spec) * rad) * ndl))
+        out.append(min(r(r(r(diff + spec) * rad) * ndl), float(HALF_MAX)))
     return out
 
 
@@ -559,6 +560,15 @@ CASES = [
        light_color=[1.0, 1.0, 1.0], intensity=4.0),
     _c(name="roughness under the 0.04 floor", metallic=0.0, roughness=0.01, factor=[0.9, 0.9, 0.9, 1.0],
        normal=[0.1, 0.2, 0.9], light_dir=[-0.1, -0.2, -1.0], light_color=[1.0, 1.0, 1.0], intensity=1.0),
+    # The width: at the highlight's peak 1 - ndh^2(1 - a2) cancels to a2 = 10^-4, and n.h is known to some 2^-19. The 1e-7
+    # that Rust adds to pi*a2^2 would make it 4.2 times too dark, far outside.
+    _c(name="the peak of a smooth surface's highlight", metallic=0.0, roughness=0.1, factor=[0.0, 0.0, 0.0, 1.0],
+       normal=[0.0, 0.25, 1.0], light_dir=[0.0, -0.5, -0.9375], light_color=[1.0, 1.0, 1.0], intensity=0.5, span=400),
+    # Roughness 0 (0.04) and all metal: past what an f16 holds, so the shader's own limit is what is blended. Half seen
+    # through, so that no rounding of the blend is near the end of the f16s.
+    _c(name="the peak of a mirror's highlight, held at the largest f16, half seen through", metallic=1.0, roughness=0.0,
+       factor=[1.0, 1.0, 1.0, 0.5], normal=[0.0, 0.25, 1.0], light_dir=[0.0, -0.5, -0.9375], light_color=[1.0, 1.0, 1.0],
+       intensity=1000.0),
 ]
 
 
@@ -623,16 +633,18 @@ def derive():
     for k, case in enumerate(CASES):
         acc = accepted(case)
         ex = exact_centre(case)
+        ex = [x * Decimal(case["factor"][3]) for x in ex[:3]] + ex[3:]                  # blended over nothing
         for ch, ((lo, hi), e) in enumerate(zip(acc, ex)):
             eq = Q(e)
             if not lo <= eq <= hi:
                 problems.append(f"case {k} channel {ch}: exact {float(eq)} outside [{float(lo)}, {float(hi)}]")
             span = (hi - lo) / ulp16(hi)
-            if span > 6:
+            if span > case.get("span", 6):
                 problems.append(f"case {k} channel {ch}: {float(span)} f16 ULPs accepted, too wide")
         for p in ((-1.0, -1.0, 0.5), (1.0, 1.0, 0.5), (-1.0, 1.0, 0.5), (0.0, 0.0, 0.5)):
             for ch, x in enumerate(f32_run(case, p)):
                 lo, hi = acc[ch]
+                x *= case["factor"][3]
                 if not lo <= Q(x) <= hi:
                     problems.append(f"case {k} channel {ch}: a plain f32 run at {p} gives {x}, outside "
                                     f"[{float(lo)}, {float(hi)}]")

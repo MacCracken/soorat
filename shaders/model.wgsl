@@ -5,9 +5,8 @@
 //   metalness and roughness, normal, occlusion, emission), its alpha mode, and surfaces seen from behind.
 // - vs_shadow, vs_shadow_skinned: the same meshes for the shadow map; fs_shadow leaves out what a picture cuts out.
 //
-// The light functions are pbr.wgsl's but for distribution_ggx: pbr.wgsl adds 1e-7 to its denominator, which makes the
-// highlight of a smooth surface thousands of times too dark. The denominator is never 0 here (roughness is at least
-// 0.04), so nothing is added.
+// The light functions are pbr.wgsl's. The GGX denominator is never 0 (roughness is at least 0.04), so nothing is added
+// to it.
 
 const PI: f32 = 3.14159265358979323846;
 const MAX_LIGHTS: u32 = 8u;

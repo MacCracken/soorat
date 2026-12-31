@@ -349,7 +349,7 @@ fn test_ac_balloon() {
     }
     assert_eq(bad, 0, "positions, normals, lookups and colours: the same bits on both paths");
 
-    # The rational products _sr_bl_drat names (Conway and Jones) against a numeric test: every product sin θ·cos φ and
+    # The rational products _sr_circ_drat names (Conway and Jones) against a numeric test: every product sin θ·cos φ and
     # sin θ·sin φ of irrational factors over grids up to 24 × 30 is within 2^-100 of a k/4 exactly when named.
     test_group("balloon_rational_products_are_classified");
     var miss = 0;
@@ -393,7 +393,7 @@ fn test_ac_balloon() {
                             var num = 0;
                             if (adq < lim) { num = 1; }
                             var rq: f64[1];
-                            var nm = _sr_bl_drat(ii, lt, jj, ln, kk, &rq);
+                            var nm = _sr_circ_drat(ii, lt, jj, ln, kk, &rq);
                             named = named + nm;
                             if (nm != num) { miss = miss + 1; }
                             if (nm == 1) {

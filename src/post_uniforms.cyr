@@ -79,6 +79,61 @@ fn SrPostProcessUniforms_with_bloom_intensity(u, intensity) {
     return u;
 }
 
+# ── colour grading (Cyrius only, 2.2.0: ADR 0002 #91) ─────────────────────────────────
+
+# The grading that leaves a picture as it is into out (an SrColorGrading, 32 bytes): contrast and saturation 1, the
+# others 0. A caller sets what it wants of it (each an f32) and hands it to SrPostProcessPipeline_update_grading; the
+# steps, one after the other on the colours a screen gets, 0 to 1, each cut off to that:
+# - brightness: added to each channel;
+# - contrast: how far each is from the middle, 128/255, times this;
+# - saturation: how far each is from the pixel's grey (BT.601), times this: 0 is grey;
+# - vibrance: the same times 1 + this · (1 − how strong the colour is, (max − min) / max): pale colours gain more;
+# - hue_shift: the hue turned by so many degrees, in HSL;
+# - vignette: times 1 − this · d², d the distance from the middle, 1 in the corners.
+# _changes and _encodes are the pipeline's.
+fn SrColorGrading_default(out) {
+    memset(out, 0, 32);
+    store32(out + 4, 0x3F800000);
+    store32(out + 8, 0x3F800000);
+    return out;
+}
+
+# The turn of deg degrees (f32 bits, finite) in sixths of the wheel, from 0 to 6, rounded once.
+#must_use
+fn _sr_grading_sixths(deg): i64 {
+    var t: f64[2];
+    var zero: f64 = 0.0;
+    var sixty: f64 = 60.0;
+    var r: f64 = f32_to(f32_fmod(deg, 0x43B40000));             # exact, with deg's sign
+    t[0] = r;
+    t[1] = 0.0;
+    if (r < zero) { t[1] = 360.0; }
+    return _sr_rq32(&t, 2, sixty, zero);
+}
+
+# What the shader reads of the grading g into out (32 bytes): a number that isn't finite as its neutral one, the hue as
+# sixths of a turn, and whether any of it does something. encodes 1 for a target that stores sRGB.
+fn _sr_grading_fill(g, encodes, out) {
+    SrColorGrading_default(out);
+    var n: u8[32];
+    SrColorGrading_default(&n);
+    var i = 0;
+    var changes = 0;
+    while (i < 6) {
+        var x = load32(g + i * 4) & 0xFFFFFFFF;
+        if ((x & 0x7F800000) != 0x7F800000) {
+            if (i == 4) { x = _sr_grading_sixths(x); }
+            if ((x & 0x7FFFFFFF) == 0) { x = 0; }              # −0 does what 0 does
+            store32(out + i * 4, x);
+            if (x != load32(&n + i * 4)) { changes = 1; }
+        }
+        i = i + 1;
+    }
+    store32(out + 24, changes);
+    store32(out + 28, encodes);
+    return out;
+}
+
 # SSAO uniforms into out (an SrSsaoUniforms, 144 bytes): params (0.5, 0.025, 1, 16) (radius, bias, intensity, sample
 # count), both matrices the identity. Mirrors `impl Default for SsaoUniforms`.
 fn SrSsaoUniforms_default(out) {

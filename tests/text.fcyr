@@ -1,0 +1,78 @@
+# text.fcyr — random and damaged text, drawn with fonts of any shape (src/text.cyr): however the bytes read as UTF-8, no
+# more characters come out than bytes went in, a space is none, and each glyph's part of the atlas is a finite
+# rectangle. The fonts' numbers are any u32: an atlas of no size, glyphs past its end.
+
+include "tests/lib.cyr"
+include "tests/fuzz_lib.cyr"
+
+const _CAP = 1024;
+
+# A u32 for a font: mostly small, else any edge.
+fn number(): i64 {
+    if (fz_below(3) != 0) { return fz_below(64); }
+    return _fz_edge();
+}
+
+# Runs the harness.
+fn main() {
+    var rounds = fz_start(60000);
+    fz_text("The quick brown fox, 0123456789.");
+    fz_text("h\xc3\xa9llo \xe4\xb8\xbb\xe4\xba\xba \xf0\x9f\x98\x80 \xed\x9f\xbf\xee\x80\x80\xf4\x8f\xbf\xbf");
+    fz_text("\xc0\x80\xe0\x80\x80\xed\xa0\x80\xf5\x80\x80\x80\xff\xfe\x80\xbf\xc2\xe1\x80\xf1\x80\x80");
+    fz_text("          ");
+    fz_text("\x01\x7f\n\t ~");
+    var b = alloc(_CAP);
+    var tb = SrTextBatch_new();
+    var white: u8[16];
+    _sr_color_set(&white, 0x3F800000, 0x3F800000, 0x3F800000, 0x3F800000);
+    var bad = 0;
+    var taken = 0;
+    var i = 0;
+    while (i < rounds) {
+        var x = fz_damaged(b, _CAP, 0);
+        var f: SrBitmapFont;
+        f.texture_id = 1;
+        f.glyph_width = number();
+        f.glyph_height = number();
+        f.columns = number();
+        f.atlas_width = number();
+        f.atlas_height = number();
+        f.first_char = fz_below(256);
+        f.glyph_count = number();
+        SrTextBatch_clear(tb);
+        var r = SrTextBatch_draw_text_z(tb, &f, x, FZ_LEN, 0x41200000, 0xC1200000, 0x3F000000, &white, 3);
+        if (r != 1) { bad = bad + 1; }
+        var n = SrTextBatch_len(tb);
+        var letters = 0;
+        var k = 0;
+        while (k < FZ_LEN) {
+            if (load8(x + k) != 32) { letters = letters + 1; }
+            k = k + 1;
+        }
+        if (n > letters || (letters > 0 && n == 0)) { bad = bad + 1; }
+        k = 0;
+        while (k < n) {
+            var s: *SrSprite = as_sprite(load64(load64(tb)) + k * sizeof(SrSprite));
+            var uv = s + offsetof(SrSprite, uv);
+            var j = 0;
+            while (j < 4) {
+                if ((load32(uv + j * 4) & 0x7F800000) == 0x7F800000) { bad = bad + 1; }
+                j = j + 1;
+            }
+            if (s.z_order != 3 || s.texture_id != 1) { bad = bad + 1; }
+            k = k + 1;
+        }
+        fz_hash(load64(load64(tb)), n * sizeof(SrSprite));
+        taken = taken + n;
+        fl_free(x);
+        i = i + 1;
+    }
+    SrTextBatch_drop(tb);
+    return fz_end("text", rounds, taken, bad);
+}
+
+# An address as a typed pointer.
+fn as_sprite(p): *SrSprite { return p; }
+
+var r = main();
+sys_exit_group(r);

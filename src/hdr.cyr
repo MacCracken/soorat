@@ -129,25 +129,30 @@ fn _sr_fullscreen_pipeline(ctx, m, fs, fmt, l0, l1): i64 {
     return _sr_render_pipeline_create(ctx, d, rc);
 }
 
-# The layout of a pass input: a filterable 2D texture at binding 0 and a filtering sampler at 1, and, when with_uniform
-# is 1, a uniform buffer at 2, all for the fragment stage. The layout, or 0.
-fn _sr_input_layout(ctx, with_uniform): i64 {
+# The layout of a pass input: a filterable 2D texture at binding 0 and a filtering sampler at 1, then uniforms uniform
+# buffers from 2 on, all for the fragment stage. The layout, or 0.
+fn _sr_input_layout(ctx, uniforms): i64 {
     var l = gpu_bind_group_layout_new();
     if (l == 0) { return 0; }
     gpu_bgl_texture(l, 0, GPU_STAGE_FRAGMENT, GPU_SAMPLE_FLOAT, GPU_VIEW_2D, 0);
     gpu_bgl_sampler(l, 1, GPU_STAGE_FRAGMENT, GPU_SAMPLER_FILTERING);
-    if (with_uniform == 1) { gpu_bgl_uniform(l, 2, GPU_STAGE_FRAGMENT, 0, 0); }
+    var i = 0;
+    while (i < uniforms) {
+        gpu_bgl_uniform(l, 2 + i, GPU_STAGE_FRAGMENT, 0, 0);
+        i = i + 1;
+    }
     return _sr_layout_create(ctx, l);
 }
 
-# A bind group in layout of the texture view and sampler at bindings 0 and 1, and the uniform buffer ub at 2 unless 0.
-# The group, or 0 when mabda refuses it.
-fn _sr_input_group(ctx, layout, view, sampler, ub): i64 {
+# A bind group in layout of the texture view and sampler at bindings 0 and 1, and the uniform buffers ub at 2 and ub2 at
+# 3, each unless 0. The group, or 0 when mabda refuses it.
+fn _sr_input_group(ctx, layout, view, sampler, ub, ub2): i64 {
     var g = gpu_bind_group_new(layout);
     if (g == 0) { return 0; }
     gpu_bg_texture(g, 0, view);
     gpu_bg_sampler(g, 1, sampler);
     if (ub != 0) { gpu_bg_buffer(g, 2, ub, 0, 0); }
+    if (ub2 != 0) { gpu_bg_buffer(g, 3, ub2, 0, 0); }
     return _sr_group_create(ctx, g);
 }
 
@@ -221,7 +226,7 @@ fn SrBloomPipeline_new(ctx, format): i64 {
 # group (Rust's can't fail: wgpu panics). Mirrors `BloomPipeline::create_bind_group`.
 fn SrBloomPipeline_create_bind_group(p, ctx, input_view, sampler): Result {
     if (load64(p + 32) == 0) { return Err(SR_ERR_PIPELINE); }
-    var g = _sr_input_group(ctx, load64(p + 32), input_view, sampler, load64(p + 24));
+    var g = _sr_input_group(ctx, load64(p + 32), input_view, sampler, load64(p + 24), 0);
     if (g == 0) { return Err(SR_ERR_OTHER); }
     return Ok(g);
 }

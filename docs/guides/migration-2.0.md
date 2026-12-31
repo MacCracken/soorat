@@ -106,7 +106,7 @@ needs no GPU.
 | `serde` | `soorat-serde.cyr` | JSON for `Color` and `WindowConfig` (bayan) |
 | `gltf` | `soorat-gltf.cyr` | the glTF 2.0 loaders (bayan) |
 | `physics-debug` | `soorat-physics-debug.cyr` | collider wireframes (impetus) |
-| `acoustics`, `thermo`, `fluids` | `soorat-acoustics.cyr`, `soorat-thermo.cyr`, `soorat-fluids.cyr` | goonj, ushma, pravash visualisations |
+| `acoustics`, `thermo`, `fluids`, `em` | `soorat-acoustics.cyr`, `soorat-thermo.cyr`, `soorat-fluids.cyr`, `soorat-em.cyr` (2.2.0) | goonj, ushma, pravash, bijli visualisations |
 | the GPU half | `soorat-gpu.cyr` | mabda and chitra: pipelines, textures, shadows, IBL, post-processing, particles, screenshots, `SrWindow` |
 | | `soorat-ranga.cyr`, `soorat-gpu-optics.cyr`, `soorat-gpu-gltf.cyr`, `soorat-screenshot.cyr` | the GPU half with ranga, with optics (the BRDF LUT), with glTF (`load_model`), with selah (screenshot capture and annotation) |
 | `drm` | `soorat-drm.cyr` | agnodrm: card and render-node lists, driver version, connectors, PRIME (off Linux the card and node lists are empty, PRIME is unsupported, and the others are an error) |
@@ -117,7 +117,8 @@ clashed with hisab's. `acoustics` with `fluids` compiles with a warning (both de
 ## 5. What is not carried, or comes later
 
 - **`egui_bridge`**: Cyrius has no egui.
-- **`em_render`** (bijli's visualisations) is not ported yet; bijli ships what it needs since its 2.0.0.
+- **`em_render`** (bijli's visualisations) came in 2.2.0. Everything of it lies on the ground, the simulation's (x, y, z)
+  at the world's (x, z, y): 1.2's arrows, field lines and charges stood upright.
 - **drm's connector and render-node queries** came in 2.1.0 (`sr_list_connectors`, `sr_list_render_nodes`).
 - **The `oracle` module**: 1.2's internal test hooks.
 

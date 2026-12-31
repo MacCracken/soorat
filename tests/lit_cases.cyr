@@ -4,7 +4,7 @@
 
 # The number of cases.
 fn gli_count(): i64 {
-    return 5;
+    return 7;
 }
 
 # Case k into out (16 words of f32 bits, then 8 of f16 bits): metallic, roughness, factor (4), normal (3),
@@ -41,7 +41,7 @@ fn gli_case(k, out) {
     }
     if (k == 1) {
         # metal, smooth
-        # exact value at the centre (r, g, b, a): 0.02531071, 0.01534628, 0.01150971, 1
+        # exact value at the centre (r, g, b, a): 0.02531073, 0.01534629, 0.01150972, 1
         store64(out + 0, 0x3F800000);
         store64(out + 8, 0x3E800000);
         store64(out + 16, 0x3F733333);
@@ -70,7 +70,7 @@ fn gli_case(k, out) {
     }
     if (k == 2) {
         # half metal, very rough
-        # exact value at the centre (r, g, b, a): 0.06180924, 0.1619567, 0.1570428, 1
+        # exact value at the centre (r, g, b, a): 0.06180925, 0.1619567, 0.1570429, 1
         store64(out + 0, 0x3F000000);
         store64(out + 8, 0x3F400000);
         store64(out + 16, 0x3E99999A);
@@ -153,6 +153,64 @@ fn gli_case(k, out) {
         store64(out + 168, 0x3468);
         store64(out + 176, 0x3BFF);
         store64(out + 184, 0x3C01);
+        return out;
+    }
+    if (k == 5) {
+        # the peak of a smooth surface's highlight
+        # exact value at the centre (r, g, b, a): 16.25365, 16.25365, 16.25365, 1
+        store64(out + 0, 0x00000000);
+        store64(out + 8, 0x3DCCCCCD);
+        store64(out + 16, 0x00000000);
+        store64(out + 24, 0x00000000);
+        store64(out + 32, 0x00000000);
+        store64(out + 40, 0x3F800000);
+        store64(out + 48, 0x00000000);
+        store64(out + 56, 0x3E800000);
+        store64(out + 64, 0x3F800000);
+        store64(out + 72, 0x00000000);
+        store64(out + 80, 0xBF000000);
+        store64(out + 88, 0xBF700000);
+        store64(out + 96, 0x3F800000);
+        store64(out + 104, 0x3F800000);
+        store64(out + 112, 0x3F800000);
+        store64(out + 120, 0x3F000000);
+        store64(out + 128, 0x4A01);
+        store64(out + 136, 0x4C1D);
+        store64(out + 144, 0x4A01);
+        store64(out + 152, 0x4C1D);
+        store64(out + 160, 0x4A01);
+        store64(out + 168, 0x4C1D);
+        store64(out + 176, 0x3BFF);
+        store64(out + 184, 0x3C01);
+        return out;
+    }
+    if (k == 6) {
+        # the peak of a mirror's highlight, held at the largest f16, half seen through
+        # exact value at the centre (r, g, b, a): 32752, 32752, 32752, 0.5
+        store64(out + 0, 0x3F800000);
+        store64(out + 8, 0x00000000);
+        store64(out + 16, 0x3F800000);
+        store64(out + 24, 0x3F800000);
+        store64(out + 32, 0x3F800000);
+        store64(out + 40, 0x3F000000);
+        store64(out + 48, 0x00000000);
+        store64(out + 56, 0x3E800000);
+        store64(out + 64, 0x3F800000);
+        store64(out + 72, 0x00000000);
+        store64(out + 80, 0xBF000000);
+        store64(out + 88, 0xBF700000);
+        store64(out + 96, 0x3F800000);
+        store64(out + 104, 0x3F800000);
+        store64(out + 112, 0x3F800000);
+        store64(out + 120, 0x447A0000);
+        store64(out + 128, 0x77FD);
+        store64(out + 136, 0x7801);
+        store64(out + 144, 0x77FD);
+        store64(out + 152, 0x7801);
+        store64(out + 160, 0x77FD);
+        store64(out + 168, 0x7801);
+        store64(out + 176, 0x37FF);
+        store64(out + 184, 0x3801);
         return out;
     }
     return 0;

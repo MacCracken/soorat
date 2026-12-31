@@ -5,6 +5,68 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.2.0] - 2026-12-30
+
+Colour grading in a frame's last step, electromagnetic fields to look at (the last part of Rust 1.2.0 that was missing),
+and a slot for each of a mesh draw's uniforms. Two shaders are put right, which **makes smooth surfaces' highlights
+brighter** in a program that uses `SrMeshPipeline`. No signature and no default changes, and the toolchain and the
+dependency versions are 2.1.0's; bijli 2.1.0 joins them, for the new `em` profile alone.
+
+### Added
+- **Colour grading** (every profile with the GPU half; kiran's request,
+  [archived](docs/development/issues/archived/2026-12-30-colour-grading-in-the-last-step.md)): brightness, contrast,
+  saturation, vibrance, a turn of the hue and dark corners, after the tone map. `SrColorGrading_default(&g)` gives the one
+  that changes nothing; set what you want of its six numbers and call
+  `SrPostProcessPipeline_update_grading(p, ctx, &g)`. It works on the colours a screen gets: into an sRGB target the
+  encoded ones, which the shader reaches by encoding and decoding itself. So a picture on the screen looks as one in
+  memory that ranga has changed. A program that never calls it gets, byte for byte, what it got before. ADR 0002 #91.
+- **The `em` profile** (`dist/soorat-em.cyr`, on bijli 2.1.0; `src/em.cyr`, `src/em_render.cyr`): FDTD field slices as
+  heatmaps (`sr_field_slice_2d_to_mesh`, `_3d_to_mesh`), field lines (`sr_field_lines_to_lines`), point charges
+  (`sr_charges_to_lines`), radiation patterns as balloons (`sr_radiation_pattern_to_mesh`) and vector fields as arrows
+  (`sr_vector_field_to_arrows`). With it all of Rust 1.2.0 that soorat carries is ported: 793 of 912 public items and 470
+  of 502 tests, none deferred.
+  - **Everything lies on the ground:** a point (x, y, z) of the simulation is drawn at (x, z, y). Rust draws the heatmaps
+    and the pattern so, but arrows, lines and charges upright, so that they didn't lie on the heatmap of the same field.
+    Code that comes from Rust sees those three turned (ADR 0002 #12).
+  - Every number is its exact value rounded once, as in the other renderers: 122 golden rows, each also replayed with
+    the fast paths' bounds off.
+- **A slot for each of a draw's uniforms** in `SrMeshPipeline`: `SrMeshPipeline_update_material_at`, `_update_lights_at`
+  and `_update_shadow_pass_at` write one of 64 slots, as `_update_camera_at` does the camera, and
+  `SrMeshPipeline_draw_into_pass_slots` draws with those an `SrDrawSlots` names. So the meshes of one pass can each have
+  their own material, lights and shadow (the 2.0.1 audit's L2). The calls there were use slot 0. ADR 0002 #7.
+- **Fuzz harnesses** for what reads files soorat didn't write: `tests/gltf.fcyr`, `json.fcyr`, `image.fcyr`, `text.fcyr`
+  (`cyrius fuzz`). Three seeds each, 4.5 million damaged inputs in all, found nothing wrong.
+
+### Changed
+- **The highlights of `SrMeshPipeline` are as bright as they should be.** `pbr.wgsl` and `pbr_skinned.wgsl` no longer add
+  1e-7 to the GGX term's denominator, beside which that isn't large on a smooth surface: a highlight's peak was 4,858
+  times too dark at roughness 0.04, 4.2 times at 0.1 and 1.2 % at 0.2. Above that nothing changes to the eye. The peak of
+  a mirror is some 31,000 times its light, so the colour now stops at the largest 16-bit float, 65,504, as in
+  `SrModelPipeline`: an infinity in the HDR target would come out of the tone map as no number at all. A game may have to
+  look at its brightest lights and its bloom again. The two files are no longer Rust 1.2.0's word for word (ADR 0002 #92).
+
+### Fixed
+- Two error bounds in `src/acoustic_render.cyr` (directivity balloons, coupled decays) were written with the wrong
+  exponent: 2^-396 and 2^-376 where the text and the proof say 2^-140 and 2^-120. They decide when a value can't be told
+  from a tie. No result is known to change: all 879 golden rows are as they were.
+
+### Tests, CI
+- **CI runs each platform by itself**: Linux x86_64 (plain and bounds-checked), Linux aarch64 (qemu) and Windows x86_64
+  (wine), every test file on each; before, only the first was run there. The checks, the reference values, the
+  ledgers, the fuzzers and the benches are jobs of their own beside them. No test runs twice any more.
+- **A release** is refused in seconds when the tag, `VERSION`, the changelog and the bundles don't agree. Its program is
+  built and run for each of the three platforms and attached as `soorat-<version>-<platform>`, where one `soorat` for
+  Linux was before; only the last job may write to the repository.
+- `scripts/test_all.sh` runs the suite several files at a time on any of the platforms (20 s on the development machine), and
+  `validate.py` its checks (16 s for 35).
+- The corpus scene `sprite_grid`, waiting since the port, is checked: all 16,384 pixels lie within bounds that Direct3D
+  11.3 publishes for sRGB and for blending (ADR 0003 #7; `scripts/oracle/gen_sprites.py`).
+
+### Performance
+Measured on the development machine, not idle:
+- new: `em/slice_32x32` 148 µs, `em/arrows_8x8x8` 262 µs (0.5 µs an arrow), `em/pattern_32x64` 338 µs, `em/lines_20x50`
+  61 µs.
+
 ## [2.1.2] - 2026-12-30
 
 Six issues that kiran filed while drawing its first levels with soorat

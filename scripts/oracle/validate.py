@@ -17,10 +17,13 @@ declaration in rust-old/src evaluated exactly (`constants_table`). tests/golden/
 scripts/oracle/gen_layout.py. Stdlib only.
 """
 import base64
+import contextlib
+import io
 import json as _json
 import decimal
 import itertools
 import math
+import multiprocessing
 import os
 import re
 import random
@@ -1200,7 +1203,8 @@ def check_mesh():
 def post_reference(fn, ins, outs):
     """The correct outputs of one `post` row: BloomUniforms' texel size the exact 1/width and 1/height rounded once (the
     u32 sides exact; ADR 0003), every other field a copy or a literal; with_bloom_intensity IEEE 754's maximum of the
-    intensity and +0 (−0 gives +0), NaN and ±∞ giving +0."""
+    intensity and +0 (−0 gives +0), NaN and ±∞ giving +0. ColorGrading (Cyrius only, ADR 0002 #91): what the shader reads,
+    the hue the exact remainder of the degrees by 360, over 60, rounded once."""
     rd = Rd(ins)
     if fn == "BloomUniforms::new":
         t, sf, it, w, h = rd.g(), rd.g(), rd.g(), rd.i(), rd.i()
@@ -1227,6 +1231,15 @@ def post_reference(fn, ins, outs):
         vals = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, r32(0.1), 1.0, 1.0, 1.0, 1.0]
     elif fn == "SimParams::default":
         vals = [_rn32_q(_Q(1, 60)), r32(-9.81), r32(0.98), 0.0]   # particle_count 0: its u32 bits are +0's
+    elif fn == "ColorGrading::default":
+        vals = [0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    elif fn == "ColorGrading::uniforms":
+        x, enc = [rd.g() for _ in range(6)], rd.i()
+        plain = [0.0, 1.0, 1.0, 0.0, 0.0, 0.0]
+        x = [v if math.isfinite(v) else p for v, p in zip(x, plain)]
+        x[4] = _rn32_q(_Q(x[4]) % 360 / 60)
+        x = [v + 0.0 for v in x]                               # −0 + 0 is +0
+        vals = x + [from_bits(1 if x != plain else 0), from_bits(enc)]    # two u32s, by their bits
     else:
         raise ValueError(f"post: {fn}: no reference")
     return f"v:{len(vals)} " + " ".join(_gt(v) for v in vals)
@@ -1260,6 +1273,27 @@ def post_extra():
     for e, m, what in ((2.0, 1, "Rust's postprocess_uniforms_aces"), (1.0, 0, "Reinhard"), (0.5, 1, "ACES, half exposure"),
                        (math.inf, 0, "an infinite exposure copied")):
         rows.append(("PostProcessUniforms::new", f"{_gt(e)} i:{m}", "v:4", f"{EMITTED}{what}"))
+    rows.append(("ColorGrading::default", "-", "v:8", f"{EMITTED}the grading that changes nothing"))
+    for x, enc, what in (
+            ((0, 1, 1, 0, 0, 0), 0, "neutral: nothing changes"), ((0, 1, 1, 0, 0, 0), 1, "neutral, an sRGB target"),
+            ((0.25, 1.5, 0.5, -0.5, 90, 0.75), 0, "all six: the hue 1.5 sixths of a turn"),
+            ((-0.0, 1, 1, -0.0, -0.0, -0.0), 0, "−0 is neutral, and +0 for the shader"),
+            ((math.nan, math.nan, math.inf, -math.inf, math.inf, math.nan), 1, "not finite: the neutral ones"),
+            ((0, 1, 1, 0, math.nan, 0.5), 0, "only the vignette"), ((0, 1, 1, 0, 720, 0), 0, "two whole turns: none"),
+            ((0, 1, 1, 0, -360, 0), 0, "a whole turn back: none"), ((0, 1, 1, 0, -90, 0), 0, "a quarter back: 4.5"),
+            ((0, 1, 1, 0, from_bits(0x80000001), 0), 0, "the least turn back: 6 after rounding"),
+            ((0, 1, 1, 0, from_bits(1), 0), 0, "the least turn: 0 after rounding"),
+            ((0, 1, 1, 0, from_bits(0x7F7FFFFF), 0), 0, "f32::MAX degrees, the exact remainder"),
+            ((0, 1, 1, 0, from_bits(0xFF7FFFFF), 0), 0, "f32::MIN degrees"),
+            ((0, 1, 1, 0, from_bits(0x43B3FFFF), 0), 0, "an ulp below a whole turn"),
+            ((0, 1, 1, 0, from_bits(0xC3B40001), 0), 0, "an ulp past a whole turn back"),
+            ((0, from_bits(0x3F800001), 1, 0, 0, 0), 0, "an ulp of contrast is a change")):
+        rows.append(("ColorGrading::uniforms", " ".join(_gt(float(v)) for v in x) + f" i:{enc}", "v:8", f"{EMITTED}{what}"))
+    rng = random.Random(0x91)
+    for _ in range(40):
+        deg = r32(rng.uniform(-1, 1) * 10.0 ** rng.randrange(-3, 8))
+        rows.append(("ColorGrading::uniforms", " ".join(_gt(v) for v in (0.0, 1.0, 1.0, 0.0, deg, 0.0)) + " i:0", "v:8",
+                     f"{EMITTED}a seeded turn"))
     rows.append(("SsaoUniforms::default", "-", "v:36", f"{EMITTED}the default SSAO (radius ½, 16 samples)"))
     rows.append(("GpuParticle::default", "-", "v:12", f"{EMITTED}the default particle (alive, white, size 0.1)"))
     rows.append(("SimParams::default", "-", "v:4", f"{EMITTED}the default step: 1/60 rounded once, −9.81, 0.98, no count"))
@@ -7744,10 +7778,12 @@ def _c4(r, g, b, a):
 def m5_core_reference(fn, ins, outs):
     """The correct outputs of one `acoustic`, `thermo` or `fluid` row (built here, tokens and all)."""
     red, green, white = _c4("1", "0", "0", "1"), _c4("0", "1", "0", "1"), _c4("1", "1", "1", "1")
-    if fn in ("acoustic_heat_map", "thermal_heat_map", "fluid_heat_map"):
+    if fn in ("acoustic_heat_map", "thermal_heat_map", "fluid_heat_map", "em_heat_map"):
         return "v:4 " + " ".join(_gt(x) for x in _ref_heat_map(g_values(ins)[0]))
     if fn == "AcousticVisParams::default":
         return f"e:AcousticColorMode.Pressure {_c4('0.392', '0.584', '0.929', '1.0')} {_gt(_lit32('1.0'))}"
+    if fn == "EmVisParams::default":
+        return f"e:EmColorMode.Magnitude {_c4('0.392', '0.584', '0.929', '1.0')} {_gt(_lit32('1.0'))}"
     if fn == "DecayCurveParams::default":
         head = " ".join(_gt(_lit32(x)) for x in ("0", "0", "0", "3.0", "-60.0", "1.0", "1.0"))
         return f"v:3 {head} i:100 {green} {red}"
@@ -9263,6 +9299,546 @@ def check_thermo():
     return bad
 
 
+# ── em (2.2.0, D7) ───────────────────────────────────────────────────────────────────────────────────────────────
+# bijli's values are inputs (f64; a charge's f32), the casts, the f32 steps and soorat's sub-calls the functions' own
+# steps, π exact; each output is its exact value rounded once. The simulation's (x, y, z) is drawn at (x, z, y) (ADR 0002
+# #12). Slices: a cell's edges origin + i·spacing (_th_edges), its colour of |v| or v over the slice's largest. Field
+# lines: the points narrowed, a piece's colour of the exact magnitude/largest. Charges: circle_ref with the radius
+# magnitude · size_scale exact. The balloon and the arrows: below.
+
+_EM_TIE = 320                                            # digits past which a value is taken to be the tie it is at
+
+
+def em_round(val, zero_neg=False):
+    """RN32 of the real number val(digits) → (Fraction, error), its digits raised until both ends round alike; at _EM_TIE
+    digits the midpoint, or the zero, between them is taken to be the value (−0 when zero_neg)."""
+    digits = 40
+    while True:
+        v, e = val(digits)
+        if e == 0:
+            return _rn32_q(v) if v != 0 else (-0.0 if zero_neg else 0.0)
+        lo, hi = v - e, v + e
+        if lo > 0 or hi < 0:
+            a, b = _rn32_q(lo), _rn32_q(hi)
+            if bits(a) == bits(b):
+                return a
+            if digits >= _EM_TIE:
+                return a if bits(a) & 1 == 0 else b
+        elif digits >= _EM_TIE:
+            return -0.0 if zero_neg else 0.0
+        digits *= 2
+
+
+def em_product(factors, digits):
+    """Π of factors, each a Fraction or (t, which) for sin (0) or cos (1) of 2πt, as (value, error)."""
+    v, top = _Q(1), _Q(1)
+    for f in factors:
+        if isinstance(f, tuple):
+            x = _trig_exact(*f)
+            if x is None:
+                s, c, e = _sc2pi(f[0], digits)
+                x = s if f[1] == 0 else c
+            else:
+                e = _Q(0)
+        else:
+            x, e = f, _Q(0)
+        v *= x
+        top *= abs(x) + e
+    return v, top - abs(v)
+
+
+def em_sum(terms, digits):
+    """Σ of products (em_product's factor lists) as (value, error)."""
+    parts = [em_product(t, digits) for t in terms]
+    return sum(p[0] for p in parts), sum(p[1] for p in parts)
+
+
+def em_nearest(angles, j, lon):
+    """The index of the finite angle nearest 2πj/lon round the circle, the first of equally near ones, or None."""
+    best = None
+    fin = [abs(a) for a in angles if math.isfinite(a)]
+    if not fin:
+        return None
+    digits = _EM_TIE + 60 + max(0, int(math.log10(max(fin))) if max(fin) > 1 else 0)
+    two_pi = 2 * _Q(_dec_pi_at(digits))
+    phi = two_pi * _Q(j, lon)
+    near = _Q(1, 10 ** (_EM_TIE + 20))                      # below any difference of two f64
+    dist = {}
+    for i, a in enumerate(angles):
+        if not math.isfinite(a):
+            continue
+        if a not in dist:
+            d = (_Q(a) - phi) % two_pi
+            dist[a] = min(d, two_pi - d)
+        if best is None or dist[a] < dist[angles[best]] - near:
+            best = i
+    return best
+
+
+def em_heat(gain, ti):
+    """The heat map of T = gain · sin(2π·ti), gain a Fraction in [0, 1]."""
+    s = _trig_exact(ti, 0)
+    if gain == 0 or s is not None:
+        return heat_exact((gain * (s or 0), 0))
+    q = None
+    for digits in (60, _EM_TIE):
+        t4, e = em_product([4 * gain, (ti, 0)], digits)
+        q = round(t4)
+        if abs(t4 - q) > e:
+            break
+    else:
+        return heat_exact((_Q(q, 4), 0))                 # on a band's edge
+    band = math.floor(t4)
+    up = lambda c: em_round(lambda d: em_sum([[4 * gain, (ti, 0)], [_Q(-c)]], d))
+    down = lambda c: em_round(lambda d: em_sum([[-4 * gain, (ti, 0)], [_Q(c)]], d))
+    return [[0.0, up(0), 1.0, 1.0], [0.0, 1.0, down(2), 1.0], [up(2), 1.0, 0.0, 1.0], [1.0, down(4), 0.0, 1.0]][band]
+
+
+def em_balloon_exact(angles, gains, max_gain, center, base, scale, lat, lon):
+    """radiation_pattern_to_mesh: vertex (i, j) at θ = π·i/lat and φ = 2π·j/lon is center + d·(base + g·sin θ·scale), d =
+    (sin θ cos φ, cos θ, sin θ sin φ), g the nearest angle's gain over the largest, 0 to 1. A coordinate is c + D·base +
+    D·sin θ·g·scale, evaluated to as many digits as its rounding takes."""
+    if lat < 2 or lon < 3 or not angles:
+        return [], []
+    lat, lon = min(lat, 1024), min(lon, 1024)
+    top = max_gain
+    if not (math.isfinite(top) and top > 0):
+        fin = [g for g in gains if math.isfinite(g)]
+        top = max(fin) if fin and max(fin) > 0 else 1.0
+    col = []
+    for j in range(lon + 1):
+        k = em_nearest(angles, j, lon)
+        g = gains[k] if k is not None and k < len(gains) and math.isfinite(gains[k]) else 0.0
+        col.append(min(max(_Q(g) / _Q(top), _Q(0)), _Q(1)))
+    vs = []
+    for i in range(lat + 1):
+        ti = _Q(i, 2 * lat)
+        for j in range(lon + 1):
+            tj, g = _Q(j, lon), col[j]
+            nrm = [_prod_ref(_Q(1), _bl_factors(ti, tj, k)) for k in range(3)]
+            pos = []
+            for k in range(3):
+                fs = _bl_factors(ti, tj, k)
+                d40 = em_product(fs, 40)[0]
+                ex = [_trig_exact(*f) for f in fs]
+                dneg = _bl_zero_sign(ti, tj, k) if any(e == 0 for e in ex) else (1 if d40 < 0 else 0)
+                dzero = any(e == 0 for e in ex)
+                s40 = em_product([(ti, 0)], 40)[0]
+                c = center[k]
+                if not _finite(c, base, scale):          # IEEE 754 on stand-ins of the factors' signs
+                    ds = (-1.0 if dneg else 1.0) * (0.0 if dzero else 1.0)
+                    pos.append(r32(c + ds * (base + (0.0 if g * s40 == 0 else 1.0) * scale)))
+                    continue
+                if dzero or (base == 0 and (scale == 0 or g * s40 == 0)):      # a zero radius or direction: exact zeros
+                    r = _zadd(_z(base), _zmul(_z(scale), (g * _Q(s40), 0)))
+                    pos.append(_out(_zadd(_z(c), (_Q(0), dneg ^ r[1]))))
+                    continue
+                zn = dneg == 1 and c == 0 and math.copysign(1.0, c) < 0
+                pos.append(em_round(lambda d: em_sum([[_Q(c)], fs + [_Q(base)], fs + [(ti, 0), g * _Q(scale)]], d), zn))
+            vs.append(vtx(pos, nrm, (_rn32_q(_Q(j, lon)), _rn32_q(_Q(i, lat))), em_heat(g, ti)))
+    return vs, lattice(lat, lon)
+
+
+def em_basis_f64(n, refx):
+    """normal_to_basis in f64, in its order: for the signs of its zeros."""
+    f = (1.0, 0.0, 0.0) if refx else (0.0, 1.0, 0.0)
+
+    def cross_unit(a, b):
+        c = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+        ln = math.sqrt(c[0] * c[0] + c[1] * c[1] + c[2] * c[2])
+        return [x / ln for x in c]
+    r = cross_unit(n, f)
+    return r, cross_unit(r, n)
+
+
+def em_arrows_exact(dims, vecs, org, sp, mm, scale):
+    """vector_field_to_arrows, from the definition: u = v/|v|, length t·scale with t = min(|v|/largest, 1), the head h =
+    0.2f32 of it: back = tip − u·head, its ends back ± right·head and back + up·head, right = u × ref and up = right × u
+    normalized (ref +Y, or +X where |u.y| ≥ 0.99f32). Each coordinate is a rational plus k/√s terms (squares of lengths
+    under the roots), rounded once by exact signs (_sgn_rad)."""
+    nx, ny, nz = dims
+    n = nx * ny * nz
+    if n == 0 or n > len(vecs):
+        return []
+    norm = lambda v: sum(_Q(x) ** 2 for x in v)
+    dot = lambda a, b: sum(x * y for x, y in zip(a, b))
+    cross = lambda a, b: [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+    if math.isfinite(mm) and mm > 0:
+        M2 = _Q(mm) ** 2
+    else:
+        fin = [norm(v) for v in vecs[:n] if _finite(*v)]
+        M2 = max(fin) if fin else _Q(0)
+    M2 = max(M2, _Q(EPS32) ** 2)
+    h, S = _Q(F32_0_2), scale
+    out = []
+    o = [org[0], org[2], org[1]]
+    for iz in range(nz):
+        for iy in range(ny):
+            for ix in range(nx):
+                raw = vecs[(iz * ny + iy) * nx + ix]
+                if not _finite(*raw):
+                    continue
+                v = [raw[0], raw[2], raw[1]]
+                q = [_Q(x) for x in v]
+                N = norm(v)
+                if N < _Q(EPS32) ** 2:
+                    continue
+                t2 = min(N / M2, _Q(1))                   # t²
+                col = _fl_heat(N / M2, N >= M2)
+                refx = q[1] ** 2 >= _Q_0_99 ** 2 * N
+                r = cross(q, [_Q(1), _Q(0), _Q(0)] if refx else [_Q(0), _Q(1), _Q(0)])
+                w = cross(r, q)
+                k = [ix, iz, iy]
+                big = max(abs(x) for x in v)
+                m, e = math.frexp(big)
+                uf = [math.ldexp(x, -e) for x in v]
+                ln = math.sqrt(sum(x * x for x in uf))
+                uf = [x / ln for x in uf]
+                rf, wf = em_basis_f64(uf, refx)
+                pts = [[], [], [], [], []]
+                for a in range(3):
+                    basef = o[a] + k[a] * sp
+                    tf = 1.0 * S                          # stands for the length: its sign, zero or infinity
+                    hf = tf * F32_0_2
+                    chain = [basef, basef + uf[a] * tf]
+                    bk = chain[1] - uf[a] * hf
+                    chain += [bk + rf[a] * hf, bk - rf[a] * hf, bk + wf[a] * hf]
+                    if not _finite(o[a], sp, S):
+                        for p, x in zip(pts, chain):
+                            p.append(r32(x))
+                        continue
+                    B, sq = _Q(o[a]) + k[a] * _Q(sp), _Q(S)
+                    pts[0].append(_rn32_q(B) if B != 0 else r32(basef if (o[a] == 0 and k[a] * sp == 0) else 0.0))
+                    still = o[a] == 0 and k[a] * sp == 0
+                    # u·len = v·S·√(t²/N); a head term q̂·h·S·t = q·h·S·√(t²/|q|²)
+                    along = lambda f: (q[a] * sq * f * t2 / N, t2 / N) if q[a] * sq != 0 else None
+                    side = lambda x, f: (x[a] * sq * f * t2 / dot(x, x), t2 / dot(x, x)) if x[a] * sq != 0 else None
+                    for z, terms in enumerate(([along(1)], [along(1 - h), side(r, h)], [along(1 - h), side(r, -h)],
+                                               [along(1 - h), side(w, h)]), 1):
+                        terms = [x for x in terms if x is not None]
+                        if not terms:
+                            pts[z].append(_rn32_q(B) if B != 0 else r32(chain[z] if still else 0.0))
+                            continue
+                        pts[z].append(_rn32_by_sign(lambda mid: _sgn_rad(B - mid, terms)))
+                for a, b in ((0, 1), (1, 2), (1, 3), (1, 4)):
+                    out += pts[a] + col + pts[b] + col
+    return out
+
+
+def em_slice_exact(nx, ny, cells, org, sp, y, mode, alpha):
+    """A layer's heatmap: Magnitude the heat map of |v|/largest, Signed signed_exact of v/largest (signed_t_z)."""
+    fin = [v for v in cells if math.isfinite(v)]
+    mn, mx = (min(fin), max(fin)) if fin else (0.0, 0.0)
+    vs, idx = [], []
+    for iy in range(ny):
+        z0, z1 = _th_edges(org[1], iy, sp)
+        v0, v1 = _rn32_q(_Q(iy, ny)), _rn32_q(_Q(iy + 1, ny))
+        for ix in range(nx):
+            v = cells[iy * nx + ix]
+            col = (signed_exact(signed_t_z(v, mn, mx)) if mode == 1 else heat_exact(signed_t_z(abs(v), mn, mx))[0:3])
+            x0, x1 = _th_edges(org[0], ix, sp)
+            u0, u1 = _rn32_q(_Q(ix, nx)), _rn32_q(_Q(ix + 1, nx))
+            b = len(vs)
+            for pos, uv in (((x0, y, z0), (u0, v0)), ((x1, y, z0), (u1, v0)), ((x1, y, z1), (u1, v1)),
+                            ((x0, y, z1), (u0, v1))):
+                vs.append(list(pos) + [0.0, 1.0, 0.0] + list(uv) + list(col) + [alpha])
+            idx += [b + i for i in (0, 3, 2, 0, 2, 1)]
+    return vs, idx
+
+
+def em_lines_exact(lines):
+    """field_lines_to_lines: each piece in the heat map of its first point's magnitude over the largest finite one."""
+    fin = [m for _, ms in lines for m in ms if math.isfinite(m)]
+    top = max(fin) if fin and max(fin) > 0 else None
+    out = []
+    for pts, ms in lines:
+        p32 = [[r32(p[0]), r32(p[2]), r32(p[1])] for p in pts]
+        for k in range(len(pts) - 1):
+            if not _finite(*p32[k], *p32[k + 1]):
+                continue
+            m = ms[k] if k < len(ms) else 0.0
+            if top is None:
+                t = 0.0
+            else:
+                t = _zdiv(_z(m), (_Q(top), 0)) if math.isfinite(m) else m
+            col = heat_exact(t)
+            out += p32[k] + col + p32[k + 1] + col
+    return out
+
+
+def em_charges_exact(charges, scale, segments):
+    """charges_to_lines: a wire sphere each, red or (0.2, 0.3, 1), radius magnitude · scale exactly, at least 0.01f32."""
+    out = []
+    n = min(max(segments, 4), 1024)
+    for x, y, z, q, m in charges:
+        r = m * scale                                     # exact in f64: two f32
+        r = r if r > r32(0.01) else r32(0.01)
+        col = [1.0, 0.0, 0.0, 1.0] if q >= 0 else [r32(0.2), r32(0.3), 1.0, 1.0]
+        out += circle_ref((x, z, y), r, n, col, True)
+    return out
+
+
+def em_render_reference(fn, ins, outs):
+    """The correct outputs of one `em_render` row (ADR 0003), as a fresh token list."""
+    rd = Rd(ins)
+    if fn == "field_slice_2d_to_mesh":
+        nx, ny = rd.i(), rd.i()
+        vals = rd.fs()
+        org, sp, y, mode, alpha = [rd.f(), rd.f()], rd.f(), rd.g(), rd.i(), rd.g()
+        if nx * ny == 0 or nx * ny > len(vals):
+            return seq_tokens([], [])
+        vs, idx = em_slice_exact(nx, ny, vals[:nx * ny], org, sp, y, mode, alpha)
+        return seq_tokens(flat(vs), idx)
+    if fn == "field_slice_3d_to_mesh":
+        nx, ny, nz = rd.i(), rd.i(), rd.i()
+        vals = rd.fs()
+        org, sp = [rd.f(), rd.f(), rd.f()], rd.f()
+        z, y, mode, alpha = rd.i(), rd.g(), rd.i(), rd.g()
+        if nx * ny * nz == 0 or nx * ny * nz > len(vals) or not 0 <= z < nz:
+            return seq_tokens([], [])
+        vs, idx = em_slice_exact(nx, ny, vals[z * nx * ny:(z + 1) * nx * ny], org, sp, y, mode, alpha)
+        return seq_tokens(flat(vs), idx)
+    if fn == "field_lines_to_lines":
+        lines = []
+        for _ in range(rd.i()):
+            p = rd.fs()
+            lines.append(([p[k:k + 3] for k in range(0, len(p), 3)], rd.fs()))
+        return seq_tokens(em_lines_exact(lines))
+    if fn == "charges_to_lines":
+        c = rd.gs()
+        return seq_tokens(em_charges_exact([c[k:k + 5] for k in range(0, len(c), 5)], rd.g(), rd.i()))
+    if fn == "radiation_pattern_to_mesh":
+        vs, idx = em_balloon_exact(rd.fs(), rd.fs(), rd.f(), rd.gs(), rd.g(), rd.g(), rd.i(), rd.i())
+        return seq_tokens(flat(vs), idx)
+    if fn == "vector_field_to_arrows":
+        dims = [rd.i(), rd.i(), rd.i()]
+        v = rd.fs()
+        vecs = [v[k:k + 3] for k in range(0, len(v), 3)]
+        return seq_tokens(em_arrows_exact(dims, vecs, [rd.f(), rd.f(), rd.f()], rd.f(), rd.f(), rd.g()))
+    raise KeyError(fn)
+
+
+def _em_slice_row(dims, vals, org, sp, what, z=0, y=0.0, mode=0, alpha=1.0):
+    toks = [f"i:{d}" for d in dims] + [f"v:{len(vals)}"] + [_f64t(v) for v in vals] + [_f64t(x) for x in org] + [_f64t(sp)]
+    toks += ([f"i:{z}"] if len(dims) == 3 else []) + [_gt(y), f"i:{mode}", _gt(alpha)]
+    return (f"field_slice_{len(dims)}d_to_mesh", " ".join(toks), "v:0 v:0", f"{EMITTED}{what}")
+
+
+def _em_lines_row(lines, what):
+    toks = [f"i:{len(lines)}"]
+    for pts, ms in lines:
+        toks += [f"v:{3 * len(pts)}"] + [_f64t(c) for p in pts for c in p] + [f"v:{len(ms)}"] + [_f64t(m) for m in ms]
+    return ("field_lines_to_lines", " ".join(toks), "v:0", f"{EMITTED}{what}")
+
+
+def _em_charges_row(charges, scale, segments, what):
+    toks = [f"v:{5 * len(charges)}"] + [_gt(r32(c)) for q in charges for c in q] + [_gt(r32(scale)), f"i:{segments}"]
+    return ("charges_to_lines", " ".join(toks), "v:0", f"{EMITTED}{what}")
+
+
+def _em_balloon_row(angles, gains, top, what, center=(0.0, 0.0, 0.0), base=1.0, scale=1.0, lat=4, lon=8):
+    toks = [f"v:{len(angles)}"] + [_f64t(a) for a in angles] + [f"v:{len(gains)}"] + [_f64t(g) for g in gains]
+    toks += [_f64t(top), "v:3"] + [_gt(r32(c)) for c in center] + [_gt(r32(base)), _gt(r32(scale)), f"i:{lat}", f"i:{lon}"]
+    return ("radiation_pattern_to_mesh", " ".join(toks), "v:0 v:0", f"{EMITTED}{what}")
+
+
+def _em_arrows_row(dims, vecs, what, org=(0.0, 0.0, 0.0), sp=1.0, mm=0.0, scale=1.0):
+    toks = [f"i:{d}" for d in dims] + [f"v:{3 * len(vecs)}"] + [_f64t(c) for v in vecs for c in v]
+    toks += [_f64t(x) for x in org] + [_f64t(sp), _f64t(mm), _gt(r32(scale))]
+    return ("vector_field_to_arrows", " ".join(toks), "v:0", f"{EMITTED}{what}")
+
+
+def em_render_extra():
+    """The `em_render` rows (all emitted, ADR 0003: the module is new at 2.2.0): the inputs of Rust's tests, seeded
+    spreads, and hand-built ties, zeros, limits and extremes."""
+    nan, inf, pi = math.nan, math.inf, math.pi
+    nz = -0.0
+    rng = random.Random(0xE3)
+    u = lambda a=1.0: rng.uniform(-a, a)
+    rows = [
+        _em_slice_row([2, 2], [nan, -1.0, inf, 1.0], (0.0, 0.0), 1.0, "Rust's field_slice_winding_and_non_finite"),
+        _em_slice_row([2, 2], [nan, -1.0, inf, 1.0], (0.0, 0.0), 1.0, "the same, Signed", mode=1),
+        _em_slice_row([2, 1], [-1.0, 1.0], (0.0, 0.0), 1.0, "Rust's magnitude_mode_uses_absolute_value"),
+        _em_slice_row([0, 0], [], (0.0, 0.0), 1.0, "Rust's field_slice_2d_empty"),
+        _em_slice_row([3, 3], [0.0, 0.5, 0.3, 1.0], (0.0, 0.0), 1.0, "Rust's field_slice_2d_mismatched_dimensions"),
+        _em_slice_row([2, 2], [-1.0, 0.0, 0.0, 1.0], (0.0, 0.0), 0.5, "Rust's field_slice_2d_signed_mode", y=1.0, mode=1),
+        _em_slice_row([3, 2], [0.25, 0.5, 0.75, 1.0, -0.25, -0.75], (-1.5, 2.25), 0.1, "the bands' edges", alpha=0.5),
+        _em_slice_row([4, 1], [nz, 1e-300, -1e-300, 1.0], (0.0, 0.0), 1.0, "−0, and values that round to ±0", mode=1),
+        _em_slice_row([4, 1], [nz, 1e-300, -1e-300, 1.0], (0.0, 0.0), 1.0, "−0 and tiny values by magnitude"),
+        _em_slice_row([2, 1], [1e-17, -2e-17], (0.0, 0.0), 1.0, "a largest below f64::EPSILON: no colour"),
+        _em_slice_row([3, 1], [1.7e308, -1.7e308, 1e300], (1e308, -1e308), 1e307, "at the end of f64's range", mode=1),
+        _em_slice_row([2, 2], [1.0, 2.0, 3.0, 4.0], (nan, 0.0), inf, "an origin that is NaN, an infinite spacing"),
+        _em_slice_row([2, 2, 2], [0.0] * 8, (0.0, 0.0, 0.0), 1.0, "Rust's field_slice_3d_basic"),
+        _em_slice_row([2, 2, 2], [1.0] * 8, (0.0, 0.0, 0.0), 1.0, "Rust's field_slice_3d_out_of_bounds", z=5),
+        _em_slice_row([2, 2, 2], [1.0] * 7, (0.0, 0.0, 0.0), 1.0, "a value short", z=1),
+        _em_slice_row([3, 2, 3], [float(k) for k in range(18)], (0.5, -0.5, 9.0), 0.25,
+                      "layer 1 of 3, normalized over itself, at y_pos whatever its own height", z=1, y=3.0),
+    ]
+    for mode in (0, 1):
+        for _ in range(4):
+            nx, ny = rng.randrange(1, 7), rng.randrange(1, 7)
+            rows.append(_em_slice_row([nx, ny], [u(3.0) for _ in range(nx * ny)], (u(9.0), u(9.0)), abs(u()), "seeded",
+                                      y=r32(u()), mode=mode))
+        rows.append(_em_slice_row([4, 3, 2], [u(1e-9) for _ in range(24)], (u(9.0), u(9.0), u(9.0)), 0.125,
+                                  "seeded, a weak field", z=mode, mode=mode))
+    line = lambda m: ([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], [m, m])
+    rows += [
+        _em_lines_row([], "Rust's field_lines_empty"),
+        _em_lines_row([line(1.0), line(10.0)], "Rust's field_lines_share_one_normalization"),
+        _em_lines_row([([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.5, 0.0]], [1.0, 0.8, 0.5])], "Rust's field_lines_single"),
+        _em_lines_row([([[0.0, 0.0, 0.0]], [1.0])], "Rust's field_lines_too_short"),
+        _em_lines_row([([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]], [0.5])], "fewer magnitudes than points"),
+        _em_lines_row([([[1.0, 2.0, 3.0], [4.0, 5.0, nan], [7.0, 8.0, 9.0], [1e300, 0.0, 0.0], [1.0, 1.0, 1.0],
+                         [0.1, 0.2, 0.3]], [1.0, 1.0, 1.0, 1.0, 0.25, 1.0])], "points that aren't finite in f32"),
+        _em_lines_row([([[0.0, 0.0, float(k)] for k in range(9)], [nan, inf, -inf, -1.0, nz, 0.5, 1.0, 2.0])],
+                      "magnitudes NaN, ±∞, negative and −0: the largest is 2"),
+        _em_lines_row([([[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]], [-1.0, -2.0]), ([], [])], "no magnitude above 0"),
+        _em_lines_row([([[0.0, 0.0, 0.0], [1.0, 1.0, 1.0], [2.0, 1.0, 1.0]], [1e-20, 3e-20])], "a weak field, 10^-20"),
+        _em_lines_row([([[0.0, 0.0, 0.0]] * 4, [5e-324, 1e-323, 2e-323])], "subnormal magnitudes: ¼ and ½ exactly"),
+        _em_lines_row([([[0.0, 0.0, 0.0]] * 5, [1.7e308, 4.25e307, 8.5e307, 1.7e308])], "magnitudes past 10^307"),
+        _em_lines_row([([[u(5.0) for _ in range(3)] for _ in range(20)], [abs(u(7.0)) for _ in range(20)]),
+                       ([[u(5.0) for _ in range(3)] for _ in range(12)], [abs(u(2.0)) for _ in range(12)])], "seeded"),
+    ]
+    # Magnitudes whose heat-map channel lies within f64's reach of an f32 midpoint: 4t = mid(1 ± 2^-54).
+    for top in (0.7, 3.0, 5.9e-3):
+        ms = []
+        for t in (_Q(1, 5), _Q(3, 10), _Q(3, 5), _Q(9, 10)):
+            ch = _rn32_q(4 * t)
+            mid = (_Q(ch) + _Q(_next32(ch, 1))) / 2
+            f = float(mid / 4 * _Q(top))
+            ms += [f, math.nextafter(f, 0.0), math.nextafter(f, 1.0)]
+        rows.append(_em_lines_row([([[float(k), 0.0, 0.0] for k in range(len(ms) + 2)], ms + [top])],
+                                  f"channels beside f32 midpoints, the largest {top}"))
+    rows += [
+        _em_charges_row([], 1.0, 4294967295, "Rust's charges_clamp_segments and charges_empty"),
+        _em_charges_row([(0.0, 0.0, 0.0, 1.0, 1.0), (2.0, 0.0, 0.0, -1.0, 1.0)], 0.5, 8, "Rust's charges_positive_negative"),
+        _em_charges_row([(1.0, 2.0, 3.0, 0.0, 0.1), (1.0, 2.0, 3.0, -0.0, 0.1), (4.0, 5.0, 6.0, nan, 0.3)], 0.1, 3,
+                        "charges ±0 (red) and NaN (blue); 3 segments are 4; a radius of 0.1f32 · 0.1f32"),
+        _em_charges_row([(0.0, 1.0, -1.0, 1.0, nan), (0.0, 1.0, -1.0, 1.0, 0.0), (0.0, 1.0, -1.0, 1.0, -5.0)], 1.0, 5,
+                        "magnitudes NaN, 0 and negative: 0.01"),
+        _em_charges_row([(0.0, 1.0, -1.0, -1.0, 3e38)], 1e10, 4, "a radius past f32's range: ∞, and the centre's own 0s"),
+        _em_charges_row([(u(3.0), u(3.0), u(3.0), u(), abs(u())) for _ in range(5)], 0.37, 12, "seeded"),
+    ]
+    q4 = [0.0, pi / 2, pi, 3 * pi / 2]
+    rows += [
+        _em_balloon_row(q4, [0.0, 0.0, 0.0, 1.0], 1.0, "Rust's radiation_pattern_uses_azimuth_with_wraparound"),
+        _em_balloon_row([0.0, 3.0], [4.0, 2.0], 0.0, "Rust's radiation_pattern_bad_max_gain_is_measured", lat=2, lon=3),
+        _em_balloon_row([], [], 0.0, "Rust's radiation_pattern_empty", lon=6),
+        _em_balloon_row([0.0, pi / 2, pi], [1.0, 0.5, 0.2], 1.0, "Rust's radiation_pattern_basic", base=0.5, scale=2.0,
+                        lon=6),
+        _em_balloon_row([0.0], [1.0], 1.0, "Rust's radiation_pattern_min_segments", lat=1, lon=2),
+        _em_balloon_row([0.5, -0.5, 6.0], [1.0, 0.25, 0.5], 1.0, "φ = 0 as near to 0.5 as to −0.5: the first", lon=5),
+        _em_balloon_row([-0.5, 0.5], [0.25, 1.0], 1.0, "the same two the other way round", lon=5),
+        _em_balloon_row([pi + 0.25, pi - 0.25, -pi - 0.25, -pi + 0.25], [0.2, 0.4, 0.6, 0.8], 1.0,
+                        "beside half a turn: near ties that π's rounding decides", lon=4),
+        _em_balloon_row([1.0, -1.0], [0.3, 0.9], 1.0, "φ = 0 and half a turn, both as near to ±1", lon=8),
+        _em_balloon_row([1e22, -1e22, 1e300, 5e-324], [0.1, 0.4, 0.7, 1.0], 1.0, "angles of many turns", lon=9),
+        _em_balloon_row([1.5e308, 3.0], [1.0, 0.25], 1.0, "an angle past 2^1000", lat=2, lon=3),
+        _em_balloon_row([9.7e-247, -3.9e-249, 5e-324, 1e-323], [0.2, 0.4, 0.6, 0.8], 1.0,
+                        "angles next to 0, each at its own distance", lat=2, lon=3),
+        _em_balloon_row([1e-323, 5e-324, -5e-324, 2.0], [0.2, 0.4, 0.6, 0.8], 1.0, "the smallest there are", lat=2, lon=3),
+        _em_balloon_row([0.0, 2.0, 4.0], [2.0 ** -122 * (1 + 2.0 ** -24), 3 * 2.0 ** -152, 2.0 ** -140], 1.0,
+                        "gains whose colour is next to none: ties in f32's smallest numbers", lat=2, lon=3),
+        _em_balloon_row([0.0, 2.0, 4.0], [2.0 ** -122 * 1.2345678901, 7.7e-38, 1.1e-44], 0.7,
+                        "gains as small, off the middle too", lat=4, lon=3),
+        _em_balloon_row([pi, -pi], [0.25, 1.0], 1.0, "f64's π and −π, beside half a turn from φ = 0 and 2π: the first",
+                        lat=2, lon=6),
+        _em_balloon_row([0.0], [2.0 ** -126], 1.0, "sin 60° · sin 60° = ¾ of base is a midpoint, which next to no gain leaves",
+                        base=1.0 + 3 * 2.0 ** -23, scale=2.0 ** -23, lat=3, lon=6),
+        _em_balloon_row([nan, inf, 1.0, -inf], [9.0, 9.0, 0.5, 9.0], 1.0, "angles that aren't finite don't count"),
+        _em_balloon_row([nan, inf], [1.0, 1.0], 1.0, "no finite angle: the bare sphere"),
+        _em_balloon_row([0.0, 2.0, 4.0], [0.5, nan], inf, "a gain that is NaN, one that is missing, an infinite largest"),
+        _em_balloon_row([0.0, 2.0, 4.0], [-1.0, -2.0, -3.0], nan, "no gain above 0"),
+        _em_balloon_row([0.0, 2.0, 4.0], [5.0, 1e300, 1e-300], 2.0, "gains past the largest, and next to nothing"),
+        _em_balloon_row(q4, [1.0, 0.25, 0.5, 0.75], 1.0, "sin² 45° = ½ exactly, and the bands' edges", lat=4),
+        _em_balloon_row([0.0], [0.5], 1.0, "sin 45° · ½ and sin 30° · ½ = ¼", lat=12, lon=4),
+        _em_balloon_row([0.0], [1.0], 1.0, "1 + 2^-24·sin² 45°·2 is a midpoint: ties to even", center=(0.0, 1.0, 0.0),
+                        base=0.0, scale=2.0 ** -23, lat=4, lon=4),
+        _em_balloon_row([0.0], [1.0], 1.0, "the radius −1 + sin θ: exactly 0 at the equator, from −0 too",
+                        center=(-0.0, 0.0, -0.0), base=-1.0, scale=1.0, lat=4, lon=6),
+        _em_balloon_row([0.0, 3.0], [1.0, 0.5], 1.0, "no radius at all, about −0", center=(-0.0, -0.0, -0.0), base=0.0,
+                        scale=0.0, lat=3, lon=3),
+        _em_balloon_row([0.0, 3.0], [1.0, 0.5], 1.0, "an infinite scale", center=(1.0, 2.0, 3.0), scale=inf, lat=3, lon=4),
+        _em_balloon_row([0.0, 3.0], [1.0, 0.0], 1.0, "a NaN base, an infinite centre", center=(inf, 2.0, nan), base=nan,
+                        lat=2, lon=4),
+        _em_balloon_row([0.0, 3.0], [1.0, 0.5], 1.0, "an infinite centre", center=(inf, 2.0, -inf), lat=2, lon=4),
+    ]
+    for k in range(6):
+        n = rng.randrange(2, 40)
+        rows.append(_em_balloon_row([u(7.0) for _ in range(n)], [abs(u(4.0)) for _ in range(n)], [0.0, 4.0][k % 2],
+                                    "seeded", center=(u(5.0), u(5.0), u(5.0)), base=abs(u()), scale=u(3.0),
+                                    lat=rng.randrange(2, 9), lon=rng.randrange(3, 13)))
+    rows.append(_em_balloon_row([2 * pi * k / 16 for k in range(16)], [abs(math.cos(2 * pi * k / 16)) for k in range(16)],
+                                1.0, "a dipole's sixteen angles under 32 columns: every other one half way between two",
+                                lat=6, lon=32))
+    s2 = math.sqrt(2.0)
+    rows += [
+        _em_arrows_row([0, 0, 0], [], "Rust's vector_field_empty"),
+        _em_arrows_row([1, 1, 1], [(100.0, 0.0, 0.0)], "Rust's arrows_bounded_when_max_magnitude_is_stale", scale=2.0),
+        _em_arrows_row([2, 2, 1], [(1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0), (1.0, 1.0, 0.0)],
+                       "Rust's vector_field_basic", mm=s2),
+        _em_arrows_row([2, 1, 1], [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0)], "Rust's vector_field_zero_vectors_skipped", mm=1.0),
+        _em_arrows_row([3, 1, 1], [(nan, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, nan, 0.0)], "Rust's vector_field_nan_magnitude",
+                       mm=1.0),
+        _em_arrows_row([3, 3, 3], [(1.0, 0.0, 0.0)] * 26, "a vector short: nothing"),
+        _em_arrows_row([2, 2, 2], [(float(k), 1.0, 2.0) for k in range(8)], "the grid's axes: z is the height",
+                       org=(10.0, 20.0, 30.0), sp=0.5, scale=0.4),
+        _em_arrows_row([1, 1, 1], [(1.0, 2.0, 2.0)], "|v| = 3: every root of the tip a rational", scale=3.0),
+        _em_arrows_row([4, 1, 1], [(0.25, 0.0, 0.0), (0.5, 0.0, 0.0), (0.75, 0.0, 0.0), (1.0, 0.0, 0.0)], "the bands' edges"),
+        _em_arrows_row([3, 1, 1], [(3.0, 0.0, 4.0), (0.0, 3.0, 4.0), (10.0, 0.0, 0.0)], "|v| half of the largest: exactly"),
+        _em_arrows_row([2, 1, 1], [(2.0 ** -23, 0.0, 0.0), (math.nextafter(2.0 ** -23, 0.0), 0.0, 0.0)],
+                       "f32::EPSILON long is drawn, an ulp shorter isn't"),
+        _em_arrows_row([1, 1, 1], [(1e-8, 1e-8, 1e-8)], "shorter than that: nothing", mm=1e-8),
+        _em_arrows_row([2, 1, 1], [(1.0, 1.0, 1.0), (math.nextafter(1.0, 0.0), 1.0, 1.0)],
+                       "a stored largest of √3 rounded up: neither reaches it", mm=math.sqrt(3.0)),
+        _em_arrows_row([3, 1, 1], [(1.0, 1.0, 1.0), (1.0, -1.0, 1.0), (-1.0, 1.0, math.nextafter(1.0, 2.0))],
+                       "three lengths an ulp of f64 apart, or equal, the largest measured"),
+        _em_arrows_row([2, 1, 1], [(1.0, 0.0, 0.0), (1.5e308, -1.5e308, 1.5e308)], "|v| past f64's range"),
+        _em_arrows_row([2, 1, 1], [(1.0, 0.0, 0.0), (1e300, 1.0, 1e-300)], "components 600 orders apart"),
+        _em_arrows_row([1, 1, 1], [(1.0, 0.0, 0.0)], "a stored largest of 1.7·10^308: next to no length", mm=1.7e308),
+        _em_arrows_row([1, 1, 1], [(0.3, -0.7, 0.2)], "a scale of 0", scale=0.0, org=(-0.0, -0.0, -0.0), sp=-0.0),
+        _em_arrows_row([1, 1, 1], [(-0.0, 0.0, 3.0)], "straight up, from −0", org=(-0.0, -0.0, -0.0)),
+        _em_arrows_row([1, 1, 1], [(0.0, -0.0, -3.0)], "straight down, a negative scale", scale=-1.0),
+        _em_arrows_row([2, 1, 1], [(1.0, 0.0, 0.0), (-1.0, 0.0, 0.0)], "tips exactly at 0", org=(-1.0, 0.0, 0.0), sp=2.0),
+        _em_arrows_row([1, 1, 1], [(3.0, 4.0, 0.0)], "tip 1 + 2^-24·3/5·…: beside a midpoint", org=(1.0, 1.0, 1.0),
+                       scale=2.0 ** -24 * 5 / 3, mm=5.0),
+        _em_arrows_row([1, 1, 1], [(1.0, 0.0, 0.0)], "tip 1 + 2^-24, a midpoint exactly, the arms' beside others",
+                       org=(1.0, 1.0, 1.0), scale=2.0 ** -24),
+        _em_arrows_row([1, 1, 1], [(3.0, 0.0, 4.0)], "a midpoint of the origin's and an arrow of 10^-30",
+                       org=(1.0 + 2.0 ** -24, 1.0 + 2.0 ** -24, 1.0 + 2.0 ** -24), scale=1e-30),
+        _em_arrows_row([2, 1, 1], [(1.0, 1.0, 1.0)] * 2, "an infinite spacing", sp=inf),
+        _em_arrows_row([1, 1, 1], [(1.0, 1.0, 0.0)], "an infinite scale, a NaN origin", scale=inf, org=(0.0, nan, 0.0)),
+        _em_arrows_row([2, 1, 1], [(1.0, 1.0, 0.0)] * 2, "bases past f64's range that cancel", org=(-1.7e308, 0.0, 0.0),
+                       sp=1.7e308),
+    ]
+    # Vectors about 8.1° from the vertical: |v.y| = 0.99f32·|v| exactly is (√(1 − c²), c, 0), irrational; beside it.
+    c = float(_Q_0_99)
+    s = math.sqrt(1.0 - c * c)
+    near = [(s, 0.0, c), (math.nextafter(s, 0.0), 0.0, c), (math.nextafter(s, 1.0), 0.0, c), (0.0, s, -c)]
+    rows.append(_em_arrows_row([4, 1, 1], near, "beside the angle where the head's reference axis changes"))
+    for k in range(10):
+        d = [rng.randrange(1, 4) for _ in range(3)]
+        n = d[0] * d[1] * d[2]
+        big = 10.0 ** rng.randrange(-5, 6)
+        vecs = [(u(big), u(big), u(big)) for _ in range(n)]
+        top = max(math.sqrt(sum(x * x for x in v)) for v in vecs)
+        rows.append(_em_arrows_row(d, vecs, "seeded", org=(u(9.0), u(9.0), u(9.0)), sp=abs(u()), mm=[0.0, top, top / 2][k % 3],
+                                   scale=u(2.0)))
+    return rows
+
+
+def check_em():
+    """Re-derives every `em` and `em_render` row (class A); returns the rows that differ."""
+    bad = rederive_module("em", "each heat-map colour and default at its exact value "
+                          "(scripts/oracle/validate.py's m5_core_reference)", m5_core_reference,
+                          [("EmVisParams::default", "-", "e:x", f"{EMITTED}the defaults")] + m5_heat_extra("em", "em_heat_map"))
+    bad += rederive_module("em_render", "each output at its exact value rounded once "
+                           "(scripts/oracle/validate.py's em_render_reference: bijli's values exact, the casts, the f32 "
+                           "steps and soorat's sub-calls the functions' own steps, 2π exact)",
+                           em_render_reference, em_render_extra())
+    return bad
+
+
 # ── fluid (M5 part d) ─────────────────────────────────────────────────────────────────────────────────────────────
 
 def particle_color(p, mode, base, mv, md, mp, f32):
@@ -9882,35 +10458,30 @@ def check_constants():
     return bad
 
 
+CHECKS = [(check_constants,), (check_math,), (check_color,), (check_lod,),
+          (check_mesh,), (check_post,), (check_window,), (check_color_optics,),
+          (check_json,), (check_text,), (check_render_graph,), (check_lights,),
+          (check_tables_ref,), (check_sprite,), (check_debug, "debug",), (check_debug, "debug_collider",),
+          (check_primitives,), (check_viz,), (check_terrain,), (check_env,),
+          (check_pbr,), (check_shadow,), (check_gltf,), (check_animation,),
+          (check_acoustic,), (check_thermo,), (check_em,), (check_fluid,)]
+
+
+def run_check(k):
+    """Check k's failure count and what it printed."""
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        n = CHECKS[k][0](*CHECKS[k][1:])
+    return n, out.getvalue()
+
+
 def main():
-    failures = 0
-    failures += check_constants()
-    failures += check_math()
-    failures += check_color()
-    failures += check_lod()
-    failures += check_mesh()
-    failures += check_post()
-    failures += check_window()
-    failures += check_color_optics()
-    failures += check_json()
-    failures += check_text()
-    failures += check_render_graph()
-    failures += check_lights()
-    failures += check_tables_ref()
-    failures += check_sprite()
-    failures += check_debug("debug")
-    failures += check_debug("debug_collider")
-    failures += check_primitives()
-    failures += check_viz()
-    failures += check_terrain()
-    failures += check_env()
-    failures += check_pbr()
-    failures += check_shadow()
-    failures += check_gltf()
-    failures += check_animation()
-    failures += check_acoustic()
-    failures += check_thermo()
-    failures += check_fluid()
+    # Each check reads and writes its own files only: all at once, one process each, the results in order.
+    with multiprocessing.get_context("fork").Pool(min(4, os.cpu_count() or 1)) as pool:
+        failures = 0
+        for n, text in pool.imap(run_check, range(len(CHECKS))):
+            print(text, end="", flush=True)
+            failures += n
     print("validate:", "ok" if failures == 0 else f"{failures} failure(s)")
     return 1 if failures else 0
 

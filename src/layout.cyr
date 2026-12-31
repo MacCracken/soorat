@@ -20,6 +20,11 @@ struct SrGpuParticle { position: SrV4; velocity: SrV4; color: SrV4; }
 struct SrSimParams { delta_time: f32; gravity_y: f32; damping: f32; particle_count: u32; }
 # Rust `postprocess::PostProcessUniforms`: 16 bytes.
 struct SrPostProcessUniforms { params: SrV4; }
+# `ColorGrading`, Cyrius only (ADR 0002 #91): 32 bytes.
+struct SrColorGrading {
+    brightness: f32; contrast: f32; saturation: f32; vibrance: f32; hue_shift: f32; vignette: f32; _changes: u32;
+    _encodes: u32;
+}
 # Rust `animation::JointUniforms`: 8208 bytes.
 struct SrJointUniforms {
     joint_count: SrV4; joints_0: SrM4; joints_1: SrM4; joints_2: SrM4; joints_3: SrM4; joints_4: SrM4; joints_5: SrM4;

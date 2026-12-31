@@ -1151,3 +1151,132 @@ fn _sr_mp_root5(a, q): i64 {
     }
     return _sr_bn_free(s);
 }
+
+# ── a rational number and up to two square roots (goonj's portals, bijli's arrows) ──────────────────
+# The exact sign of c + k1/√s1 + k2/√s2, each a big, and _sr_dl_round's comparator on it (src/shadow_math.cyr), which
+# rounds such a number once. _sr_rt_oom is 1 when the last sign couldn't be decided (an allocation failed), _sr_rt_fail
+# 1 once any coordinate failed so since its caller cleared it.
+var _sr_rt_oom = 0;
+var _sr_rt_fail = 0;
+
+# The sign of c + k/√s (bigs, s > 0; k 0 for none): one squaring where the signs differ (0, and _sr_rt_oom 1, when an
+# allocation fails).
+#must_use
+fn _sr_rt_sgn1(c, k, s): i64 {
+    _sr_rt_oom = 0;
+    var sc = _sr_sp_bsign(c);
+    if (k == 0) { return sc; }
+    var sk = _sr_sp_bsign(k);
+    if (sk == 0) { return sc; }
+    if (sc == 0 || sc == sk) { return sk; }
+    var c2 = _sr_bn_mul(c, c);
+    var k2 = _sr_bn_mul(k, k);
+    var sg = 0;
+    _sr_rt_oom = 1;                                  # until the sign is known
+    if (c2 != 0 && k2 != 0) {
+        var cs = _sr_bn_mul(c2, s);
+        if (cs != 0) {
+            var d = _sr_bn_add(cs, k2, 1);
+            if (d != 0) {
+                sg = sc * _sr_sp_bsign(d);
+                _sr_rt_oom = 0;
+            }
+            _sr_bn_free(d);
+        }
+        _sr_bn_free(cs);
+    }
+    _sr_bn_free3(c2, k2, 0);
+    return sg;
+}
+
+# The sign of c + k1/√s1 + k2/√s2 (k2 0 for none): u = c + k1/√s1 by one squaring; where u and k2 differ in sign,
+# sign(u)·sign(u² − k2²/s2), that being P + Q·√s1 after clearing s1·s2: P = c²s1s2 + k1²s2 − k2²s1, Q = 2c·k1·s2.
+#must_use
+fn _sr_rt_sgn(c, k1, s1, k2, s2): i64 {
+    if (k1 == 0) { return _sr_rt_sgn1(c, k2, s2); }
+    var su = _sr_rt_sgn1(c, k1, s1);
+    var uo = _sr_rt_oom;                             # su itself unknown (an allocation failed)
+    if (k2 == 0) { return su; }
+    var sy = _sr_sp_bsign(k2);
+    if (sy == 0) { return su; }
+    if (su == 0) { return sy; }
+    if (su == sy) { return su; }
+    var c2 = _sr_bn_mul(c, c);
+    var a1 = 0;
+    if (c2 != 0) { a1 = _sr_bn_mul(c2, s1); }
+    var pa = 0;
+    if (a1 != 0) { pa = _sr_bn_mul(a1, s2); }
+    var k12 = _sr_bn_mul(k1, k1);
+    var pb = 0;
+    if (k12 != 0) { pb = _sr_bn_mul(k12, s2); }
+    var k22 = _sr_bn_mul(k2, k2);
+    var pc = 0;
+    if (k22 != 0) { pc = _sr_bn_mul(k22, s1); }
+    var sg = 0;
+    var known = 0;
+    if (pa != 0 && pb != 0 && pc != 0) {
+        var p1 = _sr_bn_add(pa, pb, 0);
+        var pp = 0;
+        if (p1 != 0) { pp = _sr_bn_add(p1, pc, 1); }
+        var ck = _sr_bn_mul(c, k1);
+        var q1 = 0;
+        if (ck != 0) { q1 = _sr_bn_mul(ck, s2); }
+        var qq = 0;
+        if (q1 != 0) { qq = _sr_bn_ldexp(q1, 1); }
+        var qs = 0;
+        if (qq != 0) { qs = _sr_bn_mul(qq, s1); }
+        if (pp != 0 && qs != 0) {
+            sg = su * _sr_rt_sgn1(pp, qs, s1);
+            known = 1 - _sr_rt_oom;
+        }
+        _sr_bn_free3(p1, pp, ck);
+        _sr_bn_free3(q1, qq, qs);
+    }
+    _sr_rt_oom = 0;
+    if (known == 0 || uo == 1) { _sr_rt_oom = 1; }
+    _sr_bn_free3(c2, a1, pa);
+    _sr_bn_free3(k12, pb, k22);
+    _sr_bn_free(pc);
+    return sg;
+}
+
+# _sr_dl_round's comparator: the sign of (rational part − m) + k1/√s1 + k2/√s2 (ctx: m, an f64, then the bigs c, k1, s1,
+# k2 and s2; a k of 0 for none).
+#must_use
+fn _sr_rt_cmp(ctx): i64 {
+    var m: f64 = load64(ctx);
+    var bm = _sr_bn_f64(m);
+    var cm = 0;
+    if (bm != 0) { cm = _sr_bn_add(load64(ctx + 8), bm, 1); }
+    var sg = 0;
+    if (cm == 0) { _sr_rt_fail = 1; }
+    if (cm != 0) {
+        sg = _sr_rt_sgn(cm, load64(ctx + 16), load64(ctx + 24), load64(ctx + 32), load64(ctx + 40));
+        if (_sr_rt_oom == 1) { _sr_rt_fail = 1; }
+    }
+    _sr_bn_free3(bm, cm, 0);
+    return sg;
+}
+
+# The big a·b·c (f64 factors), or 0.
+fn _sr_bn_prod3(a: f64, b: f64, c: f64): i64 {
+    var x = _sr_bn_f64(a);
+    var y = _sr_bn_f64(b);
+    var z = _sr_bn_f64(c);
+    var r = 0;
+    if (x != 0 && y != 0 && z != 0) {
+        var xy = _sr_bn_mul(x, y);
+        if (xy != 0) { r = _sr_bn_mul(xy, z); }
+        _sr_bn_free(xy);
+    }
+    _sr_bn_free3(x, y, z);
+    return r;
+}
+
+# x + y, freeing both (bigs; 0 when either is 0).
+fn _sr_bn_addf(x, y): i64 {
+    var r = 0;
+    if (x != 0 && y != 0) { r = _sr_bn_add(x, y, 0); }
+    _sr_bn_free3(x, y, 0);
+    return r;
+}

@@ -2546,7 +2546,7 @@ the direction from `src/debug_geom.cyr`'s angle data and primitives' `_sr_trig_p
 rounds each position from f64 within a bound, else from big numbers (`_sr_bl_posx`: r exactly from the gains, d exactly
 where rational, else a triple-double within 2^-140). A product of irrational factors is rational only where it is
 (sin(θ+φ) + sin(θ−φ))/2 or (cos(θ−φ) − cos(θ+φ))/2 with two of Niven's cosines or the pentagon pair cos 36° − cos 72° =
-½ (Conway and Jones), always a k/4; `_sr_bl_drat` names those from the angles' integers, so c + ¾·r or c + ¼·r on an
+½ (Conway and Jones), always a k/4; `_sr_circ_drat` names those from the angles' integers, so c + ¾·r or c + ¼·r on an
 f32 midpoint rounds to even. A unit test checks the classification against a numeric one for every product over grids
 up to 24 × 30. The lookup takes θ̃ = acos(c̃) in f64 within eθ (2δc/√(1 − |c|), or √(8(1 − |c| + δc)) near the poles),
 decided when every other azimuth is farther by 2eθ; else it compares pairwise against m by the exact sign of P² −

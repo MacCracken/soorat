@@ -61,6 +61,31 @@ fn _lp_PostProcessUniforms(out): i64 {
     return 1;
 }
 
+# Measures `SrColorGrading`.
+fn _lp_ColorGrading(out): i64 {
+    var t: SrColorGrading;
+    var base = &t;
+    memset(base, 0, sizeof(SrColorGrading));
+    t.brightness = _lp_mk(1);
+    t.contrast = _lp_mk(2);
+    t.saturation = _lp_mk(3);
+    t.vibrance = _lp_mk(4);
+    t.hue_shift = _lp_mk(5);
+    t.vignette = _lp_mk(6);
+    t._changes = 1006;
+    t._encodes = 1007;
+    store64(out, sizeof(SrColorGrading));
+    store64(out + 8, _lp_find(base, sizeof(SrColorGrading), _lp_mk(1)));
+    store64(out + 16, _lp_find(base, sizeof(SrColorGrading), _lp_mk(2)));
+    store64(out + 24, _lp_find(base, sizeof(SrColorGrading), _lp_mk(3)));
+    store64(out + 32, _lp_find(base, sizeof(SrColorGrading), _lp_mk(4)));
+    store64(out + 40, _lp_find(base, sizeof(SrColorGrading), _lp_mk(5)));
+    store64(out + 48, _lp_find(base, sizeof(SrColorGrading), _lp_mk(6)));
+    store64(out + 56, _lp_find(base, sizeof(SrColorGrading), 1006));
+    store64(out + 64, _lp_find(base, sizeof(SrColorGrading), 1007));
+    return 8;
+}
+
 # Measures `SrJointUniforms`.
 fn _lp_JointUniforms(out): i64 {
     var t: SrJointUniforms;
@@ -348,6 +373,7 @@ fn _lp_measure(fp, fl, out): i64 {
     if (_lp_name_is(fp, fl, "layout::GpuParticle") == 1) { return _lp_GpuParticle(out); }
     if (_lp_name_is(fp, fl, "layout::SimParams") == 1) { return _lp_SimParams(out); }
     if (_lp_name_is(fp, fl, "layout::PostProcessUniforms") == 1) { return _lp_PostProcessUniforms(out); }
+    if (_lp_name_is(fp, fl, "layout::ColorGrading") == 1) { return _lp_ColorGrading(out); }
     if (_lp_name_is(fp, fl, "layout::JointUniforms") == 1) { return _lp_JointUniforms(out); }
     if (_lp_name_is(fp, fl, "layout::BloomUniforms") == 1) { return _lp_BloomUniforms(out); }
     if (_lp_name_is(fp, fl, "layout::LineVertex") == 1) { return _lp_LineVertex(out); }

@@ -213,132 +213,6 @@ fn _sr_ac_pt(x: f64, y: f64, z: f64, out) {
 # at 128, w at 136–152, ρ's kind at 160 (0 radical, 1 rational), υ's at 168 (0: 1/√(RN), 1: 1/(ε√R), 2: 1/ε²), R·N
 # at 176; then the comparator's context from 184: m, the rational part, k1, s1, k2, s2 (bigs; k 0 for none).
 
-# Allocation failures in a portal's exact path: _sr_po_oom is 1 when the last sign couldn't be decided (an allocation
-# failed), _sr_po_fail 1 once any coordinate of the current sr_portal_to_lines call failed so (it then returns 0).
-var _sr_po_oom = 0;
-var _sr_po_fail = 0;
-
-# The sign of c + k/√s (bigs, s > 0; k 0 for none): one squaring where the signs differ (0, and _sr_po_oom 1, when an
-# allocation fails).
-#must_use
-fn _sr_po_sgn1(c, k, s): i64 {
-    _sr_po_oom = 0;
-    var sc = _sr_sp_bsign(c);
-    if (k == 0) { return sc; }
-    var sk = _sr_sp_bsign(k);
-    if (sk == 0) { return sc; }
-    if (sc == 0 || sc == sk) { return sk; }
-    var c2 = _sr_bn_mul(c, c);
-    var k2 = _sr_bn_mul(k, k);
-    var sg = 0;
-    _sr_po_oom = 1;                                  # until the sign is known
-    if (c2 != 0 && k2 != 0) {
-        var cs = _sr_bn_mul(c2, s);
-        if (cs != 0) {
-            var d = _sr_bn_add(cs, k2, 1);
-            if (d != 0) {
-                sg = sc * _sr_sp_bsign(d);
-                _sr_po_oom = 0;
-            }
-            _sr_bn_free(d);
-        }
-        _sr_bn_free(cs);
-    }
-    _sr_bn_free3(c2, k2, 0);
-    return sg;
-}
-
-# The sign of c + k1/√s1 + k2/√s2 (k2 0 for none): u = c + k1/√s1 by one squaring; where u and k2 differ in sign,
-# sign(u)·sign(u² − k2²/s2), that being P + Q·√s1 after clearing s1·s2: P = c²s1s2 + k1²s2 − k2²s1, Q = 2c·k1·s2.
-#must_use
-fn _sr_po_sgn(c, k1, s1, k2, s2): i64 {
-    if (k1 == 0) { return _sr_po_sgn1(c, k2, s2); }
-    var su = _sr_po_sgn1(c, k1, s1);
-    var uo = _sr_po_oom;                             # su itself unknown (an allocation failed)
-    if (k2 == 0) { return su; }
-    var sy = _sr_sp_bsign(k2);
-    if (sy == 0) { return su; }
-    if (su == 0) { return sy; }
-    if (su == sy) { return su; }
-    var c2 = _sr_bn_mul(c, c);
-    var a1 = 0;
-    if (c2 != 0) { a1 = _sr_bn_mul(c2, s1); }
-    var pa = 0;
-    if (a1 != 0) { pa = _sr_bn_mul(a1, s2); }
-    var k12 = _sr_bn_mul(k1, k1);
-    var pb = 0;
-    if (k12 != 0) { pb = _sr_bn_mul(k12, s2); }
-    var k22 = _sr_bn_mul(k2, k2);
-    var pc = 0;
-    if (k22 != 0) { pc = _sr_bn_mul(k22, s1); }
-    var sg = 0;
-    var known = 0;
-    if (pa != 0 && pb != 0 && pc != 0) {
-        var p1 = _sr_bn_add(pa, pb, 0);
-        var pp = 0;
-        if (p1 != 0) { pp = _sr_bn_add(p1, pc, 1); }
-        var ck = _sr_bn_mul(c, k1);
-        var q1 = 0;
-        if (ck != 0) { q1 = _sr_bn_mul(ck, s2); }
-        var qq = 0;
-        if (q1 != 0) { qq = _sr_bn_ldexp(q1, 1); }
-        var qs = 0;
-        if (qq != 0) { qs = _sr_bn_mul(qq, s1); }
-        if (pp != 0 && qs != 0) {
-            sg = su * _sr_po_sgn1(pp, qs, s1);
-            known = 1 - _sr_po_oom;
-        }
-        _sr_bn_free3(p1, pp, ck);
-        _sr_bn_free3(q1, qq, qs);
-    }
-    _sr_po_oom = 0;
-    if (known == 0 || uo == 1) { _sr_po_oom = 1; }
-    _sr_bn_free3(c2, a1, pa);
-    _sr_bn_free3(k12, pb, k22);
-    _sr_bn_free(pc);
-    return sg;
-}
-
-# _sr_dl_round's comparator: the sign of (rational part − m) + k1/√s1 + k2/√s2 (context from pd + 184).
-#must_use
-fn _sr_po_cmp(ctx): i64 {
-    var m: f64 = load64(ctx);
-    var bm = _sr_bn_f64(m);
-    var cm = 0;
-    if (bm != 0) { cm = _sr_bn_add(load64(ctx + 8), bm, 1); }
-    var sg = 0;
-    if (cm == 0) { _sr_po_fail = 1; }
-    if (cm != 0) {
-        sg = _sr_po_sgn(cm, load64(ctx + 16), load64(ctx + 24), load64(ctx + 32), load64(ctx + 40));
-        if (_sr_po_oom == 1) { _sr_po_fail = 1; }
-    }
-    _sr_bn_free3(bm, cm, 0);
-    return sg;
-}
-
-# The big a·b·c (f64 factors), or 0.
-fn _sr_po_prod(a: f64, b: f64, c: f64): i64 {
-    var x = _sr_bn_f64(a);
-    var y = _sr_bn_f64(b);
-    var z = _sr_bn_f64(c);
-    var r = 0;
-    if (x != 0 && y != 0 && z != 0) {
-        var xy = _sr_bn_mul(x, y);
-        if (xy != 0) { r = _sr_bn_mul(xy, z); }
-        _sr_bn_free(xy);
-    }
-    _sr_bn_free3(x, y, z);
-    return r;
-}
-
-# x + y, freeing both (bigs; 0 when either is 0).
-fn _sr_po_addf(x, y): i64 {
-    var r = 0;
-    if (x != 0 && y != 0) { r = _sr_bn_add(x, y, 0); }
-    _sr_bn_free3(x, y, 0);
-    return r;
-}
-
 # Builds pd's bigs: R, N, w = r × n, ρ's and υ's kinds (exact comparisons with ε² and ε⁴), R·N. 1, or 0 when an
 # allocation fails.
 fn _sr_po_build(pd): i64 {
@@ -350,8 +224,8 @@ fn _sr_po_build(pd): i64 {
     while (k < 3) {
         var rk: f64 = load64(pd + 56 + k * 8);
         var nk: f64 = load64(pd + 32 + k * 8);
-        rr = _sr_po_addf(rr, _sr_po_prod(rk, rk, one));
-        nn = _sr_po_addf(nn, _sr_po_prod(nk, nk, one));
+        rr = _sr_bn_addf(rr, _sr_bn_prod3(rk, rk, one));
+        nn = _sr_bn_addf(nn, _sr_bn_prod3(nk, nk, one));
         k = k + 1;
     }
     store64(pd + 120, rr);
@@ -365,7 +239,7 @@ fn _sr_po_build(pd): i64 {
         var nj: f64 = load64(pd + 32 + j * 8);
         var nl: f64 = load64(pd + 32 + l * 8);
         var m1: f64 = zero - one;
-        store64(pd + 136 + k * 8, _sr_po_addf(_sr_po_prod(rj, nl, one), _sr_po_prod(rl, nj, m1)));
+        store64(pd + 136 + k * 8, _sr_bn_addf(_sr_bn_prod3(rj, nl, one), _sr_bn_prod3(rl, nj, m1)));
         k = k + 1;
     }
     var rn = 0;
@@ -436,7 +310,7 @@ fn _sr_po_arm_ok(p: f64, n: f64, ln: f64, hs: f64, nl: f64, tx: f64, nh: f64, bk
 # arm's (sign a). x is Rust's order in f64 and mag its terms' magnitudes; zt 1 when x is exact (a corner whose two terms
 # are zeros, an arm with no radical term and exact steps), IEEE 754's zero included. With finite inputs (pd's fast flag;
 # ε's floors are continuous, so f64 deciding one differently moves x by less than its bound) x lies within 2^-48 of mag
-# plus |x| of the value, so 4 times that deciding one nonzero f32 gives it; else _sr_dl_round on _sr_po_cmp, a zero
+# plus |x| of the value, so 4 times that deciding one nonzero f32 gives it; else _sr_dl_round on _sr_rt_cmp, a zero
 # there taking the exact value's sign or, when exact, a cancellation's +0 (a zero of zeros has zt 1). A non-finite input
 # (pd's fast flag 2): x itself, Rust's operations in f64 being exact there (a finite coordinate is then p plus zeros).
 #must_use
@@ -454,7 +328,7 @@ fn _sr_po_coord(pd, kind, i, a, b, x: f64, mag: f64, zt): i64 {
     if (fast == 1 && (r & 0x7FFFFFFF) != 0 && f32_from(xl) == r && f32_from(xh) == r) { return r; }
     if (load64(pd) == 0) { _sr_po_build(pd); }
     if (load64(pd) != 1) {                           # its bigs couldn't be built: the estimate, and the failure
-        _sr_po_fail = 1;
+        _sr_rt_fail = 1;
         return r;
     }
     var p: f64 = load64(pd + 8 + i * 8);
@@ -467,7 +341,7 @@ fn _sr_po_coord(pd, kind, i, a, b, x: f64, mag: f64, zt): i64 {
     var one: f64 = 1.0;
     var sa: f64 = f64_from(a);
     # Each big is checked before it is used: a 0 (an allocation failed) is not passed on, nor read as an absent term
-    # (2.0.0 dereferenced it: the 2.0.1 audit's L4); _sr_po_addf gives 0 when either term is 0.
+    # (2.0.0 dereferenced it: the 2.0.1 audit's L4); _sr_bn_addf gives 0 when either term is 0.
     var bad = 0;
     var cb = _sr_bn_f64(p);
     var k1 = 0;
@@ -475,17 +349,17 @@ fn _sr_po_coord(pd, kind, i, a, b, x: f64, mag: f64, zt): i64 {
     var s1 = load64(pd + 120);
     var s2 = 0;
     if (kind == 0) {
-        var rk = _sr_po_prod(rv, hw, sa);
+        var rk = _sr_bn_prod3(rv, hw, sa);
         if (rk == 0) {
             bad = 1;
         } elif (load64(pd + 160) == 1) {
-            cb = _sr_po_addf(cb, _sr_bn_ldexp(rk, 23));
+            cb = _sr_bn_addf(cb, _sr_bn_ldexp(rk, 23));
             _sr_bn_free(rk);
         } else {
             k1 = rk;
         }
         var sb: f64 = f64_from(b);
-        var bh = _sr_po_prod(sb, hh, one);
+        var bh = _sr_bn_prod3(sb, hh, one);
         var wk = 0;
         if (bh != 0) { wk = _sr_bn_mul(load64(pd + 136 + i * 8), bh); }
         _sr_bn_free(bh);
@@ -496,7 +370,7 @@ fn _sr_po_coord(pd, kind, i, a, b, x: f64, mag: f64, zt): i64 {
             k2 = wk;
             s2 = load64(pd + 176);
         } elif (ups == 2) {
-            cb = _sr_po_addf(cb, _sr_bn_ldexp(wk, 46));
+            cb = _sr_bn_addf(cb, _sr_bn_ldexp(wk, 46));
             _sr_bn_free(wk);
         } else {
             var wk23 = _sr_bn_ldexp(wk, 23);
@@ -504,7 +378,7 @@ fn _sr_po_coord(pd, kind, i, a, b, x: f64, mag: f64, zt): i64 {
             if (wk23 == 0) {
                 bad = 1;
             } elif (k1 != 0) {
-                k1 = _sr_po_addf(k1, wk23);
+                k1 = _sr_bn_addf(k1, wk23);
                 if (k1 == 0) { bad = 1; }
             } else {
                 k1 = wk23;
@@ -512,13 +386,13 @@ fn _sr_po_coord(pd, kind, i, a, b, x: f64, mag: f64, zt): i64 {
         }
     } else {
         var m1: f64 = zero - one;
-        cb = _sr_po_addf(cb, _sr_po_prod(nv, ln, one));
-        cb = _sr_po_addf(cb, _sr_po_prod(nv, hs, m1));
-        var rk2 = _sr_po_prod(rv, hs, sa);
+        cb = _sr_bn_addf(cb, _sr_bn_prod3(nv, ln, one));
+        cb = _sr_bn_addf(cb, _sr_bn_prod3(nv, hs, m1));
+        var rk2 = _sr_bn_prod3(rv, hs, sa);
         if (rk2 == 0) {
             bad = 1;
         } elif (load64(pd + 160) == 1) {
-            cb = _sr_po_addf(cb, _sr_bn_ldexp(rk2, 23));
+            cb = _sr_bn_addf(cb, _sr_bn_ldexp(rk2, 23));
             _sr_bn_free(rk2);
         } else {
             k1 = rk2;
@@ -526,7 +400,7 @@ fn _sr_po_coord(pd, kind, i, a, b, x: f64, mag: f64, zt): i64 {
     }
     if (bad == 1 || cb == 0) {
         _sr_bn_free3(cb, k1, k2);
-        _sr_po_fail = 1;
+        _sr_rt_fail = 1;
         return r;
     }
     var ctx = pd + 184;
@@ -542,11 +416,11 @@ fn _sr_po_coord(pd, kind, i, a, b, x: f64, mag: f64, zt): i64 {
         hi = f32_from(xh);
     }
     var rr = 0;
-    if (cb != 0) { rr = _sr_dl_round(lo, hi, &_sr_po_cmp, ctx); }
+    if (cb != 0) { rr = _sr_dl_round(lo, hi, &_sr_rt_cmp, ctx); }
     if ((rr & 0x7FFFFFFF) == 0) {
         store64(ctx, zero);
         var s0 = 0;
-        if (cb != 0) { s0 = _sr_po_cmp(ctx); }
+        if (cb != 0) { s0 = _sr_rt_cmp(ctx); }
         rr = 0;
         if (s0 < 0) { rr = 0x80000000; }
     }
@@ -561,7 +435,7 @@ fn _sr_po_coord(pd, kind, i, a, b, x: f64, mag: f64, zt): i64 {
 # part of the formula. 1, or 0 when an allocation fails (the lines then drawn from f64 estimates where the exact path
 # needed memory). Mirrors `portal_to_lines`.
 fn sr_portal_to_lines(portal, color, arrow_length, batch): i64 {
-    _sr_po_fail = 0;
+    _sr_rt_fail = 0;
     var pos = Portal_position(portal);
     var nvp = Portal_normal(portal);
     var pd[256];
@@ -747,7 +621,7 @@ fn sr_portal_to_lines(portal, color, arrow_length, batch): i64 {
     ok = ok & SrLineBatch_line(batch, &ctr, &tip, color);
     ok = ok & SrLineBatch_line(batch, &tip, &arm, color);
     ok = ok & SrLineBatch_line(batch, &tip, &arm2, color);
-    if (_sr_po_fail == 1) { ok = 0; }
+    if (_sr_rt_fail == 1) { ok = 0; }
     return ok;
 }
 
@@ -772,7 +646,7 @@ fn sr_portal_to_lines(portal, color, arrow_length, batch): i64 {
 
 # 2^-120 (the accurate path's bound) and −745.125, an exponent u below which e^u < 2^-1074 (f64's exp is 0 there; the
 # triple-double path drops such a factor, keeping _gcr_exp_acc_core within its range).
-var _SR_DC_ACC: f64 = 0x2870000000000000;
+var _SR_DC_ACC: f64 = 0x3870000000000000;
 var _SR_DC_UNF: f64 = 0xC087490000000000;
 
 # The curve's context (_sr_dc_* dc, 512 bytes): 0 n, 8 fs = n − 1 (f64), 16 T, 24 dt = T/fs, 32 o.x, 40 o.y, 48 o.z,
@@ -2121,7 +1995,7 @@ fn sr_mode_pattern_to_mesh(mode, width, depth, height_scale, params, a, out) {
 # - **Direction.** src/debug_geom.cyr's angle data: fast sin and cos (within 2^-49; Niven's rational values exact) and
 #   accurate triple-doubles. A product sin·cos of irrational factors is rational only where (sin(θ+φ) + sin(θ−φ))/2 or
 #   (cos(θ−φ) − cos(θ+φ))/2 sums two of Niven's cosines or the pentagon pair cos 36° − cos 72° = ½ (Conway and Jones):
-#   _sr_bl_drat names those, each a k/4, exactly.
+#   _sr_circ_drat names those, each a k/4, exactly.
 # - **Lookup.** In f64 with a bound: θ̃ = acos(c̃) within eθ, the nearest azimuth by θ̃ when every other is farther by
 #   more than 2eθ. Else pairwise: θ against the midpoint m = (a + b)/2, by θ̃ ± eθ, else exactly by the sign of
 #   P² − cos²m·F (c = P/√F, P = d·f, F = |f|², cos m from src/crsum.cyr's _sr_mp_sc) and the signs of P and cos m.
@@ -2136,7 +2010,7 @@ fn sr_mode_pattern_to_mesh(mode, width, depth, height_scale, params, a, out) {
 #   their signs).
 
 # 2^-140 (an accurate direction's relative bound), 2^-160 (cos m's bound), 2^-52 and 2^-51 (an f64 rounding's), as f64.
-var _SR_BL_ACC: f64 = 0x2730000000000000;
+var _SR_BL_ACC: f64 = 0x3730000000000000;
 var _SR_BL_CM: f64 = 0x35F0000000000000;
 var _SR_BL_U52: f64 = 0x3CB0000000000000;
 var _SR_BL_U51: f64 = 0x3CC0000000000000;
@@ -2166,84 +2040,6 @@ fn _sr_bl_nearest0(values): i64 {
         i = i + 1;
     }
     return best;
-}
-
-# cos 2π·p/d (integers, d > 0) as a0 + a1·√5 at out (two f64) where it is one of Niven's rational values (returns 1, a1
-# 0) or of the pentagon's family cos 36°, 72°, 108°, 144° (returns 2, a1 ±¼); 0 otherwise.
-fn _sr_bl_cosq(p, d, out): i64 {
-    var t = p % d;
-    if (t < 0) { t = t + d; }
-    store64(out + 8, 0);
-    if ((12 * t) % d == 0) {
-        var k = (12 * t) / d;
-        var v = 0 - 1;
-        if (k == 0) { v = 0x3FF0000000000000; }
-        if (k == 2 || k == 10) { v = 0x3FE0000000000000; }
-        if (k == 3 || k == 9) { v = 0; }
-        if (k == 4 || k == 8) { v = 0xBFE0000000000000; }
-        if (k == 6) { v = 0xBFF0000000000000; }
-        if (v != 0 - 1) {
-            store64(out, v);
-            return 1;
-        }
-    }
-    if ((10 * t) % d == 0) {
-        var m = (10 * t) / d;
-        var q = 0x3FD0000000000000;               # ¼
-        var nq = 0xBFD0000000000000;
-        if (m == 1 || m == 9) {
-            store64(out, q);
-            store64(out + 8, q);
-            return 2;
-        }
-        if (m == 2 || m == 8) {
-            store64(out, nq);
-            store64(out + 8, q);
-            return 2;
-        }
-        if (m == 3 || m == 7) {
-            store64(out, q);
-            store64(out + 8, nq);
-            return 2;
-        }
-        if (m == 4 || m == 6) {
-            store64(out, nq);
-            store64(out + 8, nq);
-            return 2;
-        }
-    }
-    return 0;
-}
-
-# 1 when direction component k (0: sin θ cos φ; 2: sin θ sin φ), whose factors are both irrational, is rational, its
-# value (a k/4) at out: (cos u + cos v)/2 with u = θ + φ − ¼ turn, v = θ − φ − ¼ turn, or (cos u − cos v)/2 with
-# u = θ − φ, v = θ + φ, in turns of 4·lat·lon (θ = i/(2·lat) turn, φ = j/lon turn); rational exactly when both cosines
-# are Niven's, or both the pentagon's with their √5 parts cancelling.
-fn _sr_bl_drat(i, lat, j, lon, k, out): i64 {
-    var d = 4 * lat * lon;
-    var a = 2 * i * lon;
-    var b = 4 * j * lat;
-    var q = lat * lon;
-    var u = a + b - q;
-    var v = a - b - q;
-    var sv: f64 = 1.0;
-    if (k == 2) {
-        u = a - b;
-        v = a + b;
-        sv = -1.0;
-    }
-    var cu: f64[2];
-    var cv: f64[2];
-    var ku = _sr_bl_cosq(u, d, &cu);
-    var kv = _sr_bl_cosq(v, d, &cv);
-    if (ku == 0 || ku != kv) { return 0; }
-    var zero: f64 = 0.0;
-    var s1: f64 = cu[1] + (sv * cv[1]);
-    if (s1 != zero) { return 0; }
-    var half: f64 = 0.5;
-    var r: f64 = (cu[0] + (sv * cv[0])) * half;
-    store64(out, load64(&r));
-    return 1;
 }
 
 # 1 when the f64 x is −0.
@@ -2412,7 +2208,7 @@ fn _sr_bl_dbig(ctx, k, dv: f64, ex): i64 {
     if (k != 1 && e0 == 1 && ep == 1) { return _sr_bn_f64(dv); }   # rational factors: their f64 product is exact
     if (k != 1 && e0 == 0 && ep == 0) {
         var rq: f64[1];
-        if (_sr_bl_drat(load64(ctx + 96), load64(ctx + 80), load64(ctx + 104), load64(ctx + 88), k, &rq) == 1) {
+        if (_sr_circ_drat(load64(ctx + 96), load64(ctx + 80), load64(ctx + 104), load64(ctx + 88), k, &rq) == 1) {
             var rv: f64 = rq[0];
             return _sr_bn_f64(rv);
         }

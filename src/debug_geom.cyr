@@ -253,6 +253,85 @@ fn _sr_circ_angle_acc(i, n, out) {
     return out;
 }
 
+# cos 2π·p/d (integers, d > 0) as a0 + a1·√5 at out (two f64) where it is one of Niven's rational values (returns 1, a1
+# 0) or of the pentagon's family cos 36°, 72°, 108°, 144° (returns 2, a1 ±¼); 0 otherwise.
+fn _sr_circ_cosq(p, d, out): i64 {
+    var t = p % d;
+    if (t < 0) { t = t + d; }
+    store64(out + 8, 0);
+    if ((12 * t) % d == 0) {
+        var k = (12 * t) / d;
+        var v = 0 - 1;
+        if (k == 0) { v = 0x3FF0000000000000; }
+        if (k == 2 || k == 10) { v = 0x3FE0000000000000; }
+        if (k == 3 || k == 9) { v = 0; }
+        if (k == 4 || k == 8) { v = 0xBFE0000000000000; }
+        if (k == 6) { v = 0xBFF0000000000000; }
+        if (v != 0 - 1) {
+            store64(out, v);
+            return 1;
+        }
+    }
+    if ((10 * t) % d == 0) {
+        var m = (10 * t) / d;
+        var q = 0x3FD0000000000000;               # ¼
+        var nq = 0xBFD0000000000000;
+        if (m == 1 || m == 9) {
+            store64(out, q);
+            store64(out + 8, q);
+            return 2;
+        }
+        if (m == 2 || m == 8) {
+            store64(out, nq);
+            store64(out + 8, q);
+            return 2;
+        }
+        if (m == 3 || m == 7) {
+            store64(out, q);
+            store64(out + 8, nq);
+            return 2;
+        }
+        if (m == 4 || m == 6) {
+            store64(out, nq);
+            store64(out + 8, nq);
+            return 2;
+        }
+    }
+    return 0;
+}
+
+# 1 when component k (0: sin θ cos φ; 2: sin θ sin φ) of a balloon's direction, θ = π·i/lat and φ = 2π·j/lon, whose
+# factors are both irrational, is rational, its
+# value (a k/4) at out: (cos u + cos v)/2 with u = θ + φ − ¼ turn, v = θ − φ − ¼ turn, or (cos u − cos v)/2 with
+# u = θ − φ, v = θ + φ, in turns of 4·lat·lon (θ = i/(2·lat) turn, φ = j/lon turn); rational exactly when both cosines
+# are Niven's, or both the pentagon's with their √5 parts cancelling.
+fn _sr_circ_drat(i, lat, j, lon, k, out): i64 {
+    var d = 4 * lat * lon;
+    var a = 2 * i * lon;
+    var b = 4 * j * lat;
+    var q = lat * lon;
+    var u = a + b - q;
+    var v = a - b - q;
+    var sv: f64 = 1.0;
+    if (k == 2) {
+        u = a - b;
+        v = a + b;
+        sv = -1.0;
+    }
+    var cu: f64[2];
+    var cv: f64[2];
+    var ku = _sr_circ_cosq(u, d, &cu);
+    var kv = _sr_circ_cosq(v, d, &cv);
+    if (ku == 0 || ku != kv) { return 0; }
+    var zero: f64 = 0.0;
+    var s1: f64 = cu[1] + (sv * cv[1]);
+    if (s1 != zero) { return 0; }
+    var half: f64 = 0.5;
+    var r: f64 = (cu[0] + (sv * cv[0])) * half;
+    store64(out, load64(&r));
+    return 1;
+}
+
 # c + r·v rounded once to f32 (bits), v the sin (which 0) or cos (which 1) of angle i of n, its fast value with the
 # exact flag ex (_sr_circ_angle). c is an f32 and r an f32 or f64, as f64.
 # - **Exact** v (0, ±1/2, ±1): r·v is exact, and crsum rounds c + r·v once.

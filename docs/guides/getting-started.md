@@ -6,24 +6,28 @@ from the Rust crate, [the migration guide](migration-2.0.md). This page is for w
 ## Build and test
 
 ```sh
-cyrius deps --features optics,physics-debug,acoustics,thermo,fluids,gpu,ranga,screenshot,drm
+cyrius deps --features optics,physics-debug,acoustics,thermo,fluids,em,gpu,ranga,screenshot,drm
 cyrius build                       # the smoke program, src/main.cyr
-CYRIUS_DCE=1 cyrius test --bounds  # every tests/*.tcyr, with bounds checks; zero warnings expected
+scripts/test_all.sh --bounds       # every tests/*.tcyr, with bounds checks; a warning fails too (also --aarch64, --win)
+cyrius fuzz --poison=ab            # tests/*.fcyr: damaged glTF, JSON, images and text
 cyrius distlib --all               # dist/soorat.cyr and every profile's bundle
 sh scripts/gpu_test.sh             # the GPU programs (tests/gpu_*.cyr) on a device
 sh scripts/gpu_test.sh --example basic   # the ported example, from a Wayland session
 ```
 
-The tests use every feature, so `cyrius deps` names them all. `CYRIUS_DCE=1` drops the code a test never calls; without
-it the tests that include several of the optional libraries warn about their static data. The GPU programs need mabda's checkout beside this one
+The tests use every feature, so `cyrius deps` names them all. `scripts/test_all.sh` is `cyrius test`, several files at a
+time, with `CYRIUS_DCE=1`, which drops the code a test never calls; without it the tests that include several of the
+optional libraries warn about their static data. The GPU programs need mabda's checkout beside this one
 (`../mabda`, or `$MABDA`) with its static wgpu-native (mabda's `deps/fetch-wgpu.sh`).
 
 ## Layout
 
 - `src/`: the library, one module per file; `cyrius.cyml`'s `[lib]` lists the core, and each `[lib.<profile>]` a
   profile. A module that needs an optional dependency includes it itself and lives outside `[lib]`.
-- `shaders/`: the WGSL, 1.2.0's verbatim but for soorat's own `model.wgsl`, embedded by `[embed]`.
-- `tests/`: `*.tcyr` (run by `cyrius test`), `*.bcyr` (benchmarks, `cyrius bench`), `gpu_*.cyr` (device programs),
+- `shaders/`: the WGSL, embedded by `[embed]`: 1.2.0's verbatim but for soorat's own `model.wgsl`, the colour grading in
+  `postprocess.wgsl` and two lines of `pbr.wgsl` and `pbr_skinned.wgsl` (ADR 0002 #90–#92).
+- `tests/`: `*.tcyr` (run by `cyrius test`), `*.bcyr` (benchmarks, `cyrius bench`), `*.fcyr` (fuzz harnesses,
+  `cyrius fuzz`), `gpu_*.cyr` (device programs),
   `golden/` (the correctness corpus) and the generated class G ranges (`*_cases.cyr`).
 - `scripts/`: `oracle/` (the corpus's reference, `validate.py`, and the class G derivations), the ledgers
   (`surface_parity.py`, `rust_test_ledger.py`, `bench_record.py`, `upstream_ledger.py`, `doc_examples.py`) and

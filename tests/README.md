@@ -1,7 +1,8 @@
 # tests/
 
 The Cyrius test suites of the soorat 2.0 port. `cyrius test` runs the `*.tcyr` files, `cyrius bench` the `*.bcyr`
-files and the fuzz harness is `soorat.fcyr`. Tests that the port carries over from the frozen Rust 1.2.0 oracle
+files and `cyrius fuzz` the `*.fcyr` harnesses, which share `fuzz_lib.cyr`; `scripts/test_all.sh` is `cyrius test` with
+several files at a time. Tests that the port carries over from the frozen Rust 1.2.0 oracle
 (`rust-old/`) follow the conventions below, which `scripts/` checks in CI (port plan §4 step 7, §7).
 
 ## A ported Rust test is a `test_group` of the same name

@@ -440,6 +440,52 @@ fn gm_scenes() {
     assert_eq(SrMeshPipeline_update_camera_at(_gm_p, ctx, 0 - 1, &cam1), SR_ERR_OTHER, "slot -1 refused");
     assert_eq(SrMeshPipeline_draw_into_pass_at(_gm_p, ctx, 0, SR_DRAW_SLOTS, m1, _gm_mat, _gm_shadow, _gm_ibl),
       SR_ERR_OTHER, "drawing at slot 64 refused");
+
+    test_group("cyrius: class G, per-draw materials (#7): three draws in one pass, the hidden one between two others");
+    var sl: SrDrawSlots;
+    memset(&sl, 0, sizeof(SrDrawSlots));
+    SrMaterialUniforms_default(&mat);
+    assert_eq(SrMeshPipeline_update_material_at(_gm_p, ctx, 63, &mat), 0, "slot 63: the default material");
+    store32(&mat + 12, 0);
+    assert_eq(SrMeshPipeline_update_material_at(_gm_p, ctx, 5, &mat), 0, "slot 5: alpha 0");
+    SrCameraUniforms_default(&cam);
+    assert_eq(SrMeshPipeline_update_camera_at(_gm_p, ctx, 3, &cam), 0, "slot 3: the mesh where it is");
+    assert_eq(SrMeshPipeline_update_lights_at(_gm_p, ctx, 7, &lights), 0, "slot 7's lights");
+    assert_eq(SrMeshPipeline_update_shadow_pass_at(_gm_p, ctx, 9, &sp), 0, "slot 9's shadow pass");
+    pass2 = gpu_render_pass_begin_desc(ctx, pd2);
+    assert(pass2 != 0, "one pass, cleared to blue, depth to 1");
+    sl.lights = 7;
+    sl.shadow = 9;
+    sl.camera = 1;
+    sl.material = 63;
+    assert_eq(SrMeshPipeline_draw_into_pass_slots(_gm_p, ctx, pass2, &sl, m1, _gm_mat, _gm_shadow, _gm_ibl), 0,
+      "3 right, 2 down, shown");
+    sl.camera = 3;
+    sl.material = 5;
+    assert_eq(SrMeshPipeline_draw_into_pass_slots(_gm_p, ctx, pass2, &sl, m1, _gm_mat, _gm_shadow, _gm_ibl), 0,
+      "where it is, hidden");
+    sl.camera = 2;
+    sl.material = 0;
+    assert_eq(SrMeshPipeline_draw_into_pass_slots(_gm_p, ctx, pass2, &sl, m1, _gm_mat, _gm_shadow, _gm_ibl), 0,
+      "16 right, 2 up, slot 0's material");
+    assert_eq(gpu_render_pass_end(ctx, pass2), 0, "the pass ended");
+    _gm_nq = 0;
+    gm_quad(&v, &ix, 0, 7, 6, 15, 14, 4, 1, 0);
+    gm_quad(&v, &ix, 1, 20, 2, 28, 10, 4, 1, 0);
+    gm_fill(&img, 512, 0xFFFF0000);
+    gm_model(&img, _GM_W, _GM_H);
+    assert_eq(gm_image_is(_gm_rt, &img), 1, "the two shown, and nothing of the third");
+    var bad = 0;
+    while (bad < 4) {
+        store64(&sl + bad * 8, SR_DRAW_SLOTS);
+        assert_eq(SrMeshPipeline_draw_into_pass_slots(_gm_p, ctx, 0, &sl, m1, _gm_mat, _gm_shadow, _gm_ibl),
+          SR_ERR_OTHER, "slot 64 of any of the four refused");
+        store64(&sl + bad * 8, 0);
+        bad = bad + 1;
+    }
+    assert_eq(SrMeshPipeline_update_material_at(_gm_p, ctx, 64, &mat), SR_ERR_OTHER, "material slot 64 refused");
+    assert_eq(SrMeshPipeline_update_lights_at(_gm_p, ctx, 0 - 1, &lights), SR_ERR_OTHER, "lights slot -1 refused");
+    assert_eq(SrMeshPipeline_update_shadow_pass_at(_gm_p, ctx, 64, &sp), SR_ERR_OTHER, "shadow slot 64 refused");
     assert(gm_clean() == 1, "no error");
 
     test_group("cyrius: create_terrain_mesh uploads exactly the generated vertices and indices");

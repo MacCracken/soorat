@@ -1,0 +1,1295 @@
+# em_render.cyr — the bijli half of Rust 1.2.0's src/em_render.rs (2.2.0; D7): FDTD field slices as heatmaps, a
+# radiation pattern as a balloon, and field lines, point charges and vector fields as lines.
+#
+# **OPTIONAL**, as Rust gates it behind `em`: bundled by the `[lib.em]` profile. It includes bijli itself.
+#
+# **Inputs are bijli's Cyrius types**: f64 as Rust bijli's are (a charge's five numbers are f32 in both). Each holds its
+# arrays as blocks with their lengths; none is written to.
+#
+# **The axes (ADR 0002 #12).** Everything lies on the ground: a point (x, y, z) of the simulation is drawn at (x, z, y),
+# so its x stays x, its y runs along the world's Z, and its z is the height. A heatmap, the arrows, lines and charges of
+# the same field, and the radiation pattern of what is in it, then lie on each other. Rust draws the heatmaps and the
+# pattern so, and arrows, lines and charges at (x, y, z), upright.
+#
+# **Precision (ADR 0003).** Each output is its exact value rounded once: bijli's values are inputs, the `as f32` casts,
+# the f32 steps and soorat's own sub-calls the functions' own steps, π exact.
+# - **Heatmaps**: the cells' edges by src/viz.cyr's _sr_xq_edge, a colour from the exact |v|/scale or v/scale.
+# - **Arrows**: a coordinate is a rational number and up to two square roots, B + k1/√s1 + k2/√s2: in f64 within a
+#   bound, else by src/crsum.cyr's exact sign (_sr_rt_cmp).
+# - **The balloon**: in f64 within a bound, else as big numbers with the angles' sines and cosines within 2^-140. Where
+#   that does not decide, the value is taken to be the f32 midpoint it is within 2^-130 of: right for every value that
+#   is rational there (sin² 45° = ½), and for an irrational one unless it is that near to one (plan §5's gap).
+
+include "lib/bijli.cyr"
+
+var _SR_EM_0_01: f64 = f32_to(0x3C23D70A);        # 0.01f32
+var _SR_EM_0_2: f64 = f32_to(0x3E4CCCCD);         # 0.2f32
+var _SR_EM_TAU: f64 = 0x401921FB54442D18;         # 2π rounded to f64
+var _SR_EM_ACC: f64 = 0x3770000000000000;         # 2^-136: a balloon term's relative bound
+var _SR_EM_TINY: f64 = 0x07B0000000000000;        # 2^-900: an arrow's absolute one (its products' underflow)
+
+# |x| for an f64.
+#must_use
+#inline
+fn _sr_em_abs(x: f64): f64 { return f64_abs(x); }
+
+# bijli's structs, as typed pointers (the casts).
+fn _sr_bj_slice2(p): *BjFieldSlice2D { return p; }
+fn _sr_bj_slice3(p): *BjFieldSlice3D { return p; }
+fn _sr_bj_lines(p): *BjFieldLineVisualization { return p; }
+fn _sr_bj_line(p): *BjFieldLine { return p; }
+fn _sr_bj_charges(p): *BjChargeVisualization { return p; }
+fn _sr_bj_charge(p): *BjChargePoint { return p; }
+fn _sr_bj_pattern(p): *BjRadiationPattern { return p; }
+fn _sr_bj_field(p): *BjVectorFieldSample { return p; }
+
+# ── 1. field slices ───────────────────────────────────────────────────────────────────
+
+# A slice's colour for cell (ix, iy) into out: ctx holds the cells (nx · ny f64), nx, their finite min and max (f64),
+# the colour mode and alpha. Magnitude is the heat map of |v|/scale, Signed signed_rgba of v/scale, scale = max(|min|,
+# |max|), each exact; a non-finite v, or a scale no larger than f64::EPSILON, takes the zero colour. Mirrors
+# `field_rgba`.
+fn _sr_em_color(ctx, ix, iy, out) {
+    var v: f64 = load64(load64(ctx) + (iy * load64(ctx + 8) + ix) * 8);
+    var mn: f64 = load64(ctx + 16);
+    var mx: f64 = load64(ctx + 24);
+    var zero: f64 = 0.0;
+    var alpha = load64(ctx + 40);
+    if (load64(ctx + 32) != SR_EM_COLOR_MODE_SIGNED) {
+        var av: f64 = _sr_em_abs(v);
+        return _sr_xq_unit_heat(av, zero, _sr_abs_scale(mn, mx), alpha, out);
+    }
+    var r = sr_signed_t(v, mn, mx);
+    if ((r & 0x7F800000) == 0x7F800000) { r = 0; }
+    if (r == 0x80000000 && v < zero) { return _sr_color_set(out, 0, 0, 0, alpha); }   # blue, of a t that rounds to −0
+    if ((r & 0x80000000) != 0 && r != 0x80000000) { return _sr_color_set(out, 0, 0, r ^ 0x80000000, alpha); }
+    return _sr_color_set(out, r, 0, 0, alpha);
+}
+
+# The mesh of the nx × ny cells at cells (f64, row iy at iy · nx), the first at (ox, oy) and spacing apart, at height
+# y_pos (f32 bits), by params (an SrEmVisParams): the body of the two slices.
+fn _sr_em_slice(cells, nx, ny, ox: f64, oy: f64, spacing: f64, y_pos, params, a, out) {
+    var ectx[32];
+    store64(&ectx, ox);
+    store64(&ectx + 8, oy);
+    store64(&ectx + 16, spacing);
+    store64(&ectx + 24, spacing);
+    var ctx[48];
+    memset(&ctx, 0, 48);
+    store64(&ctx, cells);
+    store64(&ctx + 8, nx);
+    var t, mm = sr_finite_min_max(cells, nx * ny, &ctx + 16);
+    store64(&ctx + 32, load64(params));
+    store64(&ctx + 40, load32(params + 24) & 0xFFFFFFFF);
+    return _sr_xz_mesh(nx, ny, y_pos & 0xFFFFFFFF, &_sr_xq_edge, &ectx, &_sr_em_color, &ctx, a, out);
+}
+
+# The heatmap mesh of slice (a bijli BjFieldSlice2D) into out (an SrMeshData) from the allocator a: a +Y quad per cell
+# on the XZ plane at height y_pos (f32 bits), the simulation's x along X and its y along Z, coloured by params' mode (an
+# SrEmVisParams): Magnitude by |v| over the largest, Signed by v over the largest |v|, red above zero and blue below. A
+# non-finite value takes the zero colour. Empty when the values don't cover nx · ny (warning). out, or 0 when an
+# allocation fails. Mirrors `field_slice_2d_to_mesh`.
+fn sr_field_slice_2d_to_mesh(slice, y_pos, params, a, out) {
+    var s: *BjFieldSlice2D = _sr_bj_slice2(slice);
+    var dims[16];
+    store64(&dims, s.dimensions.0);
+    store64(&dims + 8, s.dimensions.1);
+    if (sr_grid_is_backed(&dims, 2, s.values_len, "field_slice_2d") == 0) { return _sr_mesh_empty(out); }
+    _sr_debug("soorat::em_render: building 2D field heatmap");
+    return _sr_em_slice(s.values, load64(&dims), load64(&dims + 8), s.origin.0, s.origin.1, s.spacing, y_pos, params,
+      a, out);
+}
+
+# The heatmap mesh of layer z_index of slice (a bijli BjFieldSlice3D), as sr_field_slice_2d_to_mesh's: normalized over
+# that layer alone, and drawn at y_pos, wherever the layer lies in the volume. Empty when z_index is out of range or the
+# values don't cover nx · ny · nz (warning). out, or 0 when an allocation fails. Mirrors `field_slice_3d_to_mesh`.
+fn sr_field_slice_3d_to_mesh(slice, z_index, y_pos, params, a, out) {
+    var s: *BjFieldSlice3D = _sr_bj_slice3(slice);
+    var dims[24];
+    store64(&dims, s.dimensions.0);
+    store64(&dims + 8, s.dimensions.1);
+    store64(&dims + 16, s.dimensions.2);
+    if (z_index < 0 || z_index >= load64(&dims + 16)) { return _sr_mesh_empty(out); }
+    if (sr_grid_is_backed(&dims, 3, s.values_len, "field_slice_3d") == 0) { return _sr_mesh_empty(out); }
+    _sr_debug("soorat::em_render: building 3D field slice heatmap");
+    var nx = load64(&dims);
+    var ny = load64(&dims + 8);
+    return _sr_em_slice(s.values + z_index * ny * nx * 8, nx, ny, s.origin.0, s.origin.1, s.spacing, y_pos, params, a,
+      out);
+}
+
+# ── 2. field lines ────────────────────────────────────────────────────────────────────
+
+# The heat map of v/m at its exact value into out, m > 0 finite: a NaN v is 0, an infinite one an end.
+fn _sr_em_heat(v: f64, m: f64, out) {
+    var zero: f64 = 0.0;
+    if (v != v || v < zero) { return sr_visualization_heat_map(0, out); }
+    if (v == zero) { return sr_visualization_heat_map(f32_from(v), out); }
+    if (v >= m) { return sr_visualization_heat_map(0x3F800000, out); }
+    var one: f64 = 1.0;
+    var t: f64 = v / m;
+    var e: f64 = (t * _sr_xq_slack) + _SR_XQ_TINY;
+    var tl: f64 = t - e;
+    if (tl < zero) { tl = zero; }
+    var th: f64 = t + e;
+    if (_sr_xq_heat_iv(tl, th, out) == 1) { return out; }
+    if (_sr_xq_quot_ok(v, m, t) == 1) {
+        if (_sr_xq_heat_iv(t, t, out) == 1) { return out; }
+    }
+    var hs[48];
+    store64(&hs, 1);
+    store64(&hs + 8, 1);
+    _sr_xq_pair(&hs, 0, one, v);
+    _sr_xq_pair(&hs, 1, one, m);
+    return _sr_xq_heat_x(&hs, tl, th, 1, 0, out);
+}
+
+# The simulation's point (x, y, z), 3 f64 at p, as the world's (x, z, y), 3 f32 at out: 1, or 0 when one isn't finite in
+# f32.
+fn _sr_em_point(p, out): i64 {
+    var x: f64 = load64(p);
+    var y: f64 = load64(p + 8);
+    var z: f64 = load64(p + 16);
+    store32(out, f32_from(x));
+    store32(out + 4, f32_from(z));
+    store32(out + 8, f32_from(y));
+    var k = 0;
+    while (k < 12) {
+        if ((load32(out + k) & 0x7F800000) == 0x7F800000) { return 0; }
+        k = k + 4;
+    }
+    return 1;
+}
+
+# Draws the field lines of viz (a bijli BjFieldLineVisualization) into batch: each line's points joined, (x, y, z) at
+# (x, z, y), a piece in the heat-map colour of the magnitude at its first point over the largest finite one of all lines
+# (so that strong and weak lines can be told apart; 0 where a line has fewer magnitudes than points). A piece with an
+# end that isn't finite in f32 is left out. 1, or 0 when an allocation fails. Mirrors `field_lines_to_lines`.
+fn sr_field_lines_to_lines(viz, batch): i64 {
+    var v: *BjFieldLineVisualization = _sr_bj_lines(viz);
+    _sr_debug("soorat::em_render: building field lines");
+    var zero: f64 = 0.0;
+    var most: f64 = zero;
+    var mm: f64[2];
+    var i = 0;
+    while (i < v.lines_len) {
+        var l: *BjFieldLine = _sr_bj_line(v.lines + i * sizeof(BjFieldLine));
+        var t, got = sr_finite_min_max(l.magnitudes, l.magnitudes_len, &mm);
+        if (is_some(t) == 1 && mm[1] > most) { most = mm[1]; }
+        i = i + 1;
+    }
+    var ok = 1;
+    var pa[16];
+    var pb[16];
+    var col[16];
+    i = 0;
+    while (i < v.lines_len) {
+        var ln: *BjFieldLine = _sr_bj_line(v.lines + i * sizeof(BjFieldLine));
+        var fa = 0;
+        if (ln.points_len > 0) { fa = _sr_em_point(ln.points, &pa); }
+        var k = 1;
+        while (k < ln.points_len) {
+            var fb = _sr_em_point(ln.points + k * 24, &pb);
+            if (fa == 1 && fb == 1) {
+                var m: f64 = zero;
+                if (k - 1 < ln.magnitudes_len) { m = load64(ln.magnitudes + (k - 1) * 8); }
+                if (most > zero) {
+                    _sr_em_heat(m, most, &col);
+                } else {
+                    sr_visualization_heat_map(0, &col);
+                }
+                ok = ok & SrLineBatch_line(batch, &pa, &pb, &col);
+            }
+            memcpy(&pa, &pb, 12);
+            fa = fb;
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    return ok;
+}
+
+# ── 3. point charges ──────────────────────────────────────────────────────────────────
+
+# Draws the charges of viz (a bijli BjChargeVisualization) into batch as wire spheres, (x, y, z) at (x, z, y): red for a
+# charge of 0 or more, blue for a negative one, with a radius of magnitude · size_scale (f32 bits), at least 0.01, of
+# segments segments (clamped to 4 … 1024). 1, or 0 when an allocation fails. Mirrors `charges_to_lines`.
+fn sr_charges_to_lines(viz, size_scale, segments, batch): i64 {
+    var v: *BjChargeVisualization = _sr_bj_charges(viz);
+    var n = segments & 0xFFFFFFFF;
+    if (n < 4) { n = 4; }
+    if (n > SR_MAX_SEGMENTS) { n = SR_MAX_SEGMENTS; }
+    _sr_debug("soorat::em_render: building charge halos");
+    var scale: f64 = f32_to(size_scale & 0xFFFFFFFF);
+    var zero: f64 = 0.0;
+    var blue[16];
+    _sr_color_set(&blue, 0x3E4CCCCD, 0x3E99999A, 0x3F800000, 0x3F800000);
+    var ok = 1;
+    var i = 0;
+    while (i < v.charges_len) {
+        var c: *BjChargePoint = _sr_bj_charge(v.charges + i * sizeof(BjChargePoint));
+        var col = &blue;
+        if (f32_to(c.charge) >= zero) { col = SR_COLOR_RED; }
+        var r: f64 = f32_to(c.magnitude) * scale;          # exact: two f32
+        if (r > _SR_EM_0_01) {} else { r = _SR_EM_0_01; }   # a NaN too, as Rust's f32::max
+        ok = ok & _sr_dg_circle(batch, c.position_x, c.position_z, c.position_y, r, n, col, 1);
+        i = i + 1;
+    }
+    return ok;
+}
+
+# ── 4. radiation patterns ─────────────────────────────────────────────────────────────
+# A vertex of the balloon at θ = π·i/lat from the top and φ = 2π·j/lon from +X towards +Z is c + d·(base + G·sin
+# θ·scale) with d = (sin θ cos φ, cos θ, sin θ sin φ) and G the gain at φ over the largest, 0 to 1: the pattern is one
+# of the simulation's plane, whole at the equator and gone at the poles, where φ is nothing. G is one number per column.
+
+# Set to 1 by a failed allocation on a balloon's exact paths.
+var _sr_em_fail = 0;
+
+# The f32 (bits) of the big x, known within the f64 e: RN(x ± e) where they agree, else the midpoint, or the zero,
+# between them, x being taken to be it (this file's header): the even neighbour, or +0. An e of 0 is an exact x.
+#must_use
+fn _sr_em_near(x, e: f64): i64 {
+    var zero: f64 = 0.0;
+    if (e == zero) { return _sr_bn_f32(x); }
+    var eb = _sr_bn_f64(e);
+    var lo = _sr_bn_add(x, eb, 1);
+    var hi = _sr_bn_add(x, eb, 0);
+    var r = 0;
+    if (lo == 0 || hi == 0) {
+        _sr_em_fail = 1;
+    } else {
+        r = _sr_bn_f32(lo);
+        var h = _sr_bn_f32(hi);
+        if (r != h) {
+            if (((r ^ h) & 0x80000000) != 0) {            # 0 lies between them
+                r = 0;
+            } elif ((r & 1) == 1) {
+                r = h;
+            }
+        }
+    }
+    _sr_bn_free3(eb, lo, hi);
+    return r;
+}
+
+# The triple-double at t (3 f64) as a big, or 0.
+fn _sr_em_td(t): i64 {
+    var a: f64 = load64(t);
+    var b: f64 = load64(t + 8);
+    var c: f64 = load64(t + 16);
+    return _sr_bn_addf(_sr_bn_addf(_sr_bn_f64(a), _sr_bn_f64(b)), _sr_bn_f64(c));
+}
+
+# x·y, freeing both (0 when either is 0).
+fn _sr_em_mulf(x, y): i64 {
+    var r = _sr_bn_mul(x, y);
+    _sr_bn_free3(x, y, 0);
+    return r;
+}
+
+# G = g/m as a big within 2^-150 of it relatively, for 0 < g < m: g·2^-k · 1/(m·2^-k). Or 0.
+fn _sr_em_gain_big(g: f64, m: f64): i64 {
+    var bm = _sr_bn_f64(m);
+    if (bm == 0) { return 0; }
+    var k = _sr_bn_top(bm);
+    var md = _sr_bn_ldexp(bm, 0 - k);
+    var rc = 0;
+    if (md != 0) { rc = _sr_mp_recip(md, 0 - 152); }
+    var bg = _sr_bn_f64(g);
+    var gd = 0;
+    if (bg != 0) { gd = _sr_bn_ldexp(bg, 0 - k); }
+    _sr_bn_free3(bm, md, bg);
+    return _sr_em_mulf(gd, rc);
+}
+
+# The heat map of T = G·sin θ, 0 < T < 1, into out, exactly: st the triple-double sin θ, col the column (its g, m and G̃
+# at 8, 16 and 24). A T within its bound of a band's edge is taken to be on it.
+fn _sr_em_heatx(col, st, out) {
+    var g: f64 = load64(col + 8);
+    var m: f64 = load64(col + 16);
+    var bg = 0;
+    if (g < m) { bg = _sr_em_gain_big(g, m); } else { bg = _sr_bn_pow2(0, 0); }
+    var t = _sr_em_mulf(bg, _sr_em_td(st));
+    var t4 = 0;
+    if (t != 0) { t4 = _sr_bn_ldexp(t, 2); }
+    _sr_bn_free(t);
+    if (t4 == 0) {
+        _sr_em_fail = 1;
+        return sr_visualization_heat_map(0, out);
+    }
+    var tv: f64 = _sr_bn_to64(t4);
+    var e: f64 = tv * _SR_EM_ACC;                         # relative, as its factors' bounds are: T may be next to 0
+    var q: f64 = f64_floor(tv + 0.5);                     # the nearest edge: 4T is q, or beside it
+    var bq = _sr_bn_f64(q);
+    var df = _sr_bn_add(t4, bq, 1);
+    var band = f64_to(f64_floor(tv));
+    var edge = 0;
+    if (df == 0) {
+        _sr_em_fail = 1;
+        edge = 1;
+    } else {
+        var dv: f64 = _sr_em_abs(_sr_bn_to64(df));
+        if (dv <= e) { edge = 1; }
+        if (edge == 0) {                                  # its side of q, exactly
+            band = f64_to(q);
+            if (_sr_sp_bsign(df) < 0) { band = band - 1; }
+        }
+    }
+    _sr_bn_free(df);
+    if (edge == 1) {
+        var qt: f64 = q * 0.25;
+        sr_visualization_heat_map(f32_from(qt), out);
+    } else {
+        var c: f64 = f64_from(band);                      # 4T, 2 − 4T, 4T − 2 or 4 − 4T: the channel that moves
+        if (band == 1) { c = 2.0; }
+        if (band == 3) { c = 4.0; }
+        var bc = _sr_bn_f64(c);
+        var ch = 0;
+        if (band == 1 || band == 3) {
+            ch = _sr_bn_add(bc, t4, 1);
+        } else {
+            ch = _sr_bn_add(t4, bc, 1);
+        }
+        var r = 0;
+        if (ch == 0) { _sr_em_fail = 1; } else { r = _sr_em_near(ch, e); }
+        _sr_bn_free3(bc, ch, 0);
+        if (band <= 0) { _sr_color_set(out, 0, r, 0x3F800000, 0x3F800000); }
+        if (band == 1) { _sr_color_set(out, 0, 0x3F800000, r, 0x3F800000); }
+        if (band == 2) { _sr_color_set(out, r, 0x3F800000, 0, 0x3F800000); }
+        if (band >= 3) { _sr_color_set(out, 0x3F800000, r, 0, 0x3F800000); }
+    }
+    _sr_bn_free3(t4, bq, 0);
+    return out;
+}
+
+# A coordinate c + D·(base + G·sin θ·scale) exactly (f32 bits): D is dv where dex is 1 (a rational number), else the
+# product of its one or two factors at f1 and f2 (triple-doubles; f2 0 for one); st sin θ's, col the column, br and gs
+# the base and the scale, xf the f64 value for a failed allocation. Where D is rational its error is none: c + D·base
+# can then be a midpoint, which the next to nothing of a small gain leaves.
+#must_use
+fn _sr_em_posx(c: f64, dv: f64, dex, f1, f2, st, col, br: f64, gs: f64, xf: f64): i64 {
+    var g: f64 = load64(col + 8);
+    var m: f64 = load64(col + 16);
+    var zero: f64 = 0.0;
+    var d = 0;
+    if (dex == 1) {
+        d = _sr_bn_f64(dv);
+    } else {
+        d = _sr_em_td(f1);
+        if (f2 != 0) { d = _sr_em_mulf(d, _sr_em_td(f2)); }
+    }
+    var d2 = _sr_bn_copy(d);
+    var neg = 0;
+    if (d != 0) { neg = _sr_bn_sgn(d); }
+    var t1 = _sr_em_mulf(d, _sr_bn_f64(br));
+    var gb = _sr_bn_f64(gs);
+    if (g <= zero) { gb = _sr_em_mulf(gb, _sr_bn_new(0)); }
+    if (g > zero && g < m) { gb = _sr_em_mulf(gb, _sr_em_gain_big(g, m)); }
+    var t2 = _sr_em_mulf(_sr_em_mulf(d2, _sr_em_td(st)), gb);
+    var r = f32_from(xf);
+    if (t1 == 0 || t2 == 0) {
+        _sr_em_fail = 1;
+        _sr_bn_free3(t1, t2, 0);
+        return r;
+    }
+    var e: f64 = _sr_em_abs(_sr_bn_to64(t2)) * _SR_EM_ACC;
+    if (dex == 0) { e = e + (_sr_em_abs(_sr_bn_to64(t1)) * _SR_EM_ACC); }
+    var x = _sr_bn_addf(_sr_bn_addf(t1, t2), _sr_bn_f64(c));
+    if (x == 0) {
+        _sr_em_fail = 1;
+        return r;
+    }
+    r = _sr_em_near(x, e);
+    # Exactly 0 with c = −0: the radius is 0, as its two terms cancel, and D·(+0) has D's sign.
+    if (r == 0 && load64(&c) == 0x8000000000000000 && neg == 1) {
+        if (_sr_em_abs(_sr_bn_to64(x)) <= e || _sr_bn_is0(x) == 1) { r = 0x80000000; }
+    }
+    _sr_bn_free(x);
+    return r;
+}
+
+# a − 2π·K for the integer K that takes the finite f64 a nearest 0 (or, about half a turn away, beside it), within
+# 2^-180, as a big, or 0: half_pi is π/2 within 2^-(190 + the exponent of the largest angle).
+fn _sr_em_turned(a: f64, half_pi): i64 {
+    var r = _sr_bn_f64(a);
+    var two_pi = _sr_bn_ldexp(half_pi, 2);
+    if (two_pi == 0) { return _sr_bn_free(r); }
+    var it = 0;
+    while (r != 0 && it < 40) {
+        var x: f64 = a;                                   # first a itself: _sr_bn_to64 stops at 2^1000
+        if (it != 0) { x = _sr_bn_to64(r); }
+        var k: f64 = f64_floor((x / _SR_EM_TAU) + 0.5);
+        if (k == 0.0) { break; }
+        var kb = _sr_bn_f64(k);
+        var kp = _sr_bn_mul(kb, two_pi);
+        var nr = _sr_bn_add(r, kp, 1);
+        _sr_bn_free3(kb, kp, r);
+        r = nr;
+        it = it + 1;
+    }
+    _sr_bn_free(two_pi);
+    return r;
+}
+
+# |x| for a big x, in place; or 0.
+fn _sr_em_absf(x): i64 {
+    if (x != 0) { store64(x + 8, 0); }
+    return x;
+}
+
+# The distance round the circle of the angle a (f64) and φ = 2π·j/lon, within 2^-175, as a big, or 0: with w = |a − 2πK
+# − φ|, a turn and a half or a hair more at most, o = |2π − w| or |2π − o|, the smaller.
+fn _sr_em_apart(a: f64, j, lon, half_pi): i64 {
+    var two_pi = _sr_bn_ldexp(half_pi, 2);
+    var fj: f64 = f64_from(j);
+    var bj = _sr_bn_f64(fj);
+    var pj = _sr_bn_mul(two_pi, bj);
+    var ph = _sr_bn_divs(pj, lon, 0 - 190);
+    var r = _sr_em_turned(a, half_pi);
+    var v = _sr_em_absf(_sr_bn_add(r, ph, 1));
+    var o = _sr_em_absf(_sr_bn_add(two_pi, v, 1));
+    var w = _sr_em_absf(_sr_bn_add(two_pi, o, 1));
+    _sr_bn_free(v);
+    var d = _sr_bn_add(o, w, 1);
+    _sr_bn_free3(bj, pj, ph);
+    _sr_bn_free3(r, two_pi, 0);
+    if (d == 0) { return _sr_bn_free3(w, o, 0); }
+    if (_sr_sp_bsign(d) < 0) {
+        _sr_bn_free3(d, w, 0);
+        return o;
+    }
+    _sr_bn_free3(d, o, 0);
+    return w;
+}
+
+# 1 when the angle a is nearer to φ = 2π·j/lon than b, two that lie within 2^-170 of equally near: 0 for a = −b, or,
+# both below 2^-100, exactly by which way φ lies.
+#must_use
+fn _sr_em_beside(a: f64, b: f64, j, lon): i64 {
+    var tiny: f64 = 0x39B0000000000000;                   # 2^-100
+    var x: f64 = _sr_em_abs(a);
+    var y: f64 = _sr_em_abs(b);
+    if (x >= tiny || y >= tiny) { return 0; }
+    if (j == 0 || j == lon) { return x < y; }
+    if (2 * j == lon) { return x > y; }
+    if (2 * j < lon) { return a > b; }
+    return a < b;
+}
+
+# The index of the finite angle among the n at angles nearest φ = 2π·j/lon round the circle, the first of equally near
+# ones, or −1: turned holds each brought near 0 (f64, NaN for one that isn't finite). By f64 where every other lies
+# farther by more than their bound, else exactly among those that don't.
+#must_use
+fn _sr_em_nearest(angles, turned, n, j, lon, half_pi): i64 {
+    var zero: f64 = 0.0;
+    var fj: f64 = f64_from(j);
+    var fl: f64 = f64_from(lon);
+    var phi: f64 = (_SR_EM_TAU * fj) / fl;
+    var best = 0 - 1;
+    var bd: f64 = 8.0;
+    var i = 0;
+    while (i < n) {
+        var t: f64 = load64(turned + i * 8);
+        var d: f64 = _sr_em_abs(t - phi);
+        var w: f64 = _sr_em_abs((t - phi) + _SR_EM_TAU);
+        if (w < d) { d = w; }
+        if (d < bd) {
+            bd = d;
+            best = i;
+        }
+        i = i + 1;
+    }
+    if (best < 0) { return best; }
+    var near: f64 = bd + (_sr_xq_slack * 16.0);           # 2^-46: 60 f64 roundings of numbers below 7
+    var cur = 0 - 1;
+    var cd = 0;
+    i = 0;
+    while (i < n) {
+        var t: f64 = load64(turned + i * 8);
+        var d: f64 = _sr_em_abs(t - phi);
+        var w: f64 = _sr_em_abs((t - phi) + _SR_EM_TAU);
+        if (w < d) { d = w; }
+        if (d <= near) {
+            if (cur < 0) {
+                cur = i;
+            } elif (load64(angles + i * 8) != load64(angles + cur * 8)) {
+                var a: f64 = load64(angles + i * 8);
+                if (cd == 0) {
+                    var b: f64 = load64(angles + cur * 8);
+                    cd = _sr_em_apart(b, j, lon, half_pi);
+                }
+                var ad = _sr_em_apart(a, j, lon, half_pi);
+                var df = _sr_bn_add(ad, cd, 1);
+                if (df == 0) {
+                    _sr_em_fail = 1;
+                    _sr_bn_free3(ad, cd, 0);
+                    return best;
+                }
+                # Within 2^-170 they are equally near (a is −b beside a φ of 0 or half a turn), or both next to 0.
+                var c: f64 = load64(angles + cur * 8);
+                var nearer = _sr_bn_sgn(df);
+                if (_sr_bn_top(df) <= 0 - 170) { nearer = _sr_em_beside(a, c, j, lon); }
+                if (nearer == 1) {
+                    _sr_bn_free(cd);
+                    cd = ad;
+                    ad = 0;
+                    cur = i;
+                }
+                _sr_bn_free3(ad, df, 0);
+            }
+        }
+        i = i + 1;
+    }
+    _sr_bn_free(cd);
+    return cur;
+}
+
+# The columns of a balloon of pattern p at cols: j = 0 … lon, 96 bytes each: the UV j/lon (f32 bits) at 0, the gain g
+# and the largest m at 8 and 16 (f64; g 0 for no gain, and m for one no smaller), G̃ = g/m at 24, then sin φ, cos φ and
+# their exact flags (src/debug_geom.cyr's _sr_circ_angle) at 32 to 56. 1, or 0 when an allocation fails.
+fn _sr_em_columns(p: *BjRadiationPattern, lon, cols, a): i64 {
+    var zero: f64 = 0.0;
+    var one: f64 = 1.0;
+    var m: f64 = p.max_gain;
+    if (_sr_f64_finite(m) == 0 || m <= zero) {
+        m = one;
+        var mm: f64[2];
+        var t, got = sr_finite_min_max(p.pattern, p.pattern_len, &mm);
+        if (is_some(t) == 1 && mm[1] > zero) { m = mm[1]; }
+    }
+    var n = p.angles_len;
+    var turned = alloc_via(a, n * 8);
+    if (turned == 0) { return 0; }
+    var ex = 0;
+    var i = 0;
+    while (i < n) {
+        var b = (load64(p.angles + i * 8) >> 52) & 0x7FF;
+        if (b != 0x7FF && b - 1022 > ex) { ex = b - 1022; }
+        i = i + 1;
+    }
+    var half_pi = _sr_mp_pi2(0 - 192 - ex);
+    if (half_pi == 0) { return 0; }
+    i = 0;
+    while (i < n) {
+        store64(turned + i * 8, 0x7FF8000000000000);
+        var av: f64 = load64(p.angles + i * 8);
+        if (_sr_f64_finite(av) == 1) {
+            var tb = _sr_em_turned(av, half_pi);
+            if (tb == 0) { return _sr_bn_free(half_pi); }
+            var tv: f64 = _sr_bn_to64(tb);
+            store64(turned + i * 8, tv);
+            _sr_bn_free(tb);
+        }
+        i = i + 1;
+    }
+    var j = 0;
+    while (j <= lon) {
+        var c = cols + j * 96;
+        store32(c, _sr_uv_div(j, lon));
+        var k = _sr_em_nearest(p.angles, turned, n, j, lon, half_pi);
+        var g: f64 = zero;
+        if (k >= 0 && k < p.pattern_len) {
+            g = load64(p.pattern + k * 8);
+            if (_sr_f64_finite(g) == 0 || g <= zero) { g = zero; }
+            if (g > m) { g = m; }
+        }
+        store64(c + 8, g);
+        store64(c + 16, m);
+        var q: f64 = g / m;
+        store64(c + 24, q);
+        _sr_circ_angle(j, lon, c + 32);
+        j = j + 1;
+    }
+    _sr_bn_free(half_pi);
+    if (_sr_em_fail == 1) { return 0; }
+    return 1;
+}
+
+# The mesh of pattern (a bijli BjRadiationPattern) into out from the allocator a: a sphere about center (3 f32, the
+# world's) whose radius at longitude φ and θ from the top is base_radius + gain · sin θ · gain_scale (f32 bits), gain
+# the pattern's at the angle nearest φ round the circle over max_gain (or the pattern's largest, or 1, when that isn't
+# finite and positive), 0 to 1, a missing or non-finite one 0. φ runs from +X towards +Z, the simulation's x towards its
+# y. A vertex takes the heat-map colour of gain · sin θ. lat_segments and lon_segments are clamped to 1024; fewer than 2
+# or 3, or no angles, give an empty mesh. Triangles face outward. out, or 0 when an allocation fails (out is then
+# empty). Mirrors `radiation_pattern_to_mesh`.
+fn sr_radiation_pattern_to_mesh(pattern, center, base_radius, gain_scale, lat_segments, lon_segments, a, out) {
+    var p: *BjRadiationPattern = _sr_bj_pattern(pattern);
+    var lat = lat_segments & 0xFFFFFFFF;
+    var lon = lon_segments & 0xFFFFFFFF;
+    if (lat < 2 || lon < 3 || p.angles_len <= 0) { return _sr_mesh_empty(out); }
+    if (lat > SR_MAX_SEGMENTS) { lat = SR_MAX_SEGMENTS; }
+    if (lon > SR_MAX_SEGMENTS) { lon = SR_MAX_SEGMENTS; }
+    _sr_debug("soorat::em_render: building radiation pattern balloon");
+    if (_sr_mesh_alloc(a, out, (lat + 1) * (lon + 1), lat * lon * 6) == 0) { return 0; }
+    _sr_em_fail = 0;
+    var cols = alloc_via(a, (lon + 1) * 96);
+    if (cols == 0 || _sr_em_columns(p, lon, cols, a) == 0) {
+        _sr_mesh_empty(out);
+        return 0;
+    }
+    var zero: f64 = 0.0;
+    var one: f64 = 1.0;
+    var cw: f64[3];
+    cw[0] = f32_to(load32(center) & 0xFFFFFFFF);
+    cw[1] = f32_to(load32(center + 4) & 0xFFFFFFFF);
+    cw[2] = f32_to(load32(center + 8) & 0xFFFFFFFF);
+    var br: f64 = f32_to(base_radius & 0xFFFFFFFF);
+    var gs: f64 = f32_to(gain_scale & 0xFFFFFFFF);
+    var abr: f64 = _sr_em_abs(br);
+    var ags: f64 = _sr_em_abs(gs);
+    var ke: f64 = _SR_PR_ERR;
+    var k32: f64 = 32.0;
+    var v = load64(out);
+    var i = 0;
+    while (i <= lat) {
+        var th: f64[3];
+        var sta: f64[6];                                  # sin θ and cos θ as triple-doubles, and one column's of φ
+        var spa: f64[6];
+        _sr_circ_angle(i, 2 * lat, &th);
+        _sr_circ_angle_acc(i, 2 * lat, &sta);
+        var st: f64 = th[0];
+        var ct: f64 = th[1];
+        var es = load64(&th + 16) & 1;
+        var ec = (load64(&th + 16) >> 1) & 1;
+        if (es == 1) { _sr_em_exact3(st, &sta); }
+        if (ec == 1) { _sr_em_exact3(ct, &sta + 24); }
+        var ny = _sr_circ_pos(zero, one, ct, ec, i, 2 * lat, 1);
+        var vv = _sr_uv_div(i, lat);
+        var j = 0;
+        while (j <= lon) {
+            var c = cols + j * 96;
+            var sp: f64 = load64(c + 32);
+            var cp: f64 = load64(c + 40);
+            var esp = load64(c + 48) & 1;
+            var ecp = (load64(c + 48) >> 1) & 1;
+            var gq: f64 = load64(c + 24);
+            var t: f64 = gq * st;                         # G·sin θ, within a few of its ulps
+            var rt: f64 = br + (gs * t);
+            var am: f64 = abr + (ags * t);
+            var dk: f64[3];
+            dk[0] = st * cp;
+            dk[1] = ct;
+            dk[2] = st * sp;
+            var acc = 0;
+            var q = 0;
+            while (q < 3) {
+                var cc: f64 = cw[q];
+                var d: f64 = dk[q];
+                var x: f64 = cc + (d * rt);
+                var r = f32_from(x);
+                var fx: f64 = x - x;
+                if (fx == zero && d != zero) {            # d is 0 only exactly: then x is c, or c + a signed zero
+                    var eb: f64 = (((k32 * _sr_em_abs(d)) * am) + (_sr_em_abs(cc) + _sr_em_abs(x))) * _sr_xq_slack;
+                    eb = eb + _SR_XQ_TINY;
+                    var xl: f64 = x - eb;
+                    var xh: f64 = x + eb;
+                    if ((r & 0x7FFFFFFF) == 0 || f32_from(xl) != r || f32_from(xh) != r) {
+                        if (am == zero) {
+                            r = f32_from(x);              # no radius at all: a zero of the terms' own signs, or c
+                        } else {
+                            if (acc == 0) {
+                                _sr_circ_angle_acc(j, lon, &spa);
+                                if (esp == 1) { _sr_em_exact3(sp, &spa); }
+                                if (ecp == 1) { _sr_em_exact3(cp, &spa + 24); }
+                                acc = 1;
+                            }
+                            var dv: f64[1];
+                            dv[0] = d;
+                            var ef = ecp;
+                            var f1 = &sta;
+                            var f2 = &spa + 24;
+                            if (q == 2) {
+                                ef = esp;
+                                f2 = &spa;
+                            }
+                            var dex = es & ef;            # both rational: their f64 product is exact
+                            if (q == 1) {
+                                dex = ec;
+                                f1 = &sta + 24;
+                                f2 = 0;
+                            } elif (es == 0 && ef == 0) {
+                                dex = _sr_circ_drat(i, lat, j, lon, q, &dv);
+                            }
+                            r = _sr_em_posx(cc, dv[0], dex, f1, f2, &sta, c, br, gs, x);
+                        }
+                    }
+                }
+                store32(v + q * 4, r);
+                q = q + 1;
+            }
+            var d0: f64 = dk[0];
+            var d2: f64 = dk[2];
+            var e0: f64 = _sr_em_abs(d0) * ke;
+            var nx = f32_from(d0 - e0);
+            if (nx != f32_from(d0 + e0)) { nx = _sr_trig_prod(st, es, i, 2 * lat, 0, cp, ecp, j, lon, 1, one); }
+            var e2: f64 = _sr_em_abs(d2) * ke;
+            var nz = f32_from(d2 - e2);
+            if (nz != f32_from(d2 + e2)) { nz = _sr_trig_prod(st, es, i, 2 * lat, 0, sp, esp, j, lon, 0, one); }
+            store32(v + 12, nx);
+            store32(v + 16, ny);
+            store32(v + 20, nz);
+            store32(v + 24, load32(c));
+            store32(v + 28, vv);
+            var et: f64 = ((t * k32) * _sr_xq_slack) + _SR_XQ_TINY;
+            var tl: f64 = t - et;
+            var hh: f64 = t + et;
+            if (t == zero) {
+                sr_visualization_heat_map(0, v + 32);
+            } elif (load64(c + 8) == load64(c + 16) && es == 1) {
+                sr_visualization_heat_map(f32_from(st), v + 32);          # sin θ itself: ½ or 1
+            } elif (_sr_xq_heat_iv(tl, hh, v + 32) == 0) {
+                _sr_em_heatx(c, &sta, v + 32);
+            }
+            v = v + 48;
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    if (_sr_em_fail == 1) {
+        _sr_mesh_empty(out);
+        return 0;
+    }
+    _sr_lattice_into(lat, lon, load64(out + 16));
+    return out;
+}
+
+# The f64 x as a triple-double at t.
+fn _sr_em_exact3(x: f64, t) {
+    store64(t, x);
+    store64(t + 8, 0);
+    store64(t + 16, 0);
+    return t;
+}
+
+# ── 5. vector fields ──────────────────────────────────────────────────────────────────
+# An arrow of the vector v (the world's: the simulation's (x, z, y)) at B = o + k·d, with N = |v|², M² the largest's, S
+# arrow_scale and h = 0.2f32: its tip is B + v·S/√R, R = M², or N for a v no shorter than the largest; its head's three
+# ends are B + v·S(1 − h)/√R ± q·hS·λ, q the unit vectors right (a) or up (b) of normal_to_basis and λ = √(N/R). With
+# r = v × ref and w = r × v, both exact polynomials of v, and P = |r|²: right = r/√P and up = w/√(N·P). So each is a
+# rational number and one or two of k/√s, by v ≥ the largest or not:
+# - tip and back: v·S…/√N, or /√M²;
+# - right: r·hS/√P, or r·hS·N/√(P·N·M²);  up: w·hS/√(N·P), or w·hS/√(P·M²).
+# ref is +Y unless |v.y| ≥ 0.99f32·|v|, then +X: so P is never near 0.
+# An arrow's context (_sr_ea_*, 192 bytes): the comparator's m, c, k1, s1, k2 and s2 at 0 to 40 (src/crsum.cyr's
+# _sr_rt_cmp); v at 48, o at 72 and k at 96 (3 f64 each); d at 120 and S at 128; 136 1 when ref is +X; 144 1 when v is
+# no shorter than the largest; then bigs: M² at 152 (the caller's), N and P at 160 and 168 (0 until needed).
+
+# |v|² of the 3 f64 at v as a big, or 0.
+fn _sr_ea_sq(v): i64 {
+    var a: f64 = load64(v);
+    var b: f64 = load64(v + 8);
+    var c: f64 = load64(v + 16);
+    var one: f64 = 1.0;
+    return _sr_bn_addf(_sr_bn_addf(_sr_bn_prod3(a, a, one), _sr_bn_prod3(b, b, one)), _sr_bn_prod3(c, c, one));
+}
+
+# The sign of k·|v|² − s for the f64 k and the big s (kept), exactly; 0 and _sr_rt_fail 1 when an allocation fails.
+#must_use
+fn _sr_ea_cmp(v, k: f64, s): i64 {
+    var n = _sr_em_mulf(_sr_ea_sq(v), _sr_bn_f64(k));
+    var d = _sr_bn_add(n, s, 1);
+    var r = 0;
+    if (d == 0) { _sr_rt_fail = 1; } else { r = _sr_sp_bsign(d); }
+    _sr_bn_free3(n, d, 0);
+    return r;
+}
+
+# The vector v (3 f64) scaled by p, a power of two that brings its largest component into [1, 2) (p stays within
+# 2^±1000), into s: v·p at 0, |v·p| within 2^-51 of itself at 24, p at 32. 1; 0 for a v that is zero or not finite.
+fn _sr_ea_scale(v, s): i64 {
+    var most = 0;
+    var k = 0;
+    while (k < 24) {
+        var b = load64(v + k) & 0x7FFFFFFFFFFFFFFF;
+        if (b > most) { most = b; }
+        k = k + 8;
+    }
+    if (most == 0 || most >= 0x7FF0000000000000) { return 0; }
+    var e = (most >> 52) - 1023;
+    if (e < 0 - 1000) { e = 0 - 1000; }
+    if (e > 1000) { e = 1000; }
+    var p: f64 = 0.0;
+    store64(&p, (1023 - e) << 52);
+    var a: f64 = load64(v);
+    var b: f64 = load64(v + 8);
+    var c: f64 = load64(v + 16);
+    a = a * p;
+    b = b * p;
+    c = c * p;
+    store64(s, a);
+    store64(s + 8, b);
+    store64(s + 16, c);
+    var n: f64 = f64_sqrt(((a * a) + (b * b)) + (c * c));
+    store64(s + 24, n);
+    store64(s + 32, p);
+    return 1;
+}
+
+# Builds the context's N and P once: 1, or 0 (and _sr_rt_fail 1).
+fn _sr_ea_bigs(x): i64 {
+    if (load64(x + 160) != 0) { return 1; }
+    var n = _sr_ea_sq(x + 48);
+    var r: f64[3];
+    r[0] = load64(x + 64);                                # |r|²: v.z² and v.x² for +Y, v.z² and v.y² for +X
+    r[1] = load64(x + 48);
+    if (load64(x + 136) == 1) { r[1] = load64(x + 56); }
+    r[2] = 0.0;
+    var p = _sr_ea_sq(&r);
+    if (n == 0 || p == 0) {
+        _sr_rt_fail = 1;
+        return _sr_bn_free3(n, p, 0);
+    }
+    store64(x + 160, n);
+    store64(x + 168, p);
+    return 1;
+}
+
+# Component i of right's r (arm 1 and 2) or up's w (arm 3) of the vector at v, ref being +X or not: r a component of v
+# or 0; w one product or a sum of two squares. As a big, or 0.
+fn _sr_ea_q(v, refx, arm, i): i64 {
+    var a: f64 = load64(v);
+    var b: f64 = load64(v + 8);
+    var c: f64 = load64(v + 16);
+    var zero: f64 = 0.0;
+    var one: f64 = 1.0;
+    var m1: f64 = zero - one;
+    if (arm < 3) {
+        var r: f64[3];
+        r[0] = zero - c;
+        r[1] = zero;
+        r[2] = a;
+        if (refx == 1) {
+            r[0] = zero;
+            r[1] = c;
+            r[2] = zero - b;
+        }
+        return _sr_bn_f64(r[i]);
+    }
+    if (refx == 1) {
+        if (i == 0) { return _sr_bn_addf(_sr_bn_prod3(b, b, one), _sr_bn_prod3(c, c, one)); }
+        if (i == 1) { return _sr_bn_prod3(a, b, m1); }
+        return _sr_bn_prod3(a, c, m1);
+    }
+    if (i == 0) { return _sr_bn_prod3(a, b, m1); }
+    if (i == 1) { return _sr_bn_addf(_sr_bn_prod3(a, a, one), _sr_bn_prod3(c, c, one)); }
+    return _sr_bn_prod3(b, c, m1);
+}
+
+# Coordinate i of the arrow's point arm (0 its tip, 1 and 2 the ends of its head to the right and the left, 3 the one
+# upwards) exactly (f32 bits), in [lo, hi] (f32 bits). A zero takes the exact value's sign, a cancellation's is +0. xr,
+# the f64 value's f32, when an allocation fails.
+#must_use
+fn _sr_ea_exact(x, arm, i, lo, hi, xr): i64 {
+    if (_sr_ea_bigs(x) == 0) { return xr; }
+    var n = load64(x + 160);
+    var p = load64(x + 168);
+    var mm = load64(x + 152);
+    var clamped = load64(x + 144);
+    var o: f64 = load64(x + 72 + i * 8);
+    var k: f64 = load64(x + 96 + i * 8);
+    var d: f64 = load64(x + 120);
+    var sc: f64 = load64(x + 128);
+    var vi: f64 = load64(x + 48 + i * 8);
+    var one: f64 = 1.0;
+    var c = _sr_bn_addf(_sr_bn_f64(o), _sr_bn_prod3(k, d, one));
+    var part: f64 = one;
+    if (arm != 0) { part = one - _SR_EM_0_2; }            # exact
+    var k1 = _sr_bn_prod3(vi, sc, part);
+    var s1 = mm;
+    if (clamped == 1) { s1 = n; }
+    var k2 = 0;
+    var s2 = 0;
+    if (arm != 0) {
+        var hs: f64 = sc * _SR_EM_0_2;                    # exact: two f32
+        if (arm == 2) { hs = 0.0 - hs; }
+        k2 = _sr_em_mulf(_sr_ea_q(x + 48, load64(x + 136), arm, i), _sr_bn_f64(hs));
+        if (arm == 3) {
+            if (clamped == 1) { s2 = _sr_bn_mul(n, p); } else { s2 = _sr_bn_mul(p, mm); }
+        } elif (clamped == 1) {
+            s2 = _sr_bn_copy(p);
+        } else {
+            k2 = _sr_em_mulf(k2, _sr_bn_copy(n));
+            s2 = _sr_em_mulf(_sr_bn_mul(p, n), _sr_bn_copy(mm));
+        }
+    }
+    var r = xr;
+    if (c == 0 || k1 == 0 || (arm != 0 && (k2 == 0 || s2 == 0))) {
+        _sr_rt_fail = 1;
+    } else {
+        store64(x + 8, c);
+        store64(x + 16, k1);
+        store64(x + 24, s1);
+        store64(x + 32, k2);
+        store64(x + 40, s2);
+        r = _sr_dl_round(lo, hi, &_sr_rt_cmp, x);
+        if ((r & 0x7FFFFFFF) == 0) {
+            var zero: f64 = 0.0;
+            store64(x, zero);
+            r = 0;
+            if (_sr_rt_cmp(x) < 0) { r = 0x80000000; }
+        }
+    }
+    _sr_bn_free3(c, k1, k2);
+    _sr_bn_free(s2);
+    return r;
+}
+
+# The heat map of t = |v|/max below 1 exactly into out (the context x's N and M²): its band by the signs of 16N, 4N and
+# 16N against M², M² and 9M² (a tie is a band's edge, its colour exact), and the channel that moves, 4t, 2 − 4t, 4t − 2
+# or 4 − 4t, as q + p·N/√(N·M²), in [lo, hi].
+fn _sr_ea_heatx(x, lo, hi, out) {
+    if (_sr_ea_bigs(x) == 0) { return sr_visualization_heat_map(0, out); }
+    var n = load64(x + 160);
+    var mm = load64(x + 152);
+    var nine: f64 = 9.0;
+    var s = _sr_ea_cmp(x + 48, 16.0, mm);
+    if (s == 0) { return sr_visualization_heat_map(0x3E800000, out); }
+    var p: f64 = 4.0;
+    var q: f64 = 0.0;
+    var band = 0;
+    if (s > 0) {
+        s = _sr_ea_cmp(x + 48, 4.0, mm);
+        if (s == 0) { return sr_visualization_heat_map(0x3F000000, out); }
+        band = 1;
+        if (s > 0) {
+            var m9 = _sr_em_mulf(_sr_bn_copy(mm), _sr_bn_f64(nine));
+            s = _sr_ea_cmp(x + 48, 16.0, m9);
+            _sr_bn_free(m9);
+            if (s == 0) { return sr_visualization_heat_map(0x3F400000, out); }
+            band = 2;
+            if (s > 0) { band = 3; }
+        }
+    }
+    if (band == 1 || band == 3) { p = 0.0 - 4.0; }
+    if (band == 1) { q = 2.0; }
+    if (band == 2) { q = 0.0 - 2.0; }
+    if (band == 3) { q = 4.0; }
+    var bq = _sr_bn_f64(q);
+    var bp = _sr_em_mulf(_sr_bn_copy(n), _sr_bn_f64(p));
+    var nm = _sr_bn_mul(n, mm);
+    var r = lo;
+    if (bq == 0 || bp == 0 || nm == 0) {
+        _sr_rt_fail = 1;
+    } else {
+        store64(x + 8, bq);
+        store64(x + 16, bp);
+        store64(x + 24, nm);
+        store64(x + 32, 0);
+        store64(x + 40, 0);
+        r = _sr_dl_round(lo, hi, &_sr_rt_cmp, x);
+    }
+    _sr_bn_free3(bq, bp, nm);
+    if (band == 0) { return _sr_color_set(out, 0, r, 0x3F800000, 0x3F800000); }
+    if (band == 1) { return _sr_color_set(out, 0, 0x3F800000, r, 0x3F800000); }
+    if (band == 2) { return _sr_color_set(out, r, 0x3F800000, 0, 0x3F800000); }
+    return _sr_color_set(out, 0x3F800000, r, 0, 0x3F800000);
+}
+
+# Copies the simulation's 3 f64 at src into the world's order at dst.
+fn _sr_ea_world(src, dst) {
+    store64(dst, load64(src));
+    store64(dst + 8, load64(src + 16));
+    store64(dst + 16, load64(src + 8));
+    return dst;
+}
+
+# The largest |v| of the nv vectors at vecs (3 f64 each) that are finite: its |v|² as a big at out, and its f64 value,
+# within 2^-50 of it (∞ when it is past f64's largest), at out + 8. 1; 0 when none is (or is longer than 0), or when an
+# allocation fails (_sr_rt_fail 1).
+fn _sr_ea_most(vecs, nv, out): i64 {
+    var best = 0 - 1;
+    var bs[40];
+    var s[40];
+    var near: f64 = _sr_xq_slack * 4.0;
+    var one: f64 = 1.0;
+    var i = 0;
+    while (i < nv) {
+        if (_sr_ea_scale(vecs + i * 24, &s) == 1) {
+            var take = 1;
+            if (best >= 0) {
+                # both by the best's scale: |v|·p, the exact comparison only where they are that near
+                var q: f64 = load64(&s + 24);
+                var pb: f64 = load64(&bs + 32);
+                var ps: f64 = load64(&s + 32);
+                q = q * (pb / ps);
+                var b: f64 = load64(&bs + 24);
+                take = 0;
+                if (q > b * (one + near)) { take = 1; }
+                if (take == 0 && q >= b * (one - near) && memeq(vecs + i * 24, vecs + best * 24, 24) == 0) {
+                    var bn = _sr_ea_sq(vecs + best * 24);
+                    if (bn == 0) { _sr_rt_fail = 1; } else { if (_sr_ea_cmp(vecs + i * 24, one, bn) > 0) { take = 1; } }
+                    _sr_bn_free(bn);
+                }
+            }
+            if (take == 1) {
+                best = i;
+                memcpy(&bs, &s, 40);
+            }
+        }
+        i = i + 1;
+    }
+    if (best < 0) { return 0; }
+    var n = _sr_ea_sq(vecs + best * 24);
+    if (n == 0) { _sr_rt_fail = 1; }
+    store64(out, n);
+    var m: f64 = load64(&bs + 24);
+    var p: f64 = load64(&bs + 32);
+    m = m / p;
+    store64(out + 8, m);
+    if (n == 0) { return 0; }
+    return 1;
+}
+
+# Draws field (a bijli BjVectorFieldSample) into batch as arrows: from each grid point origin + (ix, iy, iz) · spacing
+# along its vector, as long as arrow_scale (f32 bits) times its magnitude over the largest (at most 1), with a head of
+# three lines 0.2 of that, to both sides and upwards, in the heat-map colour of the same ratio; the simulation's (x, y,
+# z) at the world's (x, z, y). The largest is max_magnitude when that is finite and positive, else the largest finite
+# one there is. A vector that isn't finite, or shorter than f32::EPSILON, draws nothing. Nothing when the vectors don't
+# cover nx · ny · nz (warning). 1, or 0 when an allocation fails. Mirrors `vector_field_to_arrows`.
+fn sr_vector_field_to_arrows(field, arrow_scale, batch): i64 {
+    var f: *BjVectorFieldSample = _sr_bj_field(field);
+    var nd: i64[3];
+    nd[0] = f.dimensions.0;
+    nd[1] = f.dimensions.1;
+    nd[2] = f.dimensions.2;
+    if (sr_grid_is_backed(&nd, 3, f.vectors_len, "vector_field_to_arrows") == 0) { return 1; }
+    _sr_debug("soorat::em_render: building vector field arrows");
+    _sr_rt_fail = 0;
+    var zero: f64 = 0.0;
+    var one: f64 = 1.0;
+    var total = nd[0] * nd[1] * nd[2];
+    var big: f64[2];                                      # the largest's square (a big) and itself
+    var mm: f64 = f.max_magnitude;
+    if (_sr_f64_finite(mm) == 1 && mm > zero) {
+        store64(&big, _sr_bn_prod3(mm, mm, one));
+        big[1] = mm;
+        if (load64(&big) == 0) { return 0; }
+    } elif (_sr_ea_most(f.vectors, total, &big) == 0) {
+        return 1 - _sr_rt_fail;                           # no vector longer than 0: nothing to draw
+    }
+    var x[192];
+    var org: f64[3];
+    org[0] = f.origin.0;
+    org[1] = f.origin.1;
+    org[2] = f.origin.2;
+    _sr_ea_world(&org, &x + 72);
+    store64(&x + 120, f.spacing);
+    var sc: f64 = f32_to(arrow_scale & 0xFFFFFFFF);
+    store64(&x + 128, sc);
+    store64(&x + 152, load64(&big));
+    var ok = 1;
+    var at = 0;
+    var iz = 0;
+    while (iz < nd[2]) {
+        var iy = 0;
+        while (iy < nd[1]) {
+            var ix = 0;
+            while (ix < nd[0]) {
+                _sr_ea_world(f.vectors + at * 24, &x + 48);
+                var kx: f64 = f64_from(ix);
+                var ky: f64 = f64_from(iz);
+                var kz: f64 = f64_from(iy);
+                store64(&x + 96, kx);
+                store64(&x + 104, ky);
+                store64(&x + 112, kz);
+                ok = ok & _sr_ea_arrow(&x, big[1], batch);
+                at = at + 1;
+                ix = ix + 1;
+            }
+            iy = iy + 1;
+        }
+        iz = iz + 1;
+    }
+    _sr_bn_free(load64(&big));
+    if (_sr_rt_fail == 1) { return 0; }
+    return ok;
+}
+
+# normal_to_basis's right and up (6 f64 at out) for the unit vector (n0, n1, n2), ref being +X or +Y, in src/math.cyr's
+# _sr_normal_to_basis64's order: a zero keeps the sign it has there.
+fn _sr_ea_basis(n0: f64, n1: f64, n2: f64, refx, out) {
+    var f0: f64 = f64_from(refx);
+    var f1: f64 = f64_from(1 - refx);
+    var f2: f64 = 0.0;
+    var rx: f64 = (n1 * f2) - (n2 * f1);
+    var ry: f64 = (n2 * f0) - (n0 * f2);
+    var rz: f64 = (n0 * f1) - (n1 * f0);
+    var rl: f64 = f64_sqrt(((rx * rx) + (ry * ry)) + (rz * rz));
+    rx = rx / rl;
+    ry = ry / rl;
+    rz = rz / rl;
+    var ux: f64 = (ry * n2) - (rz * n1);                  # one of the two products is a zero, or both have one sign
+    var uy: f64 = (rz * n0) - (rx * n2);
+    var uz: f64 = (rx * n1) - (ry * n0);
+    var ul: f64 = f64_sqrt(((ux * ux) + (uy * uy)) + (uz * uz));
+    ux = ux / ul;
+    uy = uy / ul;
+    uz = uz / ul;
+    store64(out, rx);
+    store64(out + 8, ry);
+    store64(out + 16, rz);
+    store64(out + 24, ux);
+    store64(out + 32, uy);
+    store64(out + 40, uz);
+    return out;
+}
+
+# Draws the arrow of the context x (its v, o, k, d, S and M² set), most the largest's f64 value, into batch: 1, or 0
+# when an allocation fails.
+fn _sr_ea_arrow(x, most: f64, batch): i64 {
+    var s[40];
+    if (_sr_ea_scale(x + 48, &s) == 0) { return 1; }
+    store64(x + 160, 0);
+    store64(x + 168, 0);
+    var zero: f64 = 0.0;
+    var one: f64 = 1.0;
+    var slack: f64 = _sr_xq_slack * 16.0;                 # 2^-46: every term is within 30 f64 roundings
+    var n: f64 = load64(&s + 24);
+    var p: f64 = load64(&s + 32);
+    var least: f64 = _SR_F32_EPS * p;                     # shorter than f32::EPSILON: nothing
+    if (n < least * (one + slack)) {
+        if (n < least * (one - slack)) { return 1; }
+        var e2 = _sr_bn_pow2(0 - 46, 0);
+        var se = 0 - 1;
+        if (e2 == 0) { _sr_rt_fail = 1; } else { se = _sr_ea_cmp(x + 48, one, e2); }
+        _sr_bn_free(e2);
+        if (se < 0) { return 1; }
+    }
+    # |v| against the largest: by f64 where both are, else exactly.
+    var mp: f64 = most * p;
+    var fast = _sr_f64_finite(mp);
+    var clamped = 0;
+    if (fast == 1 && n > mp * (one + slack)) {
+        clamped = 1;
+    } elif (fast == 0 || n >= mp * (one - slack)) {
+        if (_sr_ea_cmp(x + 48, one, load64(x + 152)) >= 0) { clamped = 1; }
+    }
+    store64(x + 144, clamped);
+    var t: f64 = one;
+    if (clamped == 1) { fast = 1; } else { t = n / mp; }
+    # ref: +X for a v within 8.1° of the vertical, |v.y| ≥ 0.99f32·|v|.
+    var b: f64 = _sr_em_abs(load64(&s + 8));
+    var edge: f64 = _SR_0_99 * n;
+    var refx = 0;
+    if (b > edge * (one + slack)) {
+        refx = 1;
+    } elif (b >= edge * (one - slack)) {
+        var c2: f64 = _SR_0_99 * _SR_0_99;                # exact: an f32 squared
+        var vy: f64 = load64(x + 56);
+        var y2 = _sr_bn_prod3(vy, vy, one);
+        if (y2 == 0) { _sr_rt_fail = 1; } else { if (_sr_ea_cmp(x + 48, c2, y2) <= 0) { refx = 1; } }
+        _sr_bn_free(y2);
+    }
+    store64(x + 136, refx);
+    var col[16];
+    if (clamped == 1) {
+        sr_visualization_heat_map(0x3F800000, &col);
+    } else {
+        var et: f64 = (t * slack) + _SR_XQ_TINY;
+        var tl: f64 = t - et;
+        if (tl < zero) { tl = zero; }
+        var th: f64 = t + et;
+        if (fast == 0) {
+            _sr_ea_heatx(x, 0, 0x3F800000, &col);
+        } elif (_sr_xq_heat_iv(tl, th, &col) == 0) {
+            _sr_ea_heatx(x, 0, 0x3F800000, &col);
+        }
+    }
+    # right and up as unit vectors, and each point's coordinates, in Rust's order.
+    var v0: f64 = load64(&s);
+    var v1: f64 = load64(&s + 8);
+    var v2: f64 = load64(&s + 16);
+    var u: f64[3];
+    u[0] = v0 / n;
+    u[1] = v1 / n;
+    u[2] = v2 / n;
+    var bas: f64[6];
+    _sr_ea_basis(u[0], u[1], u[2], refx, &bas);
+    var zr: i64[6];                                       # 1 where a component of r or w is exactly 0
+    var z0 = 0;
+    var z1 = 0;
+    var z2 = 0;
+    if ((load64(x + 48) << 1) == 0) { z0 = 1; }
+    if ((load64(x + 56) << 1) == 0) { z1 = 1; }
+    if ((load64(x + 64) << 1) == 0) { z2 = 1; }
+    zr[0] = z2;
+    zr[1] = 1;
+    zr[2] = z0;
+    zr[3] = z0 | z1;
+    zr[4] = 0;
+    zr[5] = z1 | z2;
+    if (refx == 1) {
+        zr[0] = 1;
+        zr[1] = z2;
+        zr[2] = z1;
+        zr[3] = 0;
+        zr[4] = z0 | z1;
+        zr[5] = z0 | z2;
+    }
+    var vz: i64[3];
+    vz[0] = z0;
+    vz[1] = z1;
+    vz[2] = z2;
+    var sc: f64 = load64(x + 128);
+    var d: f64 = load64(x + 120);
+    var len: f64 = t * sc;
+    var hs: f64 = len * _SR_EM_0_2;
+    var finite = _sr_f64_finite(d) & _sr_f64_finite(sc);
+    var pt[64];                                           # the base, the tip and the head's ends: 5 × 3 f32
+    var i = 0;
+    while (i < 3) {
+        var o: f64 = load64(x + 72 + i * 8);
+        var k: f64 = load64(x + 96 + i * 8);
+        var kd: f64 = k * d;
+        var fb: f64 = o + kd;
+        var fin = finite & _sr_f64_finite(o);
+        if (fin == 1) {
+            store32(&pt + i * 4, _sr_xq_lin(o, one, f64_to(k), d));
+        } else {
+            store32(&pt + i * 4, f32_from(fb));
+        }
+        var ul: f64 = u[i] * len;
+        var uh: f64 = u[i] * hs;
+        var tip: f64 = fb + ul;
+        var back: f64 = tip - uh;
+        var mag: f64 = (_sr_em_abs(o) + _sr_em_abs(kd)) + (_sr_em_abs(ul) + _sr_em_abs(uh));
+        var still = 0;                                    # 1: the base and the shaft are exact zeros here
+        if (o == zero && kd == zero && (k == zero || d == zero) && (sc == zero || vz[i] == 1)) { still = 1; }
+        var arm = 0;
+        while (arm < 4) {
+            var xv: f64 = tip;
+            var qz = 1;
+            var mg: f64 = mag;
+            if (arm != 0) {
+                var w = i;
+                if (arm == 3) { w = i + 3; }
+                var q: f64 = bas[w] * hs;
+                qz = zr[w];
+                if (sc == zero) { qz = 1; }
+                mg = mg + _sr_em_abs(q);
+                if (arm == 2) { xv = back - q; } else { xv = back + q; }
+            }
+            var r = f32_from(xv);
+            if (fin == 1 && (still == 0 || qz == 0)) {    # otherwise x is exact: IEEE 754's, on zeros or an infinity
+                var eb: f64 = ((mg + _sr_em_abs(xv)) * slack) + _SR_EM_TINY;
+                var lo = f32_from(xv - eb);
+                var hi = f32_from(xv + eb);
+                if (fast == 0 || _sr_f64_finite(xv) == 0 || _sr_f64_finite(eb) == 0) {
+                    r = _sr_ea_exact(x, arm, i, 0xFF800000, 0x7F800000, r);
+                } elif (lo != hi || (r & 0x7FFFFFFF) == 0) {
+                    r = _sr_ea_exact(x, arm, i, lo, hi, r);
+                }
+            }
+            store32(&pt + 12 + arm * 12 + i * 4, r);
+            arm = arm + 1;
+        }
+        i = i + 1;
+    }
+    _sr_bn_free3(load64(x + 160), load64(x + 168), 0);
+    var ok = SrLineBatch_line(batch, &pt, &pt + 12, &col);
+    ok = ok & SrLineBatch_line(batch, &pt + 12, &pt + 24, &col);
+    ok = ok & SrLineBatch_line(batch, &pt + 12, &pt + 36, &col);
+    ok = ok & SrLineBatch_line(batch, &pt + 12, &pt + 48, &col);
+    return ok;
+}

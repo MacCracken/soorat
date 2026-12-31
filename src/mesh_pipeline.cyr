@@ -9,16 +9,17 @@
 # SSAO's depth input), plus COPY_SRC, so its depths read back (`gpu_render_target_read`). Rust clamps a zero size to 1
 # so the call never trips validation; so does this.
 #
-# **The mesh pipeline** (ADR 0002 #72) is Rust's: the shader is Rust's pbr.wgsl verbatim (shaders/pbr.wgsl, embedded as
-# SR_WGSL_PBR); group 0 the camera (vertex and fragment), the light array, the material (fragment) and the shadow pass
-# (vertex and fragment), each a uniform buffer holding its Default until updated; group 1 the material's texture and
-# sampler; group 2 the shadow map (a depth texture and a comparison sampler); group 3 the image-based lighting (two
-# cube textures and a 2D BRDF LUT, each with a filtering sampler); the vertices mabda's 3D layout (SrVertex3D, 48
-# bytes), u32 indices; back faces culled (counter-clockwise front); alpha blending; a Depth32Float depth test, Less,
-# writing depth. `draw` clears the depth buffer to 1 and the colour target to the clear colour (or keeps it), as Rust's
-# does. Rust's `create_shadow_bind_group` binds M7's ShadowMap, so it arrives with it (port plan §3.1; until then a
-# caller builds the group with mabda against `shadow_bind_group_layout`). Each draw returns 0, or SR_ERR_OTHER when
-# mabda refuses a step; Rust's can't fail (wgpu panics). Rust's tracing events are sakshi events (src/log.cyr).
+# **The mesh pipeline** (ADR 0002 #72) is Rust's: the shader is Rust's pbr.wgsl but for its GGX denominator and a limit
+# on the colour (ADR 0002 #92; shaders/pbr.wgsl, embedded as SR_WGSL_PBR); group 0 the camera (vertex and fragment), the
+# light array, the material (fragment) and the shadow pass (vertex and fragment), each a uniform buffer of 64 slots (#7)
+# whose first holds its Default until updated; group 1 the material's texture and sampler; group 2 the shadow map (a
+# depth texture and a comparison sampler); group 3 the image-based lighting (two cube textures and a 2D BRDF LUT, each
+# with a filtering sampler); the vertices mabda's 3D layout (SrVertex3D, 48 bytes), u32 indices; back faces culled
+# (counter-clockwise front); alpha blending; a Depth32Float depth test, Less, writing depth. `draw` clears the depth
+# buffer to 1 and the colour target to the clear colour (or keeps it), as Rust's does. Rust's `create_shadow_bind_group`
+# binds M7's ShadowMap, so it arrives with it (port plan §3.1; until then a caller builds the group with mabda against
+# `shadow_bind_group_layout`). Each draw returns 0, or SR_ERR_OTHER when mabda refuses a step; Rust's can't fail (wgpu
+# panics). Rust's tracing events are sakshi events (src/log.cyr).
 
 # A depth buffer: its mabda depth render target. Mirrors `DepthBuffer`.
 struct SrDepthBuffer { texture; }
@@ -161,21 +162,31 @@ struct SrMeshDrawParams {
 }
 
 # Per-draw uniform slots (ADR 0002 #7, Cyrius only). The mesh pipeline's camera uniform (view-projection, model, camera
-# position, normal matrix) and the shadow pipeline's uniform (light view-projection, model) each hold SR_DRAW_SLOTS
-# slots, SR_DRAW_SLOT_STRIDE bytes apart (WebGPU's minimum uniform offset alignment), bound with a dynamic offset: so
-# meshes drawn in one pass each take their own model. Slot 0 is the one Rust's calls read and write (`update_camera`,
-# `draw`, `draw_into_pass`, `ShadowPipeline::render`), so they behave as Rust's do. The shaders are unchanged.
-# Only these uniforms have slots: the material, lights and shadow-pass uniforms are one buffer each, so values
-# written between draws recorded into one pass (before it is submitted) all read the last write; give such draws their
-# own passes, or the same values. Slots for them are on the 2.x roadmap (the 2.0.1 audit's L2).
+# position, normal matrix), since 2.2.0 its lights, material and shadow-pass uniforms too, and the shadow pipeline's
+# uniform (light view-projection, model) each hold SR_DRAW_SLOTS slots, bound with a dynamic offset: so meshes drawn in
+# one pass each take their own model, material, lights and shadow. A value written between two draws of one pass reaches
+# both (the pass runs when it is submitted), so each draw's values go into a slot of their own. Slot 0 is the one Rust's
+# calls read and write (`update_camera`, `update_material`, …, `draw`, `draw_into_pass`, `ShadowPipeline::render`), so
+# they behave as Rust's do. The shaders are unchanged. Slots are SR_DRAW_SLOT_STRIDE bytes apart (WebGPU's minimum
+# uniform offset alignment), those of the 544 bytes of lights three times that.
 const SR_DRAW_SLOTS = 64;
 const SR_DRAW_SLOT_STRIDE = 256;
+const _SR_LIGHT_SLOT_STRIDE = 768;
 
-# A uniform buffer of SR_DRAW_SLOTS slots holding the n bytes at data in slot 0 (the others zero), or 0 when mabda
-# refuses it.
+# Which slot of each uniform a draw reads (SrMeshPipeline_draw_into_pass_slots), each 0 to SR_DRAW_SLOTS − 1. Draws may
+# share one: many meshes of one material name its slot. Cyrius only (2.2.0; ADR 0002 #7).
+struct SrDrawSlots { camera; lights; material; shadow; }
+
+# A uniform buffer of SR_DRAW_SLOTS slots, SR_DRAW_SLOT_STRIDE bytes apart, holding the n bytes at data in slot 0 (the
+# others zero), or 0 when mabda refuses it.
 fn _sr_slot_buffer(ctx, data, n): i64 {
+    return _sr_slots_buffer(ctx, data, n, SR_DRAW_SLOT_STRIDE);
+}
+
+# _sr_slot_buffer with slots stride bytes apart.
+fn _sr_slots_buffer(ctx, data, n, stride): i64 {
     var usage = GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST;
-    var ub = gpu_buffer_create(ctx, SR_DRAW_SLOTS * SR_DRAW_SLOT_STRIDE, usage);
+    var ub = gpu_buffer_create(ctx, SR_DRAW_SLOTS * stride, usage);
     if (ub == 0) { return 0; }
     if (gpu_buffer_write(ctx, ub, 0, data, n) != 0) {
         gpu_buffer_release(ctx, ub);
@@ -252,10 +263,10 @@ fn _sr_mp_layouts(ctx, p): i64 {
         gpu_bind_group_layout_free(l3);
         return 0;
     }
-    gpu_bgl_uniform(l0, 0, vf, 1, 192);                                 # camera: a per-draw slot (#7)
-    gpu_bgl_uniform(l0, 1, GPU_STAGE_FRAGMENT, 0, 0);                   # light array
-    gpu_bgl_uniform(l0, 2, GPU_STAGE_FRAGMENT, 0, 0);                   # material
-    gpu_bgl_uniform(l0, 3, vf, 0, 0);                                   # shadow pass
+    gpu_bgl_uniform(l0, 0, vf, 1, 192);                                 # each a per-draw slot (#7): the camera
+    gpu_bgl_uniform(l0, 1, GPU_STAGE_FRAGMENT, 1, 544);                 # light array
+    gpu_bgl_uniform(l0, 2, GPU_STAGE_FRAGMENT, 1, 32);                  # material
+    gpu_bgl_uniform(l0, 3, vf, 1, 80);                                  # shadow pass
     gpu_bgl_texture(l1, 0, GPU_STAGE_FRAGMENT, GPU_SAMPLE_FLOAT, GPU_VIEW_2D, 0);
     gpu_bgl_sampler(l1, 1, GPU_STAGE_FRAGMENT, GPU_SAMPLER_FILTERING);
     gpu_bgl_texture(l2, 0, GPU_STAGE_FRAGMENT, GPU_SAMPLE_DEPTH, GPU_VIEW_2D, 0);
@@ -293,16 +304,18 @@ fn _sr_mp_build(ctx, p, m, fmt): i64 {
     return 1;
 }
 
-# Creates p's four uniform buffers, each holding its Default, and their group-0 bind group: 1, or 0.
+# Creates p's four uniform buffers, each of SR_DRAW_SLOTS slots with its Default in slot 0, and their group-0 bind
+# group, which binds one slot of each at the draw's offsets: 1, or 0.
 fn _sr_mp_uniforms(ctx, p): i64 {
     var cam: u8[192];
     var lights: u8[544];
     var mat: u8[32];
     var shadow: u8[80];
     store64(p + _SR_MP_CAMERA, _sr_slot_buffer(ctx, SrCameraUniforms_default(&cam), 192));
-    store64(p + _SR_MP_LIGHTS, _sr_uniform_buffer(ctx, SrLightArrayUniforms_default(&lights), 544));
-    store64(p + _SR_MP_MATERIAL, _sr_uniform_buffer(ctx, SrMaterialUniforms_default(&mat), 32));
-    store64(p + _SR_MP_SHADOW, _sr_uniform_buffer(ctx, SrShadowPassUniforms_default(&shadow), 80));
+    SrLightArrayUniforms_default(&lights);
+    store64(p + _SR_MP_LIGHTS, _sr_slots_buffer(ctx, &lights, 544, _SR_LIGHT_SLOT_STRIDE));
+    store64(p + _SR_MP_MATERIAL, _sr_slot_buffer(ctx, SrMaterialUniforms_default(&mat), 32));
+    store64(p + _SR_MP_SHADOW, _sr_slot_buffer(ctx, SrShadowPassUniforms_default(&shadow), 80));
     var g = gpu_bind_group_new(load64(p + _SR_MP_ULAYOUT));
     if (g == 0) { return 0; }
     var b = 0;
@@ -312,8 +325,10 @@ fn _sr_mp_uniforms(ctx, p): i64 {
             gpu_bind_group_free(g);
             return 0;
         }
-        var window = 0;
-        if (b == 0) { window = 192; }                                   # one camera slot, offset per draw
+        var window = 192;
+        if (b == 1) { window = 544; }
+        if (b == 2) { window = 32; }
+        if (b == 3) { window = 80; }
         gpu_bg_buffer(g, b, ub, 0, window);
         b = b + 1;
     }
@@ -376,44 +391,52 @@ fn SrMeshPipeline_ibl_bind_group_layout(p): Result {
     return _sr_mp_layout(p, _SR_MP_ILAYOUT);
 }
 
-# Writes the n bytes at data into p's uniform buffer at field off: 0, or SR_ERR_OTHER when the write is refused.
-fn _sr_mp_update(p, ctx, off, data, n): i64 {
-    if (gpu_buffer_write(ctx, load64(p + off), 0, data, n) != 0) { return SR_ERR_OTHER; }
+# Writes the n bytes at data into slot `slot` of p's uniform buffer at field off: 0, or SR_ERR_OTHER for a slot out of
+# range or a refused write.
+fn _sr_mp_update(p, ctx, off, slot, data, n): i64 {
+    if (slot < 0 || slot >= SR_DRAW_SLOTS) { return SR_ERR_OTHER; }
+    var stride = SR_DRAW_SLOT_STRIDE;
+    if (off == _SR_MP_LIGHTS) { stride = _SR_LIGHT_SLOT_STRIDE; }
+    if (gpu_buffer_write(ctx, load64(p + off), slot * stride, data, n) != 0) { return SR_ERR_OTHER; }
     return 0;
 }
 
 # Writes the camera (an SrCameraUniforms, 192 bytes): 0, or SR_ERR_OTHER. Mirrors `MeshPipeline::update_camera`.
 fn SrMeshPipeline_update_camera(p, ctx, camera): i64 {
-    return _sr_mp_update(p, ctx, _SR_MP_CAMERA, camera, 192);
+    return _sr_mp_update(p, ctx, _SR_MP_CAMERA, 0, camera, 192);
 }
 
 # Writes the light array (an SrLightArrayUniforms, 544 bytes): 0, or SR_ERR_OTHER. Mirrors
 # `MeshPipeline::update_lights`.
 fn SrMeshPipeline_update_lights(p, ctx, lights): i64 {
-    return _sr_mp_update(p, ctx, _SR_MP_LIGHTS, lights, 544);
+    return _sr_mp_update(p, ctx, _SR_MP_LIGHTS, 0, lights, 544);
 }
 
 # Writes the shadow pass (an SrShadowPassUniforms, 80 bytes): 0, or SR_ERR_OTHER. Mirrors
 # `MeshPipeline::update_shadow_pass`.
 fn SrMeshPipeline_update_shadow_pass(p, ctx, shadow): i64 {
-    return _sr_mp_update(p, ctx, _SR_MP_SHADOW, shadow, 80);
+    return _sr_mp_update(p, ctx, _SR_MP_SHADOW, 0, shadow, 80);
 }
 
 # Writes the material (an SrMaterialUniforms, 32 bytes): 0, or SR_ERR_OTHER. Mirrors `MeshPipeline::update_material`.
 fn SrMeshPipeline_update_material(p, ctx, material): i64 {
-    return _sr_mp_update(p, ctx, _SR_MP_MATERIAL, material, 32);
+    return _sr_mp_update(p, ctx, _SR_MP_MATERIAL, 0, material, 32);
 }
 
-# Records mesh's draw in pass with p's pipeline, its uniforms (the camera from per-draw slot `slot`) and the three bind
-# groups: 0, or 1 when mabda refuses a call. An empty mesh (no index buffer) records nothing.
-fn _sr_mp_record(p, ctx, pass, slot, mesh, material_bg, shadow_bg, ibl_bg): i64 {
+# Records mesh's draw in pass with p's pipeline, its uniforms from the slots that the SrDrawSlots at slots names (each
+# in range), and the three bind groups: 0, or 1 when mabda refuses a call. An empty mesh (no index buffer) records
+# nothing.
+fn _sr_mp_record(p, ctx, pass, slots, mesh, material_bg, shadow_bg, ibl_bg): i64 {
     var n = load64(mesh + 16);
     if (n == 0 || load64(mesh) == 0 || load64(mesh + 8) == 0) { return 0; }
     var bad = 0;
-    var off: u8[4];
-    store32(&off, slot * SR_DRAW_SLOT_STRIDE);
+    var off: u8[16];                                                    # by binding
+    store32(&off, load64(slots) * SR_DRAW_SLOT_STRIDE);
+    store32(&off + 4, load64(slots + 8) * _SR_LIGHT_SLOT_STRIDE);
+    store32(&off + 8, load64(slots + 16) * SR_DRAW_SLOT_STRIDE);
+    store32(&off + 12, load64(slots + 24) * SR_DRAW_SLOT_STRIDE);
     if (gpu_render_pass_set_pipeline(ctx, pass, load64(p + _SR_MP_PIPELINE)) != 0) { bad = 1; }
-    if (gpu_render_pass_set_bind_group(ctx, pass, 0, load64(p + _SR_MP_UBG), 1, &off) != 0) { bad = 1; }
+    if (gpu_render_pass_set_bind_group(ctx, pass, 0, load64(p + _SR_MP_UBG), 4, &off) != 0) { bad = 1; }
     if (gpu_render_pass_set_bind_group(ctx, pass, 1, material_bg, 0, 0) != 0) { bad = 1; }
     if (gpu_render_pass_set_bind_group(ctx, pass, 2, shadow_bg, 0, 0) != 0) { bad = 1; }
     if (gpu_render_pass_set_bind_group(ctx, pass, 3, ibl_bg, 0, 0) != 0) { bad = 1; }
@@ -435,7 +458,9 @@ fn SrMeshPipeline_draw(p, ctx, params): i64 {
     var pass = _sr_pass_begin(load64(p + _SR_MP_PASS), ctx, load64(params), load64(params + 48), depth, clear_depth,
       one);
     if (pass == 0) { return SR_ERR_OTHER; }
-    var bad = _sr_mp_record(p, ctx, pass, 0, load64(params + 16), load64(params + 24), load64(params + 32),
+    var slots: u8[32];
+    memset(&slots, 0, 32);
+    var bad = _sr_mp_record(p, ctx, pass, &slots, load64(params + 16), load64(params + 24), load64(params + 32),
       load64(params + 40));
     if (gpu_render_pass_end(ctx, pass) != 0) { bad = 1; }
     if (bad == 1) { return SR_ERR_OTHER; }
@@ -445,30 +470,62 @@ fn SrMeshPipeline_draw(p, ctx, params): i64 {
 # Records mesh's draw in pass, a render pass the caller began (with a Depth32Float depth attachment) and ends (an
 # editor's), with the material, shadow and IBL bind groups. 0, or SR_ERR_OTHER. Mirrors `MeshPipeline::draw_into_pass`.
 fn SrMeshPipeline_draw_into_pass(p, ctx, pass, mesh, material_bind_group, shadow_bind_group, ibl_bind_group): i64 {
-    if (_sr_mp_record(p, ctx, pass, 0, mesh, material_bind_group, shadow_bind_group, ibl_bind_group) != 0) {
-        return SR_ERR_OTHER;
-    }
-    return 0;
+    var slots: u8[32];
+    memset(&slots, 0, 32);
+    return SrMeshPipeline_draw_into_pass_slots(p, ctx, pass, &slots, mesh, material_bind_group, shadow_bind_group,
+      ibl_bind_group);
 }
 
 # Writes the camera uniforms (an SrCameraUniforms, 192 bytes) into per-draw slot `slot`, 0 to SR_DRAW_SLOTS − 1, which
 # SrMeshPipeline_draw_into_pass_at reads: 0, or SR_ERR_OTHER for a slot out of range or a refused write. Slot 0 is
 # update_camera's. Cyrius only (ADR 0002 #7).
 fn SrMeshPipeline_update_camera_at(p, ctx, slot, camera): i64 {
-    if (slot < 0 || slot >= SR_DRAW_SLOTS) { return SR_ERR_OTHER; }
-    if (gpu_buffer_write(ctx, load64(p + _SR_MP_CAMERA), slot * SR_DRAW_SLOT_STRIDE, camera, 192) != 0) {
-        return SR_ERR_OTHER;
-    }
-    return 0;
+    return _sr_mp_update(p, ctx, _SR_MP_CAMERA, slot, camera, 192);
+}
+
+# Writes the material (an SrMaterialUniforms, 32 bytes) into per-draw slot `slot`, 0 to SR_DRAW_SLOTS − 1, which
+# SrMeshPipeline_draw_into_pass_slots reads: 0, or SR_ERR_OTHER for a slot out of range or a refused write. Slot 0 is
+# update_material's. Cyrius only (2.2.0; ADR 0002 #7).
+fn SrMeshPipeline_update_material_at(p, ctx, slot, material): i64 {
+    return _sr_mp_update(p, ctx, _SR_MP_MATERIAL, slot, material, 32);
+}
+
+# Writes the light array (an SrLightArrayUniforms, 544 bytes) into per-draw slot `slot`, as
+# SrMeshPipeline_update_material_at does the material. Slot 0 is update_lights'. Cyrius only (2.2.0; ADR 0002 #7).
+fn SrMeshPipeline_update_lights_at(p, ctx, slot, lights): i64 {
+    return _sr_mp_update(p, ctx, _SR_MP_LIGHTS, slot, lights, 544);
+}
+
+# Writes the shadow pass (an SrShadowPassUniforms, 80 bytes) into per-draw slot `slot`, as
+# SrMeshPipeline_update_material_at does the material. Slot 0 is update_shadow_pass's. Cyrius only (2.2.0; ADR 0002 #7).
+fn SrMeshPipeline_update_shadow_pass_at(p, ctx, slot, shadow): i64 {
+    return _sr_mp_update(p, ctx, _SR_MP_SHADOW, slot, shadow, 80);
 }
 
 # Records mesh's draw in pass, as SrMeshPipeline_draw_into_pass does, with the camera uniforms of per-draw slot `slot`
-# (SrMeshPipeline_update_camera_at's): so meshes drawn into one pass each take their own model. 0, or SR_ERR_OTHER for a
-# slot out of range or a refused call. Cyrius only (ADR 0002 #7).
+# (SrMeshPipeline_update_camera_at's) and slot 0 of the others: so meshes drawn into one pass each take their own model.
+# 0, or SR_ERR_OTHER for a slot out of range or a refused call. Cyrius only (ADR 0002 #7).
 fn SrMeshPipeline_draw_into_pass_at(p, ctx, pass, slot, mesh, material_bind_group, shadow_bind_group,
   ibl_bind_group): i64 {
-    if (slot < 0 || slot >= SR_DRAW_SLOTS) { return SR_ERR_OTHER; }
-    if (_sr_mp_record(p, ctx, pass, slot, mesh, material_bind_group, shadow_bind_group, ibl_bind_group) != 0) {
+    var slots: u8[32];
+    memset(&slots, 0, 32);
+    store64(&slots, slot);
+    return SrMeshPipeline_draw_into_pass_slots(p, ctx, pass, &slots, mesh, material_bind_group, shadow_bind_group,
+      ibl_bind_group);
+}
+
+# Records mesh's draw in pass, as SrMeshPipeline_draw_into_pass does, with the camera, lights, material and shadow pass
+# each from the slot that slots (an SrDrawSlots) names: so meshes drawn into one pass each take their own. 0, or
+# SR_ERR_OTHER for a slot out of range or a refused call. Cyrius only (2.2.0; ADR 0002 #7).
+fn SrMeshPipeline_draw_into_pass_slots(p, ctx, pass, slots, mesh, material_bind_group, shadow_bind_group,
+  ibl_bind_group): i64 {
+    var i = 0;
+    while (i < 4) {
+        var s = load64(slots + i * 8);
+        if (s < 0 || s >= SR_DRAW_SLOTS) { return SR_ERR_OTHER; }
+        i = i + 1;
+    }
+    if (_sr_mp_record(p, ctx, pass, slots, mesh, material_bind_group, shadow_bind_group, ibl_bind_group) != 0) {
         return SR_ERR_OTHER;
     }
     return 0;

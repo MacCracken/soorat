@@ -1,0 +1,27 @@
+# em.cyr — the producer-free half of Rust 1.2.0's src/em_render.rs (2.2.0): its colour mode, the parameters and their
+# defaults, and `em_heat_map`. Rust compiles these without the `em` feature, so they are in `[lib]`. The renderers,
+# which read bijli's types, are src/em_render.cyr in the `[lib.em]` profile.
+#
+# **Layout.** `SrEmVisParams` (32 bytes): color_mode (an SR_EM_COLOR_MODE_*) at 0, base_color (an SrColor) at 8, alpha
+# (f32) at 24.
+
+enum SrEmColorMode {
+    SR_EM_COLOR_MODE_MAGNITUDE = 0;
+    SR_EM_COLOR_MODE_SIGNED = 1;
+}
+
+struct SrEmVisParams { color_mode; base_color: SrColor; alpha: f32; _pad0: f32; }
+
+# The default parameters into out: Magnitude, cornflower blue, alpha 1. Mirrors `impl Default for EmVisParams`.
+fn SrEmVisParams_default(out) {
+    store64(out, SR_EM_COLOR_MODE_MAGNITUDE);
+    memcpy(out + 8, SR_COLOR_CORNFLOWER_BLUE, 16);
+    store32(out + 24, _SR_C1);
+    store32(out + 28, 0);
+    return out;
+}
+
+# The heat-map colour of t (f32 bits) into out: `visualization_heat_map`'s. Mirrors `em_heat_map`.
+fn sr_em_heat_map(t, out) {
+    return sr_visualization_heat_map(t, out);
+}

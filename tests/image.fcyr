@@ -1,0 +1,95 @@
+# image.fcyr — PNG, JPEG, BMP and GIF files with random damage, given to the decoder behind SrTexture_from_bytes
+# (src/texture.cyr, chitra): each is refused, or is a picture of at least a pixel and at most the budget's, every byte
+# of which can be read, and is given back whole. The files are what soorat's own encoders write, and a small GIF.
+
+include "tests/lib.cyr"
+include "src/compute.cyr"
+include "src/texture.cyr"
+include "src/sprite_pipeline.cyr"
+include "src/mesh_pipeline.cyr"
+include "src/shadow.cyr"
+include "src/environment.cyr"
+include "src/hdr.cyr"
+include "src/postprocess.cyr"
+include "src/ssao.cyr"
+include "src/gpu_particles.cyr"
+include "src/selah_enc.cyr"
+include "src/screenshot.cyr"
+include "tests/fuzz_lib.cyr"
+
+const _CAP = 16384;
+const _SIDE = 64;                                          # the budget: a texture of 64 × 64
+
+# Adds a w × h picture of the kind (0 one colour, 1 a slope, 2 noise) in each format soorat writes.
+fn pictures(w, h, kind) {
+    var px = alloc(w * h * 4);
+    var i = 0;
+    while (i < w * h) {
+        var v = 0xFF336699;
+        if (kind == 1) { v = 0xFF000000 | ((i % w) * 8) | (((i / w) * 8) << 8); }
+        if (kind == 2) { v = fz_below(0x100000000); }
+        store32(px + i * 4, v);
+        i = i + 1;
+    }
+    var f = 0;
+    while (f < 3) {
+        var fmt = SR_SCREENSHOT_FORMAT_PNG;
+        if (f == 1) { fmt = SR_SCREENSHOT_FORMAT_JPEG; }
+        if (f == 2) { fmt = SR_SCREENSHOT_FORMAT_BMP; }
+        var len = 0;
+        var t, p = sr_encode_pixels(w, h, px, w * h * 4, fmt, &len);
+        if (is_ok(t) == 1) {
+            fz_add(p, len);
+            fl_free(p);
+        }
+        f = f + 1;
+    }
+    return 0;
+}
+
+# Runs the harness.
+fn main() {
+    var rounds = fz_start(20000);
+    pictures(1, 1, 0);
+    pictures(16, 9, 0);
+    pictures(16, 16, 1);
+    pictures(13, 11, 2);
+    # A 2 × 2 GIF89a of 4 colours: its header, colour table, one image and the end.
+    fz_add("GIF89a\x02\x00\x02\x00\x91\x00\x00\x00\x00\x00\xff\x00\x00\x00\xff\x00\x00\x00\xff"
+      + "\x2c\x00\x00\x00\x00\x02\x00\x02\x00\x00\x02\x03\x44\x02\x05\x00\x3b", 43);
+    var b = alloc(_CAP);
+    var bad = 0;
+    var taken = 0;
+    if (_fz_count != 13) { bad = bad + 1; }
+    var i = 0;
+    while (i < _fz_count + rounds) {
+        var x = 0;
+        if (i < _fz_count) {                               # each as it is first
+            _fz_copy(b, _CAP, i);
+            x = _fz_exact(b);
+        } else {
+            x = fz_damaged(b, _CAP, 0);
+        }
+        var img = _sr_texture_decode(x, FZ_LEN, _SIDE);
+        fl_free(x);
+        if (img != 0) {
+            var w = chitra_image_width(img);
+            var h = chitra_image_height(img);
+            if (w < 1 || h < 1 || w * h > _SIDE * _SIDE) {
+                bad = bad + 1;
+            } else {
+                fz_word(w << 32 | h);
+                fz_hash(chitra_image_pixels(img), w * h * 4);
+            }
+            chitra_image_free(img);
+            taken = taken + 1;
+        } elif (i < _fz_count) {
+            bad = bad + 1;
+        }
+        i = i + 1;
+    }
+    return fz_end("image", rounds, taken, bad);
+}
+
+var r = main();
+sys_exit_group(r);
