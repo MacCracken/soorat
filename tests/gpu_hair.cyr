@@ -22,6 +22,7 @@ include "src/hair.cyr"
 include "src/environment.cyr"
 include "tests/shadow_scene.cyr"
 include "tests/cascade_scene.cyr"
+include "tests/atlas_scene.cyr"
 include "tests/hair_cases.cyr"
 
 const _HA_N = 64;                 # the target's side
@@ -1045,6 +1046,7 @@ fn ha_lit_scenes() {
             store32(&look + i * 4, load64(&c + 24 + i * 8));
             i = i + 1;
         }
+        store32(&look + offsetof(SrHairLook, fiber), load64(&c + 53 * 8));
         # The hair as number n: those before it are nowhere.
         var n = load64(&c + 37 * 8);
         memset(_ha_rows, 0, (n + 1) * 32);
@@ -1175,6 +1177,110 @@ fn ha_lit_scenes() {
     SrHair_drop(ctx, h5);
     gpu_bind_group_release(ctx, sg);
     SrShadowMap_drop(ctx, map);
+    assert(gs_clean() == 1, "no error");
+    return 0;
+}
+
+# An image-based lighting group of a cube of 16 × 16 faces, white where the bit of faces is 1 (+X, −X, +Y, −Y, +Z, −Z),
+# else black: so far from the edges each of the shader's directions sees one face alone.
+fn ha_sides(faces): i64 {
+    var ctx = _ha_ctx;
+    var a = arena_allocator_growable(65536);
+    var white = fl_alloc(2048);
+    var black = fl_alloc(2048);
+    var i = 0;
+    while (i < 256) {
+        store64(white + i * 8, 0x3C003C003C003C00);
+        store64(black + i * 8, 0x3C00000000000000);
+        i = i + 1;
+    }
+    var list: u8[96];
+    i = 0;
+    while (i < 6) {
+        store64(&list + i * 16, black);
+        if ((faces >> i & 1) == 1) { store64(&list + i * 16, white); }
+        store64(&list + i * 16 + 8, 2048);
+        i = i + 1;
+    }
+    var t, e = SrEnvironmentMap_from_faces_hdr(ctx, &list, 16, a);
+    fl_free(white);
+    fl_free(black);
+    var px: u8[4];
+    store32(&px, 0xFFFFFFFF);
+    var lt, lut = SrTexture_from_rgba_linear(ctx, &px, 4, 1, 1, sr_create_default_sampler(ctx));
+    if (is_ok(t) != 1 || is_ok(lt) != 1) { return 0; }
+    return SrIblBindGroup_new(ctx, SrHairPipeline_ibl_bind_group_layout(_ha_p1), e, e, lut);
+}
+
+# From where the sky shines on single hairs (2.4.0; ADR 0002 #102).
+fn ha_sky_scenes() {
+    test_group("cyrius: class G, the sky on single hairs: each of the three shines from its own side");
+    var ctx = _ha_ctx;
+    var cam: u8[192];
+    var sky = _ha_sky;
+    SrHairPipeline_update_camera_at(_ha_p, ctx, 9, ha_lit_camera(&cam), 64, 64);
+    ha_lights(_ha_p, 0x3F800000);
+    var k = 0;
+    while (k < 2) {
+        # A hair along x, and one that leans towards the eye, which is on the z axis.
+        var x: f64 = 4.0;
+        var z: f64 = 0.0;
+        if (k == 1) {
+            x = 3.0;
+            z = 4.0;
+        }
+        ha_point(0, 0.0 - x, 0.0, 0.0 - z, 8.0);
+        ha_point(1, x, 0.0, z, 8.0);
+        var h = ha_hair(1, 2);
+        var look: u8[64];
+        ha_white(&look);
+        store32(&look + offsetof(SrHairLook, shine_color), 0x3F800000);
+        store32(&look + offsetof(SrHairLook, shine_color) + 4, 0x3F800000);
+        store32(&look + offsetof(SrHairLook, shine_color) + 8, 0x3F800000);
+        store32(&look + offsetof(SrHairLook, shine), 0x3F800000);
+        store32(&look + offsetof(SrHairLook, fiber), 0x3E000000);
+        assert_eq(SrHair_update_look(h, ctx, &look), 0, "white fibres");
+        var from: f64[7];
+        var i = 0;
+        while (i < 7) {
+            var faces = 1 << i;
+            if (i == 6) { faces = 63; }
+            _ha_sky = ha_sides(faces);
+            assert_eq(ha_shot(h, 9), 0, "drawn");
+            from[i] = f32_to(f16_to(ha_red(32, 32)));
+            SrIblBindGroup_drop(ctx, _ha_sky);
+            i = i + 1;
+        }
+        # The three shares by hand: first = F0 + (1 − F0)·e^(c·(0.9c − 4.6)) is thrown back, for c = cos θ of the eye;
+        # (1 − first)² goes through, and (1 − first)²·first is thrown back inside (the colour is white).
+        var c: f64 = 1.0;
+        if (k == 1) { c = 0.6; }
+        var first: f64 = 0.04652 + 0.95348 * f64_exp(c * (0.9 * c - 4.6));
+        var enters: f64 = (1.0 - first) * (1.0 - first);
+        var all: f64 = first + enters + enters * first;
+        var sum: f64 = from[0] + from[1] + from[2] + from[3] + from[4] + from[5];
+        var off_all: f64 = _sr_abs64(from[6] - all);
+        var off_sum: f64 = _sr_abs64(sum - all);
+        assert(off_all < 0.002 && off_sum < 0.004, "from all sides together: the three shares");
+        # For the hair that leans the first shine comes from near this side's edge, and may be seen in it.
+        var more: f64 = 0.002;
+        if (k == 1) { more = 0.5 * first; }
+        assert(from[5] > enters - 0.002 && from[5] < enters + more, "from behind the hair, what goes through it");
+        if (k == 0) {
+            var off_up: f64 = _sr_abs64(from[2] - 0.5 * first);
+            var off_down: f64 = _sr_abs64(from[3] - 0.5 * first);
+            var off_eye: f64 = _sr_abs64(from[4] - enters * first);
+            assert(off_up < 0.001 && off_down < 0.001, "from above and below, half of the first shine each");
+            assert(off_eye < 0.001, "from the eye's side, the second");
+            assert(from[0] < 0.0001 && from[1] < 0.0001, "along the hair, nothing");
+        } else {
+            assert(from[1] > enters * first, "from where the eye is mirrored: the second shine, and some of the first");
+            assert(from[0] < 0.0001 && from[4] < 0.001, "from the hair's end and from the eye, nothing");
+        }
+        SrHair_drop(ctx, h);
+        k = k + 1;
+    }
+    _ha_sky = sky;
     assert(gs_clean() == 1, "no error");
     return 0;
 }
@@ -1322,6 +1428,167 @@ fn ha_shadow_scenes() {
     _ha_rt = rt;
     _ha_depth = depth;
     SrHair_drop(ctx, _ha_wall);
+    ha_lights(p, 0x3F800000);
+    return 0;
+}
+
+# How fast light fades in the room's hair, per metre (f32 bits).
+var _ha_fade = 0;
+
+# The room of tests/atlas_scene.cyr for the hair pipeline: its hooks. A wall of the corners at corners is one hair along
+# the middle of the picture, as broad as the picture is high.
+fn ha_at_wall(corners, normal): i64 {
+    var i = 0;
+    while (i < 2) {
+        var k = 0;
+        while (k < 3) {
+            var a: f64 = f32_to(load32(corners + i * 12 + k * 4));
+            var b: f64 = f32_to(load32(corners + (3 - i) * 12 + k * 4));
+            store32(_ha_rows + i * 16 + k * 4, f32_from((a + b) * 0.5));
+            k = k + 1;
+        }
+        store32(_ha_rows + i * 16 + 12, 0x41000000);
+        i = i + 1;
+    }
+    var h = ha_hair(1, 2);
+    var look: u8[64];
+    ha_white(&look);
+    store32(&look + 28, _ha_fade);
+    SrHair_update_look(h, _ha_ctx, &look);
+    return h;
+}
+
+# Frees the wall w.
+fn ha_at_free(w): i64 { return SrHair_drop(_ha_ctx, w); }
+
+# Looks through the camera c.
+fn ha_at_view(c): i64 { return SrHairPipeline_update_camera_at(_ha_p, _ha_ctx, 11, c, 16, 16); }
+
+# Takes the lights l.
+fn ha_at_lights(l): i64 { return SrHairPipeline_update_lights(_ha_p, _ha_ctx, l); }
+
+# Reads the atlas a.
+fn ha_at_use(a): i64 { return SrHairPipeline_update_atlas(_ha_p, _ha_ctx, a); }
+
+# Draws the wall w and reads its picture to out.
+fn ha_at_draw(w, out): i64 {
+    _ha_wall = w;
+    return ha_cas_draw(out);
+}
+
+# What the tiles' scene draws: a broad hair that slants.
+var _ha_cast: i64[2];
+
+# Renders it into tile tile of the atlas a.
+fn ha_to_tile(a, tile, keep): i64 {
+    return SrHairPipeline_render_shadows_tile(_ha_p, _ha_ctx, a, tile, &_ha_cast, 1, keep);
+}
+
+# Renders it into the map m.
+fn ha_to_map(m, keep): i64 { return SrHairPipeline_render_shadows(_ha_p, _ha_ctx, m, &_ha_cast, 1, keep); }
+
+# Light fades with the metres between a board and what is behind it, along the light's way, for each kind of lamp: e to
+# the −0.4 for each metre. With one board (3, a flat one that every light has well in view), so that it is the first
+# thing in the way. The texels around a place see the board a little nearer and farther: 2 % of the light at most.
+fn ha_fade_scene(a) {
+    test_group("cyrius: class G, a lamp's light fades in hair with the metres behind a board (2.4.0)");
+    var ctx = _ha_ctx;
+    var st, sp = SrShadowPipeline_new(ctx);
+    var ms: i64[1];
+    ms[0] = at_board_mesh(ctx, 3);
+    _ha_fade = 0x3ECCCCCD;
+    var bad = 0;
+    var seen = 0;
+    var i = 0;
+    while (i < 5) {
+        bad = bad + at_cast(ctx, sp, a, i, 0, &ms, 1);
+        bad = bad + ha_at_use(a);
+        var w = 0;
+        while (w < 6) {
+            var cam: u8[192];
+            var alone: u8[2048];
+            var got: u8[2048];
+            var ls = i;
+            var tile = 0;
+            bad = bad + (ha_at_view(at_camera(w, &cam)) != 0);
+            var wall = at_wall(ctx, w, &ha_at_wall);
+            bad = bad + at_light_up(&ls, 0, 1, 0 - 1) + ha_at_draw(wall, &alone);
+            bad = bad + at_light_up(&ls, &tile, 1, 0 - 1) + ha_at_draw(wall, &got);
+            ha_at_free(wall);
+            var px = 0;
+            while (px < 256) {
+                var p: f64[3];
+                var x: f64 = f64_from(2 * (px % 16) - 15) / 16.0;
+                var y: f64 = f64_from(15 - 2 * (px / 16)) / 16.0;
+                at_wall_place(w, x, y, &p);
+                var own: f64 = at_red(&alone, px);
+                _at_only = 3;
+                var most: f64 = 0.0;
+                var dark = at_dark(i, &p, &most);
+                _at_only = 0 - 1;
+                if (own > 0.001 && dark >= 0) {
+                    var share: f64 = at_red(&got, px) / own;
+                    var want: f64 = 1.0;
+                    if (dark == 1) {
+                        seen = seen + 1;
+                        want = f64_exp(0.0 - 0.4 * most);
+                    }
+                    var off: f64 = _sr_abs64(share - want);
+                    if (off > 0.02) { bad = bad + 1; }
+                }
+                px = px + 1;
+            }
+            w = w + 1;
+        }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "every pixel within 0.02");
+    assert(seen > 50, "enough of them behind the board");
+    assert_eq(ha_at_use(0), 0, "no atlas any more");
+    SrMesh_drop(ctx, ms[0]);
+    SrShadowPipeline_drop(ctx, sp);
+    assert(gs_clean() == 1, "no error");
+    return 0;
+}
+
+# The shadows of lamps on hair, and hair's way into an atlas.
+fn ha_atlas() {
+    var ctx = _ha_ctx;
+    var p = _ha_p;
+    var rt = _ha_rt;
+    var depth = _ha_depth;
+    _ha_rt = gpu_render_target_create(ctx, 16, 16, MABDA_TEXFMT_RGBA16F, 1);
+    _ha_depth = SrDepthBuffer_new(ctx, 16, 16);
+    at_wall_fn = &ha_at_wall;
+    at_free_fn = &ha_at_free;
+    at_view_fn = &ha_at_view;
+    at_lights_fn = &ha_at_lights;
+    at_use_fn = &ha_at_use;
+    at_draw_fn = &ha_at_draw;
+    _ha_fade = 0x7149F2CA;                         # 10^30: no light at all behind something
+    at_scenes(ctx, 0);
+    var a = SrShadowAtlas_new(ctx, 4 * _AT_SIDE, _AT_SIDE);
+    ha_fade_scene(a);
+    SrShadowAtlas_drop(ctx, a);
+
+    var su: u8[128];
+    assert_eq(SrHairPipeline_update_caster_at(p, ctx, 3, SrShadowUniforms_default(&su)), 0, "a light");
+    ha_point(0, 0.0 - 0.8, 0.7, 0.3, 0.5);
+    ha_point(1, 0.6, 0.0 - 0.9, 0.6, 0.2);         # from 4 texels to 1.6: which rows a thinner one keeps is the tile's
+    _ha_cast[0] = ha_hair(1, 2);
+    _ha_cast[1] = 3;
+    at_tile_scenes(ctx, &ha_to_tile, &ha_to_map);
+    var d: SrHairDraw;
+    d.hair = _ha_cast[0];
+    d.slot = 64;
+    var b = SrShadowAtlas_new(ctx, 64, 16);
+    assert_eq(SrHairPipeline_render_shadows_tile(p, ctx, b, 0, &d, 1, 0), SR_ERR_OTHER, "slot 64 refused");
+    SrShadowAtlas_drop(ctx, b);
+    SrHair_drop(ctx, _ha_cast[0]);
+    SrDepthBuffer_drop(ctx, _ha_depth);
+    gpu_render_target_release(ctx, _ha_rt);
+    _ha_rt = rt;
+    _ha_depth = depth;
     ha_lights(p, 0x3F800000);
     return 0;
 }
@@ -1542,7 +1809,9 @@ fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
     ha_thin_scenes();
     ha_many_scenes();
     ha_lit_scenes();
+    ha_sky_scenes();
     ha_shadow_scenes();
+    ha_atlas();
     ha_among_meshes(1);
     ha_among_meshes(4);
 

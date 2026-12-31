@@ -56,6 +56,18 @@ We are porting **away from Rust to Cyrius**.
   its time, build it with `CYRIUS_SYMS=file` and give `perf record`'s addresses their names from that file. The cascades'
   maps are in the pipelines' own group 0 because the shadow group's layout is public. kiran can drop its own write into
   a mesh's buffer (`card.cyr`) for `SrMesh_update` when it moves its pin.
+- **2.4.0 (2026-12-30):** CHANGELOG `[2.4.0]`; ADR 0002 #99–#102; the roadmap sorted by release. New files:
+  `src/shadow_tiles.cyr`, `src/draw_order.cyr`, `src/prepass.cyr`, `shaders/clear_depth.wgsl`, `tests/atlas_scene.cyr`
+  (a room whose shadows plane geometry predicts, shared by three GPU programs), `tests/shadow_tiles.tcyr`,
+  `draw_order.tcyr`, `draw_order.bcyr`. What a pipeline takes shadows from is one record, `SrShadowSources`
+  (`_sr_src_*` in `src/mesh_pipeline.cyr`), and one function for each pipeline makes its group 0 from it. Patterns worth
+  keeping: a model of the *scene* (does a line from here to the lamp go through a board?) finds what a model of the
+  shader's steps can't, the walls that shaded themselves among them; "enough of both" beside a comparison finds the one
+  that compares nothing with nothing; and an f64 fast path needs rows that f64 alone gets *wrong*, which a search in C
+  finds in a minute, since rows near a midpoint may still come out right. A slope from `dpdx` of a place in the world is
+  noise far out or close up (an independent review found that). And a shader's time goes in steps, by how many registers
+  it takes: `RADV_DEBUG=shaderstats MESA_SHADER_CACHE_DISABLE=true` prints them ("Subgroups per SIMD"); one `length` more
+  in `slant` cost a fifth of a frame, also where it never ran.
 - **Rust 1.2.0** (tag `1.2.0`) is frozen in `rust-old/` as the functionality reference.
 - **The Cyrius port (2.0.0) has M0–M8 ported: the CPU track, the GPU core, shadows with image-based lighting, and
   post-processing, particles and screenshots. Part 0 is complete** (2026-12-03). M9 is complete too. The

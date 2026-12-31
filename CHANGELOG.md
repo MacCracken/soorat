@@ -5,6 +5,74 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.4.0] - 2026-12-30
+
+Every lamp can throw shadows now, not only the sun; what a frame hides no longer has to be paid for; and hair can have
+the light of real fibres. One repair changes pictures a little: **surfaces that slant towards the light no longer shade
+themselves**, which had cost them up to a tenth of their light. No signature and no default changes. The toolchain and
+the dependency versions are 2.3.0's.
+
+### Added
+- **Shadows of point and spot lights** (every profile with the GPU half; kiran's roadmap asks for them), on surfaces
+  and, fading, in hair. Each light has tiles of its own in an `SrShadowAtlas`: one for a spot or a directional light,
+  six for a point light. ADR 0002 #99. For each light that moved, or that something moved in the light of:
+  - `sr_spot_light_matrix` says what a spot light sees, `SrPointShadowMap_new` what a point light does;
+    `SrShadowAtlas_set_tile_matrix` and `SrShadowAtlas_set_point_matrices` tell the atlas.
+  - `SrShadowPipeline_render_tile`, `SrModelPipeline_render_shadows_tile` and `SrHairPipeline_render_shadows_tile` draw
+    into one tile and leave the others alone. So a lamp among things that stand still needs its shadows drawn once.
+  - `SrGpuLight_set_shadow_tile` tells the light which tile is its first, and `SrMeshPipeline_update_atlas`,
+    `SrModelPipeline_update_atlas` and `SrHairPipeline_update_atlas` have a pipeline read the atlas. Up to 128 tiles: 21
+    point lights, or 128 spot lights.
+- **Draws in the right order**: `SrModelPipeline_sort` puts what is solid first, the nearest first, and what is blended
+  after it, the farthest first; `sr_draw_order` gives that order for draws of any kind. ADR 0002 #101.
+- **Depths first**: `SrPrepass` draws the model pipeline's draws so that only what is seen is shaded, whatever order
+  they come in.
+- **Many slots with one write**: `SrModelPipeline_update_cameras`, `SrModelPipeline_update_casters`,
+  `SrMeshPipeline_update_cameras` and `SrShadowPipeline_update_slots`.
+- **The light of single hairs**: with `SrHairLook`'s new number `fiber`, hair is lit as fibres of glass with colour in
+  them (Marschner and others, 2003): a white shine, a coloured one beside it, nearer to the roots, and a bright rim
+  before a light. The sky shines on such hair, too. `SrHairLook_fibers` makes a brown one. Without the number, as in
+  every look so far, hair is lit as before. ADR 0002 #102.
+
+### Changed
+- `SrShadowAtlas`, `SrMeshPipeline`, `SrModelPipeline`, `SrModelMaterial` and `SrHairPipeline` are longer. What is new
+  in the first comes after the fields it had. `SrHairLook`'s last word, `_pad0`, is now `fiber`: it has to be 0 for the
+  light of before, as `SrHairLook_default` leaves it.
+- A program that puts bind groups together by hand for the mesh, the model or the hair pipeline's group 0 needs two more
+  entries, 9 and 10. The groups that callers make (materials, shadow map, image-based lighting) are as they were.
+
+### Fixed
+- **A surface that slants towards the light doesn't shade itself.** The shaders compare nine texels of a shadow map with
+  one depth, but on such a surface those texels lie deeper or nearer. The shadow pass's bias covers part of that; the
+  rest took up to a tenth of the light away, in stripes. Now each of the nine is compared with the depth that the
+  surface has there, and for places far from the origin the rounding of an f32 is allowed for. This holds for the one
+  shadow map (as in Rust 1.2.0), the cascades of 2.3.0 and the new atlas, in `SrMeshPipeline` and `SrModelPipeline`. ADR
+  0002 #100.
+
+### Performance
+Measured on the development machine (a Ryzen 7 5800H and its built-in Radeon), at 1920 × 1080 with eight lights:
+- Seven surfaces that each fill the screen, all eight lights with shadows: 57 ms with the farthest drawn first, 8.3 ms
+  sorted, 8.6 ms with `SrPrepass` in any order. Without shadows 19.6 and 2.9 ms.
+- `SrModelPipeline_draw` binds nothing twice in a row: recording 2,000 draws of one mesh takes 1.8 ms in place of 2.6
+  (−30 %).
+- `SrModelPipeline_update_cameras` writes 64 cameras in 12 to 50 µs; one by one they take 90.
+- `sr_draw_order` puts 1,000 draws in order in 51 µs. `sr_spot_light_matrix` takes 0.8 µs.
+- **What it costs:** a lamp's shadow takes 0.7 ms on a full screen. The repair above takes 0.4 ms with the sun's shadow
+  map and eight lights (3.3 ms in place of 2.8).
+- Three items leave the roadmap because measuring showed no gain: keeping bind groups (making one takes 5 µs), warming
+  pipelines up (a new one's first draw takes 0.3 ms), and sorting by material.
+
+### Tests, CI
+- **The workflows use the latest stable actions**: `actions/checkout` 7.0.1 (was 4) and `softprops/action-gh-release`
+  3.1.1 (was 2), each pinned by its commit; `upload-artifact` 7.0.2 and `download-artifact` 8.0.2 were the latest.
+- A room with six boards and eight sets of lights: which pixels of its walls are dark is worked out by plane geometry
+  alone, and the mesh, the model and the hair pipeline have to agree at every one. That test found the repair above.
+  And 720 pictures of a ramp in the sun or under a lamp, up to 20 km from the origin and with pixels down to half a
+  millimetre: no dark one where it stands alone, no light one under another ramp.
+- 206 more golden rows (`sr_spot_light_matrix`), 29,490 in all. `scripts/oracle/gen_hair.py` follows light through a
+  fibre ray by ray and holds the shader's formulas against that: within 10 %.
+- The roadmap has open work only now, sorted by release.
+
 ## [2.3.0] - 2026-12-30
 
 Hair, and meshes whose points change, both at tawami's request; and what was left of Rust 1.1.0's backlog: shadow

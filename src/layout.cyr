@@ -71,7 +71,7 @@ struct SrModelMaterialUniforms {
 # `HairLook`, Cyrius only (ADR 0002 #95): 64 bytes.
 struct SrHairLook {
     root_color: SrV3; variation: f32; tip_color: SrV3; fade: f32; shine_color: SrV3; shine: f32; hardness: f32;
-    hairs: u32; points: u32; _pad0: f32;
+    hairs: u32; points: u32; fiber: f32;
 }
 # Rust `ssao::SsaoUniforms`: 144 bytes.
 struct SrSsaoUniforms { params: SrV4; projection: SrM4; inv_projection: SrM4; }

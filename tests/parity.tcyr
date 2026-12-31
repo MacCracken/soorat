@@ -1160,6 +1160,12 @@ fn _par_shadow(fp, fl): i64 {
         _par_got_g32s(SrPointShadowMap_new(&v, _par_in(k3), _par_in(k3 + 1), big), 96);
         return 1;
     }
+    if (_par_eq(fp, fl, "spot_light_matrix") == 1) {
+        var k4 = _par_in_g32s(0, &c);
+        k4 = _par_in_g32s(k4, &v);
+        _par_got_g32s(sr_spot_light_matrix(&c, &v, _par_in(k4), _par_in(k4 + 1), _par_in(k4 + 2), big), 16);
+        return 1;
+    }
     if (_par_eq(fp, fl, "atlas_columns") == 1) {
         _par_got_i(sr_atlas_columns(_par_in(0), _par_in(1)));
         return 1;

@@ -6325,6 +6325,72 @@ def _t2_inner_sign(pz, nz, af):
     return 1 if s < 0 else 0
 
 
+def _cot_q(x, prec):
+    """cot x for an f32 x in (0, π/2) as a Fraction, within 10^-prec of it, relatively: the Taylor series of sin and cos
+    in decimal arithmetic."""
+    with decimal.localcontext() as ctx:
+        ctx.prec = prec + 80
+        X = decimal.Decimal(x)
+        x2, lim = X * X, decimal.Decimal(10) ** -(prec + 70)
+        co, si, t, k = decimal.Decimal(0), decimal.Decimal(0), decimal.Decimal(1), 0
+        while abs(t) > lim:
+            if k % 2 == 0:
+                co += -t if k % 4 == 2 else t
+            else:
+                si += -t if k % 4 == 3 else t
+            k += 1
+            t = t * X / k
+        return _Q(co) / _Q(si)
+
+
+def _cot_over_root(theta, num, s):
+    """cot θ·num/√s rounded once to f32 (θ an f32 in (0, π/2), num and s > 0 rational): cot θ·num as a rational within
+    10^-prec, its two ends each rounded exactly; they agree unless a midpoint lies between them, which more digits
+    settle (cot θ is transcendental)."""
+    if num == 0:
+        return 0.0
+    for prec in (60, 200, 800):
+        c = _cot_q(theta, prec) * num
+        e = _Q(1, 10 ** (prec - 2))
+        lo, hi = rn32_over_sqrt(c * (1 - e), s), rn32_over_sqrt(c * (1 + e), s)
+        if lo == hi:
+            return lo
+    raise ValueError("_cot_over_root: more digits, please")
+
+
+def spot_exact(p, d, theta, n, f):
+    """sr_spot_light_matrix's 16 outputs (Cyrius only, 2.4.0): perspective(2θ, near, far) × look_at(p, d, up), the up
+    axis directional_exact's, each entry its exact value rounded once and every zero +0; the identity for what is no
+    spot light."""
+    if not _finite(*p, *d, theta, n, f) or not 0 < n < f or not 0 < theta <= from_bits(0x3FC90FDA):
+        return list(IDENT16)
+    dq, pq, nq, fq = [_Q(x) for x in d], [_Q(x) for x in p], _Q(n), _Q(f)
+    a = sum(x * x for x in dq)
+    if a < _Q(F32_1E_10) ** 2:
+        dq, a = [_Q(0), _Q(0), _Q(1)], _Q(1)
+    up = [1, 0, 0] if dq[1] ** 2 > _Q(F32_0_99) ** 2 * a else [0, 1, 0]
+    e = [dq[1] * up[2] - dq[2] * up[1], dq[2] * up[0] - dq[0] * up[2], dq[0] * up[1] - dq[1] * up[0]]
+    g = [e[1] * dq[2] - e[2] * dq[1], e[2] * dq[0] - e[0] * dq[2], e[0] * dq[1] - e[1] * dq[0]]
+    b = sum(x * x for x in e)
+    dot = lambda v: sum(x * y for x, y in zip(v, pq))
+    span = fq - nq
+    out = []
+    for j in range(3):
+        out += [_cot_over_root(theta, e[j], b), _cot_over_root(theta, g[j], a * b),
+                rn32_over_sqrt(fq * dq[j] / span, a), rn32_over_sqrt(dq[j], a)]
+    dp = dot(dq)
+    s0 = _t2_cmp(-fq * dp, fq * nq, span, a, _Q(0))
+    est = (-float(fq * dp) / math.sqrt(float(a)) - float(fq * nq)) / float(span)
+    if s0 == 0:
+        z = 0.0
+    elif s0 > 0:
+        z = _round_by_cmp(lambda m: _t2_cmp(-fq * dp, fq * nq, span, a, m), abs(est))
+    else:
+        z = -_round_by_cmp(lambda m: -_t2_cmp(-fq * dp, fq * nq, span, a, -m), abs(est))
+    out += [_cot_over_root(theta, -dot(e), b), _cot_over_root(theta, -dot(g), a * b), z, rn32_over_sqrt(-dp, a)]
+    return [0.0 if v == 0 else v for v in out]
+
+
 def splits_sanitize(near, far, cnt, lam):
     """compute_practical_splits' guards (comparisons only): near (0.001f32 unless finite and positive), far (at least
     near; near when not finite), λ (0.5 for NaN, else clamped to [0, 1], a −0 kept) and the count (at least 1)."""
@@ -6382,6 +6448,9 @@ def shadow_reference(fn, ins, outs):
         c = rd.gs() if fn == "directional_light_matrix_at" else [0.0, 0.0, 0.0]
         e, n, f = rd.g(), rd.g(), rd.g()
         return g_tokens(outs, directional_exact(d, c, e, n, f))
+    if fn == "spot_light_matrix":
+        p, d, th, n, f = rd.gs(), rd.gs(), rd.g(), rd.g(), rd.g()
+        return g_tokens(outs, spot_exact(p, d, th, n, f))
     if fn == "atlas_columns":
         sz, t = rd.i(), rd.i()
         return f"i:{max(sz // max(t, 1), 1)}"
@@ -6466,10 +6535,98 @@ P25_HAND = [
 ]
 
 
+# Spot lights (2.4.0), each (position, direction, cone, near, far): cones whose cotangent is within 2^-49.2 to 2^-51.6
+# of a midpoint of two f32 (a search over every f32 cone above 2^-7), lamps that f64 arithmetic gets wrong,
+# exact zeros, exact ties, cancellations, the up switch, the guards, and what is no spot light.
+SPOT_NEAR = [0x3D7F9AA0, 0x3D9FB485, 0x3E1A2931, 0x3E73136C]
+# Lamps for each of whose entries (x, y, z and w of a column, then of the translation) f64 arithmetic alone gives the
+# wrong f32, found by a search over a billion: position, direction, cone, near and far as bits. None came up for the
+# first three.
+SPOT_WRONG = [
+    ("a column's w", (0x40f06f9c, 0xc11060db, 0x3f7e00c4), (0x3e1c7918, 0x3f519aa0, 0xbcfcb440), 0x3e304578, 0x3ed058aa,
+     0x41aa77b9),
+    ("the x translation", (0x407b16a7, 0xc1107266, 0x3f8c990c), (0x3f53d3da, 0x3df09bd0, 0x3edb71b0), 0x3e408c33,
+     0x3ef91486, 0x41e176ce),
+    ("the x translation", (0xc050ce42, 0x40a55e4e, 0x411b7050), (0x3ee44114, 0x3e8bb810, 0x3f090cb6), 0x3fa91f9b,
+     0x3de3c98b, 0x42414f28),
+    ("the y translation", (0x4086f026, 0xc04abdf9, 0x3f38e0d4), (0xbeb95060, 0x3e703a40, 0x3f261eac), 0x3f883363,
+     0x3e39a768, 0x41bd449b),
+    ("the y translation", (0xc0fcbcbe, 0xc100b83b, 0x40dc7f6e), (0x3eb00bc0, 0x3f3ef2b4, 0xbf220bda), 0x3e6a2b35,
+     0x3ecca302, 0x4093571c),
+    ("the z translation", (0x408fc09e, 0xc0ee0096, 0x4029951b), (0x3eb7c690, 0xbed428c4, 0xbf659620), 0x3ecff105,
+     0x3e41253f, 0x41b2bde4),
+    ("the w translation", (0xc11d5ae9, 0xc1088a29, 0xbd7c0940), (0x3f61d28a, 0xbf4e617c, 0x3f7f415e), 0x3f55bee2,
+     0x3efb2bb2, 0x414b2dee),
+]
+SPOT_HAND = [
+    ([0.0, 3.0, 0.0], [0.0, -1.0, 0.0], 0.6, 0.1, 20.0, "a lamp that looks straight down"),
+    ([0.0, 3.0, 0.0], [0.0, 1.0, 0.0], 0.6, 0.1, 20.0, "straight up"),
+    ([1.0, 2.0, 3.0], [0.0, 0.0, 0.0], 0.5, 0.25, 8.0, "no direction: the Z axis"),
+    ([1.0, 2.0, 3.0], [1e-11, 2e-11, 0.0], 0.5, 0.25, 8.0, "a direction shorter than 1e-10: the Z axis"),
+    ([1.0, 2.0, 3.0], [3.0, 0.0, 4.0], 0.5, 0.25, 8.0, "|d| = 5: rational entries"),
+    ([2.0, 3.0, 6.0], [-2.0, -3.0, -6.0], 0.4, 7.0, 21.0, "(d·p)/|d| + near = 0 exactly: the z translation +0"),
+    ([4.0, 1.0, -3.0], [3.0, 0.0, 4.0], 0.5, 0.25, 8.0, "d·p = 0 and e·p a sum that cancels in part"),
+    ([3.0, 2.0 ** -40, 1.0], [3.0, 0.0, 1.0], 0.5, 0.25, 8.0, "e·p = 0 exactly: the x translation +0"),
+    ([3.0, 2.0 ** -40, -1.0], [1.0, 2.0, 3.0], 0.5, 0.25, 8.0, "g·p = 10·2^-40: the y translation cancels"),
+    ([0.0, 0.0, 1.0 + 3 * 2.0 ** -23], [0.0, 0.0, 1.0], 0.5, 2.0, 3.0,
+     "far/(far − near) = 3: 3·(p + near) = 9 + 9·2^-23, off the f32 grid"),
+    ([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.5, 1.0 + 2.0 ** -23, 2.0 + 2.0 ** -22,
+     "far − near = near: far/(far − near) = 2, far·near/(far − near) = far"),
+    ([5.0 * 2.0 ** -24, 0.0, 6.25], [3.0, 0.0, 4.0], 0.5, 0.25, 8.0, "(d·p)/|d| = 5 + 3·2^-24"),
+    ([0.0, 0.0, 1.0 + 2.0 ** -23], [0.0, 0.0, 2.0 ** -20], 0.5, 1.0, 1.5,
+     "far/(far − near) = 3 and 3·(2 + 2^-23) = 6 + 3·2^-23"),
+    ([25.0 * 2.0 ** -24, 0.0, 6.25], [4.0, 0.0, 3.0], 0.5, 0.25, 8.0, "(d·p)/|d| = 3.75 + 5·2^-22"),
+    ([19.0 * 2.0 ** -24, 0.0, 1.25], [3.0, 0.0, 4.0], 0.5, 0.25, 8.0, "(d·p)/|d| = 1 + 11.4·2^-24"),
+    ([5.0 * 2.0 ** -24, 0.0, 1.25], [3.0, 0.0, 4.0], 0.5, 0.25, 8.0, "(d·p)/|d| = 1 + 3·2^-24, a tie: to even, up"),
+    ([-15.0 * 2.0 ** -24, 0.0, 1.25 + 2.0 ** -22 * 3.125], [3.0, 0.0, 4.0], 0.5, 0.25, 8.0,
+     "(d·p)/|d| = 1 + 2^-24, a tie: to even, down"),
+    ([1e30, -1e30, 1e30], [1e30, 2e30, -1e30], 0.5, 1e-30, 1e30, "large numbers"),
+    ([1.0, 2.0, 3.0], [1.0, 2.0, 3.0], from_bits(1), 0.5, 10.0, "a cone of 2^-149: its entries are ±∞"),
+    ([1.0, 2.0, 3.0], [1.0, 2.0, 3.0], from_bits(0x3FC90FDA), 0.5, 10.0, "the widest cone below a right angle"),
+    ([2.0 ** -149, 0.0, 2.0 ** -149], [1.0, 2.0, 3.0], 1.5, 0.5, 10.0, "entries below the smallest f32"),
+    ([1.0, 2.0, 3.0], [1.0, 2.0, 3.0], from_bits(0x3FC90FDB), 0.5, 10.0, "a right angle: the identity"),
+    ([1.0, 2.0, 3.0], [1.0, 2.0, 3.0], 0.0, 0.5, 10.0, "no cone: the identity"),
+    ([1.0, 2.0, 3.0], [1.0, 2.0, 3.0], -0.5, 0.5, 10.0, "a negative cone: the identity"),
+    ([1.0, 2.0, 3.0], [1.0, 2.0, 3.0], math.nan, 0.5, 10.0, "a cone that is no number: the identity"),
+    ([1.0, 2.0, 3.0], [1.0, 2.0, 3.0], 0.5, 0.0, 10.0, "near 0: the identity"),
+    ([1.0, 2.0, 3.0], [1.0, 2.0, 3.0], 0.5, -1.0, 10.0, "near below 0: the identity"),
+    ([1.0, 2.0, 3.0], [1.0, 2.0, 3.0], 0.5, 10.0, 10.0, "near = far: the identity"),
+    ([1.0, 2.0, 3.0], [1.0, 2.0, 3.0], 0.5, 1.0, math.inf, "far ∞: the identity"),
+    ([1.0, math.inf, 3.0], [1.0, 2.0, 3.0], 0.5, 1.0, 10.0, "an infinite place: the identity"),
+    ([1.0, 2.0, 3.0], [1.0, math.nan, 3.0], 0.5, 1.0, 10.0, "a direction that is no number: the identity"),
+]
+
+
+def spot_rows():
+    """The `spot_light_matrix` rows' inputs and notes: SPOT_NEAR, SPOT_WRONG, SPOT_HAND, and 160 lamps by a fixed sequence."""
+    rows = []
+    for b in SPOT_NEAR:
+        for p, d in (([1.0, 1.0, 1.0], [0.0, 0.0, 1.0]), ([0.0, 3.0, 0.0], [0.0, -1.0, 0.0])):
+            rows.append((p, d, from_bits(b), 0.125, 16.0, "a cotangent near a midpoint, past f64's reach"))
+    for what, p, d, th, n, f in SPOT_WRONG:
+        rows.append(([from_bits(b) for b in p], [from_bits(b) for b in d], from_bits(th), from_bits(n), from_bits(f),
+                     f"f64 arithmetic alone gets {what} wrong"))
+    rows += SPOT_HAND
+    state = 20261230
+
+    def u():
+        nonlocal state
+        state = (state * 6364136223846793005 + 1442695040888963407) % 2 ** 64
+        return (state >> 40) / 2 ** 24
+    for i in range(160):
+        p = [r32(20 * u() - 10) for _ in range(3)]
+        d = [r32(2 * u() - 1) for _ in range(3)]
+        if i % 8 == 0:
+            d = [r32(x / 16) if k != 1 else r32(math.copysign(1.0, x)) for k, x in enumerate(d)]
+        n = r32(0.02 + u() * 0.5)
+        rows.append((p, d, r32(0.05 + 1.45 * u()), n, r32(n + 1.0 + 60 * u() ** 2), "a lamp"))
+    return rows
+
+
 def shadow_extra_rows():
     """Emitted `shadow` rows (ADR 0003): atlas UVs whose f32 casts and products round; point lights at a −0, an
     infinite and a huge position; directional lights at probe P25's near-ties and the hand-built exact zeros, ties,
-    cancellations, guards and infinities (P25_HAND); probe P26's splits (P26_ROWS)."""
+    cancellations, guards and infinities (P25_HAND); spot lights (spot_rows); probe P26's splits (P26_ROWS)."""
     rows = []
     for cols, t, sz, i in ((3, 0x1000001, 0x3000001, 7), (5, 2049, 10247, 13), (1000, 3, 3001, 999 * 1000 + 777),
                            (65535, 65537, 0xFFFFFFFF, 0xFFFFFFFF)):
@@ -6499,6 +6656,10 @@ def shadow_extra_rows():
         ins = "v:3 " + " ".join(f"g:{x:08x}" for x in d) + f" g:3f800000 g:{n:08x} g:{f:08x}"
         rows.append(("directional_light_matrix", ins, out16,
                      f"{EMITTED}probe P25: d̂_x/(far − near) within 2^-58 of a midpoint, far − near inexact in f64"))
+    for p, d, th, n, f, what in spot_rows():
+        ins = ("v:3 " + " ".join(_gt(r32(x)) for x in p) + " v:3 " + " ".join(_gt(r32(x)) for x in d)
+               + f" {_gt(r32(th))} {_gt(r32(n))} {_gt(r32(f))}")
+        rows.append(("spot_light_matrix", ins, out16, f"{EMITTED}{what}"))
     for nb, fb, cnt, lb, what in P26_ROWS:
         rows.append(("compute_practical_splits", f"g:{nb:08x} g:{fb:08x} i:{cnt} g:{lb:08x}",
                      f"v:{max(cnt, 1) + 1} " + " ".join(["g:0"] * (max(cnt, 1) + 1)), f"{EMITTED}probe P26: {what}"))

@@ -77,3 +77,21 @@ fn SrHairLook_default(out) {
     store32(out + offsetof(SrHairLook, hardness), 0x42700000);
     return out;
 }
+
+# The same brown hair in the light of single hairs, into out (an SrHairLook; 2.4.0, ADR 0002 #102): each spreads its
+# shine 0.1 radians wide (6 degrees), nine tenths of the light take that way, and a hair lets (0.5, 0.3, 0.15) of light
+# through.
+fn SrHairLook_fibers(out) {
+    SrHairLook_default(out);
+    var i = 0;
+    while (i < 2) {
+        store32(out + i * 16, 0x3F000000);
+        store32(out + i * 16 + 4, 0x3E99999A);
+        store32(out + i * 16 + 8, 0x3E19999A);
+        store32(out + offsetof(SrHairLook, shine_color) + i * 4 + 4, 0x3F800000);
+        i = i + 1;
+    }
+    store32(out + offsetof(SrHairLook, shine), 0x3F666666);
+    store32(out + offsetof(SrHairLook, fiber), 0x3DCCCCCD);
+    return out;
+}

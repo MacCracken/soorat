@@ -4,6 +4,7 @@
 // - fs_main: pbr.wgsl's lights, shadow map and image-based lighting, with a material's five pictures (base colour,
 //   metalness and roughness, normal, occlusion, emission), its alpha mode, and surfaces seen from behind.
 // - vs_shadow, vs_shadow_skinned: the same meshes for the shadow map; fs_shadow leaves out what a picture cuts out.
+// - fs_solid, fs_cut: the same meshes' depths alone, to come before fs_main (2.4.0; #101).
 // - fs_normal: the same meshes' normals as the camera sees them, for ssao.wgsl (2.3.0; #96).
 //
 // The light functions are pbr.wgsl's. The GGX denominator is never 0 (roughness is at least 0.04), so nothing is added
@@ -11,6 +12,7 @@
 
 const PI: f32 = 3.14159265358979323846;
 const MAX_LIGHTS: u32 = 8u;
+const MAX_SHADOW_TILES: u32 = 128u;
 const MAX_JOINTS: u32 = 128u;
 
 const LIGHT_DIRECTIONAL: f32 = 0.0;
@@ -38,7 +40,7 @@ struct GpuLight {
     position_type: vec4<f32>,
     direction_range: vec4<f32>,
     color_intensity: vec4<f32>,
-    spot_params: vec4<f32>,
+    spot_params: vec4<f32>,        // z: its first tile of the shadow atlas and one; 0: none
 }
 
 struct LightArrayUniforms {
@@ -55,6 +57,11 @@ struct ShadowUniforms {
 struct CascadeUniforms {
     splits: vec4<f32>,             // how far each cascade reaches, as a depth in the view; below 0: there is none
     matrices: array<mat4x4<f32>, 4>,
+}
+
+struct ShadowTile {
+    view_proj: mat4x4<f32>,        // what its light sees
+    place: vec4<f32>,              // where it is in the atlas: its corner, its width and its height (0 to 1)
 }
 
 struct JointUniforms {
@@ -90,6 +97,8 @@ struct MaterialUniforms {
 @group(0) @binding(6) var t_cascade_1: texture_depth_2d;
 @group(0) @binding(7) var t_cascade_2: texture_depth_2d;
 @group(0) @binding(8) var t_cascade_3: texture_depth_2d;
+@group(0) @binding(9) var<uniform> shadow_tiles: array<ShadowTile, 128>;
+@group(0) @binding(10) var t_shadow_atlas: texture_depth_2d;
 
 // The shadow map's own group 0: what throws the shadow, and the same joints.
 @group(0) @binding(0) var<uniform> caster: CasterUniforms;
@@ -136,7 +145,7 @@ struct SkinnedVertexInput {
 }
 
 struct VertexOutput {
-    @builtin(position) clip_position: vec4<f32>,
+    @invariant @builtin(position) clip_position: vec4<f32>,    // the same in every pipeline: see fs_solid
     @location(0) world_position: vec3<f32>,
     @location(1) world_normal: vec3<f32>,
     @location(2) tex_coords: vec2<f32>,
@@ -242,7 +251,53 @@ fn geometry_smith(n_dot_v: f32, n_dot_l: f32, roughness: f32) -> f32 {
 
 // ── Shadow sampling (PCF 3x3) ───────────────────────────────────────────────
 
-fn sample_shadow(light_clip: vec4<f32>) -> f32 {
+// How a surface slants where a light sees it, for what its shadow map is compared with a texel to the side of a place:
+// there the surface lies deeper or nearer, and has to be taken so, or one that slants would shade itself.
+//
+// `slope` is how much deeper it lies a whole map's width to the right and height down, by its vertices' `normal`. That
+// is right wherever these are its plane's. On the flat pieces of something round they aren't: so every depth is taken
+// nearer, by `less`, as far as the slope of the `plane` through this pixel and the next ones differs from the first.
+// That one is rough where a pixel is small beside how far away the origin or the triangle's corners are, so no more
+// than 2 metres down for each across are believed. `less` also has what a depth may be off that comes from a place in
+// the world, in f32.
+struct Slant {
+    slope: vec2<f32>,
+    less: f32,
+}
+
+fn slant(
+    view_proj: mat4x4<f32>,
+    light_clip: vec4<f32>,
+    world_pos: vec3<f32>,
+    normal: vec3<f32>,
+    plane: vec3<f32>,
+    texel_size: vec2<f32>,
+) -> Slant {
+    let ndc = light_clip.xyz / light_clip.w;
+    let by_row = transpose(view_proj);
+    // How the light's picture changes with the place in the world, times w: to the right, down, and deeper. The last is
+    // the first two times a plane's slope, and something along its normal.
+    let right = 0.5 * (by_row[0].xyz - ndc.x * by_row[3].xyz);
+    let down = -0.5 * (by_row[1].xyz - ndc.y * by_row[3].xyz);
+    let deeper = by_row[2].xyz - ndc.z * by_row[3].xyz;
+    let across = cross(right, down);
+    let to_right = cross(deeper, down);
+    let to_down = cross(right, deeper);
+    // A plane that is seen from its edge has no slope. It is dark there, too.
+    let edge_1 = dot(across, normal);
+    let edge_2 = dot(across, plane);
+    let first = vec2<f32>(dot(to_right, normal), dot(to_down, normal)) / select(edge_1, 1e20, edge_1 == 0.0);
+    let second = vec2<f32>(dot(to_right, plane), dot(to_down, plane)) / select(edge_2, 1e20, edge_2 == 0.0);
+    let size = length(deeper);
+    let steep = 2.0 * size * inverseSqrt(max(min(dot(right, right), dot(down, down)), 1e-20));
+    let differs = min(abs(second - first), vec2<f32>(steep));
+    // Two steps of an f32 for each number that z is made of. (What w is made of is off the same way, in perspective.)
+    let far = abs(world_pos.x) + abs(world_pos.y) + abs(world_pos.z);
+    let rounding = 4.8e-7 * (1.74 * far * size / light_clip.w + 1.0);
+    return Slant(clamp(first, vec2<f32>(-1e4), vec2<f32>(1e4)), dot(differs, texel_size) + rounding);
+}
+
+fn sample_shadow(light_clip: vec4<f32>, world_pos: vec3<f32>, normal: vec3<f32>, plane: vec3<f32>) -> f32 {
     if light_clip.w <= 0.0 {
         return 1.0;
     }
@@ -253,11 +308,14 @@ fn sample_shadow(light_clip: vec4<f32>) -> f32 {
     }
     let shadow_size = max(shadow_uniforms.shadow_map_size.x, 512.0);
     let texel_size = 1.0 / shadow_size;
+    let lies = slant(shadow_uniforms.light_view_proj, light_clip, world_pos, normal, plane, vec2<f32>(texel_size));
+    let depth = coords.z - lies.less;
     var shadow = 0.0;
     for (var x: i32 = -1; x <= 1; x++) {
         for (var y: i32 = -1; y <= 1; y++) {
             let offset = vec2<f32>(f32(x), f32(y)) * texel_size;
-            shadow += textureSampleCompareLevel(t_shadow_map, s_shadow_map, coords.xy + offset, coords.z);
+            let beside = min(depth + dot(lies.slope, offset), 1.0);
+            shadow += textureSampleCompareLevel(t_shadow_map, s_shadow_map, coords.xy + offset, beside);
         }
     }
     return shadow / 9.0;
@@ -265,15 +323,17 @@ fn sample_shadow(light_clip: vec4<f32>) -> f32 {
 
 // ── Shadow cascades (soorat 2.3.0: ADR 0002 #94) ────────────────────────────
 
-// How much light comes to a place (texture coordinates and a depth) in the shadow map `map`: sample_shadow's 3 × 3
-// taps.
-fn sample_cascade(map: texture_depth_2d, coords: vec3<f32>) -> f32 {
+// How much light comes to a place (texture coordinates and a depth) on a surface that slants as `lies` says in
+// the shadow map `map`: sample_shadow's 3 × 3 taps.
+fn sample_cascade(map: texture_depth_2d, coords: vec3<f32>, lies: Slant) -> f32 {
     let texel_size = 1.0 / vec2<f32>(textureDimensions(map));
+    let depth = coords.z - lies.less;
     var shadow = 0.0;
     for (var x: i32 = -1; x <= 1; x++) {
         for (var y: i32 = -1; y <= 1; y++) {
             let offset = vec2<f32>(f32(x), f32(y)) * texel_size;
-            shadow += textureSampleCompareLevel(map, s_shadow_map, coords.xy + offset, coords.z);
+            let beside = min(depth + dot(lies.slope, offset), 1.0);
+            shadow += textureSampleCompareLevel(map, s_shadow_map, coords.xy + offset, beside);
         }
     }
     return shadow / 9.0;
@@ -281,18 +341,20 @@ fn sample_cascade(map: texture_depth_2d, coords: vec3<f32>) -> f32 {
 
 // The same from the cascades, for a place `depth` away from the camera (as clip space's w has it): from the first one
 // that reaches so far and has the place in its map. A place in none of them is lit.
-fn sample_cascades(world_pos: vec3<f32>, depth: f32) -> f32 {
+fn sample_cascades(world_pos: vec3<f32>, depth: f32, normal: vec3<f32>, plane: vec3<f32>) -> f32 {
     for (var i = 0u; i < 4u; i++) {
         if depth <= cascades.splits[i] {
             let light_clip = cascades.matrices[i] * vec4<f32>(world_pos, 1.0);
             let ndc = light_clip.xyz / light_clip.w;
             let coords = vec3<f32>(ndc.x * 0.5 + 0.5, -ndc.y * 0.5 + 0.5, ndc.z);
             if light_clip.w > 0.0 && all(coords >= vec3<f32>(0.0)) && all(coords <= vec3<f32>(1.0)) {
+                let texel_size = 1.0 / vec2<f32>(textureDimensions(t_cascade_0));    // they are all of one size
+                let lies = slant(cascades.matrices[i], light_clip, world_pos, normal, plane, texel_size);
                 switch i {
-                    case 0u: { return sample_cascade(t_cascade_0, coords); }
-                    case 1u: { return sample_cascade(t_cascade_1, coords); }
-                    case 2u: { return sample_cascade(t_cascade_2, coords); }
-                    default: { return sample_cascade(t_cascade_3, coords); }
+                    case 0u: { return sample_cascade(t_cascade_0, coords, lies); }
+                    case 1u: { return sample_cascade(t_cascade_1, coords, lies); }
+                    case 2u: { return sample_cascade(t_cascade_2, coords, lies); }
+                    default: { return sample_cascade(t_cascade_3, coords, lies); }
                 }
             }
         }
@@ -301,11 +363,89 @@ fn sample_cascades(world_pos: vec3<f32>, depth: f32) -> f32 {
 }
 
 // The first light's shadow: from the cascades when the pipeline was given some, else from the one shadow map.
-fn first_shadow(light_clip: vec4<f32>, world_pos: vec3<f32>, depth: f32) -> f32 {
+fn first_shadow(light_clip: vec4<f32>, world_pos: vec3<f32>, depth: f32, normal: vec3<f32>, plane: vec3<f32>) -> f32 {
     if cascades.splits.x < 0.0 {
-        return sample_shadow(light_clip);
+        return sample_shadow(light_clip, world_pos, normal, plane);
     }
-    return sample_cascades(world_pos, depth);
+    return sample_cascades(world_pos, depth, normal, plane);
+}
+
+// ── Shadows of lamps (soorat 2.4.0: ADR 0002 #99) ───────────────────────────
+
+// Which of a point light's six tiles has what is `v` away from the light: +X, −X, +Y, −Y, +Z, −Z.
+fn side_of(v: vec3<f32>) -> u32 {
+    let a = abs(v);
+    if a.x >= a.y && a.x >= a.z {
+        return select(0u, 1u, v.x < 0.0);
+    }
+    if a.y >= a.z {
+        return select(2u, 3u, v.y < 0.0);
+    }
+    return select(4u, 5u, v.z < 0.0);
+}
+
+// The tile of the light `light` that has a place in the world, and where it is in there: x and y from 0 to 1 and its
+// depth (above 1 past the far end, where what stands before that still throws its shadow). A place in none, or one that
+// is nearer to the light than its shadows begin, has a depth below 0.
+struct InTile {
+    tile: u32,
+    at: vec3<f32>,
+    light_clip: vec4<f32>,
+}
+
+fn in_tile(light: GpuLight, world_pos: vec3<f32>) -> InTile {
+    let nowhere = InTile(0u, vec3<f32>(-1.0), vec4<f32>(0.0));
+    var tile = u32(light.spot_params.z) - 1u;
+    let is_point = light.position_type.w == LIGHT_POINT;
+    if is_point {
+        tile += side_of(world_pos - light.position_type.xyz);
+    }
+    if tile >= MAX_SHADOW_TILES {
+        return nowhere;
+    }
+    let light_clip = shadow_tiles[tile].view_proj * vec4<f32>(world_pos, 1.0);
+    if light_clip.w <= 0.0 {
+        return nowhere;
+    }
+    let ndc = light_clip.xyz / light_clip.w;
+    let at = vec3<f32>(ndc.x * 0.5 + 0.5, -ndc.y * 0.5 + 0.5, ndc.z);
+    // The six sides of a point light have every place between them, also one that rounding puts just past an edge.
+    if !is_point && (any(at.xy < vec2<f32>(0.0)) || any(at.xy > vec2<f32>(1.0))) {
+        return nowhere;
+    }
+    return InTile(tile, at, light_clip);
+}
+
+// How much of the light `light` comes to a place in the world past what stands in its way, by its own tiles of the
+// shadow atlas: sample_shadow's 3 × 3 taps, none of them outside its tile.
+fn own_shadow(light: GpuLight, world_pos: vec3<f32>, normal: vec3<f32>, plane: vec3<f32>) -> f32 {
+    let found = in_tile(light, world_pos);
+    if found.at.z < 0.0 {
+        return 1.0;
+    }
+    let place = shadow_tiles[found.tile].place;
+    let texel_size = 1.0 / vec2<f32>(textureDimensions(t_shadow_atlas));
+    let first = place.xy + 0.5 * texel_size;
+    let last = place.xy + place.zw - 0.5 * texel_size;
+    let lies = slant(
+        shadow_tiles[found.tile].view_proj,
+        found.light_clip,
+        world_pos,
+        normal,
+        plane,
+        texel_size / place.zw,
+    );
+    let depth = found.at.z - lies.less;
+    let middle = place.xy + found.at.xy * place.zw;
+    var shadow = 0.0;
+    for (var x: i32 = -1; x <= 1; x++) {
+        for (var y: i32 = -1; y <= 1; y++) {
+            let coords = clamp(middle + vec2<f32>(f32(x), f32(y)) * texel_size, first, last);
+            let beside = min(depth + dot(lies.slope, (coords - middle) / place.zw), 1.0);
+            shadow += textureSampleCompareLevel(t_shadow_atlas, s_shadow_map, coords, beside);
+        }
+    }
+    return shadow / 9.0;
 }
 
 // ── Lighting ────────────────────────────────────────────────────────────────
@@ -423,6 +563,7 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0)
     let dpy = dpdy(in.world_position);
     let dux = dpdx(in.tex_coords);
     let duy = dpdy(in.tex_coords);
+    let plane = cross(dpx, dpy);
 
     let base_color = base_texel * in.color * material.base_color_factor;
     let albedo = base_color.rgb;
@@ -467,9 +608,15 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0)
             n, v, f0, albedo,
             metallic, roughness, n_dot_v,
         );
-        // The first light, when it is a directional one, is what the shadow map is for.
-        if i == 0u && light_array.lights[0].position_type.w == LIGHT_DIRECTIONAL {
-            contribution *= first_shadow(in.shadow_coords, in.world_position, 1.0 / in.clip_position.w);
+        // A light with a tile of the shadow atlas has its shadow there. Without one the first light, when it is a
+        // directional one, is what the shadow map is for.
+        if light_array.lights[i].spot_params.z > 0.0 {
+            if any(contribution != vec3<f32>(0.0)) {
+                contribution *= own_shadow(light_array.lights[i], in.world_position, in.world_normal, plane);
+            }
+        } else if i == 0u && light_array.lights[0].position_type.w == LIGHT_DIRECTIONAL {
+            contribution *= first_shadow(in.shadow_coords, in.world_position, 1.0 / in.clip_position.w,
+                in.world_normal, plane);
         }
         direct += contribution;
     }
@@ -479,6 +626,22 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0)
     // Linear HDR: the post-process pipeline makes a picture of it. A mirror's highlight can pass the largest number the
     // HDR target holds, and an infinity there would come out of the tone map as no number at all.
     return vec4<f32>(min(ambient_ibl + direct + emissive, vec3<f32>(LARGEST_HALF)), alpha);
+}
+
+// ── Depths first (soorat 2.4.0: ADR 0002 #101) ──────────────────────────────
+
+// What is where, before anything is shaded: fs_main then has only what is seen left to do. For what is solid everywhere.
+@fragment
+fn fs_solid() {
+}
+
+// For a material whose picture cuts it out: fs_main's test.
+@fragment
+fn fs_cut(in: VertexOutput) {
+    let texel = textureSample(t_base_color, s_base_color, in.tex_coords);
+    if texel.a * in.color.a * material.base_color_factor.a < material.alpha_cutoff {
+        discard;
+    }
 }
 
 // ── Normals (ADR 0002 #96) ──────────────────────────────────────────────────

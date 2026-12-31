@@ -1,0 +1,34 @@
+# draw_order.bcyr — src/draw_order.cyr (Cyrius only, 2.4.0): the order of a frame's draws.
+
+include "tests/lib.cyr"
+
+var _sink = 0;
+
+# Runs the bench.
+fn main() {
+    alloc_init();
+    var n = 1000;
+    var depths = alloc(n * 4);
+    var blended = alloc(n);
+    var order = alloc(n * 8);
+    var i = 0;
+    while (i < n) {
+        store32(depths + i * 4, f32_from(f64_from(i * 7919 % 1009)));  # every one different, in no order
+        store8(blended + i, i % 8 == 0);
+        i = i + 1;
+    }
+    var b1 = bench_new("draw/order_1000");
+    bench_batch_start(b1);
+    i = 0;
+    while (i < 2000) {
+        sr_draw_order(depths, blended, n, order);
+        _sink = load64(order);
+        i = i + 1;
+    }
+    bench_batch_stop(b1, 2000);
+    bench_report(b1);
+    return 0;
+}
+
+var r = main();
+sys_exit_group(r);

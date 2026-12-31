@@ -1,0 +1,114 @@
+# draw_order.tcyr — src/draw_order.cyr (Cyrius only, 2.4.0; ADR 0002 #101): in which order to draw.
+
+include "tests/lib.cyr"
+include "tests/support.cyr"
+
+var _do_seed = 1;
+
+# The next number below n of a fixed sequence.
+fn do_dice(n): i64 {
+    _do_seed = (_do_seed * 1103515245 + 12345) & 0x7FFFFFFF;
+    return (_do_seed >> 12) % n;
+}
+
+# 1 when thing i is to be drawn before thing j, by the rule itself: solid before blended; of the solid the nearer, of
+# the blended the farther; else the earlier. What is no number is farther than all else.
+fn do_before(depths, blended, i, j): i64 {
+    var bi = load8(blended + i);
+    var bj = load8(blended + j);
+    if (bi != bj) { return bi < bj; }
+    var a: f64 = f32_to(load32(depths + i * 4));
+    var b: f64 = f32_to(load32(depths + j * 4));
+    var an = a != a;
+    var bn = b != b;
+    if (an == 1 || bn == 1) {
+        if (an == bn) { return i < j; }
+        return an == bi;
+    }
+    if (a == b) { return i < j; }
+    if (bi == 1) { return a > b; }
+    return a < b;
+}
+
+# How many neighbours in order (n words) are the wrong way round, and how many numbers it lacks.
+fn do_wrong(depths, blended, order, n): i64 {
+    var seen: u8[600];
+    memset(&seen, 0, 600);
+    var bad = 0;
+    var i = 0;
+    while (i < n) {
+        var k = load64(order + i * 8);
+        if (k < 0 || k >= n) { return 0 - 1; }
+        store8(&seen + k, 1);
+        if (i > 0) {
+            if (do_before(depths, blended, load64(order + i * 8 - 8), k) == 0) { bad = bad + 1; }
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < n) {
+        if (load8(&seen + i) == 0) { bad = bad + 1; }
+        i = i + 1;
+    }
+    return bad;
+}
+
+# Runs the tests.
+fn main() {
+    alloc_init();
+    var depths: u8[2400];
+    var blended: u8[600];
+    var order: i64[600];
+
+    test_group("cyrius: sr_draw_order: the solid nearest first, then the blended farthest first");
+    # 3, 1, 2 metres solid; 1, 4 and 4 blended.
+    store32(&depths, 0x40400000);
+    store32(&depths + 4, 0x3F800000);
+    store32(&depths + 8, 0x3F800000);
+    store32(&depths + 12, 0x40800000);
+    store32(&depths + 16, 0x40000000);
+    store32(&depths + 20, 0x40800000);
+    memset(&blended, 0, 6);
+    store8(&blended + 2, 1);
+    store8(&blended + 3, 1);
+    store8(&blended + 5, 1);
+    assert_eq(sr_draw_order(&depths, &blended, 6, &order), 1, "in order");
+    assert(order[0] == 1 && order[1] == 4 && order[2] == 0, "1, 2 and 3 metres");
+    assert(order[3] == 3 && order[4] == 5 && order[5] == 2, "then 4, the other 4, and 1");
+    assert_eq(sr_draw_order(&depths, 0, 6, &order), 1, "nothing blended");
+    assert(order[0] == 1 && order[1] == 2 && order[5] == 5, "all by depth");
+    assert_eq(sr_draw_order(&depths, 0, 0, &order), 1, "nothing to draw");
+    store64(&order, 77);
+    assert_eq(sr_draw_order(&depths, 0, 0 - 1, &order), 0, "less than nothing refused");
+    assert_eq(sr_draw_order(&depths, 0, SR_DRAW_ORDER_MOST + 1, &order), 0, "too many refused");
+    assert_eq(order[0], 77, "the order as it was");
+
+    test_group("cyrius: sr_draw_order: 200 lists by the rule itself, any f32 among them");
+    var bad = 0;
+    var round = 0;
+    while (round < 200) {
+        var n = 1 + do_dice(600);
+        var i = 0;
+        while (i < n) {
+            var b = do_dice(65536) << 16 | do_dice(65536);             # any bits
+            if (round % 3 == 0) { b = 0x3F800000 + do_dice(9); }       # many the same
+            if (round % 3 == 1) { b = f32_from(f64_from(do_dice(1000) - 300) / 8.0) & 0xFFFFFFFF; }
+            if (do_dice(40) == 0) { b = 0x80000000; }
+            if (do_dice(40) == 0) { b = 0; }
+            store32(&depths + i * 4, b);
+            store8(&blended + i, do_dice(4) == 0);
+            i = i + 1;
+        }
+        if (sr_draw_order(&depths, &blended, n, &order) != 1) { bad = bad + 1; }
+        bad = bad + do_wrong(&depths, &blended, &order, n);
+        round = round + 1;
+    }
+    assert_eq(bad, 0, "every list, each number once");
+
+    var r = assert_summary();
+    if (r > 255) { r = 255; }
+    return r;
+}
+
+var exit_code = main();
+sys_exit_group(exit_code);

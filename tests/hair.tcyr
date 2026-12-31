@@ -47,7 +47,8 @@ fn main() {
     assert(sizeof(SrHair) == 48 && sizeof(SrHairDraw) == 16, "hair, a draw");
     assert(offsetof(SrHairPipeline, depth) == 0 && offsetof(SrHairPipeline, color) == 8 &&
       offsetof(SrHairPipeline, cast) == 16, "the pipelines, in the order the draws take them");
-    assert_eq(offsetof(SrHairPipeline, no_cascade), sizeof(SrHairPipeline) - 8, "the cascades' two words come last");
+    assert_eq(offsetof(SrHairPipeline, sources), sizeof(SrHairPipeline) - sizeof(SrShadowSources),
+      "what gives shadows comes last");
     assert(_SR_HA_CAMERA <= SR_DRAW_SLOT_STRIDE && _SR_HA_CASTER <= SR_DRAW_SLOT_STRIDE, "a slot has room for each");
     assert(memeq(SR_WGSL_HAIR(), "// Hair shader", 14) == 1, "the shader");
     assert(sizeof(SrDepthBuffer) == 16, "a depth buffer knows its samples");
@@ -65,6 +66,13 @@ fn main() {
     assert(load32(&u + 44) == 0x3E800000 && load32(&u + 48) == 0x42700000, "a shine of 1/4, hard as 60");
     assert(load64(&u + 52) == 0 && load32(&u + 60) == 0 && load64(&u + 64) == 0x5A5A5A5A5A5A5A5A,
       "and no byte past it");
+    memset(&u, 0x5A, 72);
+    assert_eq(SrHairLook_fibers(&u), &u, "in the light of single hairs: out");
+    assert(load32(&u) == 0x3F000000 && load32(&u + 4) == 0x3E99999A && load32(&u + 8) == 0x3E19999A, "0.5, 0.3, 0.15");
+    assert_eq(memeq(&u, &u + 16, 12), 1, "the end as the root");
+    assert(load32(&u + 32) == one && load32(&u + 36) == one && load32(&u + 40) == one, "a white shine");
+    assert(load32(&u + 44) == 0x3F666666 && load32(&u + 60) == 0x3DCCCCCD, "0.9 of the light, 0.1 wide");
+    assert(load64(&u + 52) == 0 && load64(&u + 64) == 0x5A5A5A5A5A5A5A5A, "no counts, and no byte past it");
 
     test_group("how much broader a model makes a hair");
     var m: u8[64];
@@ -121,6 +129,7 @@ fn main() {
     assert_eq(SrHairPipeline_update_lights(&z, 0, &cam), SR_ERR_OTHER, "lights");
     assert_eq(SrHairPipeline_update_shadow_pass(&z, 0, &cam), SR_ERR_OTHER, "a shadow pass");
     assert_eq(SrHairPipeline_update_cascades(&z, 0, 0), SR_ERR_OTHER, "cascades");
+    assert_eq(SrHairPipeline_update_atlas(&z, 0, 0), SR_ERR_OTHER, "an atlas");
     assert_eq(SrHair_drop(0, 0) + SrHairPipeline_drop(0, 0), 0, "dropping none");
     assert_eq(fl_live_count(), live, "nothing left behind");
     fl_poison_disable();

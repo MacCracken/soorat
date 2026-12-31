@@ -9,6 +9,7 @@ include "src/sprite_pipeline.cyr"
 include "src/mesh_pipeline.cyr"
 include "src/shadow.cyr"
 include "src/model_pipeline.cyr"
+include "src/prepass.cyr"
 include "tests/support.cyr"
 
 # Models turned every way, stretched, and every second one mirrored: a turn by the quaternion (a, b, c, d) of whole
@@ -65,19 +66,72 @@ fn turned_mirrors() {
     return 0;
 }
 
+# SrModelPipeline_sort: the draws end in sr_draw_order's order, each whole; tests/draw_order.tcyr has that order's rule.
+fn sorted_draws() {
+    test_group("cyrius: SrModelPipeline_sort: every draw in its place, whole (2.4.0)");
+    var solid: u8[48];
+    var veil: u8[48];
+    memset(&solid, 0, 48);
+    memset(&veil, 0, 48);
+    store64(&veil + offsetof(SrModelMaterial, blended), 1);
+    var draws = alloc(32 * 200);
+    var depths = alloc(4 * 200);
+    var blended = alloc(200);
+    var order = alloc(8 * 200);
+    var scratch = alloc(8 * 200 + 8);
+    var seed = 7;
+    var bad = 0;
+    var n = 0;
+    while (n < 200) {
+        var i = 0;
+        while (i < n) {
+            seed = (seed * 1103515245 + 12345) & 0x7FFFFFFF;
+            store32(depths + i * 4, f32_from(f64_from(seed >> 12 & 63)));
+            store8(blended + i, seed >> 20 & 1);
+            store64(draws + i * 32, 1000 + i);
+            store64(draws + i * 32 + 8, &solid);
+            if (load8(blended + i) == 1) { store64(draws + i * 32 + 8, &veil); }
+            store64(draws + i * 32 + 16, 2000 + i);
+            store64(draws + i * 32 + 24, 3000 + i);
+            i = i + 1;
+        }
+        sr_draw_order(depths, blended, n, order);
+        store64(scratch + n * 8, 0x5A5A5A5A);
+        bad = bad + SrModelPipeline_sort(draws, depths, n, scratch);
+        if (load64(scratch + n * 8) != 0x5A5A5A5A) { bad = bad + 1; }
+        i = 0;
+        while (i < n) {
+            var k = load64(order + i * 8);
+            var d = draws + i * 32;
+            if (load64(d) != 1000 + k || load64(d + 16) != 2000 + k || load64(d + 24) != 3000 + k) { bad = bad + 1; }
+            if (load64(load64(d + 8) + 40) != load8(blended + k)) { bad = bad + 1; }
+            i = i + 1;
+        }
+        n = n + 1;
+    }
+    assert_eq(bad, 0, "lists of 0 to 199, and nothing written past the scratch");
+    store64(draws + 32 + 8, 0);
+    var was = load64(draws);
+    assert_eq(SrModelPipeline_sort(draws, depths, 199, scratch), SR_ERR_OTHER, "a draw without a material refused");
+    assert_eq(load64(draws), was, "and the draws as they were");
+    assert_eq(SrModelPipeline_sort(draws, depths, 0 - 1, scratch), SR_ERR_OTHER, "less than none refused");
+    return 0;
+}
+
 # Runs the checks.
 fn main() {
     alloc_init();
 
     test_group("layouts");
     assert(sizeof(SrModelDraw) == 32 && sizeof(SrModelPassParams) == 48, "a draw, a pass's parameters");
-    assert(sizeof(SrModelMaterial) == 40 && sizeof(SrMesh) == 48, "a material; a mesh");
-    assert(sizeof(SrMeshPipeline) == 104 && sizeof(SrShadowPipeline) == 40, "the older pipelines");
+    assert(sizeof(SrModelMaterial) == 48 && sizeof(SrMesh) == 48, "a material; a mesh");
+    assert(sizeof(SrMeshPipeline) == 128 && sizeof(SrShadowPipeline) == 40, "the older pipelines");
     assert(SR_FIGURE_SLOT_STRIDE >= sizeof(SrJointUniforms) && SR_FIGURE_SLOT_STRIDE % 256 == 0,
       "a figure's slot holds its joints, at an offset WebGPU takes");
     assert(SR_FIGURE_SLOT_STRIDE - sizeof(SrJointUniforms) < 256, "and no more than it must");
-    assert(offsetof(SrModelPipeline, mirrors) == sizeof(SrModelPipeline) - 24 &&
-      offsetof(SrModelPipeline, no_cascade) == sizeof(SrModelPipeline) - 8, "the drop loops' order");
+    assert(offsetof(SrModelPipeline, sources) == offsetof(SrModelPipeline, mirrors) + 8 &&
+      offsetof(SrModelPipeline, format) == offsetof(SrModelPipeline, sources) + sizeof(SrShadowSources) &&
+      offsetof(SrModelPipeline, samples) == sizeof(SrModelPipeline) - 8, "the drop loops' order");
 
     test_group("what_a_material_uploads");
     var m: SrModelMaterial;
@@ -124,6 +178,7 @@ fn main() {
     assert_eq(_sr_mo_mirrors(&x), 0, "an infinity: no");
 
     turned_mirrors();
+    sorted_draws();
 
     test_group("without_a_device");
     fl_poison_enable();
@@ -140,6 +195,15 @@ fn main() {
     memset(&tri, 0, 288);
     assert_eq(SrMesh_new_skinned(0, &tri, 3, &tri, 3), 0, "a skinned mesh: 0");
     assert_eq(SrModelPipeline_drop(0, 0) + SrModelMaterial_drop(0, 0), 0, "dropping 0 is a no-op");
+    var qt, qv = SrPrepass_new(0, &p);
+    assert(is_err_result(qt) == 1 && qv == SR_ERR_SHADER, "depths first: Err(Shader)");
+    assert_eq(SrPrepass_drop(0, 0), 0, "dropping none of these either");
+    assert_eq(SrModelPipeline_update_atlas(&p, 0, 0), SR_ERR_OTHER, "an atlas: refused");
+    var cams: u8[384];
+    assert_eq(SrModelPipeline_update_cameras(&p, 0, 0, &cams, 2), SR_ERR_OTHER, "two cameras: refused");
+    assert_eq(SrModelPipeline_update_cameras(&p, 0, 0, &cams, 0), 0, "none is none");
+    assert_eq(SrModelPipeline_update_cameras(&p, 0, 63, &cams, 2), SR_ERR_OTHER, "past the last slot");
+    assert_eq(SrModelPipeline_update_casters(&p, 0, 0, &cams, 0x7FFFFFFFFFFFFFFF), SR_ERR_OTHER, "more than there are");
     assert_eq(fl_live_count(), live, "nothing left behind");
     fl_poison_disable();
     return assert_summary();

@@ -174,6 +174,12 @@ fn SrShadowPipeline_update_uniforms_at(p, ctx, slot, uniforms): i64 {
     return 0;
 }
 
+# SrShadowPipeline_update_uniforms_at for the count SrShadowUniforms at uniforms, one after the other, into the slots
+# from first on, with one write for all. 0, or SR_ERR_OTHER with none written. Cyrius only (2.4.0; ADR 0002 #101).
+fn SrShadowPipeline_update_slots(p, ctx, first, uniforms, count): i64 {
+    return _sr_slots_write(ctx, load64(p + _SR_SHP_UBUF), first, uniforms, 128, count);
+}
+
 # Binds p's uniforms at per-draw slot `slot` in pass: 0, or 1 when mabda refuses.
 fn _sr_shp_bind_slot(p, ctx, pass, slot): i64 {
     var off: u8[4];
@@ -239,7 +245,11 @@ fn SrShadowPipeline_render_slots(p, ctx, shadow_map, meshes, count): i64 {
 fn SrShadowPipeline_render_slots_load(p, ctx, shadow_map, meshes, count, load_depth): i64 {
     _sr_debug("soorat::shadow: rendering shadow pass, a slot per mesh");
     if (count < 0 || count > SR_DRAW_SLOTS) { return SR_ERR_OTHER; }
-    var pass = _sr_shp_begin(load64(p + _SR_SHP_PASS), ctx, shadow_map, load_depth);
+    return _sr_shp_slots(p, ctx, _sr_shp_begin(load64(p + _SR_SHP_PASS), ctx, shadow_map, load_depth), meshes, count);
+}
+
+# Draws the count meshes at meshes, each from its slot, in pass (0: it was refused) and ends it: 0, or SR_ERR_OTHER.
+fn _sr_shp_slots(p, ctx, pass, meshes, count): i64 {
     if (pass == 0) { return SR_ERR_OTHER; }
     var bad = 0;
     if (gpu_render_pass_set_pipeline(ctx, pass, load64(p + _SR_SHP_PIPELINE)) != 0) { bad = 1; }
@@ -344,42 +354,154 @@ fn SrCascadedShadowMap_cascade_count(c): i64 {
 # ── ShadowAtlas ──────────────────────────────────────────────────────────────────────
 
 # A shadow atlas: one size × size depth target, tiled for several lights. Its mabda depth render target, its comparison
-# sampler, size, tile_size (u32, as given) and columns (tiles per row, at least 1). Mirrors `ShadowAtlas`.
-struct SrShadowAtlas { depth_texture; sampler; size; tile_size; columns; }
+# sampler, size, tile_size (u32, as given) and columns (tiles per row, at least 1). Mirrors `ShadowAtlas`. Then, Cyrius
+# only (2.4.0; ADR 0002 #99), what makes the shaders read it: tile_count tiles, which is columns² and at most
+# SR_MAX_SHADOW_TILES, at tiles (each its light's matrix and its place, SR_SHADOW_TILE_SIZE bytes), and clear, the
+# pipeline that clears one of them.
+#
+# **A frame.** For each light that moved, or that something moved in the light of: what it sees by sr_spot_light_matrix
+# or SrPointShadowMap_new, into the atlas (SrShadowAtlas_set_tile_matrix, _set_point_matrices) and into the casters'
+# slots; its tiles rendered (SrShadowPipeline_render_tile, SrModelPipeline_render_shadows_tile,
+# SrHairPipeline_render_shadows_tile). Then SrMeshPipeline_update_atlas or its like, and the lights, each with its
+# first tile (SrGpuLight_set_shadow_tile). Tiles of lights among things that stand still keep what they have. A tile
+# that was never rendered is dark.
+struct SrShadowAtlas { depth_texture; sampler; size; tile_size; columns; tile_count; tiles; clear; }
 
 # A size × size atlas (size at least 1) of tile_size tiles (a u32; a tile larger than the atlas makes one clipped
-# tile): the SrShadowAtlas, freed with SrShadowAtlas_drop, or 0 when mabda refuses the target or the sampler, or memory
-# runs out. Mirrors `ShadowAtlas::new`.
+# tile, which nothing can be rendered into): the SrShadowAtlas, freed with SrShadowAtlas_drop, or 0 when mabda refuses
+# the target, the sampler or the pipeline, or memory runs out. Mirrors `ShadowAtlas::new`.
 fn SrShadowAtlas_new(ctx, size, tile_size): i64 {
     var a = fl_alloc(sizeof(SrShadowAtlas));
     if (a == 0) { return 0; }
+    memset(a, 0, sizeof(SrShadowAtlas));
     var s = _sr_depth_side(size);
-    var t = gpu_render_target_create(ctx, s, s, SR_DEPTH_BUFFER_FORMAT, 1);
-    if (t == 0) {
-        fl_free(a);
-        return 0;
-    }
-    var smp = _sr_shadow_sampler(ctx);
-    if (smp == 0) {
-        gpu_render_target_release(ctx, t);
-        fl_free(a);
-        return 0;
-    }
-    store64(a, t);
-    store64(a + 8, smp);
+    var cols = sr_atlas_columns(s, tile_size);
+    var n = SR_MAX_SHADOW_TILES;
+    if (cols < 12 && cols * cols < n) { n = cols * cols; }
+    store64(a, gpu_render_target_create(ctx, s, s, SR_DEPTH_BUFFER_FORMAT, 1));
+    store64(a + 8, _sr_shadow_sampler(ctx));
     store64(a + 16, s);
     store64(a + 24, tile_size & 0xFFFFFFFF);
-    store64(a + 32, sr_atlas_columns(s, tile_size));
+    store64(a + 32, cols);
+    store64(a + 40, n);
+    var t = fl_alloc(n * SR_SHADOW_TILE_SIZE);
+    store64(a + 48, t);
+    store64(a + 56, _sr_atl_clear(ctx));
+    if (load64(a) == 0 || load64(a + 8) == 0 || t == 0 || load64(a + 56) == 0) {
+        SrShadowAtlas_drop(ctx, a);
+        return 0;
+    }
+    var i = 0;
+    while (i < n) {
+        _sr_mat4_set_identity(t + i * SR_SHADOW_TILE_SIZE);
+        SrShadowAtlas_tile_uv(a, i, t + i * SR_SHADOW_TILE_SIZE + 64);
+        i = i + 1;
+    }
     return a;
 }
 
-# Releases the atlas a, its target and its sampler (a may be 0). Rust's Drop.
+# The pipeline that clears what the viewport has of a depth target (shaders/clear_depth.wgsl), or 0.
+fn _sr_atl_clear(ctx): i64 {
+    var m = gpu_shader_module_create(ctx, SR_WGSL_CLEAR_DEPTH(), SR_WGSL_CLEAR_DEPTH_len());
+    if (m == 0) { return 0; }
+    var d = gpu_pipeline_desc_new(m, "vs_clear");
+    var h = 0;
+    if (d != 0) {
+        var rc = gpu_pipeline_desc_primitive(d, GPU_TOPOLOGY_TRIANGLE_LIST, GPU_CULL_NONE, GPU_FRONT_CCW);
+        if (rc == 0) { rc = gpu_pipeline_desc_depth(d, SR_DEPTH_BUFFER_FORMAT, 1, GPU_COMPARE_ALWAYS); }
+        h = _sr_render_pipeline_create(ctx, d, rc);
+    }
+    gpu_shader_module_release(ctx, m);
+    return h;
+}
+
+# Releases the atlas a, its target, its sampler and its pipeline (a may be 0). Rust's Drop.
 fn SrShadowAtlas_drop(ctx, a) {
     if (a == 0) { return 0; }
-    gpu_render_target_release(ctx, load64(a));
-    gpu_sampler_object_release(ctx, load64(a + 8));
+    if (load64(a) != 0) { gpu_render_target_release(ctx, load64(a)); }
+    if (load64(a + 8) != 0) { gpu_sampler_object_release(ctx, load64(a + 8)); }
+    if (load64(a + 56) != 0) { gpu_render_pipeline_release(ctx, load64(a + 56)); }
+    if (load64(a + 48) != 0) { fl_free(load64(a + 48)); }
     fl_free(a);
     return 0;
+}
+
+# Says what the light of tile tile sees (matrix, an SrM4: sr_spot_light_matrix's or a directional light's): 0, or
+# SR_ERR_OTHER for a tile the atlas a doesn't have or the shaders can't read. The pipelines know it once they are given
+# the atlas again (SrMeshPipeline_update_atlas). Cyrius only (2.4.0; ADR 0002 #99).
+fn SrShadowAtlas_set_tile_matrix(a, tile, matrix): i64 {
+    if (tile < 0 || tile >= load64(a + 40)) { return SR_ERR_OTHER; }
+    memcpy(load64(a + 48) + tile * SR_SHADOW_TILE_SIZE, matrix, 64);
+    return 0;
+}
+
+# SrShadowAtlas_set_tile_matrix for a point light's six tiles from tile on: the matrices of map (an SrPointShadowMap).
+# 0, or SR_ERR_OTHER with none of them set. Cyrius only (2.4.0; ADR 0002 #99).
+fn SrShadowAtlas_set_point_matrices(a, tile, map): i64 {
+    if (tile < 0 || tile > load64(a + 40) - 6) { return SR_ERR_OTHER; }
+    var i = 0;
+    while (i < 6) {
+        SrShadowAtlas_set_tile_matrix(a, tile + i, map + i * 64);
+        i = i + 1;
+    }
+    return 0;
+}
+
+# Begins a depth-only pass on tile tile of the atlas a with the pass descriptor pd: only the tile is drawn into, and it
+# is cleared to 1 first unless load_depth is 1. The pass, or 0 for a tile a doesn't have, or when mabda refuses it.
+fn _sr_shp_begin_tile(pd, ctx, a, tile, load_depth): i64 {
+    var cols = load64(a + 32);
+    var t = load64(a + 24);
+    if (tile < 0 || t < 1 || t > load64(a + 16) || tile / cols >= cols) { return 0; }
+    var pass = _sr_shp_begin(pd, ctx, a, 1);
+    if (pass == 0) { return 0; }
+    var x: f64 = f64_from(tile % cols * t);
+    var y: f64 = f64_from(tile / cols * t);
+    var side: f64 = f64_from(t);
+    var zero: f64 = 0.0;
+    var one: f64 = 1.0;
+    var bad = gpu_render_pass_set_scissor(ctx, pass, tile % cols * t, tile / cols * t, t, t);
+    if (load_depth != 1) {
+        # A viewport whose depths are all 1: the triangle's is, then, whatever the card makes of it.
+        bad = bad | gpu_render_pass_set_viewport(ctx, pass, x, y, side, side, one, one);
+        bad = bad | gpu_render_pass_set_pipeline(ctx, pass, load64(a + 56));
+        bad = bad | gpu_render_pass_draw_vertices(ctx, pass, 3, 1, 0, 0);
+    }
+    bad = bad | gpu_render_pass_set_viewport(ctx, pass, x, y, side, side, zero, one);
+    if (bad != 0) {
+        gpu_render_pass_end(ctx, pass);
+        return 0;
+    }
+    return pass;
+}
+
+# Renders the count meshes at meshes, mesh i with the uniforms of per-draw slot i, as SrShadowPipeline_render_slots
+# does, into tile tile of the atlas a alone: their light_view_proj is what the tile's light sees (its matrix in the
+# atlas is another copy). load_depth 0 clears just the tile first, 1 keeps what is in it. 0, or SR_ERR_OTHER, for a tile
+# out of range too. Cyrius only (2.4.0; ADR 0002 #99).
+fn SrShadowPipeline_render_tile(p, ctx, a, tile, meshes, count, load_depth): i64 {
+    _sr_debug("soorat::shadow: rendering a tile of a shadow atlas");
+    if (count < 0 || count > SR_DRAW_SLOTS) { return SR_ERR_OTHER; }
+    return _sr_shp_slots(p, ctx, _sr_shp_begin_tile(load64(p + _SR_SHP_PASS), ctx, a, tile, load_depth), meshes, count);
+}
+
+# _sr_src_use for the atlas a. Every tile is written: one that a doesn't have as zeros, in which no place of the world
+# is, so that a light that still names it is as bright as without a shadow.
+fn _sr_src_atlas(ctx, p, at, group, group_fn, a): i64 {
+    var b: u8[10240];                              # SR_MAX_SHADOW_TILES of them
+    memset(&b, 0, SR_MAX_SHADOW_TILES * SR_SHADOW_TILE_SIZE);
+    if (a != 0) { memcpy(&b, load64(a + 48), load64(a + 40) * SR_SHADOW_TILE_SIZE); }
+    return _sr_src_use(ctx, p, at, 1, a, group, group_fn, &b, SR_MAX_SHADOW_TILES * SR_SHADOW_TILE_SIZE);
+}
+
+# Has p's meshes take the shadows of those lights that have a tile (SrGpuLight_set_shadow_tile) from the atlas a (an
+# SrShadowAtlas: its tiles' matrices set, the tiles rendered), or no light's when a is 0. What such a light can't see
+# past what stands in its way, it doesn't light; a place outside of its tiles it does. A first directional light with a
+# tile has its shadow there and not in the shadow map or the cascades. The shadow bind group is still bound and lends
+# its sampler. Call it when a matrix has changed, between two passes. Release a only once p has another, or none. 0, or
+# SR_ERR_OTHER with p as it was.
+fn SrMeshPipeline_update_atlas(p, ctx, a): i64 {
+    return _sr_src_atlas(ctx, p, p + _SR_MP_SOURCES, p + _SR_MP_UBG, &_sr_mp_group, a);
 }
 
 # Light index's pixel viewport (x, y, w, h) in a, as 4 u32 at out (an index of max_lights or more lies past the atlas).

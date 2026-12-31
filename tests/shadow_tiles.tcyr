@@ -1,0 +1,234 @@
+# shadow_tiles.tcyr — src/shadow_tiles.cyr (Cyrius only, 2.4.0; ADR 0002 #99): which tiles a light's shadow is in, and
+# what a spot light sees. That each entry of the matrix is its exact value rounded once is tests/golden/shadow.tsv's
+# (tests/parity.tcyr); here is what the matrix does.
+
+include "tests/lib.cyr"
+include "tests/support.cyr"
+
+var ST_M = 0;
+
+# The 3 f32 (x, y, z) at p.
+fn st_v3(p, x: f64, y: f64, z: f64) {
+    store32(p, f32_from(x));
+    store32(p + 4, f32_from(y));
+    store32(p + 8, f32_from(z));
+    return p;
+}
+
+# Where ST_M puts the place (x, y, z): x, y and z of clip space over w, and w, into out (4 f64).
+fn st_seen(x: f64, y: f64, z: f64, out) {
+    var r = 0;
+    while (r < 4) {
+        var a: f64 = f32_to(load32(ST_M + r * 4));
+        var b: f64 = f32_to(load32(ST_M + 16 + r * 4));
+        var c: f64 = f32_to(load32(ST_M + 32 + r * 4));
+        var d: f64 = f32_to(load32(ST_M + 48 + r * 4));
+        store64(out + r * 8, a * x + b * y + c * z + d);
+        r = r + 1;
+    }
+    var w: f64 = load64(out + 24);
+    r = 0;
+    while (r < 3) {
+        var v: f64 = load64(out + r * 8);
+        store64(out + r * 8, v / w);
+        r = r + 1;
+    }
+    return out;
+}
+
+# 1 when a is within 10^-5 of b.
+fn st_near(a: f64, b: f64): i64 {
+    var d: f64 = _sr_abs64(a - b);
+    return d < 0.00001;
+}
+
+# 1 when ST_M is the identity.
+fn st_identity(): i64 {
+    var id: u8[64];
+    return memeq(ST_M, _sr_mat4_set_identity(&id), 64);
+}
+
+# A light's tiles.
+fn st_lights() {
+    test_group("cyrius: SrGpuLight_set_shadow_tile: a light says where its shadow is");
+    var p: u8[12];
+    var d: u8[12];
+    var c: u8[12];
+    st_v3(&p, 1.0, 2.0, 3.0);
+    st_v3(&d, 0.0, 0.0 - 1.0, 0.0);
+    st_v3(&c, 1.0, 1.0, 1.0);
+    var g: u8[64];
+    var was: u8[64];
+    SrGpuLight_spot(&p, &d, &c, 0x3F800000, 0, 0x3F000000, 0x3F400000, &g);
+    memcpy(&was, &g, 64);
+    assert_eq(SrGpuLight_shadow_tile(&g), 0 - 1, "a new light has none");
+    SrGpuLight_set_shadow_tile(&g, 0);
+    assert_eq(load32(&g + 56), 0x3F800000, "tile 0: spot_params.z is 1");
+    assert_eq(SrGpuLight_shadow_tile(&g), 0, "tile 0");
+    store32(&g + 56, 0);
+    assert_eq(memeq(&g, &was, 64), 1, "nothing else changed");
+    SrGpuLight_set_shadow_tile(&g, 127);
+    assert_eq(SrGpuLight_shadow_tile(&g), 127, "the last tile");
+    SrGpuLight_set_shadow_tile(&g, 128);
+    assert_eq(SrGpuLight_shadow_tile(&g), 0 - 1, "no tile after the last");
+    SrGpuLight_set_shadow_tile(&g, 5);
+    SrGpuLight_set_shadow_tile(&g, 0 - 1);
+    assert_eq(memeq(&g, &was, 64), 1, "none again: the light as it was");
+    SrGpuLight_point(&p, &c, 0x3F800000, 0, &g);
+    SrGpuLight_set_shadow_tile(&g, 122);
+    assert_eq(SrGpuLight_shadow_tile(&g), 122, "a point light's six, the last ones");
+    SrGpuLight_set_shadow_tile(&g, 123);
+    assert_eq(SrGpuLight_shadow_tile(&g), 0 - 1, "not where only five are left");
+    SrGpuLight_directional(&d, &c, 0x3F800000, &g);
+    SrGpuLight_set_shadow_tile(&g, 127);
+    assert_eq(SrGpuLight_shadow_tile(&g), 127, "a directional light has one");
+    return 0;
+}
+
+# A spot light's view.
+fn st_spot() {
+    test_group("cyrius: sr_spot_light_matrix: the cone just fits in, and depths run from near to far");
+    var p: u8[12];
+    var d: u8[12];
+    var s: f64[4];
+    var half: f64 = 0.6;
+    var th = f32_from(half);
+    var k = 0;
+    var bad = 0;
+    while (k < 6) {
+        # Down, up (the other reference axis), along each axis, and askew.
+        var dx: f64 = 0.0;
+        var dy: f64 = 0.0;
+        var dz: f64 = 0.0;
+        if (k == 0) { dy = 0.0 - 3.0; }
+        if (k == 1) { dy = 0.5; }
+        if (k == 2) { dx = 2.0; }
+        if (k == 3) { dz = 0.0 - 1.0; }
+        if (k == 4) {
+            dx = 1.0;
+            dy = 0.0 - 2.0;
+            dz = 0.5;
+        }
+        if (k == 5) {
+            dx = 0.0 - 0.1;
+            dy = 1.0;
+            dz = 0.05;
+        }
+        st_v3(&d, dx, dy, dz);
+        sr_spot_light_matrix(st_v3(&p, 1.0, 2.0, 0.0 - 3.0), &d, th, 0x3F000000, 0x41000000, ST_M);
+        var len: f64 = f64_sqrt(dx * dx + dy * dy + dz * dz);
+        dx = dx / len;
+        dy = dy / len;
+        dz = dz / len;
+        # Straight ahead, from near (0.5) to far (8).
+        st_seen(1.0 + dx * 0.5, 2.0 + dy * 0.5, dz * 0.5 - 3.0, &s);
+        if (st_near(s[0], 0.0) == 0 || st_near(s[1], 0.0) == 0 || st_near(s[2], 0.0) == 0 || st_near(s[3], 0.5) == 0) {
+            bad = bad + 1;
+        }
+        st_seen(1.0 + dx * 8.0, 2.0 + dy * 8.0, dz * 8.0 - 3.0, &s);
+        if (st_near(s[0], 0.0) == 0 || st_near(s[1], 0.0) == 0 || st_near(s[2], 1.0) == 0 || st_near(s[3], 8.0) == 0) {
+            bad = bad + 1;
+        }
+        # Any direction at the cone's edge is on the unit circle of the picture.
+        var ax: f64 = 0.3;
+        var ay: f64 = 0.0 - 0.8;
+        var az: f64 = 0.45;
+        var along: f64 = ax * dx + ay * dy + az * dz;
+        ax = ax - along * dx;
+        ay = ay - along * dy;
+        az = az - along * dz;
+        var al: f64 = f64_sqrt(ax * ax + ay * ay + az * az);
+        var wide: f64 = 3.0 * ganita_f64_tan_cr(half) / al;
+        st_seen(1.0 + dx * 3.0 + ax * wide, 2.0 + dy * 3.0 + ay * wide, dz * 3.0 + az * wide - 3.0, &s);
+        if (st_near(s[0] * s[0] + s[1] * s[1], 1.0) == 0 || st_near(s[3], 3.0) == 0) { bad = bad + 1; }
+        k = k + 1;
+    }
+    assert_eq(bad, 0, "six directions: near, far and the edge of the cone");
+
+    test_group("cyrius: sr_spot_light_matrix: what is no spot light gives the identity");
+    var one = 0x3F800000;
+    var two = 0x40000000;
+    st_v3(&d, 1.0, 2.0, 3.0);
+    memset(ST_M, 0, 64);
+    sr_spot_light_matrix(&p, &d, 0, one, two, ST_M);
+    assert_eq(st_identity(), 1, "no cone");
+    memset(ST_M, 0, 64);
+    sr_spot_light_matrix(&p, &d, 0x3FC90FDB, one, two, ST_M);
+    assert_eq(st_identity(), 1, "a right angle");
+    memset(ST_M, 0, 64);
+    sr_spot_light_matrix(&p, &d, th, two, one, ST_M);
+    assert_eq(st_identity(), 1, "far before near");
+    sr_spot_light_matrix(&p, &d, th, one, two, ST_M);
+    assert_eq(st_identity(), 0, "and what is one doesn't");
+    return 0;
+}
+
+# Memory that runs out on the way to the exact entries: each still within one step of the exact value.
+fn st_no_memory(k) {
+    test_group("cyrius: sr_spot_light_matrix without memory: within its bound");
+    # The x translation of the first and the z translation of the second are past what f64 arithmetic can decide
+    # (tests/golden/shadow.tsv).
+    var p: u8[12];
+    var d: u8[12];
+    var cone = 0x3E408C33;
+    var near = 0x3EF91486;
+    var far = 0x41E176CE;
+    store32(&p, 0x407B16A7);
+    store32(&p + 4, 0xC1107266);
+    store32(&p + 8, 0x3F8C990C);
+    store32(&d, 0x3F53D3DA);
+    store32(&d + 4, 0x3DF09BD0);
+    store32(&d + 8, 0x3EDB71B0);
+    if (k == 1) {
+        cone = 0x3ECFF105;
+        near = 0x3E41253F;
+        far = 0x41B2BDE4;
+        store32(&p, 0x408FC09E);
+        store32(&p + 4, 0xC0EE0096);
+        store32(&p + 8, 0x4029951B);
+        store32(&d, 0x3EB7C690);
+        store32(&d + 4, 0xBED428C4);
+        store32(&d + 8, 0xBF659620);
+    }
+    var exact: u8[64];
+    fl_poison_enable();
+    var live = fl_live_count();
+    sr_spot_light_matrix(&p, &d, cone, near, far, &exact);
+    var bad = 0;
+    var failed = 0;
+    var n = 0;
+    while (n < 60) {
+        _sr_bn_fail_in = n;
+        sr_spot_light_matrix(&p, &d, cone, near, far, ST_M);
+        if (_sr_bn_fail_in == 0 - 2) { failed = failed + 1; }
+        _sr_bn_fail_in = 0 - 1;
+        var i = 0;
+        while (i < 16) {
+            var off = _sr_f32_ord(load32(ST_M + i * 4) & 0xFFFFFFFF) - _sr_f32_ord(load32(&exact + i * 4) & 0xFFFFFFFF);
+            if (off > 1 || off < 0 - 1) { bad = bad + 1; }
+            i = i + 1;
+        }
+        n = n + 1;
+    }
+    assert(failed >= 10, "ten places or more where an allocation can fail");
+    assert_eq(bad, 0, "no entry more than one step away");
+    assert_eq(fl_live_count(), live, "and all that was allocated given back, each time");
+    fl_poison_disable();
+    return 0;
+}
+
+# Runs the tests.
+fn main() {
+    alloc_init();
+    ST_M = alloc(64);
+    st_lights();
+    st_spot();
+    st_no_memory(0);
+    st_no_memory(1);
+    var r = assert_summary();
+    if (r > 255) { r = 255; }
+    return r;
+}
+
+var exit_code = main();
+sys_exit_group(exit_code);

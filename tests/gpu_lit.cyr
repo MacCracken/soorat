@@ -32,6 +32,7 @@ include "src/environment.cyr"
 include "tests/lit_cases.cyr"
 include "tests/shadow_scene.cyr"
 include "tests/cascade_scene.cyr"
+include "tests/atlas_scene.cyr"
 
 var _gli_ctx = 0;
 
@@ -429,6 +430,8 @@ fn gli_ibl_scene(k, p, mat_bg, shadow_bg) {
 var _gli_pp: u8[64];
 var _gli_p = 0;
 var _gli_rt = 0;
+var _gli_no_shadow = 0;
+var _gli_clear: u8[16];               # zeros
 
 # Draws the wall and reads its picture to out.
 fn gli_cas_draw(out): i64 {
@@ -451,15 +454,13 @@ fn gli_cascades(p, rt, depth, groups, cam) {
     var u: u8[192];
     assert_eq(SrMeshPipeline_update_camera(p, ctx, cas_camera(&u)), 0, "the camera");
     var wall = cas_wall(ctx);
-    var clear: u8[16];
-    memset(&clear, 0, 16);
     store64(&_gli_pp, rt);
     store64(&_gli_pp + 8, depth);
     store64(&_gli_pp + 16, wall);
     store64(&_gli_pp + 24, load64(groups));
     store64(&_gli_pp + 32, load64(groups + 8));
     store64(&_gli_pp + 40, load64(groups + 16));
-    store64(&_gli_pp + 48, &clear);
+    store64(&_gli_pp + 48, &_gli_clear);
     store64(&_gli_pp + 56, 0);
     _gli_p = p;
     _gli_rt = rt;
@@ -472,6 +473,62 @@ fn gli_cascades(p, rt, depth, groups, cam) {
     }
     SrMesh_drop(ctx, wall);
     assert_eq(SrMeshPipeline_update_camera(p, ctx, cam), 0, "the camera as it was");
+    return 0;
+}
+
+# The room of tests/atlas_scene.cyr for the mesh pipeline: its hooks.
+fn gli_at_wall(corners, normal): i64 { return at_mesh(_gli_ctx, corners, normal, 0); }
+
+# Frees the wall w.
+fn gli_at_free(w): i64 { return SrMesh_drop(_gli_ctx, w); }
+
+# Looks through the camera c.
+fn gli_at_view(c): i64 { return SrMeshPipeline_update_camera(_gli_p, _gli_ctx, c); }
+
+# Takes the lights l.
+fn gli_at_lights(l): i64 { return SrMeshPipeline_update_lights(_gli_p, _gli_ctx, l); }
+
+# Reads the atlas a.
+fn gli_at_use(a): i64 { return SrMeshPipeline_update_atlas(_gli_p, _gli_ctx, a); }
+
+# Draws the wall w and reads its picture to out.
+fn gli_at_draw(w, out): i64 {
+    store64(&_gli_pp + 16, w);
+    return gli_cas_draw(out);
+}
+
+# Takes the first light's shadow from the map m by the shadow pass sh, from the cascades c when there are some, or from
+# nowhere (m 0).
+fn gli_at_sun(m, c, sh): i64 {
+    var none: u8[80];
+    SrShadowPassUniforms_default(&none);
+    memset(&none, 0, 64);
+    var bad = SrMeshPipeline_update_cascades(_gli_p, _gli_ctx, c);
+    if (m == 0) {
+        store64(&_gli_pp + 32, _gli_no_shadow);
+        return bad + SrMeshPipeline_update_shadow_pass(_gli_p, _gli_ctx, &none);
+    }
+    _gli_no_shadow = load64(&_gli_pp + 32);
+    var t, g = SrMeshPipeline_create_shadow_bind_group(_gli_p, _gli_ctx, m);
+    store64(&_gli_pp + 32, g);
+    return bad + SrMeshPipeline_update_shadow_pass(_gli_p, _gli_ctx, sh);
+}
+
+# The shadows of lamps, with case 0's material; after gli_cascades, whose draw it takes. cam is the camera to put back.
+fn gli_atlas(cam) {
+    at_wall_fn = &gli_at_wall;
+    at_free_fn = &gli_at_free;
+    at_view_fn = &gli_at_view;
+    at_lights_fn = &gli_at_lights;
+    at_use_fn = &gli_at_use;
+    at_draw_fn = &gli_at_draw;
+    at_sun_fn = &gli_at_sun;
+    at_scenes(_gli_ctx, 0);
+    at_scenes(_gli_ctx, 1);
+    _at_lean = 0x3EB33333;                         # 0.35: 19 degrees
+    at_scenes(_gli_ctx, 1);
+    _at_lean = 0;
+    assert_eq(gli_at_view(cam), 0, "the camera as it was");
     return 0;
 }
 
@@ -594,6 +651,7 @@ fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
     store64(&groups + 16, ibl_bg);
     gli_slots(p, rt, depth, &groups, &cam, &sp);
     gli_cascades(p, rt, depth, &groups, &cam);
+    gli_atlas(&cam);
     gli_shadow_scene(p, rt, depth, mat_bg, ibl_bg);
     var g = 0;
     while (g < gib_count()) {

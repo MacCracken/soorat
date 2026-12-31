@@ -221,7 +221,7 @@ fn _lp_HairLook(out): i64 {
     t.hardness = _lp_mk(7);
     t.hairs = 1007;
     t.points = 1008;
-    t._pad0 = _lp_mk(10);
+    t.fiber = _lp_mk(10);
     store64(out, sizeof(SrHairLook));
     store64(out + 8, _lp_find(base, sizeof(SrHairLook), _lp_mk(1)));
     store64(out + 16, _lp_find(base, sizeof(SrHairLook), _lp_mk(2)));

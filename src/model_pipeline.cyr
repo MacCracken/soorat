@@ -24,9 +24,9 @@
 # ── materials ────────────────────────────────────────────────────────────────────────
 
 # A material on the card: its uniform buffer (an SrModelMaterialUniforms), its bind group, whether it is seen from both
-# sides, whether its picture cuts it out (alpha mode mask), and whether it has a normal picture. It doesn't own its
-# pictures: several materials often share one.
-struct SrModelMaterial { uniform_buffer; bind_group; two_sided; cut_out; has_normal; }
+# sides, whether its picture cuts it out (alpha mode mask), whether it has a normal picture, and whether it is blended.
+# It doesn't own its pictures: several materials often share one.
+struct SrModelMaterial { uniform_buffer; bind_group; two_sided; cut_out; has_normal; blended; }
 
 # Releases the material m (m may be 0), not its pictures.
 fn SrModelMaterial_drop(ctx, m) {
@@ -55,6 +55,7 @@ fn SrModelMaterial_update(m, ctx, uniforms): i64 {
     var u: u8[64];
     if (gpu_buffer_write(ctx, load64(m), 0, _sr_mm_fill(m, uniforms, &u), 64) != 0) { return SR_ERR_OTHER; }
     store64(m + 24, _sr_mm_cut(uniforms));
+    store64(m + 40, load32(uniforms + 48) == SR_ALPHA_MODE_BLEND);
     return 0;
 }
 
@@ -71,6 +72,7 @@ fn SrModelMaterial_new(p, ctx, uniforms, pictures, two_sided): Result {
     memset(m, 0, sizeof(SrModelMaterial));
     if (two_sided == 1) { store64(m + 16, 1); }
     store64(m + 24, _sr_mm_cut(uniforms));
+    store64(m + 40, load32(uniforms + 48) == SR_ALPHA_MODE_BLEND);
     if (load64(pictures + 16) != 0) { store64(m + 32, 1); }
     var u: u8[64];
     store64(m, _sr_uniform_buffer(ctx, _sr_mm_fill(m, uniforms, &u), 64));
@@ -120,13 +122,14 @@ struct SrModelPassParams { color_view; depth; shadow_bind_group; ibl_bind_group;
 # The pipelines (colour: 8, by bent + 2 · two-sided + 4 · mirrored; shadow: 12, by bent + 2 · side + 6 · cut out, side 0
 # one-sided, 1 two-sided, 2 one-sided and mirrored), the bind group layouts, the uniform buffers, group 0's bind groups
 # for the colour and the shadow passes, the white picture, the pass descriptor, and which slots mirror (a byte each: the
-# cameras', the casters', the figures'); then the cascades' two words (src/mesh_pipeline.cyr).
+# cameras', the casters', the figures'); then what it takes shadows from (src/mesh_pipeline.cyr), and the format and
+# the samples of its colour target.
 struct SrModelPipeline {
     color_0; color_1; color_2; color_3; color_4; color_5; color_6; color_7;
     cast_0; cast_1; cast_2; cast_3; cast_4; cast_5; cast_6; cast_7; cast_8; cast_9; cast_10; cast_11;
     uniform_layout; material_layout; shadow_layout; ibl_layout; caster_layout;
     camera_buffer; light_buffer; shadow_buffer; figure_buffer; caster_buffer;
-    uniform_bind_group; caster_bind_group; white; pass_desc; mirrors; cascade_buffer; no_cascade;
+    uniform_bind_group; caster_bind_group; white; pass_desc; mirrors; sources: SrShadowSources; format; samples;
 }
 
 # A figure's slot: SrJointUniforms' 8,208 bytes, up to the next multiple of 256.
@@ -158,7 +161,7 @@ fn SrModelPipeline_drop(ctx, p) {
         SrTexture_drop(ctx, load64(p + offsetof(SrModelPipeline, white)));
     }
     gpu_pass_desc_free(load64(p + offsetof(SrModelPipeline, pass_desc)));
-    _sr_cas_drop(ctx, p + offsetof(SrModelPipeline, cascade_buffer));
+    _sr_src_drop(ctx, p + offsetof(SrModelPipeline, sources));
     fl_free(load64(p + offsetof(SrModelPipeline, mirrors)));
     fl_free(p);
     return 0;
@@ -180,7 +183,7 @@ fn _sr_mo_layouts(ctx, p): i64 {
         gpu_bgl_uniform(l[0], 1, GPU_STAGE_FRAGMENT, 0, 0);             # lights
         gpu_bgl_uniform(l[0], 2, vf, 0, 0);                             # shadow pass
         gpu_bgl_uniform(l[0], 3, GPU_STAGE_VERTEX, 1, 8208);            # joints: a figure's slot
-        _sr_cas_layout(l[0], 4);
+        _sr_src_layout(l[0], 4);
         gpu_bgl_uniform(l[1], 0, GPU_STAGE_FRAGMENT, 0, 64);
         i = 0;
         while (i < 5) {
@@ -209,7 +212,7 @@ fn _sr_mo_layouts(ctx, p): i64 {
 }
 
 # Sets the vertex layout, the culling, the winding and the depth test of the descriptor d, for a bent mesh or not, seen
-# from both sides or one, mirrored or not: 0, or mabda's first refusal.
+# from both sides or one, mirrored or not; a test for the same depth writes none. 0, or mabda's first refusal.
 fn _sr_mo_state(d, bent, both, mirrored, compare): i64 {
     var preset = GPU_VERTEX_LAYOUT_3D;
     if (bent == 1) { preset = GPU_VERTEX_LAYOUT_SKINNED_3D; }
@@ -219,23 +222,26 @@ fn _sr_mo_state(d, bent, both, mirrored, compare): i64 {
     if (mirrored == 1) { front = GPU_FRONT_CW; }
     var rc = gpu_pipeline_desc_vertex_preset(d, preset);
     if (rc == 0) { rc = gpu_pipeline_desc_primitive(d, GPU_TOPOLOGY_TRIANGLE_LIST, cull, front); }
-    if (rc == 0) { rc = gpu_pipeline_desc_depth(d, SR_DEPTH_BUFFER_FORMAT, 1, compare); }
+    if (rc == 0) { rc = gpu_pipeline_desc_depth(d, SR_DEPTH_BUFFER_FORMAT, compare != GPU_COMPARE_EQUAL, compare); }
     return rc;
 }
 
-# Creates p's twenty render pipelines from the shader module m, for the colour target format fmt and its samples: 1, or
-# 0 when mabda refuses one.
-fn _sr_mo_build(ctx, p, m, fmt, samples): i64 {
+# Creates eight render pipelines for p's colour pass from the shader module m, with the fragments fs, the depth test
+# compare and the colours mask lets through (GPU_WRITE_ALL, or 0 for none), into the words at to, by what _sr_mo_bind
+# says: 1, or 0 when mabda refuses one.
+fn _sr_mo_colors(ctx, p, m, fs, compare, mask, to): i64 {
     var k = 0;
     while (k < 8) {
         var vs = "vs_main";
         if ((k & 1) != 0) { vs = "vs_skinned"; }
         var d = gpu_pipeline_desc_new(m, vs);
         if (d == 0) { return 0; }
-        var rc = gpu_pipeline_desc_fragment(d, m, "fs_main");
-        if (rc == 0) { rc = _sr_mo_state(d, k & 1, (k >> 1) & 1, k >> 2, GPU_COMPARE_LESS); }
-        if (rc == 0) { rc = gpu_pipeline_desc_target(d, fmt, GPU_BLEND_ALPHA, GPU_WRITE_ALL); }
-        if (rc == 0) { rc = gpu_pipeline_desc_multisample(d, samples, 0); }
+        var blend = GPU_BLEND_ALPHA;
+        if (mask == 0) { blend = GPU_BLEND_NONE; }
+        var rc = gpu_pipeline_desc_fragment(d, m, fs);
+        if (rc == 0) { rc = _sr_mo_state(d, k & 1, (k >> 1) & 1, k >> 2, compare); }
+        if (rc == 0) { rc = gpu_pipeline_desc_target(d, load64(p + offsetof(SrModelPipeline, format)), blend, mask); }
+        if (rc == 0) { rc = gpu_pipeline_desc_multisample(d, load64(p + offsetof(SrModelPipeline, samples)), 0); }
         var g = 0;
         while (g < 4 && rc == 0) {
             var gl = load64(p + offsetof(SrModelPipeline, uniform_layout) + g * 8);
@@ -244,10 +250,16 @@ fn _sr_mo_build(ctx, p, m, fmt, samples): i64 {
         }
         var h = _sr_render_pipeline_create(ctx, d, rc);
         if (h == 0) { return 0; }
-        store64(p + k * 8, h);
+        store64(to + k * 8, h);
         k = k + 1;
     }
-    k = 0;
+    return 1;
+}
+
+# Creates p's twenty render pipelines from the shader module m: 1, or 0 when mabda refuses one.
+fn _sr_mo_build(ctx, p, m): i64 {
+    if (_sr_mo_colors(ctx, p, m, "fs_main", GPU_COMPARE_LESS, GPU_WRITE_ALL, p) == 0) { return 0; }
+    var k = 0;
     while (k < 12) {
         var side = (k % 6) >> 1;
         var vc = "vs_shadow";
@@ -290,8 +302,8 @@ fn _sr_mo_uniforms(ctx, p): i64 {
         if (load64(at + i * 8) == 0) { return 0; }
         i = i + 1;
     }
-    if (_sr_cas_new(ctx, p + offsetof(SrModelPipeline, cascade_buffer)) == 0) { return 0; }
-    store64(p + offsetof(SrModelPipeline, uniform_bind_group), _sr_mo_group(ctx, p, 0));
+    if (_sr_src_new(ctx, p + offsetof(SrModelPipeline, sources)) == 0) { return 0; }
+    store64(p + offsetof(SrModelPipeline, uniform_bind_group), _sr_mo_group(ctx, p));
     var c = gpu_bind_group_new(load64(p + offsetof(SrModelPipeline, caster_layout)));
     if (c == 0) { return 0; }
     gpu_bg_buffer(c, 0, load64(at + 32), 0, 128);
@@ -311,9 +323,8 @@ fn _sr_mo_uniforms(ctx, p): i64 {
     return 1;
 }
 
-# p's group 0 for the colour pass, of its uniform buffers and the cascades c (an SrCascadedShadowMap, or 0 for none), or
-# 0.
-fn _sr_mo_group(ctx, p, c): i64 {
+# p's group 0 for the colour pass, of its uniform buffers and what it takes shadows from, or 0.
+fn _sr_mo_group(ctx, p): i64 {
     var at = p + offsetof(SrModelPipeline, camera_buffer);
     var g = gpu_bind_group_new(load64(p + offsetof(SrModelPipeline, uniform_layout)));
     if (g == 0) { return 0; }
@@ -321,7 +332,7 @@ fn _sr_mo_group(ctx, p, c): i64 {
     gpu_bg_buffer(g, 1, load64(at + 8), 0, 0);
     gpu_bg_buffer(g, 2, load64(at + 16), 0, 0);
     gpu_bg_buffer(g, 3, load64(at + 24), 0, 8208);
-    return _sr_group_create(ctx, _sr_cas_entries(g, 4, p + offsetof(SrModelPipeline, cascade_buffer), c));
+    return _sr_group_create(ctx, _sr_src_entries(g, 4, p + offsetof(SrModelPipeline, sources)));
 }
 
 # A model pipeline drawing into the colour format surface_format (MABDA_TEXFMT_*) with an SrDepthBuffer: Ok(an
@@ -341,8 +352,10 @@ fn SrModelPipeline_new_samples(ctx, surface_format, samples): Result {
         SrModelPipeline_drop(ctx, p);
         return Err(SR_ERR_SHADER);
     }
+    store64(p + offsetof(SrModelPipeline, format), surface_format);
+    store64(p + offsetof(SrModelPipeline, samples), samples);
     var ok = _sr_mo_layouts(ctx, p);
-    if (ok == 1) { ok = _sr_mo_build(ctx, p, m, surface_format, samples); }
+    if (ok == 1) { ok = _sr_mo_build(ctx, p, m); }
     gpu_shader_module_release(ctx, m);
     if (ok == 1) { ok = _sr_mo_uniforms(ctx, p); }
     if (ok == 0) {
@@ -423,6 +436,29 @@ fn SrModelPipeline_update_camera_at(p, ctx, slot, camera): i64 {
     return _sr_mo_note(p, 0, slot, _sr_mo_mirrors(camera + 64), rc);
 }
 
+# SrModelPipeline_update_camera_at for the count SrCameraUniforms at cameras, one after the other, into the slots from
+# first on: with one write for all, which takes hardly longer than for one. 0, or SR_ERR_OTHER with none written.
+fn SrModelPipeline_update_cameras(p, ctx, first, cameras, count): i64 {
+    var rc = _sr_slots_write(ctx, load64(p + offsetof(SrModelPipeline, camera_buffer)), first, cameras, 192, count);
+    var i = 0;
+    while (i < count && rc == 0) {
+        _sr_mo_note(p, 0, first + i, _sr_mo_mirrors(cameras + i * 192 + 64), 0);
+        i = i + 1;
+    }
+    return rc;
+}
+
+# SrModelPipeline_update_caster_at for the count SrShadowUniforms at uniforms, as SrModelPipeline_update_cameras.
+fn SrModelPipeline_update_casters(p, ctx, first, uniforms, count): i64 {
+    var rc = _sr_slots_write(ctx, load64(p + offsetof(SrModelPipeline, caster_buffer)), first, uniforms, 128, count);
+    var i = 0;
+    while (i < count && rc == 0) {
+        _sr_mo_note(p, 1, first + i, _sr_mo_mirrors(uniforms + i * 128 + 64), 0);
+        i = i + 1;
+    }
+    return rc;
+}
+
 # Writes slot slot's light and model (an SrShadowUniforms, 128 bytes), for the shadow pass's draws: 0, or SR_ERR_OTHER.
 fn SrModelPipeline_update_caster_at(p, ctx, slot, uniforms): i64 {
     var rc = _sr_mo_write(p, ctx, offsetof(SrModelPipeline, caster_buffer), slot, SR_DRAW_SLOT_STRIDE, uniforms, 128);
@@ -460,15 +496,28 @@ fn SrModelPipeline_update_shadow_pass(p, ctx, shadow): i64 {
 # after the other, the casters' slots written anew for each. 0, or SR_ERR_OTHER with p as it was.
 fn SrModelPipeline_update_cascades(p, ctx, c): i64 {
     var group = p + offsetof(SrModelPipeline, uniform_bind_group);
-    return _sr_cas_use(ctx, p + offsetof(SrModelPipeline, cascade_buffer), group, _sr_mo_group(ctx, p, c), c);
+    return _sr_src_cascades(ctx, p, p + offsetof(SrModelPipeline, sources), group, &_sr_mo_group, c);
+}
+
+# Has p's surfaces take the shadows of those lights that have a tile from the atlas a (an SrShadowAtlas), or no light's
+# when a is 0: as SrMeshPipeline_update_atlas. Its tiles are filled by SrModelPipeline_render_shadows_tile. 0, or
+# SR_ERR_OTHER with p as it was.
+fn SrModelPipeline_update_atlas(p, ctx, a): i64 {
+    var group = p + offsetof(SrModelPipeline, uniform_bind_group);
+    return _sr_src_atlas(ctx, p, p + offsetof(SrModelPipeline, sources), group, &_sr_mo_group, a);
 }
 
 # ── drawing ──────────────────────────────────────────────────────────────────────────
 
+# What a pass has had bound last, so that nothing is bound twice in a row: the render pipeline, the material's bind
+# group and the mesh. Zeros at a pass's beginning.
+struct SrModelBound { pipeline; material; mesh; }
+
 # Binds what the draw d of p takes in the colour pass (kind 0) or a shadow pass (1): its pipeline, by the draw, its
 # material and what mirrors it, and group 0 with its slot and its figure. The colour pipelines are the eight at colors:
-# p itself, or an SrNormalPipeline. 0, or 1 for a slot or figure out of range, no material, or a refusal.
-fn _sr_mo_bind(p, ctx, pass, d, kind, colors): i64 {
+# p itself, or an SrNormalPipeline or an SrPrepass. last is the pass's SrModelBound. 0, or 1 for a slot or figure out of
+# range, no material, or a refusal.
+fn _sr_mo_bind(p, ctx, pass, d, kind, colors, last): i64 {
     var slot = load64(d + 16);
     var fig = load64(d + 24);
     var m = load64(d + 8);
@@ -493,43 +542,135 @@ fn _sr_mo_bind(p, ctx, pass, d, kind, colors): i64 {
         k = offsetof(SrModelPipeline, cast_0) / 8 + bent + 2 * side + 6 * load64(m + 24);
         bg = load64(p + offsetof(SrModelPipeline, caster_bind_group));
     }
-    if (gpu_render_pass_set_pipeline(ctx, pass, load64(colors + k * 8)) != 0) { return 1; }
+    var h = load64(colors + k * 8);
+    if (h != load64(last)) {
+        if (gpu_render_pass_set_pipeline(ctx, pass, h) != 0) { return 1; }
+        store64(last, h);
+    }
     if (gpu_render_pass_set_bind_group(ctx, pass, 0, bg, 2, &off) != 0) { return 1; }
     return 0;
+}
+
+# Binds the material of the draw d (group 1): 0, or 1 when mabda refuses it. last is the pass's SrModelBound.
+fn _sr_mo_paint(ctx, pass, d, last): i64 {
+    var g = load64(load64(d + 8) + 8);
+    if (g == load64(last + 8)) { return 0; }
+    if (gpu_render_pass_set_bind_group(ctx, pass, 1, g, 0, 0) != 0) { return 1; }
+    store64(last + 8, g);
+    return 0;
+}
+
+# Records mesh's triangles in pass: 0, or 1 when mabda refuses a call. An empty mesh records nothing. last is the pass's
+# SrModelBound.
+fn _sr_mo_mesh(ctx, pass, mesh, last): i64 {
+    var n = load64(mesh + 16);
+    if (n == 0 || load64(mesh) == 0 || load64(mesh + 8) == 0) { return 0; }
+    if (mesh != load64(last + 16)) {
+        if (gpu_render_pass_set_vertex_buffer(ctx, pass, 0, load64(mesh), 0, 0) != 0) { return 1; }
+        if (gpu_render_pass_set_index_buffer(ctx, pass, load64(mesh + 8), GPU_INDEX_UINT32, 0, 0) != 0) { return 1; }
+        store64(last + 16, mesh);
+    }
+    return gpu_render_pass_draw_indexed(ctx, pass, n, 1, 0, 0, 0) != 0;
 }
 
 # Records the draw draw (an SrModelDraw) in pass, a render pass the caller began, with a Depth32Float depth attachment,
 # and ends: with the shadow map's and the image-based lighting's bind groups. 0, or SR_ERR_OTHER for a slot or figure
 # out of range or a refused call. An empty mesh records nothing.
 fn SrModelPipeline_draw_into_pass(p, ctx, pass, draw, shadow_bind_group, ibl_bind_group): i64 {
-    if (_sr_mo_bind(p, ctx, pass, draw, 0, p) != 0) { return SR_ERR_OTHER; }
-    if (gpu_render_pass_set_bind_group(ctx, pass, 1, load64(load64(draw + 8) + 8), 0, 0) != 0) { return SR_ERR_OTHER; }
-    if (gpu_render_pass_set_bind_group(ctx, pass, 2, shadow_bind_group, 0, 0) != 0) { return SR_ERR_OTHER; }
-    if (gpu_render_pass_set_bind_group(ctx, pass, 3, ibl_bind_group, 0, 0) != 0) { return SR_ERR_OTHER; }
-    if (_sr_shp_record(ctx, pass, load64(draw)) != 0) { return SR_ERR_OTHER; }
+    var last: u8[24];
+    memset(&last, 0, 24);
+    if (_sr_mo_light_groups(ctx, pass, shadow_bind_group, ibl_bind_group) != 0) { return SR_ERR_OTHER; }
+    if (_sr_mo_one(p, ctx, pass, draw, p, &last) != 0) { return SR_ERR_OTHER; }
     return 0;
 }
 
-# Draws the count SrModelDraw at draws in their order, in one pass on params (an SrModelPassParams): 0, or SR_ERR_OTHER.
-# What is blended goes last, the farthest first.
-fn SrModelPipeline_draw(p, ctx, params, draws, count): i64 {
-    _sr_debug("soorat::model_pipeline: drawing models");
+# Binds the shadow map (group 2) and the image-based lighting (3) in pass, for all its draws: 0, or 1.
+fn _sr_mo_light_groups(ctx, pass, shadow_bind_group, ibl_bind_group): i64 {
+    if (gpu_render_pass_set_bind_group(ctx, pass, 2, shadow_bind_group, 0, 0) != 0) { return 1; }
+    return gpu_render_pass_set_bind_group(ctx, pass, 3, ibl_bind_group, 0, 0) != 0;
+}
+
+# Records the draw d in pass with the colour pipelines at colors: 0, or 1. last is the pass's SrModelBound.
+fn _sr_mo_one(p, ctx, pass, d, colors, last): i64 {
+    if (_sr_mo_bind(p, ctx, pass, d, 0, colors, last) != 0) { return 1; }
+    if (_sr_mo_paint(ctx, pass, d, last) != 0) { return 1; }
+    return _sr_mo_mesh(ctx, pass, load64(d), last);
+}
+
+# Begins a colour pass on params (an SrModelPassParams) with its shadow map and image-based lighting bound: the pass, or
+# 0.
+fn _sr_mo_begin(p, ctx, params): i64 {
     var one: f64 = 1.0;
     var clear_depth = 1;
     if (load64(params + 40) == 1) { clear_depth = 0; }
     var pd = load64(p + offsetof(SrModelPipeline, pass_desc));
     var depth = load64(load64(params + 8));                            # the SrDepthBuffer's target
     var pass = _sr_pass_begin(pd, ctx, load64(params), load64(params + 32), depth, clear_depth, one);
+    if (pass == 0) { return 0; }
+    if (_sr_mo_light_groups(ctx, pass, load64(params + 16), load64(params + 24)) == 0) { return pass; }
+    gpu_render_pass_end(ctx, pass);
+    return 0;
+}
+
+# Draws the count SrModelDraw at draws in their order, in one pass on params (an SrModelPassParams): 0, or SR_ERR_OTHER.
+# What is solid goes first, the nearest first, and what is blended last, the farthest first: SrModelPipeline_sort puts
+# them so.
+fn SrModelPipeline_draw(p, ctx, params, draws, count): i64 {
+    _sr_debug("soorat::model_pipeline: drawing models");
+    var pass = _sr_mo_begin(p, ctx, params);
     if (pass == 0) { return SR_ERR_OTHER; }
-    var rc = 0;
+    var last: u8[24];
+    memset(&last, 0, 24);
+    var bad = 0;
     var i = 0;
-    while (i < count && rc == 0) {
-        var d = draws + i * sizeof(SrModelDraw);
-        rc = SrModelPipeline_draw_into_pass(p, ctx, pass, d, load64(params + 16), load64(params + 24));
+    while (i < count && bad == 0) {
+        bad = _sr_mo_one(p, ctx, pass, draws + i * sizeof(SrModelDraw), p, &last);
         i = i + 1;
     }
-    if (gpu_render_pass_end(ctx, pass) != 0) { rc = SR_ERR_OTHER; }
-    return rc;
+    if (gpu_render_pass_end(ctx, pass) != 0) { bad = 1; }
+    if (bad != 0) { return SR_ERR_OTHER; }
+    return 0;
+}
+
+# Puts the count SrModelDraw at draws in the order to draw them in (sr_draw_order, src/draw_order.cyr): what is solid or
+# cut out by its picture first, the nearest first, so that what is hidden isn't shaded; then what is blended, the
+# farthest first. depths are count f32, how far away each is, by any measure that grows with the distance from the
+# camera; they stay as they are, in the order the draws had. scratch is count × 8 bytes of the caller's (its frame
+# arena). 0, or SR_ERR_OTHER with draws as they were for a draw without a material or too many of them. Cyrius only
+# (2.4.0; ADR 0002 #101).
+fn SrModelPipeline_sort(draws, depths, count, scratch): i64 {
+    if (count < 0 || count > SR_DRAW_ORDER_MOST) { return SR_ERR_OTHER; }
+    # Which are blended, a byte each, at the scratch's end: sr_draw_order writes its word i over none that it hasn't
+    # read.
+    var blended = scratch + 7 * count;
+    var i = 0;
+    while (i < count) {
+        var m = load64(draws + i * sizeof(SrModelDraw) + 8);
+        if (m == 0) { return SR_ERR_OTHER; }
+        store8(blended + i, load64(m + 40));
+        i = i + 1;
+    }
+    sr_draw_order(depths, blended, count, scratch);
+    # Each draw to its place, around each ring of the order: the word of a place that has its draw becomes −1.
+    i = 0;
+    while (i < count) {
+        if (load64(scratch + i * 8) >= 0) {
+            var first: u8[32];
+            memcpy(&first, draws + i * sizeof(SrModelDraw), sizeof(SrModelDraw));
+            var at = i;
+            var next = load64(scratch + at * 8);
+            while (next != i) {
+                memcpy(draws + at * sizeof(SrModelDraw), draws + next * sizeof(SrModelDraw), sizeof(SrModelDraw));
+                store64(scratch + at * 8, 0 - 1);
+                at = next;
+                next = load64(scratch + at * 8);
+            }
+            memcpy(draws + at * sizeof(SrModelDraw), &first, sizeof(SrModelDraw));
+            store64(scratch + at * 8, 0 - 1);
+        }
+        i = i + 1;
+    }
+    return 0;
 }
 
 # Renders the shadows of the count SrModelDraw at draws into shadow_map (an SrShadowMap), depth only: each from its
@@ -540,17 +681,31 @@ fn SrModelPipeline_draw(p, ctx, params, draws, count): i64 {
 fn SrModelPipeline_render_shadows(p, ctx, shadow_map, draws, count, load_depth): i64 {
     _sr_debug("soorat::model_pipeline: rendering shadow pass");
     var pass = _sr_shp_begin(load64(p + offsetof(SrModelPipeline, pass_desc)), ctx, shadow_map, load_depth);
+    return _sr_mo_cast(p, ctx, pass, draws, count);
+}
+
+# SrModelPipeline_render_shadows into the tile tile of the atlas a (an SrShadowAtlas) alone: the casters' slots with
+# what that tile's light sees (its matrix in the atlas is another copy: SrShadowAtlas_set_tile_matrix). load_depth 0
+# clears just the tile first, 1 keeps what is in it. A light that hasn't moved among things that haven't either keeps
+# its tiles from one frame to the next. 0, or SR_ERR_OTHER, for a tile out of range too.
+fn SrModelPipeline_render_shadows_tile(p, ctx, a, tile, draws, count, load_depth): i64 {
+    _sr_debug("soorat::model_pipeline: rendering a tile of a shadow atlas");
+    var pass = _sr_shp_begin_tile(load64(p + offsetof(SrModelPipeline, pass_desc)), ctx, a, tile, load_depth);
+    return _sr_mo_cast(p, ctx, pass, draws, count);
+}
+
+# Draws the count SrModelDraw at draws as casters in pass (0: it was refused) and ends it: 0, or SR_ERR_OTHER.
+fn _sr_mo_cast(p, ctx, pass, draws, count): i64 {
     if (pass == 0) { return SR_ERR_OTHER; }
+    var last: u8[24];
+    memset(&last, 0, 24);
     var bad = 0;
     var i = 0;
     while (i < count && bad == 0) {
         var d = draws + i * sizeof(SrModelDraw);
-        bad = _sr_mo_bind(p, ctx, pass, d, 1, p);
-        if (bad == 0) {
-            var m = load64(d + 8);
-            if (load64(m + 24) == 1) { bad = gpu_render_pass_set_bind_group(ctx, pass, 1, load64(m + 8), 0, 0) != 0; }
-        }
-        if (bad == 0) { bad = _sr_shp_record(ctx, pass, load64(d)); }
+        bad = _sr_mo_bind(p, ctx, pass, d, 1, p, &last);
+        if (bad == 0 && load64(load64(d + 8) + 24) == 1) { bad = _sr_mo_paint(ctx, pass, d, &last); }
+        if (bad == 0) { bad = _sr_mo_mesh(ctx, pass, load64(d), &last); }
         i = i + 1;
     }
     if (gpu_render_pass_end(ctx, pass) != 0) { bad = 1; }

@@ -99,7 +99,10 @@ fn main() {
     assert_eq(sizeof(SrShadowMap), 24, "SrShadowMap: target, sampler, size");
     assert_eq(sizeof(SrShadowPipeline), 40, "SrShadowPipeline: five words");
     assert_eq(sizeof(SrCascadedShadowMap), 32, "SrCascadedShadowMap: three arrays and the count");
-    assert_eq(sizeof(SrShadowAtlas), 40, "SrShadowAtlas: target, sampler, size, tile_size, columns");
+    assert_eq(sizeof(SrShadowAtlas), 64, "SrShadowAtlas: Rust's five, and what the shaders read");
+    assert(offsetof(SrShadowAtlas, tile_count) == 40 && offsetof(SrShadowAtlas, tiles) == 48 &&
+      offsetof(SrShadowAtlas, clear) == 56, "where the shaders' part begins");
+    assert(memeq(SR_WGSL_CLEAR_DEPTH(), "// Clears one tile", 18) == 1, "the shader that clears a tile");
     as_the_shaders_read();
 
     test_group("cyrius: without a context every constructor refuses");
@@ -155,12 +158,33 @@ fn main() {
     }
     assert_eq(same, 1, "tiles 0 … 19 as sr_tile_viewport_in and sr_tile_uv_in");
     assert_eq(SrShadowAtlas_max_lights(a), 16, "4 columns: 16 lights");
+    # A tile's matrix, without a device: 80 bytes a tile, the matrix first.
+    var room: u8[1280];
+    memset(&room, 0x11, 1280);
+    store64(a + offsetof(SrShadowAtlas, tile_count), 16);
+    store64(a + offsetof(SrShadowAtlas, tiles), &room);
+    var six: u8[384];
+    memset(&six, 0x22, 384);
+    assert_eq(SrShadowAtlas_set_tile_matrix(a, 1, &six), 0, "tile 1's matrix");
+    var j = 0;
+    var where = 0;
+    while (j < 1280) {
+        var set = load8(&room + j) == 0x22;
+        if (set != (j >= 80 && j < 144)) { where = where + 1; }
+        j = j + 1;
+    }
+    assert_eq(where, 0, "64 bytes from byte 80 on, and no other");
+    assert_eq(SrShadowAtlas_set_point_matrices(a, 10, &six), 0, "a point light's six, up to the last tile");
+    assert(load8(&room + 1200) == 0x22 && load8(&room + 1264) == 0x11, "the last one's");
+    assert_eq(SrShadowAtlas_set_point_matrices(a, 11, &six), SR_ERR_OTHER, "none where five are left");
+    assert_eq(SrShadowAtlas_set_tile_matrix(a, 16, &six), SR_ERR_OTHER, "none past the last");
+    assert_eq(SrShadowAtlas_set_tile_matrix(a, 0 - 1, &six), SR_ERR_OTHER, "none before the first");
     assert_eq(SrShadowAtlas_max_lights(sh_atlas(1, 0, 65535)), 4294836225, "65,535 columns: 65,535²");
     assert_eq(SrShadowAtlas_max_lights(sh_atlas(1, 0, 65536)), 4294967295, "65,536 columns: saturated");
 
     test_group("cyrius: create_shadow_bind_group without a shadow layout is Err(Pipeline)");
-    var none: u8[88];
-    memset(&none, 0, 88);
+    var none: u8[128];
+    memset(&none, 0, 128);
     var bt, bv = SrMeshPipeline_create_shadow_bind_group(&none, 0, 0);
     assert(is_ok(bt) == 0 && bv == SR_ERR_PIPELINE, "Err(Pipeline), before any GPU call");
 

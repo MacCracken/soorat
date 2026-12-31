@@ -5,9 +5,9 @@
 //   there are no vertex and no index buffers.
 // - fs_hair_depth: which parts of the ribbons are there, and how far away. It comes first, so that fs_hair has only to
 //   work out what is seen: most of a head's hairs lie behind others.
-// - fs_hair: the light of hair (Kajiya and Kay, "Rendering Fur with Three Dimensional Textures", 1989) from the lights,
-//   the shadow map or cascades and the light from all sides that model.wgsl has. Behind the first hair light fades and
-//   doesn't stop.
+// - fs_hair: the light of hair (Kajiya and Kay, "Rendering Fur with Three Dimensional Textures", 1989; or that of
+//   single fibres, below) from the lights, the shadow map or cascades and the light from all sides that model.wgsl has.
+//   Behind the first hair light fades and doesn't stop.
 // - vs_hair_shadow, fs_hair_shadow: the same ribbons for a shadow map, facing the light.
 //
 // **Thin hairs.** A hair is mostly narrower than a pixel. It is then drawn a pixel wide, and just that part of it is
@@ -15,8 +15,10 @@
 
 const PI: f32 = 3.14159265358979323846;
 const MAX_LIGHTS: u32 = 8u;
+const MAX_SHADOW_TILES: u32 = 128u;
 
 const LIGHT_DIRECTIONAL: f32 = 0.0;
+const LIGHT_POINT: f32 = 1.0;
 const LIGHT_SPOT: f32 = 2.0;
 
 // The largest finite number of a 16-bit float.
@@ -38,7 +40,7 @@ struct GpuLight {
     position_type: vec4<f32>,
     direction_range: vec4<f32>,
     color_intensity: vec4<f32>,
-    spot_params: vec4<f32>,
+    spot_params: vec4<f32>,        // z: its first tile of the shadow atlas and one; 0: none
 }
 
 struct LightArrayUniforms {
@@ -57,6 +59,11 @@ struct CascadeUniforms {
     matrices: array<mat4x4<f32>, 4>,
 }
 
+struct ShadowTile {
+    view_proj: mat4x4<f32>,        // what its light sees
+    place: vec4<f32>,              // where it is in the atlas: its corner, its width and its height (0 to 1)
+}
+
 struct HairCasterUniforms {
     light_view_proj: mat4x4<f32>,
     model: mat4x4<f32>,
@@ -73,7 +80,7 @@ struct HairLook {
     hardness: f32,
     hairs: u32,
     points: u32,
-    _pad0: f32,
+    fiber: f32,                    // how wide a single hair spreads its shine, in radians; 0: Kajiya and Kay's light
 }
 
 @group(0) @binding(0) var<uniform> camera: HairCameraUniforms;
@@ -84,6 +91,8 @@ struct HairLook {
 @group(0) @binding(6) var t_cascade_1: texture_depth_2d;
 @group(0) @binding(7) var t_cascade_2: texture_depth_2d;
 @group(0) @binding(8) var t_cascade_3: texture_depth_2d;
+@group(0) @binding(9) var<uniform> shadow_tiles: array<ShadowTile, 128>;
+@group(0) @binding(10) var t_shadow_atlas: texture_depth_2d;
 
 // The shadow map's own group 0.
 @group(0) @binding(0) var<uniform> caster: HairCasterUniforms;
@@ -95,6 +104,8 @@ struct HairLook {
 
 @group(3) @binding(0) var t_irradiance: texture_cube<f32>;
 @group(3) @binding(1) var s_irradiance: sampler;
+@group(3) @binding(2) var t_prefiltered: texture_cube<f32>;
+@group(3) @binding(3) var s_prefiltered: sampler;
 
 // ── Ribbons ─────────────────────────────────────────────────────────────────
 
@@ -330,6 +341,206 @@ fn first_fading(world_pos: vec3<f32>, depth: f32) -> f32 {
     return 1.0;
 }
 
+// ── Shadows of lamps (soorat 2.4.0: ADR 0002 #99) ───────────────────────────
+
+// Which of a point light's six tiles has what is `v` away from the light: +X, −X, +Y, −Y, +Z, −Z.
+fn side_of(v: vec3<f32>) -> u32 {
+    let a = abs(v);
+    if a.x >= a.y && a.x >= a.z {
+        return select(0u, 1u, v.x < 0.0);
+    }
+    if a.y >= a.z {
+        return select(2u, 3u, v.y < 0.0);
+    }
+    return select(4u, 5u, v.z < 0.0);
+}
+
+// The tile of the light `light` that has a place in the world, and where it is in there: x and y from 0 to 1 and its
+// depth (above 1 past the far end, where what stands before that still throws its shadow). A place in none, or one that
+// is nearer to the light than its shadows begin, has a depth below 0.
+struct InTile {
+    tile: u32,
+    at: vec3<f32>,
+    light_clip: vec4<f32>,
+}
+
+fn in_tile(light: GpuLight, world_pos: vec3<f32>) -> InTile {
+    let nowhere = InTile(0u, vec3<f32>(-1.0), vec4<f32>(0.0));
+    var tile = u32(light.spot_params.z) - 1u;
+    let is_point = light.position_type.w == LIGHT_POINT;
+    if is_point {
+        tile += side_of(world_pos - light.position_type.xyz);
+    }
+    if tile >= MAX_SHADOW_TILES {
+        return nowhere;
+    }
+    let light_clip = shadow_tiles[tile].view_proj * vec4<f32>(world_pos, 1.0);
+    if light_clip.w <= 0.0 {
+        return nowhere;
+    }
+    let ndc = light_clip.xyz / light_clip.w;
+    let at = vec3<f32>(ndc.x * 0.5 + 0.5, -ndc.y * 0.5 + 0.5, ndc.z);
+    // The six sides of a point light have every place between them, also one that rounding puts just past an edge.
+    if !is_point && (any(at.xy < vec2<f32>(0.0)) || any(at.xy > vec2<f32>(1.0))) {
+        return nowhere;
+    }
+    return InTile(tile, at, light_clip);
+}
+
+// How much of the light `light` comes to a place in the world, by its own tiles of the shadow atlas: fading, as
+// `fading` has it, over the texels and by the weights of model.wgsl's own_shadow. A tile's depth z tells how far away
+// from the light it is, w (the light's clip space has it), as z = a + b/w; where the light has no perspective, w is 1
+// and a metre is as deep everywhere.
+fn own_fading(light: GpuLight, world_pos: vec3<f32>) -> f32 {
+    let found = in_tile(light, world_pos);
+    if found.at.z < 0.0 {
+        return 1.0;
+    }
+    let tile = shadow_tiles[found.tile];
+    let by_row = transpose(tile.view_proj);
+    let ahead = by_row[3].xyz;
+    let flat_view = dot(ahead, ahead) == 0.0;
+    let a = dot(by_row[2].xyz, ahead) / max(dot(ahead, ahead), 1e-20);
+    let b = by_row[2].w - a * by_row[3].w;
+    let w = dot(ahead, world_pos) + by_row[3].w;
+    let away = length(world_pos - light.position_type.xyz);
+
+    let size = vec2<f32>(textureDimensions(t_shadow_atlas));
+    let first = vec2<i32>(round(tile.place.xy * size));
+    let last = first + vec2<i32>(round(tile.place.zw * size)) - 1;
+    let at = (tile.place.xy + found.at.xy * tile.place.zw) * size - 0.5;
+    let corner = floor(at);
+    let part = at - corner;
+    var reaches = 0.0;
+    for (var y: i32 = 0; y < 4; y++) {
+        for (var x: i32 = 0; x < 4; x++) {
+            let texel = clamp(vec2<i32>(corner) + vec2<i32>(x - 1, y - 1), first, last);
+            var weight = 1.0;
+            if x == 0 { weight = 1.0 - part.x; }
+            if x == 3 { weight = part.x; }
+            if y == 0 { weight *= 1.0 - part.y; }
+            if y == 3 { weight *= part.y; }
+            let depth = textureLoad(t_shadow_atlas, texel, 0);
+            var behind = 0.0;
+            if depth < min(found.at.z, 1.0) {
+                if flat_view {
+                    behind = (found.at.z - depth) / max(length(by_row[2].xyz), 1e-20);
+                } else {
+                    behind = away * (1.0 - b / (depth - a) / w);
+                }
+            }
+            reaches += weight * exp(-look.fade * max(behind, 0.0));
+        }
+    }
+    return reaches / 9.0;
+}
+
+// ── The light of single hairs (soorat 2.4.0: ADR 0002 #102) ─────────────────
+//
+// A hair is a fibre of glass with colour in it (Marschner and others, "Light Scattering from Human Hair Fibers", 2003;
+// n = 1.55). Light leaves it in three ways, each around the whole hair at about the angle at which it came: thrown back
+// at its surface (R: white), through it (TT: the bright rim of hair before a light), and thrown back at its far side
+// (TRT: a second, coloured shine). The scales of a hair lie like tiles on a roof, 2 degrees askew, which turns the
+// first light towards the root and the second towards the end: so on a head the first shine is seen a little nearer to
+// the ends, and the second nearer to the roots. Around the hair the shares are the short formulas of Karis ("Physically
+// Based Hair Shading in Unreal", 2016), but for how far light goes within it, which is worked out: a hair's `color` is
+// what is left of white light that has gone straight through its middle. All of it together is within a tenth of what
+// the geometry of such a fibre gives (scripts/oracle/gen_hair.py).
+
+const FIBER_TILT: f32 = 0.035;
+const FIBER_F0: f32 = 0.046520569;             // ((1 − n)/(1 + n))²
+
+// How much a surface of glass throws back that light meets at an angle whose cosine is `x`.
+fn thrown_back(x: f32) -> f32 {
+    return FIBER_F0 + (1.0 - FIBER_F0) * pow(1.0 - clamp(x, 0.0, 1.0), 5.0);
+}
+
+// A bell of area 1 and width `width`.
+fn bell(x: f32, width: f32) -> f32 {
+    return exp(-0.5 * x * x / (width * width)) / (2.5066283 * width);
+}
+
+// What an angle between the light's and the eye's inclination makes of a fibre: the cosine of half of it, how the
+// surface bends light that comes aslant (1/n′, by which a ray's distance from the middle shrinks), and how much longer
+// the way through is.
+struct Aslant {
+    half_cos: f32,
+    bend: f32,
+    longer: f32,
+}
+
+fn aslant(sin_l: f32, sin_e: f32, cos_l: f32, cos_e: f32) -> Aslant {
+    let half_cos = sqrt(clamp(0.5 + 0.5 * (cos_l * cos_e + sin_l * sin_e), 0.0, 1.0));
+    let safe = max(half_cos, 0.01);
+    return Aslant(half_cos, 1.0 / (1.19 / safe + 0.36 * safe), inverseSqrt(1.0 - (1.0 - half_cos * half_cos) / 2.4025));
+}
+
+// What goes through (TT) and what is thrown back inside (TRT) of light that leaves at the angle `cos_phi` around the
+// hair from where it came, without how it is spread.
+fn gone_through(a: Aslant, cos_phi: f32, color: vec3<f32>) -> vec3<f32> {
+    let off_middle = (1.0 + a.bend * (0.6 - 0.8 * cos_phi)) * sqrt(max(0.5 + 0.5 * cos_phi, 0.0));
+    let f = thrown_back(a.half_cos * sqrt(max(1.0 - off_middle * off_middle, 0.0)));
+    let way = sqrt(max(1.0 - off_middle * off_middle * a.bend * a.bend, 0.0)) * a.longer;
+    return (1.0 - f) * (1.0 - f) * pow(color, vec3<f32>(way));
+}
+
+fn gone_twice(a: Aslant, color: vec3<f32>) -> vec3<f32> {
+    let f = thrown_back(a.half_cos * 0.5);
+    let way = 2.0 * sqrt(1.0 - 0.75 * a.bend * a.bend) * a.longer;
+    return (1.0 - f) * (1.0 - f) * f * pow(color, vec3<f32>(way));
+}
+
+// What a hair sends to the eye of light from one direction: the sines and cosines of how much the light's way and the
+// eye's incline towards the hair's end, and the cosine of the angle between the two.
+fn fiber_light(sin_l: f32, sin_e: f32, cos_l: f32, cos_e: f32, l_dot_e: f32, color: vec3<f32>) -> vec3<f32> {
+    let a = aslant(sin_l, sin_e, cos_l, cos_e);
+    let cos_phi = clamp((l_dot_e - sin_l * sin_e) / max(cos_l * cos_e, 1e-4), -1.0, 1.0);
+    let sum = sin_l + sin_e;
+    let first = bell(sum + 2.0 * FIBER_TILT, 2.0 * look.fiber) * 0.25 * sqrt(0.5 + 0.5 * cos_phi)
+        * thrown_back(sqrt(max(0.5 + 0.5 * l_dot_e, 0.0)));
+    let through = bell(sum - FIBER_TILT, look.fiber) * exp(-3.65 * cos_phi - 3.98);
+    let second = bell(sum - 3.0 * FIBER_TILT, 4.0 * look.fiber) * exp(17.0 * cos_phi - 16.78);
+    return look.shine_color * first + through * gone_through(a, cos_phi, color) + second * gone_twice(a, color);
+}
+
+// The map of all that is around, blurred over a cone around `d` about as wide as `spread` (radians) around the hair and
+// `width` along it.
+fn around(d: vec3<f32>, spread: f32, width: f32) -> vec3<f32> {
+    let rough = sqrt(0.5 * sqrt(spread * width));
+    return textureSampleLevel(t_prefiltered, s_prefiltered, d, min(rough, 1.0) * 4.0).rgb;
+}
+
+// The same light from all sides at once: for each of the three from the middle of where it comes from, the first from
+// both sides of the eye. `across` is the unit vector across the hair on the eye's side, `beside` that across both.
+fn fiber_sky(
+    t: vec3<f32>,
+    across: vec3<f32>,
+    beside: vec3<f32>,
+    sin_e: f32,
+    cos_e: f32,
+    color: vec3<f32>,
+) -> vec3<f32> {
+    let sin_1 = clamp(-sin_e - 2.0 * FIBER_TILT, -1.0, 1.0);
+    let sin_2 = clamp(-sin_e + FIBER_TILT, -1.0, 1.0);
+    let sin_3 = clamp(-sin_e + 3.0 * FIBER_TILT, -1.0, 1.0);
+    let cos_1 = sqrt(1.0 - sin_1 * sin_1);
+    let cos_2 = sqrt(1.0 - sin_2 * sin_2);
+    let cos_3 = sqrt(1.0 - sin_3 * sin_3);
+    let left = t * sin_1 + (across * 0.5 + beside * 0.8660254) * cos_1;
+    let right = t * sin_1 + (across * 0.5 - beside * 0.8660254) * cos_1;
+    // What is thrown back is what `thrown_back` gives on the average over all directions around the hair; of the rest,
+    // twice as much of itself is lost to the other two.
+    let a = aslant(-sin_e, sin_e, cos_e, cos_e);
+    let first = FIBER_F0 + (1.0 - FIBER_F0) * exp(a.half_cos * (0.9 * a.half_cos - 4.6));
+    let enters = (1.0 - first) * (1.0 - first);
+    let through = enters * pow(color, vec3<f32>(a.longer));
+    let second = enters * first * pow(color, vec3<f32>(2.0 * sqrt(1.0 - 0.75 * a.bend * a.bend) * a.longer));
+    return look.shine_color * first * 0.5
+            * (around(left, 0.6, 2.0 * look.fiber) + around(right, 0.6, 2.0 * look.fiber))
+        + through * around(t * sin_2 - across * cos_2, 0.52, look.fiber)
+        + second * around(t * sin_3 + across * cos_3, 0.24, 4.0 * look.fiber);
+}
+
 struct HairFragment {
     @location(0) color: vec4<f32>,
     @builtin(sample_mask) mask: u32,
@@ -346,6 +557,9 @@ fn fs_hair_depth(in: HairVertex) -> @builtin(sample_mask) u32 {
 // - its shine, max(0, sin(t, l)·sin(t, e) − cos(t, l)·cos(t, e))^hardness: where the light leaves at the angle at which
 // it
 //   came, all around the hair.
+//
+// Where the look has a `fiber`, the share `shine` of the light is that of single hairs instead (fiber_light), and what
+// is left of it that colour, for light that has gone through many.
 //
 // The light from all sides is the irradiance of the hair's four sides, on the average, which makes a white hair under a
 // white sky as bright as the sky, as a white surface is. sin(t, l) over all directions gives the same light where it
@@ -372,20 +586,36 @@ fn fs_hair(in: HairVertex) -> HairFragment {
         + textureSampleLevel(t_irradiance, s_irradiance, -a, 0.0).rgb
         + textureSampleLevel(t_irradiance, s_irradiance, b, 0.0).rgb
         + textureSampleLevel(t_irradiance, s_irradiance, -b, 0.0).rgb) * 0.25;
-    var light = color * sky * light_array.ambient.a;
-
     let cos_e = dot(t, e);
     let sin_e = sqrt(max(1.0 - cos_e * cos_e, 0.0));
+    let single = look.fiber > 0.0;
+    var light = color * sky * light_array.ambient.a;
+    if single {
+        light *= 1.0 - look.shine;
+        if light_array.ambient.a > 0.0 {
+            let across = select(a, (e - t * cos_e) / max(sin_e, 1e-6), sin_e > 0.001);
+            light += look.shine * light_array.ambient.a * fiber_sky(t, across, cross(t, across), cos_e, sin_e, color);
+        }
+    }
     let light_count = u32(light_array.light_count.x);
     for (var i = 0u; i < light_count && i < MAX_LIGHTS; i++) {
         let l = reaching(light_array.lights[i], in.world_position);
         let cos_l = dot(t, l.xyz);
         let sin_l = sqrt(max(1.0 - cos_l * cos_l, 0.0));
-        let mirrored = clamp(sin_l * sin_e - cos_l * cos_e, 0.0, 1.0);
-        var part = color / PI * sin_l + look.shine_color * look.shine * pow(mirrored, look.hardness);
+        var part = color / PI * sin_l;
+        if single {
+            part = (1.0 - look.shine) * part
+                + look.shine * fiber_light(cos_l, cos_e, sin_l, sin_e, dot(l.xyz, e), color);
+        } else {
+            let mirrored = clamp(sin_l * sin_e - cos_l * cos_e, 0.0, 1.0);
+            part += look.shine_color * look.shine * pow(mirrored, look.hardness);
+        }
         part *= light_array.lights[i].color_intensity.rgb * light_array.lights[i].color_intensity.a * l.w;
-        // The first light, when it is a directional one, is what the shadow map is for.
-        if i == 0u && light_array.lights[0].position_type.w == LIGHT_DIRECTIONAL {
+        // A light with a tile of the shadow atlas has its shadow there. Without one the first light, when it is a
+        // directional one, is what the shadow map is for.
+        if light_array.lights[i].spot_params.z > 0.0 {
+            part *= own_fading(light_array.lights[i], in.world_position);
+        } else if i == 0u && light_array.lights[0].position_type.w == LIGHT_DIRECTIONAL {
             part *= first_fading(in.world_position, 1.0 / in.clip_position.w);
         }
         light += part;

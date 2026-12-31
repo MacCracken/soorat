@@ -21,12 +21,14 @@ include "src/sprite_pipeline.cyr"
 include "src/mesh_pipeline.cyr"
 include "src/shadow.cyr"
 include "src/model_pipeline.cyr"
+include "src/prepass.cyr"
 include "src/environment.cyr"
 include "src/hdr.cyr"
 include "src/ssao.cyr"
 include "src/normal_pipeline.cyr"
 include "tests/shadow_scene.cyr"
 include "tests/cascade_scene.cyr"
+include "tests/atlas_scene.cyr"
 include "tests/model_cases.cyr"
 
 var _mo_ctx = 0;
@@ -281,7 +283,7 @@ fn mo_misses(r): i64 {
 
 # The placed scenes' model: rectangles of pixels, 5 words each (x0, y0, x1, y1, the four f16 as one word), a later one
 # over an earlier one; the clear is all zeros.
-var _mo_rects: u8[640];
+var _mo_rects: u8[2560];
 var _mo_nr = 0;
 
 # Expects the pixels [x0, x1) × [y0, y1) to be the f16 r, g, b and alpha 1.
@@ -666,6 +668,311 @@ fn mo_cascades() {
     }
     SrMesh_drop(ctx, wall);
     SrModelMaterial_drop(ctx, m);
+    return 0;
+}
+
+# The room of tests/atlas_scene.cyr for the model pipeline: its hooks, and its walls' material.
+var _mo_paint = 0;
+
+# A wall of the corners at corners with the normal at normal.
+fn mo_at_wall(corners, normal): i64 { return at_mesh(_mo_ctx, corners, normal, 0); }
+
+# Frees the wall w.
+fn mo_at_free(w): i64 { return SrMesh_drop(_mo_ctx, w); }
+
+# Looks through the camera c.
+fn mo_at_view(c): i64 { return SrModelPipeline_update_camera_at(_mo_p, _mo_ctx, 9, c); }
+
+# Takes the lights l.
+fn mo_at_lights(l): i64 { return SrModelPipeline_update_lights(_mo_p, _mo_ctx, l); }
+
+# Reads the atlas a.
+fn mo_at_use(a): i64 { return SrModelPipeline_update_atlas(_mo_p, _mo_ctx, a); }
+
+# Draws the wall w and reads its picture to out.
+fn mo_at_draw(w, out): i64 {
+    mo_draw(&_mo_wall, 0, w, _mo_paint, 9, 0 - 1);
+    return mo_cas_draw(out);
+}
+
+# The shadow bind group while mo_at_sun's is in its place.
+var _mo_no_shadow = 0;
+
+# Takes the first light's shadow from the map m by the shadow pass sh, from the cascades c when there are some, or from
+# nowhere (m 0).
+fn mo_at_sun(m, c, sh): i64 {
+    var none: u8[80];
+    SrShadowPassUniforms_default(&none);
+    memset(&none, 0, 64);
+    var bad = SrModelPipeline_update_cascades(_mo_p, _mo_ctx, c);
+    if (m == 0) {
+        _mo_shadow = _mo_no_shadow;
+        return bad + SrModelPipeline_update_shadow_pass(_mo_p, _mo_ctx, &none);
+    }
+    _mo_no_shadow = _mo_shadow;
+    var t, g = SrModelPipeline_create_shadow_bind_group(_mo_p, _mo_ctx, m);
+    _mo_shadow = g;
+    return bad + SrModelPipeline_update_shadow_pass(_mo_p, _mo_ctx, sh);
+}
+
+# What the tiles' scene draws: a quad where caster slot 0 puts it and a mirrored one from slot 1.
+var _mo_cast: u8[64];
+
+# Renders them into tile tile of the atlas a.
+fn mo_to_tile(a, tile, keep): i64 {
+    return SrModelPipeline_render_shadows_tile(_mo_p, _mo_ctx, a, tile, &_mo_cast, 2, keep);
+}
+
+# Renders them into the map m.
+fn mo_to_map(m, keep): i64 { return SrModelPipeline_render_shadows(_mo_p, _mo_ctx, m, &_mo_cast, 2, keep); }
+
+# The shadows of lamps, and the model pipeline's way into an atlas.
+fn mo_atlas() {
+    var ctx = _mo_ctx;
+    var p = _mo_p;
+    var c: u8[640];
+    moc_case(0, &c);
+    var u: u8[64];
+    var i = 0;
+    while (i < 16) {
+        store32(&u + i * 4, load64(&c + i * 8));
+        i = i + 1;
+    }
+    store64(&u + 48, 0);
+    var pics: i64[5];
+    memset(&pics, 0, 40);
+    var t, m = SrModelMaterial_new(p, ctx, &u, &pics, 0);
+    _mo_paint = m;
+    at_wall_fn = &mo_at_wall;
+    at_free_fn = &mo_at_free;
+    at_view_fn = &mo_at_view;
+    at_lights_fn = &mo_at_lights;
+    at_use_fn = &mo_at_use;
+    at_draw_fn = &mo_at_draw;
+    at_sun_fn = &mo_at_sun;
+    at_scenes(ctx, 0);
+    at_scenes(ctx, 1);
+    _at_lean = 0x3EB33333;                         # 0.35: 19 degrees
+    at_scenes(ctx, 1);
+    _at_lean = 0;
+
+    var su: u8[128];
+    assert_eq(SrModelPipeline_update_caster_at(p, ctx, 0, SrShadowUniforms_default(&su)), 0, "a light");
+    store32(&su + 64, 0xBF800000);
+    assert_eq(SrModelPipeline_update_caster_at(p, ctx, 1, &su), 0, "and one for what it mirrors");
+    var q = mo_quad(1, 2, 6, 12, 3, 0, 0, 0);
+    mo_draw(&_mo_cast, 0, q, m, 0, 0 - 1);
+    mo_draw(&_mo_cast, 1, q, m, 1, 0 - 1);
+    at_tile_scenes(ctx, &mo_to_tile, &mo_to_map);
+    SrMesh_drop(ctx, q);
+    SrModelMaterial_drop(ctx, m);
+    return 0;
+}
+
+var _mo_seed = 20261230;
+
+# The next number below n of a fixed sequence.
+fn mo_dice(n): i64 {
+    _mo_seed = (_mo_seed * 1103515245 + 12345) & 0x7FFFFFFF;
+    return (_mo_seed >> 12) % n;
+}
+
+# Draws the n draws at d through the SrPrepass q into the target cleared to zeros: the result code.
+fn mo_depths_first(q, d, n): i64 {
+    var clear: u8[16];
+    memset(&clear, 0, 16);
+    var pp: u8[48];
+    store64(&pp, _mo_rt);
+    store64(&pp + 8, _mo_depth);
+    store64(&pp + 16, _mo_shadow);
+    store64(&pp + 24, _mo_black);
+    store64(&pp + 32, &clear);
+    store64(&pp + 40, 0);
+    return SrPrepass_draw(q, _mo_ctx, &pp, d, n);
+}
+
+# Draws in the right order, and depths first (src/draw_order.cyr, src/prepass.cyr; 2.4.0).
+fn mo_order_scenes() {
+    var ctx = _mo_ctx;
+    var p = _mo_p;
+    var one = 0x3F800000;
+    var half = 0x3F000000;
+    var qt, q = SrPrepass_new(ctx, p);
+    assert(is_ok(qt) == 1, "SrPrepass_new");
+    if (is_ok(qt) != 1) { return 0; }
+    mo_lights(0);
+    mo_normal(0, 0, one);
+    var leaf_px: u8[8];
+    store32(&leaf_px, 0x00FFFFFF);
+    store32(&leaf_px + 4, 0xFFFFFFFF);
+    var leaf = mo_texture(&leaf_px, 2, 1);
+    # Every kind of draw: one-sided and two-sided, cut out (its right half is there), seen from behind, mirrored.
+    var mats: i64[6];
+    mats[0] = mo_glow(one, 0, 0, SR_ALPHA_MODE_OPAQUE, one, 0, 0);
+    mats[1] = mo_glow(0, one, 0, SR_ALPHA_MODE_OPAQUE, one, 0, 1);
+    mats[2] = mo_glow(0, 0, one, SR_ALPHA_MODE_MASK, one, leaf, 0);
+    mats[3] = mo_glow(half, half, 0, SR_ALPHA_MODE_MASK, one, leaf, 1);
+    mats[4] = mo_glow(one, 0, 0, SR_ALPHA_MODE_BLEND, half, 0, 0);
+    mats[5] = mo_glow(0, one, 0, SR_ALPHA_MODE_BLEND, half, 0, 1);
+    var round = 0;
+    while (round < 4) {
+        test_group("cyrius: class G, 60 surfaces over one another: however drawn, the nearest is seen (2.4.0)");
+        var d: u8[1920];
+        var depths: u8[240];
+        var rects: i64[300];
+        var cams: u8[11520];
+        var i = 0;
+        while (i < 60) {
+            var x0 = mo_dice(12);
+            var y0 = mo_dice(12);
+            var w = 2 * (1 + mo_dice(6));
+            if (x0 + w > 16) { w = 16 - x0 - x0 % 2; }
+            var y1 = y0 + 1 + mo_dice(16 - y0);
+            var kind = mo_dice(4);
+            var back = 0;
+            if (kind == 1 || kind == 3) { back = mo_dice(2); }
+            var fig = 0 - 1;
+            if (mo_dice(2) == 1) { fig = 0; }
+            mo_bones(0, 0, one, 0);
+            mo_draw(&d, i, mo_quad(x0, y0, x0 + w, y1, 0, back, 0, fig == 0), mats[kind], i, fig);
+            # Depths 1/64 apart from 3/64 on, each once, in no order: slot i moves its surface there.
+            var z = f32_from(f64_from(3 + (i * 37 + round * 11) % 60) / 64.0);
+            store32(&depths + i * 4, z);
+            SrCameraUniforms_default(&cams + i * 192);
+            store32(&cams + i * 192 + 64 + 56, z);
+            store32(&cams + i * 192 + 136, 0x53800000);
+            rects[i * 5] = x0;
+            if (kind >= 2) { rects[i * 5] = x0 + w / 2; }
+            rects[i * 5 + 1] = y0;
+            rects[i * 5 + 2] = x0 + w;
+            rects[i * 5 + 3] = y1;
+            rects[i * 5 + 4] = kind;
+            i = i + 1;
+        }
+        assert_eq(SrModelPipeline_update_cameras(p, ctx, 0, &cams, 60), 0, "sixty cameras with one write");
+        var ju: u8[8208];
+        memset(&ju, 0, 8208);
+        store32(&ju, one);
+        _sr_mat4_set_identity(&ju + 16);
+        assert_eq(SrModelPipeline_update_figure_at(p, ctx, 0, &ju), 0, "a figure that stands still");
+        # What is to be seen: the farthest first, each over what is there.
+        var order: i64[60];
+        assert_eq(sr_draw_order(&depths, 0, 60, &order), 1, "an order");
+        var way = 0;
+        while (way < 4) {
+            i = 60;
+            while (i > 0) {
+                i = i - 1;
+                var r = &rects + order[i] * 40;
+                var k2 = load64(r + 32);
+                var cr = 0;
+                var cg = 0;
+                var cb = 0;
+                if (k2 == 0) { cr = 0x3C00; }
+                if (k2 == 1) { cg = 0x3C00; }
+                if (k2 == 2) { cb = 0x3C00; }
+                if (k2 == 3) {
+                    cr = 0x3800;
+                    cg = 0x3800;
+                }
+                mo_expect(load64(r), load64(r + 8), load64(r + 16), load64(r + 24), cr, cg, cb);
+            }
+            if (way == 0) { assert_eq(mo_pass(&d, 60, _mo_black), 0, "as they come"); }
+            if (way == 1) { assert_eq(mo_depths_first(q, &d, 60), 0, "as they come, depths first"); }
+            if (way == 2) {
+                var scratch: i64[60];
+                assert_eq(SrModelPipeline_sort(&d, &depths, 60, &scratch), 0, "sorted");
+                var bad = 0;
+                i = 0;
+                while (i < 60) {
+                    if (load64(&d + i * 32 + 16) != order[i]) { bad = bad + 1; }
+                    i = i + 1;
+                }
+                assert_eq(bad, 0, "each draw in its place, whole");
+                assert_eq(mo_pass(&d, 60, _mo_black), 0, "sorted, drawn");
+            }
+            if (way == 3) { assert_eq(mo_depths_first(q, &d, 60), 0, "sorted, and depths first"); }
+            assert(mo_as_expected() == 1, "every pixel has the nearest surface's colour");
+            way = way + 1;
+        }
+        i = 0;
+        while (i < 60) {
+            SrMesh_drop(ctx, load64(&d + i * 32));
+            i = i + 1;
+        }
+        round = round + 1;
+    }
+    assert(gs_clean() == 1, "no error");
+
+    test_group("cyrius: class G, what is blended comes last, the farthest first (2.4.0)");
+    # A blue surface behind a red veil behind a green one, each veil half of what is seen: over blue, half red, half of
+    # that green. One surface in front of it all hides a part.
+    var b: u8[160];
+    var zs: u8[20];
+    var blue = mo_glow(0, 0, one, SR_ALPHA_MODE_OPAQUE, one, 0, 0);
+    var all = mo_quad(0, 0, 16, 16, 0, 0, 0, 0);
+    var part = mo_quad(4, 4, 8, 8, 0, 0, 0, 0);
+    mo_draw(&b, 0, all, mats[5], 0, 0 - 1);
+    mo_draw(&b, 1, part, mats[0], 1, 0 - 1);
+    mo_draw(&b, 2, all, blue, 2, 0 - 1);
+    mo_draw(&b, 3, all, mats[4], 3, 0 - 1);
+    store32(&zs, 0x3E800000);                      # the green veil at 1/4, the red surface at 1/8
+    store32(&zs + 4, 0x3E000000);
+    store32(&zs + 8, 0x3F400000);                  # blue at 3/4, the red veil at 1/2
+    store32(&zs + 12, half);
+    var j = 0;
+    while (j < 4) {
+        var cam: u8[192];
+        SrCameraUniforms_default(&cam);
+        store32(&cam + 64 + 56, load32(&zs + j * 4));
+        store32(&cam + 136, 0x53800000);
+        SrModelPipeline_update_camera_at(p, ctx, j, &cam);
+        j = j + 1;
+    }
+    var room: i64[4];
+    assert_eq(SrModelPipeline_sort(&b, &zs, 4, &room), 0, "sorted");
+    assert(load64(&b + 16) == 1 && load64(&b + 48) == 2 && load64(&b + 80) == 3 && load64(&b + 112) == 0,
+      "the red surface, the blue one, the red veil, the green veil");
+    j = 0;
+    while (j < 2) {
+        mo_expect(0, 0, 16, 16, 0x3400, 0x3800, 0x3400);
+        mo_expect(4, 4, 8, 8, 0x3C00, 0, 0);
+        if (j == 0) { assert_eq(mo_pass(&b, 4, _mo_black), 0, "drawn"); }
+        if (j == 1) { assert_eq(mo_depths_first(q, &b, 4), 0, "depths first"); }
+        assert(mo_as_expected() == 1, "a quarter red, half green, a quarter blue, and what is in front alone");
+        j = j + 1;
+    }
+
+    test_group("cyrius: SrPrepass: of two surfaces in one place the later is seen; what is refused");
+    mo_draw(&b, 0, all, blue, 2, 0 - 1);
+    mo_draw(&b, 1, part, mats[0], 2, 0 - 1);
+    mo_expect(0, 0, 16, 16, 0, 0, 0x3C00);
+    assert_eq(mo_pass(&b, 2, _mo_black), 0, "in one pass");
+    assert(mo_as_expected() == 1, "the earlier one, without it");
+    mo_expect(0, 0, 16, 16, 0, 0, 0x3C00);
+    mo_expect(4, 4, 8, 8, 0x3C00, 0, 0);
+    assert_eq(mo_depths_first(q, &b, 2), 0, "depths first");
+    assert(mo_as_expected() == 1, "the later one, with it");
+    assert_eq(mo_depths_first(q, &b, 0), 0, "no draws at all");
+    assert(mo_as_expected() == 1, "an empty picture");
+    mo_draw(&b, 0, all, blue, 64, 0 - 1);
+    assert_eq(mo_depths_first(q, &b, 1), SR_ERR_OTHER, "slot 64 refused");
+    mo_draw(&b, 0, all, 0, 0, 0 - 1);
+    assert_eq(mo_depths_first(q, &b, 1), SR_ERR_OTHER, "a draw without a material refused");
+    assert_eq(SrModelPipeline_sort(&b, &zs, 1, &room), SR_ERR_OTHER, "and not sorted either");
+    assert_eq(SrModelPipeline_update_cameras(p, ctx, 60, &b, 5), SR_ERR_OTHER, "cameras past slot 63 refused");
+    assert_eq(SrModelPipeline_update_casters(p, ctx, 0 - 1, &b, 1), SR_ERR_OTHER, "slot -1 refused");
+    gpu_error_clear();
+    SrPrepass_drop(ctx, q);
+    j = 0;
+    while (j < 6) {
+        SrModelMaterial_drop(ctx, mats[j]);
+        j = j + 1;
+    }
+    SrModelMaterial_drop(ctx, blue);
+    SrMesh_drop(ctx, all);
+    SrMesh_drop(ctx, part);
+    assert(gs_clean() == 1, "no error");
     return 0;
 }
 
@@ -1099,6 +1406,8 @@ fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
     mo_lit_scenes();
     mo_placed_scenes();
     mo_cascades();
+    mo_atlas();
+    mo_order_scenes();
     mo_normal_scenes();
     mo_mirror_scenes();
     mo_file_scene();

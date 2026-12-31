@@ -16,7 +16,9 @@
   `[2.1.2]`). **2.2.0** (2026-12-30) has colour grading in the last step, the `em` profile, slots for each of a mesh
   draw's uniforms, and the PBR shaders' highlights put right (CHANGELOG `[2.2.0]`). **2.3.0** (2026-12-30) has hair,
   meshes whose points change, passes of four samples, shadow cascades in the shaders, filtered environments and the
-  normals for SSAO (CHANGELOG `[2.3.0]`). `VERSION` is the single source;
+  normals for SSAO (CHANGELOG `[2.3.0]`). **2.4.0** (2026-12-30) has shadows of point and spot lights, surfaces that no
+  longer shade themselves, draws in the right order or depths first, and the light of single hairs (CHANGELOG
+  `[2.4.0]`). `VERSION` is the single source;
   `cyrius.cyml` reads it through `${file:VERSION}`. Open work: [roadmap.md](roadmap.md).
 
 ## Port progress
@@ -59,6 +61,7 @@ Decisions: [ADR 0001](../adr/0001-cyrius-port-with-rust-oracle.md),
 | 2.1.2: kiran's six issues | ✅ 2026-12-30 ([archived](issues/archived/)). Tightly packed vertex bytes read, no crash without memory in the exact numbers, more than 64 shadow casters, `sr_load_gltf_model`, and `SrModelPipeline` (bones, five pictures, two-sided, cut-out; ADR 0002 #90) with class G by `gen_model.py`. New API in a patch release, at the maintainer's request |
 | 2.2.0: colour grading, `em_render`, per-draw slots | ✅ 2026-12-30. kiran's grading issue ([archived](issues/archived/); ADR 0002 #91); `em_render` on bijli 2.1.0, everything on the ground (#12), so nothing of Rust 1.2.0 is deferred any more; #7's slots for lights, material and shadow pass; `pbr.wgsl`'s GGX term (#92); the corpus scene `sprite_grid` by Direct3D's bounds (ADR 0003 #7); fuzz harnesses; CI with a job per platform |
 | 2.3.0: hair, changing meshes, and 1.1.0's backlog | ✅ 2026-12-30. tawami's two issues ([archived](issues/archived/); ADR 0002 #93, #95); cascades read by the shaders (#94), SSAO's normals (#96), GGX-filtered reflections and irradiance (#97), heat maps centred on their points (#98); mirrored models put right; the slow benches profiled; a recorded bench run |
+| 2.4.0: shadows of lamps, drawing what is seen, single hairs | ✅ 2026-12-30. Tiles of a shadow atlas for every light (ADR 0002 #99); a Rust 1.2.0 defect put right, surfaces that shade themselves (#100); draw order, depths first and many slots with one write (#101); fibres after Marschner (#102); the actions of CI and release at their latest versions; the roadmap sorted by release; a recorded bench run |
 | 2.1.0: cyrius 6.7.24 and the upstream fixes | ✅ 2026-12-26. ganita's correctly rounded functions, prakash's allocation-free colours, mabda's R8 and R16F targets, limits and size queries, agnodrm's connector and render-node queries, bayan's options: each in place of its stand-in; the 25 pending golden rows replay; `sr_list_render_nodes` and `sr_list_connectors` are new; module state moved off the bump heap |
 
 The milestone notes below are as they were written: a version, a count or a "waits on" is of that date.
@@ -205,14 +208,14 @@ so the cross-target builds use `--locked`.
 ## Source
 
 - **Rust reference:** `rust-old/`. 7,649 code lines in 44 modules, plus 9 WGSL shaders, 15,767 lines in all.
-- **Cyrius:** the library is `[lib]` in `cyrius.cyml` (33 modules), bundled as `dist/soorat.cyr`
+- **Cyrius:** the library is `[lib]` in `cyrius.cyml` (35 modules), bundled as `dist/soorat.cyr`
   (`cyrius distlib --all`). Each `[lib.<profile>]` adds the files that need its dependency:
   [the overview](../architecture/overview.md) lists both. `src/layout.cyr` and `src/tables_data.cyr` are generated
   (`scripts/oracle/gen_layout.py`, `gen_tables.py`), and `src/selah_enc.cyr` is vendored
   (`scripts/vendor_selah_enc.py`). `src/main.cyr` is the smoke program.
 - **Port machinery (M0):**
   - `scripts/oracle/`: `validate.py` (the correctness reference, ADR 0003), `gen_layout.py` and `gen_tables.py`. The
-    Rust generator that first recorded the corpus is deleted. `tests/golden/` holds 34 modules and 29,283 rows (`mesh` joined at M6, `post` at M8, `window` at M9, `em` and
+    Rust generator that first recorded the corpus is deleted. `tests/golden/` holds 34 modules and 29,490 rows (`mesh` joined at M6, `post` at M8, `window` at M9, `em` and
     `em_render` in 2.2.0),
     every one class A against the correct value and every header naming its reference, no side table, and the glTF
     fixtures in `tests/golden/gltf/`. Re-derived from correctness: `constants` (18, from its declarations), `math`
@@ -234,24 +237,24 @@ so the cross-target builds use `--locked`.
 
 - **Rust 1.2.0:** not built or run (ADR 0003). Its 502 tests are the functionality the Rust-test ledger tracks.
 - **Cyrius:**
-  - `CYRIUS_DCE=1 cyrius test`, with `--bounds` and without, passes with zero warnings: 63 test files, holding the 470
+  - `CYRIUS_DCE=1 cyrius test`, with `--bounds` and without, passes with zero warnings: 67 test files, holding the 470
     ported Rust tests, the port's own unit tests, the smoke test, and the six parity replays (core, features,
-    acoustics, thermo, fluids, em). All 29,283 rows are class A against the correct value and pass bit for bit; none is
+    acoustics, thermo, fluids, em). All 29,490 rows are class A against the correct value and pass bit for bit; none is
     pending (2026-12-30). `scripts/test_all.sh` runs them several at a time;
   - `cyrius fuzz --poison=ab`: four harnesses (glTF, JSON, images, text) find nothing; 4.5 million inputs over three
     more seeds neither (2026-12-30);
-  - `sh scripts/gpu_test.sh` (the dev box): nineteen GPU programs pass on the Radeon, on mabda's public API, with
-    999 assertions (2026-12-30; without a Wayland session `gpu_window` skips its end-to-end frame). Every upload is
+  - `sh scripts/gpu_test.sh` (the dev box): twenty GPU programs pass on the Radeon, on mabda's public API, with
+    2,211 assertions (2026-12-30; without a Wayland session `gpu_window` skips its end-to-end frame). Every upload is
     read back, class G's analytic scenes are compared bit for bit, its lit, shadowed, IBL and post scenes lie within
     derived ranges, and the shadow pass's depths within WebGPU's biased depth;
   - `cyrius audit` exits 0; `cyrius distlib --check` is current (15 bundles: the core and 14 profiles, `em` the newest); `cyrius vet` is clean;
-  - all 63 test files pass on x86_64 Linux, aarch64 Linux (qemu) and x86_64 Windows (wine), the golden rows bit for bit
+  - all 67 test files pass on x86_64 Linux, aarch64 Linux (qemu) and x86_64 Windows (wine), the golden rows bit for bit
     on each (2026-12-30; `drm`'s kernel queries run on Linux only), here and, since 2.2.0, in CI, a job per platform.
 - **Ledgers:**
   - surface: 912 public items, 793 ported, 119 n/a, none deferred (`scripts/surface_parity.py`);
   - Rust tests: 502, 470 ported, 32 n/a, none deferred or pending (`docs/development/rust-test-ledger.md`);
   - benches: all 35 Rust benches twinned, plus the extras (`docs/benchmarks-rust-v-cyrius.md`);
-  - upstream: 37 rows (41 ids), 2 with a stand-in marked `UPSTREAM(Ln)` (`scripts/upstream_ledger.py`).
+  - upstream: 38 rows (42 ids), 2 with a stand-in marked `UPSTREAM(Ln)` (`scripts/upstream_ledger.py`).
 
 ## Dependencies
 
@@ -261,7 +264,8 @@ feature: prakash 2.16.0 (`optics`), impetus 2.1.0 (`physics-debug`), goonj 2.4.0
 (`ranga`), selah 1.1.0 (`screenshot`) and agnodrm 1.9.0 (`drm`). The `serde` and `gltf` bundles need bayan, which their
 consumers add to their own stdlib leaves. Each bundle's sidecar (`dist/*.deps`) names the stdlib leaves it needs.
 
-**Open upstream requests** (ledger, plan §10): mabda's native render path (L7, its v5.0); a shared Wayland library (L15);
+**Open upstream requests** (ledger, plan §10): mabda's native render path (L7, its v5.0) and timestamps in a pass (L42,
+not sent yet); a shared Wayland library (L15);
 and two name clashes that end with the dependencies' next major versions, agnodrm/sigil (L19) and goonj/pravash (L20).
 L8 (cyrius's f32 returns) and L9 (selah's public encoder) have shipped and wait for soorat's own next major.
 
@@ -275,6 +279,9 @@ joshua (visualization).
 The open work is in the [roadmap](roadmap.md). `acoustics` with `fluids` compiles with a warning, a duplicate
 `logging_init`, until goonj or pravash drops its old name (L20); every other pair of features compiles clean.
 
-**Performance items carried forward:** `mul_mat4` at about 120 ns (M4's shadow matrices call it). The correctly
+**Performance items carried forward:** the slow benches were profiled for 2.3.0, and none has a part that stands out:
+`animation/compute_joints_64` (23 µs) and `sample_rotation_64x32` (36 µs) spend their time on proofs that each result is
+exact, `screenshot/encode_png_256` (3.3 ms) on the row filter of selah's vendored encoder (ledger L9).
+`mul_mat4` at about 120 ns (M4's shadow matrices call it). The correctly
 rounded sRGB `pow` (200–285 ns a call) no longer runs per texel: M4 part b encodes faces by threshold search.
 port-parity §2.2 has the numbers and the options.

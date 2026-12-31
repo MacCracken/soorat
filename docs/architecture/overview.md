@@ -21,17 +21,18 @@ the application ──── owns the window (Wayland) and the mabda GPU context
 The core computes everything the GPU consumes, as bytes in WGSL's layouts: vertices, indices, uniform blocks, mip
 chains, the render graph's order. The GPU half uploads those bytes through mabda's public API (`gpu_*`, never its
 internal wgpu layer) and records the passes. The WGSL shaders in `shaders/`, embedded at build time (`[embed]`), are
-1.2.0's, but for soorat's own `model.wgsl`, `hair.wgsl` and `prefilter.wgsl`, the colour grading that ends
-`postprocess.wgsl`, the GGX term of the two PBR shaders and `pbr.wgsl`'s shadow cascades (ADR 0002 #90–#97).
+1.2.0's, but for soorat's own `model.wgsl`, `hair.wgsl`, `prefilter.wgsl` and `clear_depth.wgsl`, the colour grading
+that ends `postprocess.wgsl`, the GGX term of the two PBR shaders and what `pbr.wgsl` takes shadows from (ADR 0002
+#90–#102).
 
-## The core (`dist/soorat.cyr`, 33 modules)
+## The core (`dist/soorat.cyr`, 35 modules)
 
 | Area | Modules |
 |---|---|
 | Foundations | `error` (SR_ERR_* codes), `log` (sakshi events), `arena` (a freelist arena), `mathx`, `crsum`, `math` (matrices, vectors), `tables` and `tables_data` (sRGB and f16 tables), `layout` (WGSL struct layouts, generated) |
 | Colour and 2D | `color`, `sprite`, `batch` (sprites to vertices), `text` (glyph atlas, UTF-8), `ui`, `debug_geom` (lines, boxes, spheres, grids), `viz` (heatmaps and height fields) |
-| 3D | `lights`, `lod`, `primitives`, `terrain`, `animation` (skeletons, glTF samplers, slerp), `shadow_math` (cascades, atlas, light matrices), `env_cpu` (cube mip chains), `pbr_material`, `mesh_uniforms`, `post_uniforms`, `particle_params` |
-| Frames | `window_config`, `render_graph` |
+| 3D | `lights`, `lod`, `primitives`, `terrain`, `animation` (skeletons, glTF samplers, slerp), `shadow_math` (cascades, atlas, light matrices), `shadow_tiles` (which tiles are whose, a spot light's matrix), `env_cpu` (cube mip chains), `pbr_material`, `mesh_uniforms`, `post_uniforms`, `particle_params` |
+| Frames | `window_config`, `render_graph`, `draw_order` (nearest first, blended last) |
 | Science data | `acoustic`, `thermo`, `fluid`, `em` (the producers' inputs in soorat's types) |
 
 ## The profiles
@@ -46,7 +47,7 @@ internal wgpu layer) and records the passes. The WGSL shaders in `shaders/`, emb
 | `serde` | `json` | bayan |
 | `gltf` | `gltf`, `gltf_check` (the glTF 2.0 validity rules), `gltf_scene` (a file as a whole model) | bayan |
 | `physics-debug` | `debug_collider` | impetus |
-| `gpu` | `compute`, `gpu_error`, `capabilities`, `texture`, `material`, `sprite_pipeline`, `mesh_pipeline` (PBR, per-draw slots), `line_pipeline`, `shadow`, `model_pipeline` (glTF materials, bones and their shadows), `hair` (rows of points as hair), `environment` (IBL), `hdr`, `prefilter` (reflections and irradiance from an environment), `postprocess`, `ssao`, `normal_pipeline` (the normals SSAO reads), `gpu_particles`, `selah_enc` and `screenshot` (encoders), `surface` (SrWindow) | mabda, chitra |
+| `gpu` | `compute`, `gpu_error`, `capabilities`, `texture`, `material`, `sprite_pipeline`, `mesh_pipeline` (PBR, per-draw slots), `line_pipeline`, `shadow`, `model_pipeline` (glTF materials, bones and their shadows), `prepass` (the same, depths first), `hair` (rows of points as hair), `environment` (IBL), `hdr`, `prefilter` (reflections and irradiance from an environment), `postprocess`, `ssao`, `normal_pipeline` (the normals SSAO reads), `gpu_particles`, `selah_enc` and `screenshot` (encoders), `surface` (SrWindow) | mabda, chitra |
 | `ranga` | the GPU half plus `texture_ranga` | ranga |
 | `gpu-optics` | the GPU half with `optics` plus `pbr_optics_gpu` (the BRDF LUT texture) | prakash |
 | `gpu-gltf` | the GPU half with `gltf` plus `gltf_model` (`load_model`) | bayan |
@@ -69,7 +70,19 @@ edges the pass has four samples: `SrHdrFramebuffer_new_samples`, `SrDepthBuffer_
 
 **Shadows from near to far** (2.3): an `SrCascadedShadowMap`'s maps are rendered one after the other, each with its own
 light matrix in the casters' slots; `SrModelPipeline_update_cascades` then has the surfaces read the first that reaches
-them. **What a surface mirrors:** `SrEnvironmentMap_prefiltered` and `SrEnvironmentMap_irradiance`, made once from an
+them.
+
+**Shadows of lamps** (2.4): an `SrShadowAtlas` is one map in tiles. For each light that moved or that something moved
+in the light of, `sr_spot_light_matrix` or `SrPointShadowMap_new` say what it sees; that goes into the atlas
+(`SrShadowAtlas_set_tile_matrix`, `_set_point_matrices`) and into the casters' slots, and
+`SrModelPipeline_render_shadows_tile` draws one tile. `SrGpuLight_set_shadow_tile` tells the light where its first tile
+is, `SrModelPipeline_update_atlas` gives the pipeline the atlas. Lights that stand among things that stand keep their
+tiles from frame to frame. The head of `SrShadowAtlas` in `src/shadow.cyr` says more.
+
+**What a frame needn't do** (2.4): `SrModelPipeline_sort` puts the draws nearest first, so that what is hidden isn't
+shaded, and what is blended last. Where no order is right, `SrPrepass_draw` draws depths first.
+
+**What a surface mirrors:** `SrEnvironmentMap_prefiltered` and `SrEnvironmentMap_irradiance`, made once from an
 environment, are the two maps of `SrIblBindGroup_new`.
 
 **The last step of a frame**, `SrPostProcessPipeline`: exposure, bloom, the tone map, then the colour grading

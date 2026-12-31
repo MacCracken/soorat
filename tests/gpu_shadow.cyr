@@ -23,6 +23,7 @@ include "src/sprite_pipeline.cyr"
 include "src/mesh_pipeline.cyr"
 include "src/shadow.cyr"
 include "tests/shadow_scene.cyr"
+include "tests/atlas_scene.cyr"
 
 var _gs_mp = 0;
 
@@ -49,6 +50,21 @@ fn gs_uniforms_at(p, slot, tx): i64 {
 # Renders the count meshes at ms into map m: its return code.
 fn gs_render(p, m, ms, count): i64 {
     return SrShadowPipeline_render(p, _gs_ctx, m, ms, count);
+}
+
+# The two meshes of the tiles' scene (tests/atlas_scene.cyr), and what draws them: a tilted quad where slot 0 puts it
+# and a flat one a quarter further right.
+var _gs_two: u8[16];
+var _gs_p = 0;
+
+# Renders them into tile tile of the atlas a.
+fn gs_to_tile(a, tile, keep): i64 {
+    return SrShadowPipeline_render_tile(_gs_p, _gs_ctx, a, tile, &_gs_two, 2, keep);
+}
+
+# Renders them into the map m.
+fn gs_to_map(m, keep): i64 {
+    return SrShadowPipeline_render_slots_load(_gs_p, _gs_ctx, m, &_gs_two, 2, keep);
 }
 
 # ── The checks ───────────────────────────────────────────────────────────────────────
@@ -136,6 +152,28 @@ fn gs_pass_scenes(p) {
     assert_eq(SrShadowPipeline_update_uniforms_at(p, ctx, SR_DRAW_SLOTS, &ms), SR_ERR_OTHER, "slot 64 refused");
     assert_eq(gs_uniforms(p, 2, 0), 0, "slot 0 back to the identities");
     assert(gs_clean() == 1, "no error");
+
+    store64(&_gs_two, q2);
+    store64(&_gs_two + 8, q1);
+    gs_uniforms_at(p, 1, 2);
+    _gs_p = p;
+    at_tile_scenes(ctx, &gs_to_tile, &gs_to_map);
+    var ta = SrShadowAtlas_new(ctx, 64, 16);
+    assert_eq(SrShadowPipeline_render_tile(p, ctx, ta, 0, &_gs_two, SR_DRAW_SLOTS + 1, 0), SR_ERR_OTHER,
+      "65 meshes refused");
+    var tm: u8[384];
+    memset(&tm, 0x42, 384);
+    assert_eq(SrShadowAtlas_set_tile_matrix(ta, 15, &tm), 0, "a matrix for the last tile");
+    assert_eq(SrShadowAtlas_set_tile_matrix(ta, 16, &tm), SR_ERR_OTHER, "none for the one after");
+    assert_eq(SrShadowAtlas_set_tile_matrix(ta, 0 - 1, &tm), SR_ERR_OTHER, "nor for the one before the first");
+    assert_eq(SrShadowAtlas_set_point_matrices(ta, 10, &tm), 0, "six for the last six");
+    assert_eq(SrShadowAtlas_set_point_matrices(ta, 11, &tm), SR_ERR_OTHER, "not where five are left");
+    assert_eq(load64(ta + offsetof(SrShadowAtlas, tile_count)), 16, "sixteen tiles");
+    SrShadowAtlas_drop(ctx, ta);
+    var fine = SrShadowAtlas_new(ctx, 256, 16);
+    assert_eq(load64(fine + offsetof(SrShadowAtlas, tile_count)), SR_MAX_SHADOW_TILES, "of 256 the shaders read 128");
+    SrShadowAtlas_drop(ctx, fine);
+    assert_eq(gs_uniforms(p, 2, 0), 0, "slot 0 back to the identities");
 
     test_group("cyrius: class G, render_slots_load (2.1.2): more meshes than there are slots, in one map");
     # 80 one-texel quads, 16 to a row from row 0 on: one mesh, each time with a model of its own, 64 and then 16.

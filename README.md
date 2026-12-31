@@ -8,9 +8,9 @@ engine, the salai editor and the joshua visualizer. 2D sprites, 3D PBR meshes, s
 animation, debug wireframes, post-processing, terrain, text, UI, particles and scientific visualisation.
 
 **2.0.0 is the Cyrius port** of the Rust crate (1.2.0, the last Rust release, kept in `rust-old/`). The WGSL shaders
-are 1.2.0's, but for soorat's own (models, hair and filtered skies), a colour grading, a corrected highlight and shadow
-cascades; the API is a Cyrius library's, and the application now owns the window and the GPU context. Coming from 1.2:
-[the migration guide](docs/guides/migration-2.0.md).
+are 1.2.0's, but for soorat's own (models, hair and filtered skies), a colour grading, a corrected highlight and what
+surfaces take their shadows from; the API is a Cyrius library's, and the application now owns the window and the GPU
+context. Coming from 1.2: [the migration guide](docs/guides/migration-2.0.md).
 
 ## Features
 
@@ -22,10 +22,13 @@ cascades; the API is a Cyrius library's, and the application now owns the window
   opaque, cut out or blended, one- or two-sided; meshes bent by up to 128 joints on the card, 64 figures at a time; their
   shadows
 - **Hair** (2.3): thousands of hairs from rows of points, new ones in each frame; the light of Kajiya and Kay, shadows
-  that fade within the hair, and hairs thinner than a pixel that don't break or flicker; grass and fur, too
+  that fade within the hair, and hairs thinner than a pixel that don't break or flicker; grass and fur, too; or the
+  light of single fibres, with the sky's shine (2.4)
 - **Meshes that change** (2.3): new points and triangles in the buffers there are, for cloth, water and soft solids
 - **Smooth edges** (2.3): passes of four samples for models and hair
-- **Shadows**: directional PCF 3 × 3, cascaded shadow maps (1–4, read by the shaders since 2.3), a shadow atlas
+- **Shadows**: of the sun by one map or up to four cascades (2.3), of point and spot lights by tiles of an atlas, up to
+  128 of them (2.4); PCF 3 × 3, without surfaces that shade themselves
+- **Drawing what is seen** (2.4): draws sorted nearest first, depths before colours, many cameras with one write
 - **Image-based lighting**: cube environment maps with a CPU mip chain, reflections filtered by GGX and the irradiance
   (2.3), the BRDF LUT (with `optics`)
 - **Animation**: skeletons in any joint order, glTF skins, LINEAR / STEP / CUBICSPLINE samplers (the cubic Hermite
@@ -45,7 +48,7 @@ cascades; the API is a Cyrius library's, and the application now owns the window
 - **DRM**: card and render-node lists, driver version, connectors and PRIME support (Linux; elsewhere the card and node
   lists are empty, PRIME is unsupported, and the driver version and connectors are an error)
 - **Correct to the last bit**: maths and colour conversions are computed exactly and rounded once, checked against a
-  29,283-row corpus derived from the mathematics and the specifications, not from 1.2.0's outputs
+  29,490-row corpus derived from the mathematics and the specifications, not from 1.2.0's outputs
 
 ## Getting soorat
 
@@ -55,7 +58,7 @@ names the one it wants in its `cyrius.cyml` and runs `cyrius deps`:
 ```toml
 [deps.soorat]
 git = "https://github.com/MacCracken/soorat.git"
-tag = "2.3.0"
+tag = "2.4.0"
 modules = ["dist/soorat.cyr"]          # or dist/soorat-gpu.cyr, dist/soorat-optics.cyr, …
 ```
 
@@ -123,7 +126,7 @@ run it from a Wayland session with `sh scripts/gpu_test.sh --example basic`.
 ```sh
 cyrius deps --features optics,physics-debug,acoustics,thermo,fluids,em,gpu,ranga,screenshot,drm
 cyrius build
-scripts/test_all.sh --bounds             # 63 test files, the 29,283-row corpus replay among them
+scripts/test_all.sh --bounds             # 67 test files, the 29,490-row corpus replay among them
 cyrius distlib --all                     # dist/soorat.cyr and the profiles
 sh scripts/gpu_test.sh                   # the GPU programs, on a device (mabda's checkout beside this one)
 ```
@@ -136,7 +139,7 @@ runs Rust.
 ## Stats
 
 793 of 1.2.0's 912 public items ported (the rest not carried, each with its reason); 470 of its 502 tests ported; all 35
-of its benchmarks twinned; 68 source files; 10 WGSL shaders; 19 GPU test programs.
+of its benchmarks twinned; 74 source files; 13 WGSL shaders; 20 GPU test programs.
 
 ## License
 

@@ -1,0 +1,750 @@
+# atlas_scene.cyr — the shadows of lamps on the walls of a room (2.4.0; ADR 0002 #99), for tests/gpu_lit.cyr (the mesh
+# pipeline), tests/gpu_model_pipeline.cyr (the model pipeline) and tests/gpu_hair.cyr (the hair pipeline), after
+# tests/shadow_scene.cyr.
+#
+# **The scene.** A room of 8 × 8 × 8 around the origin, with boards in it: rectangles across an axis, some of which a
+# point light has in two of its six views at once. The camera looks straight at one wall after the other, without
+# perspective, into a 16 × 16 rgba16float target, so that every pixel's middle is a known place on the wall.
+#
+# **The model is geometry alone.** A place is dark when the straight line from it to the light goes through a board,
+# whatever matrices, sides of a light, tiles or texels the shaders took to find that out. A line that passes a board's
+# edge closely says nothing: what the shaders read there is blurred, by up to two texels to each side (_AT_BLUR), which
+# are the larger the farther the board is from the light, and the more so on a board that is seen askew. Each light is
+# drawn alone and without a shadow first; a picture with shadows is then, at each pixel, the sum of those lights that
+# reach it.
+#
+# The including test sets the hooks: at_wall_fn(corners, normal) makes a wall of 4 × 3 f32 in the order in which the
+# camera sees them counter-clockwise, at_free_fn(wall) frees it, at_view_fn(camera) takes an SrCameraUniforms,
+# at_lights_fn(lights) an SrLightArrayUniforms, at_use_fn(atlas) an SrShadowAtlas or 0, at_draw_fn(wall, out) draws it
+# and reads the 2,048 bytes back; at_sun_fn(map, cascades, pass), where there is one, has the first light's shadow come
+# from an SrShadowMap (with the SrShadowPassUniforms at pass) or an SrCascadedShadowMap, or from neither. All but
+# at_wall_fn give 0, or an error.
+var at_wall_fn = 0;
+var at_free_fn = 0;
+var at_view_fn = 0;
+var at_lights_fn = 0;
+var at_use_fn = 0;
+var at_draw_fn = 0;
+var at_sun_fn = 0;
+
+const _AT_SIDE = 256;                          # a tile's texels along a side, 4 x 4 tiles in the atlas
+var _AT_BLUR: f64 = 0.0234375;                 # 3 texels (2, and √2 for a diagonal) of a tile that is 2 across
+var _AT_HALF: f64 = 4.0;                       # half a wall's length
+
+# The boards: which axis one stands across and where, and from where to where it goes along the next axis and the one
+# after that (tenths).
+const _AT_BOARDS = 6;
+var _at_boards: i64[36] = {
+    0, 20, 2, 15, -8, 9,
+    0, -5, -16, 4, -10, 21,
+    1, 9, -1, 21, 6, 25,
+    1, -20, 0, 24, -15, 10,
+    2, 19, -2, 12, -13, 7,
+    2, -9, 4, 26, -20, 6
+};
+
+# Number k of board i, but for its axis (k 0) in whole units.
+fn at_board(i, k): f64 {
+    var ten: f64 = 10.0;
+    return f64_from(_at_boards[i * 6 + k]) / ten;
+}
+
+# The lights of the scenes: kind (an SrLightType), then the place and the direction (tenths), and the cone (tenths).
+var _at_lights: i64[40] = {
+    1, 10, -5, 7, 0, 0, 0, 0,
+    1, -12, 14, -6, 0, 0, 0, 0,
+    2, 10, -5, 7, 10, 4, -3, 9,
+    2, 10, -5, 7, 0, -10, 0, 7,
+    0, 0, 0, 0, 3, -5, -8, 0
+};
+
+# Number k of light i.
+fn at_light(i, k): i64 { return _at_lights[i * 8 + k]; }
+
+# Word k of light i as an f64, in whole units.
+fn at_num(i, k): f64 {
+    var ten: f64 = 10.0;
+    return f64_from(at_light(i, k)) / ten;
+}
+
+# Light i into out (an SrGpuLight): white, bright, with no range and no shadow.
+fn at_gpu_light(i, out) {
+    var p: u8[12];
+    var d: u8[12];
+    var c: u8[12];
+    var k = 0;
+    while (k < 3) {
+        store32(&p + k * 4, f32_from(at_num(i, 1 + k)));
+        store32(&d + k * 4, f32_from(at_num(i, 4 + k)));
+        store32(&c + k * 4, 0x3F800000);
+        k = k + 1;
+    }
+    var bright = 0x42480000;                   # 50
+    if (at_light(i, 0) == SR_LIGHT_TYPE_DIRECTIONAL) { return SrGpuLight_directional(&d, &c, 0x40400000, out); }
+    if (at_light(i, 0) == SR_LIGHT_TYPE_POINT) { return SrGpuLight_point(&p, &c, bright, 0, out); }
+    var cone: f64 = at_num(i, 7);
+    var part: f64 = 0.75;
+    return SrGpuLight_spot(&p, &d, &c, bright, 0, f32_from(cone * part), f32_from(cone), out);
+}
+
+# How many tiles light i has.
+fn at_tiles(i): i64 {
+    if (at_light(i, 0) == SR_LIGHT_TYPE_POINT) { return 6; }
+    return 1;
+}
+
+# What light i sees, a matrix (64 bytes) for each of its tiles, into out: from 0.1 to 20 away; the second one's to 4,
+# which is nearer than most of the walls.
+fn at_matrices(i, out) {
+    var g: u8[64];
+    at_gpu_light(i, &g);
+    var near = 0x3DCCCCCD;
+    var far = 0x41A00000;
+    if (i == 1) { far = 0x40800000; }
+    if (at_light(i, 0) == SR_LIGHT_TYPE_POINT) { return SrPointShadowMap_new(&g, near, far, out); }
+    if (at_light(i, 0) == SR_LIGHT_TYPE_SPOT) {
+        return sr_spot_light_matrix(&g, &g + 16, f32_from(at_num(i, 7)), near, far, out);
+    }
+    var zero: u8[12];
+    memset(&zero, 0, 12);
+    return sr_directional_light_matrix_at(&g, &zero, 0x40E00000, 0xC1000000, 0x41000000, out);
+}
+
+# The one board that is there, or −1 for all of them.
+var _at_only = 0 - 1;
+
+# 1 when light i doesn't get to the place at p (3 f64) past the boards, 0 when it does, −1 when that is too close to a
+# board's edge to say; at far (an f64, or 0) how far before p the board stands that is nearest to the light.
+fn at_dark(i, p, far): i64 {
+    var zero: f64 = 0.0;
+    var one: f64 = 1.0;
+    var from: f64[3];                          # from p to the light, or far towards it
+    var k = 0;
+    while (k < 3) {
+        if (at_light(i, 0) == SR_LIGHT_TYPE_DIRECTIONAL) {
+            from[k] = zero - at_num(i, 4 + k) * 100.0;
+        } else {
+            var x: f64 = load64(p + k * 8);
+            from[k] = at_num(i, 1 + k) - x;
+        }
+        k = k + 1;
+    }
+    var len: f64 = f64_sqrt(from[0] * from[0] + from[1] * from[1] + from[2] * from[2]);
+    # Half of what a tile shows across, a metre from the light; the same everywhere for a light without a place.
+    var half: f64 = one;
+    if (at_light(i, 0) == SR_LIGHT_TYPE_SPOT) {
+        var cone: f64 = at_num(i, 7);
+        half = ganita_f64_tan_cr(cone);
+    }
+    var r = 0;
+    var most: f64 = zero;
+    var b = 0;
+    while (b < _AT_BOARDS) {
+        k = f64_to(at_board(b, 0) * 10.0);
+        var pk: f64 = load64(p + k * 8);
+        var t: f64 = (at_board(b, 1) - pk) / from[k];
+        if (t > zero && t < one && (_at_only < 0 || _at_only == b)) {
+            var edge: f64 = half * (one - t) * len * _AT_BLUR;
+            if (at_light(i, 0) == SR_LIGHT_TYPE_DIRECTIONAL) { edge = 7.0 * _AT_BLUR; }
+            var ahead: f64 = _sr_abs64(from[k]);
+            edge = edge * len / ahead;
+            var hit = 1;
+            var j = 0;
+            while (j < 2) {
+                var ax = (k + 1 + j) % 3;
+                var pa: f64 = load64(p + ax * 8);
+                var q: f64 = pa + from[ax] * t;
+                var lo: f64 = q - at_board(b, 2 + 2 * j);
+                var hi: f64 = at_board(b, 3 + 2 * j) - q;
+                if (lo < edge && hit == 1) { hit = 0 - 1; }
+                if (hi < edge && hit == 1) { hit = 0 - 1; }
+                if (lo < zero - edge || hi < zero - edge) { hit = 0; }
+                j = j + 1;
+            }
+            if (hit == 1) {
+                r = 1;
+                if (t * len > most) { most = t * len; }
+            }
+            if (hit < 0 && r == 0) { r = 0 - 1; }
+        }
+        b = b + 1;
+    }
+    if (far != 0) { store64(far, most); }
+    return r;
+}
+
+# The place on wall w (its axis w % 3, at −4 for w < 3 and at 4 from there on) of the point (x, y) of the picture of the
+# camera that looks at it (−1 to 1), into p (3 f64).
+fn at_wall_place(w, x: f64, y: f64, p) {
+    var k = w % 3;
+    var at: f64 = 0.0 - _AT_HALF;
+    var u: f64 = x * _AT_HALF;
+    if (w >= 3) {
+        at = _AT_HALF;
+        u = 0.0 - u;
+    }
+    var v: f64 = y * _AT_HALF;
+    store64(p + k * 8, at);
+    store64(p + (k + 1) % 3 * 8, u);
+    store64(p + (k + 2) % 3 * 8, v);
+    return p;
+}
+
+# That camera into cam (an SrCameraUniforms), in the middle of the room.
+fn at_camera(w, cam) {
+    SrCameraUniforms_default(cam);
+    memset(cam, 0, 64);
+    var k = w % 3;
+    var u = 0x3E800000;
+    if (w >= 3) { u = 0xBE800000; }
+    store32(cam + (k + 1) % 3 * 16, u);
+    store32(cam + (k + 2) % 3 * 16 + 4, 0x3E800000);
+    store32(cam + 56, 0x3F000000);
+    store32(cam + 60, 0x3F800000);
+    memset(cam + 128, 0, 16);
+    return cam;
+}
+
+# Corner c of a picture (−1 or 1) in counter-clockwise order: its x (which 0) or y (1).
+fn at_corner(c, which): f64 {
+    var one: f64 = 1.0;
+    if (which == 0 && (c == 0 || c == 3)) { return 0.0 - one; }
+    if (which == 1 && c < 2) { return 0.0 - one; }
+    return one;
+}
+
+# The two triangles of a rectangle, and the same from behind.
+var _at_order: i64[12] = {0, 1, 2, 0, 2, 3, 0, 2, 1, 0, 3, 2};
+
+# A rectangle as an SrMesh: its 4 × 3 f32 corners at v, its normal at n, white, both of its sides fronts when both is 1.
+fn at_mesh(ctx, v, n, both): i64 {
+    var b: u8[192];
+    memset(&b, 0, 192);
+    var i = 0;
+    while (i < 4) {
+        memcpy(&b + i * 48, v + i * 12, 12);
+        memcpy(&b + i * 48 + 12, n, 12);
+        var j = 0;
+        while (j < 4) {
+            store32(&b + i * 48 + 32 + j * 4, 0x3F800000);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    var ix: u8[48];
+    i = 0;
+    while (i < 12) {
+        store32(&ix + i * 4, _at_order[i]);
+        i = i + 1;
+    }
+    return SrMesh_new(ctx, &b, 4, &ix, 6 + 6 * both);
+}
+
+# How much the walls' normals lean from what is right for them (f32 bits), as those of something round do on its flat
+# pieces.
+var _at_lean = 0;
+
+# Wall w through at_wall_fn, or as a mesh when that is 0.
+fn at_wall(ctx, w, make): i64 {
+    var v: u8[48];
+    var n: u8[12];
+    memset(&n, 0, 12);
+    store32(&n + w % 3 * 4, 0x3F800000);
+    if (w >= 3) { store32(&n + w % 3 * 4, 0xBF800000); }
+    store32(&n + (w + 1) % 3 * 4, _at_lean);
+    var c = 0;
+    while (c < 4) {
+        var p: f64[3];
+        at_wall_place(w, at_corner(c, 0), at_corner(c, 1), &p);
+        var k = 0;
+        while (k < 3) {
+            store32(&v + c * 12 + k * 4, f32_from(p[k]));
+            k = k + 1;
+        }
+        c = c + 1;
+    }
+    if (make == 0) { return at_mesh(ctx, &v, &n, 0); }
+    return fncall2(make, &v, &n);
+}
+
+# Board b as an SrMesh.
+fn at_board_mesh(ctx, b): i64 {
+    var v: u8[48];
+    var n: u8[12];
+    memset(&n, 0, 12);
+    var k = f64_to(at_board(b, 0) * 10.0);
+    store32(&n + k * 4, 0x3F800000);
+    var c = 0;
+    while (c < 4) {
+        var u = 0;
+        if (at_corner(c, 0) > 0.0) { u = 1; }
+        var w = 0;
+        if (at_corner(c, 1) > 0.0) { w = 1; }
+        store32(&v + c * 12 + k * 4, f32_from(at_board(b, 1)));
+        store32(&v + c * 12 + (k + 1) % 3 * 4, f32_from(at_board(b, 2 + u)));
+        store32(&v + c * 12 + (k + 2) % 3 * 4, f32_from(at_board(b, 4 + w)));
+        c = c + 1;
+    }
+    return at_mesh(ctx, &v, &n, 1);
+}
+
+# The lights of the list ls (n of them; words), light i in place i of the array, each from its first tile at tiles
+# (words, −1 for none), into the pipeline; only the one numbered only when that isn't −1. The hook's result.
+fn at_light_up(ls, tiles, n, only): i64 {
+    var g: u8[512];
+    var i = 0;
+    while (i < n) {
+        at_gpu_light(load64(ls + i * 8), &g + i * 64);
+        if (only >= 0 && only != i) { store32(&g + i * 64 + 44, 0); }
+        if (tiles != 0) { SrGpuLight_set_shadow_tile(&g + i * 64, load64(tiles + i * 8)); }
+        i = i + 1;
+    }
+    var la: u8[544];
+    SrLightArrayUniforms_default(&la);
+    memset(&la, 0, 16);
+    SrLightArrayUniforms_set_lights(&la, &g, n);
+    return fncall1(at_lights_fn, &la);
+}
+
+# 1 while no atlas is given that has the lights' tiles: nothing is dark then.
+var _at_gone = 0;
+
+# The red of pixel i of the picture at got, as an f64.
+fn at_red(got, i): f64 { return f32_to(f16_to(load16(got + i * 8))); }
+
+# Draws every wall in the light of the n lights ls (their first tiles at tiles) and holds each pixel against the model:
+# how many are wrong. sun, or 0, has the first light throw shadows though it has no tile: the three words at_sun_fn
+# takes, while a light is drawn alone put aside. n_dark and n_lit get how many it says are dark, and how many light.
+fn at_wrong(ctx, ls, tiles, n, sun, n_dark, n_lit): i64 {
+    var bad = 0;
+    var w = 0;
+    while (w < 6) {
+        var cam: u8[192];
+        bad = bad + (fncall1(at_view_fn, at_camera(w, &cam)) != 0);
+        var wall = at_wall(ctx, w, at_wall_fn);
+        var alone: u8[8192];
+        var got: u8[2048];
+        var i = 0;
+        while (i < n) {
+            bad = bad + (at_light_up(ls, 0, n, i) != 0) + (fncall2(at_draw_fn, wall, &alone + i * 2048) != 0);
+            i = i + 1;
+        }
+        if (sun != 0) { bad = bad + (fncall3(at_sun_fn, load64(sun), load64(sun + 8), load64(sun + 16)) != 0); }
+        bad = bad + (at_light_up(ls, tiles, n, 0 - 1) != 0) + (fncall2(at_draw_fn, wall, &got) != 0);
+        if (sun != 0) { bad = bad + (fncall3(at_sun_fn, 0, 0, 0) != 0); }
+        fncall1(at_free_fn, wall);
+        var px = 0;
+        while (px < 256) {
+            var p: f64[3];
+            var x: f64 = f64_from(2 * (px % 16) - 15) / 16.0;
+            var y: f64 = f64_from(15 - 2 * (px / 16)) / 16.0;
+            at_wall_place(w, x, y, &p);
+            var want: f64 = 0.0;
+            var all: f64 = 0.0;
+            var say = 1;
+            i = 0;
+            while (i < n) {
+                var own: f64 = at_red(&alone + i * 2048, px);
+                var dark = at_dark(load64(ls + i * 8), &p, 0);
+                all = all + own;
+                if (_at_gone == 1 || (load64(tiles + i * 8) < 0 && sun == 0)) { dark = 0; }
+                if (dark == 0) { want = want + own; }
+                if (dark < 0) { say = 0; }
+                if (own > 0.001) {
+                    if (dark == 1) { store64(n_dark, load64(n_dark) + 1); }
+                    if (dark == 0) { store64(n_lit, load64(n_lit) + 1); }
+                }
+                i = i + 1;
+            }
+            var off: f64 = _sr_abs64(at_red(&got, px) - want);
+            var most: f64 = all / 512.0 + 0.0000002384185791015625;
+            if (say == 1 && off > most) { bad = bad + 1; }
+            px = px + 1;
+        }
+        w = w + 1;
+    }
+    return bad;
+}
+
+# Renders what light i sees into its tiles of the atlas a from tile on with the shadow pipeline sp: the count meshes at
+# ms, each tile cleared first. 0, or how many steps were refused.
+fn at_cast(ctx, sp, a, i, tile, ms, count): i64 {
+    var m: u8[384];
+    at_matrices(i, &m);
+    var bad = 0;
+    var t = 0;
+    while (t < at_tiles(i)) {
+        var u: u8[128];
+        SrShadowUniforms_default(&u);
+        memcpy(&u, &m + t * 64, 64);
+        var k = 0;
+        while (k < count) {
+            bad = bad + SrShadowPipeline_update_uniforms_at(sp, ctx, k, &u);
+            k = k + 1;
+        }
+        bad = bad + SrShadowPipeline_render_tile(sp, ctx, a, tile + t, ms, count, 0);
+        t = t + 1;
+    }
+    if (at_tiles(i) == 6) { return bad + SrShadowAtlas_set_point_matrices(a, tile, &m); }
+    return bad + SrShadowAtlas_set_tile_matrix(a, tile, &m);
+}
+
+# A ramp in the sun, 12 across, that throws its shadow and nothing else does: every pixel is as light as without a
+# shadow, wherever it stands and however near one looks. A pixel is 2 mm wide, half a one or a quarter of a metre, the
+# ramp up to 20 km from the origin, where an f32 is right to a millimetre; the sun straight above the ramp, 0.01
+# radians beside that, and 0.3, 1 and 1.4. By the one map, by a cascade, and by a tile of an atlas; and a spot light in
+# the sun's place, by a tile; the map's texels are 4 cm.
+fn at_ramp_scenes(ctx, sp) {
+    test_group("cyrius: class G, a ramp in the sun doesn't shade itself, far away and near by (2.4.0; ADR 0002 #100)");
+    var c = SrCascadedShadowMap_new(ctx, 1, 1024);
+    var a = SrShadowAtlas_new(ctx, 1024, 1024);
+    var root: f64 = f64_sqrt(6.0);
+    var side: f64 = f64_sqrt(0.5);
+    var up: f64[3];                                # the ramp's normal, and two directions along it
+    up[0] = 1.0 / root;
+    up[1] = 2.0 / root;
+    up[2] = up[0];
+    var e: f64[3];
+    e[0] = side;
+    e[1] = 0.0;
+    e[2] = 0.0 - side;
+    var f: f64[3];
+    f[0] = up[1] * e[2] - up[2] * e[1];
+    f[1] = up[2] * e[0] - up[0] * e[2];
+    f[2] = up[0] * e[1] - up[1] * e[0];
+    var bad = 0;
+    var bright = 0;
+    var refused = 0;
+    var place = 0;
+    while (place < 6) {
+        var far: f64 = 0.0;                        # 0, 3, 100, 500, 2,000 and 20,000
+        if (place == 1) { far = 3.0; }
+        if (place == 2) { far = 100.0; }
+        if (place == 3) { far = 500.0; }
+        if (place == 4) { far = 2000.0; }
+        if (place == 5) { far = 20000.0; }
+        var v: u8[48];
+        var n: u8[12];
+        var mid: u8[12];
+        var k = 0;
+        while (k < 3) {
+            var at: f64 = far;
+            if (k == 1) { at = 0.0; }
+            store32(&mid + k * 4, f32_from(at));
+            store32(&n + k * 4, f32_from(up[k]));
+            var i = 0;
+            while (i < 4) {
+                store32(&v + i * 12 + k * 4, f32_from(at + 6.0 * (at_corner(i, 0) * e[k] + at_corner(i, 1) * f[k])));
+                i = i + 1;
+            }
+            k = k + 1;
+        }
+        var wall = fncall2(at_wall_fn, &v, &n);
+        var ms: i64[2];
+        ms[0] = at_mesh(ctx, &v, &n, 0);
+        # The same once more, 0.3 above it: in the other half of the pictures it shades all that is seen.
+        k = 0;
+        while (k < 12) {
+            var lower: f64 = f32_to(load32(&v + k * 4));
+            store32(&v + k * 4, f32_from(lower + 0.3 * up[k % 3]));
+            k = k + 1;
+        }
+        ms[1] = at_mesh(ctx, &v, &n, 0);
+        var look = 0;
+        while (look < 30) {
+            var shaded = look / 15;
+            # The camera above the ramp looks straight down at its middle, 16 pixels wide.
+            var scale: f64 = 62.5;
+            if (look % 15 >= 5) { scale = 250.0; }
+            if (look % 15 >= 10) { scale = 0.5; }
+            var cam: u8[192];
+            SrCameraUniforms_default(&cam);
+            memset(&cam, 0, 64);
+            store32(&cam, f32_from(scale));
+            store32(&cam + 36, f32_from(0.0 - scale));
+            store32(&cam + 48, f32_from(0.0 - scale * far));
+            store32(&cam + 52, f32_from(scale * far));
+            store32(&cam + 56, 0x3F000000);
+            store32(&cam + 60, 0x3F800000);
+            store32(&cam + 128, load32(&mid));
+            store32(&cam + 132, 0x41200000);
+            store32(&cam + 136, load32(&mid + 8));
+            refused = refused + (fncall1(at_view_fn, &cam) != 0);
+            var turn: f64 = 0.0;
+            if (look % 5 == 1) { turn = 0.01; }
+            if (look % 5 == 2) { turn = 0.3; }
+            if (look % 5 == 3) { turn = 1.0; }
+            if (look % 5 == 4) { turn = 1.4; }
+            var dir: u8[12];
+            k = 0;
+            while (k < 3) {
+                store32(&dir + k * 4, f32_from(0.0 - f64_cos(turn) * up[k] - f64_sin(turn) * (e[k] + 0.75 * f[k])));
+                k = k + 1;
+            }
+            var su: u8[128];
+            SrShadowUniforms_default(&su);
+            sr_directional_light_matrix_at(&dir, &mid, 0x41A00000, 0xC1A00000, 0x41A00000, &su);
+            var pass: u8[80];
+            SrShadowPassUniforms_default(&pass);
+            memcpy(&pass, &su, 64);
+            store32(&pass + 64, 0x44800000);
+            refused = refused + SrShadowPipeline_update_uniforms(sp, ctx, &su);
+            refused = refused + SrShadowPipeline_update_uniforms_at(sp, ctx, 1, &su);
+            refused = refused + SrShadowPipeline_render(sp, ctx, load64(load64(c)), &ms, 1 + shaded);
+            refused = refused + SrShadowPipeline_render_tile(sp, ctx, a, 0, &ms, 1 + shaded, 0);
+            SrCascadedShadowMap_set_cascade_matrix(c, 0, &su);
+            store32(load64(c + 8) + 4, 0x447A0000);
+            SrShadowAtlas_set_tile_matrix(a, 0, &su);
+            var g: u8[64];
+            var white: u8[12];
+            memset(&white, 0, 12);
+            store32(&white, 0x3F800000);
+            SrGpuLight_directional(&dir, &white, 0x40400000, &g);
+            var la: u8[544];
+            SrLightArrayUniforms_default(&la);
+            memset(&la, 0, 16);
+            SrLightArrayUniforms_set_lights(&la, &g, 1);
+            var lit: u8[2048];
+            var got: u8[2048];
+            refused = refused + fncall1(at_lights_fn, &la) + fncall2(at_draw_fn, wall, &lit);
+            var way = 0;
+            while (way < 4) {
+                if (way == 0) { refused = refused + fncall3(at_sun_fn, load64(load64(c)), 0, &pass); }
+                if (way == 1) { refused = refused + fncall3(at_sun_fn, load64(load64(c)), c, &pass); }
+                if (way == 2) {
+                    SrGpuLight_set_shadow_tile(&g, 0);
+                    SrLightArrayUniforms_set_lights(&la, &g, 1);
+                    refused = refused + fncall1(at_lights_fn, &la) + fncall1(at_use_fn, a);
+                }
+                if (way == 3) {
+                    # A spot light in the sun's place, some 10 away, its view in the tile; first without a shadow.
+                    var spot: u8[12];
+                    k = 0;
+                    while (k < 3) {
+                        var there: f64 = f32_to(load32(&mid + k * 4));
+                        var ahead: f64 = f32_to(load32(&dir + k * 4));
+                        store32(&spot + k * 4, f32_from(there - 8.0 * ahead));
+                        k = k + 1;
+                    }
+                    SrGpuLight_spot(&spot, &dir, &white, 0x44000000, 0, 0x3F000000, 0x3F400000, &g);
+                    SrLightArrayUniforms_set_lights(&la, &g, 1);
+                    refused = refused + fncall1(at_lights_fn, &la) + fncall2(at_draw_fn, wall, &lit);
+                    sr_spot_light_matrix(&spot, &dir, 0x3F400000, 0x3F800000, 0x41A00000, &su);
+                    refused = refused + SrShadowPipeline_update_uniforms(sp, ctx, &su);
+                    refused = refused + SrShadowPipeline_update_uniforms_at(sp, ctx, 1, &su);
+                    refused = refused + SrShadowPipeline_render_tile(sp, ctx, a, 0, &ms, 1 + shaded, 0);
+                    SrShadowAtlas_set_tile_matrix(a, 0, &su);
+                    SrGpuLight_set_shadow_tile(&g, 0);
+                    SrLightArrayUniforms_set_lights(&la, &g, 1);
+                    refused = refused + fncall1(at_lights_fn, &la) + fncall1(at_use_fn, a);
+                }
+                refused = refused + fncall2(at_draw_fn, wall, &got);
+                if (way < 2) { refused = refused + fncall3(at_sun_fn, 0, 0, 0); }
+                if (way >= 2) { refused = refused + fncall1(at_use_fn, 0); }
+                var px = 0;
+                while (px < 256) {
+                    var most: f64 = at_red(&lit, px);
+                    var red: f64 = at_red(&got, px);
+                    if (most < 0.001) { bad = bad + 1; }
+                    if (shaded == 0 && red < most * 0.996) { bad = bad + 1; }
+                    if (shaded == 1 && red > most * 0.004) { bright = bright + 1; }
+                    px = px + 1;
+                }
+                way = way + 1;
+            }
+            look = look + 1;
+        }
+        fncall1(at_free_fn, wall);
+        SrMesh_drop(ctx, ms[0]);
+        SrMesh_drop(ctx, ms[1]);
+        place = place + 1;
+    }
+    assert_eq(refused, 0, "nothing refused");
+    assert_eq(bad, 0, "360 pictures without a dark pixel");
+    assert_eq(bright, 0, "and 360 without a light one, under another ramp");
+    SrShadowAtlas_drop(ctx, a);
+    SrCascadedShadowMap_drop(ctx, c);
+    assert(gs_clean() == 1, "no error");
+    return 0;
+}
+
+# Each scene: how many lights, which, and their first tiles (−1 for none).
+var _at_scenes: i64[56] = {
+    1, 0, 0, 0, 0, 0, 0,
+    1, 1, 0, 0, 7, 0, 0,
+    1, 2, 0, 0, 13, 0, 0,
+    1, 3, 0, 0, 14, 0, 0,
+    1, 4, 0, 0, 5, 0, 0,
+    3, 4, 1, 2, 0, 9, 2,
+    2, 1, 0, 0, 0, -1, 0,
+    2, 3, 1, 0, -1, 6, 0
+};
+
+# The sun (light 4) with its one shadow map, and then with a cascade in its place: the count meshes at ms, by the shadow
+# pipeline sp.
+fn at_sun_scenes(ctx, sp, ms, count) {
+    var ls = 4;
+    var tiles = 0 - 1;
+    var c = SrCascadedShadowMap_new(ctx, 1, _AT_SIDE);
+    var su: u8[128];
+    var pass: u8[80];
+    SrShadowUniforms_default(&su);
+    at_matrices(4, &su);
+    SrShadowPassUniforms_default(&pass);
+    memcpy(&pass, &su, 64);
+    store32(&pass + 64, f32_from_i64(_AT_SIDE));
+    var bad = SrShadowPipeline_update_uniforms(sp, ctx, &su);
+    bad = bad + SrShadowPipeline_render(sp, ctx, load64(load64(c)), ms, count);
+    assert_eq(bad, 0, "what the sun sees");
+    SrCascadedShadowMap_set_cascade_matrix(c, 0, &su);
+    store32(load64(c + 8) + 4, 0x447A0000);
+    var k = 0;
+    while (k < 2) {
+        test_group("cyrius: class G, the shadows of the sun on the walls of a room: each pixel (2.4.0; ADR 0002 #100)");
+        var sun: i64[3];
+        sun[0] = load64(load64(c));
+        sun[1] = 0;
+        if (k == 1) { sun[1] = c; }
+        sun[2] = &pass;
+        var dark = 0;
+        var lit = 0;
+        assert_eq(at_wrong(ctx, &ls, &tiles, 1, &sun, &dark, &lit), 0, "dark behind the boards, light everywhere else");
+        assert(dark >= 10 && lit >= 40, "enough of both");
+        k = k + 1;
+    }
+    SrCascadedShadowMap_drop(ctx, c);
+    assert(gs_clean() == 1, "no error");
+    return 0;
+}
+
+# Every scene with the pipeline of the hooks; walls_too 1 has the walls throw shadows as well, which must not fall on
+# themselves.
+fn at_scenes(ctx, walls_too) {
+    _gs_ctx = ctx;
+    var st, sp = SrShadowPipeline_new(ctx);
+    var a = SrShadowAtlas_new(ctx, 4 * _AT_SIDE, _AT_SIDE);
+    assert(is_ok(st) == 1 && a != 0, "an atlas of 4 x 4 tiles");
+    if (is_ok(st) != 1 || a == 0) { return 0; }
+    var ms: i64[12];
+    var i = 0;
+    while (i < _AT_BOARDS) {
+        ms[i] = at_board_mesh(ctx, i);
+        ms[_AT_BOARDS + i] = at_wall(ctx, i, 0);
+        i = i + 1;
+    }
+    var count = _AT_BOARDS * (1 + walls_too);
+    var s = 0;
+    while (s < 8) {
+        test_group("cyrius: class G, the shadows of lamps on the walls of a room (2.4.0): each pixel");
+        var e = &_at_scenes + s * 56;
+        var n = load64(e);
+        var bad = 0;
+        i = 0;
+        while (i < n) {
+            var first = load64(e + 32 + i * 8);
+            if (first >= 0) { bad = bad + at_cast(ctx, sp, a, load64(e + 8 + i * 8), first, &ms, count); }
+            i = i + 1;
+        }
+        assert_eq(bad, 0, "their tiles");
+        assert_eq(fncall1(at_use_fn, a), 0, "the atlas, given to the pipeline");
+        var dark = 0;
+        var lit = 0;
+        assert_eq(at_wrong(ctx, e + 8, e + 32, n, 0, &dark, &lit), 0, "dark behind the boards, light everywhere else");
+        assert(dark >= 10 && lit >= 40, "enough of both");
+        assert_eq(fncall1(at_use_fn, 0), 0, "no atlas any more");
+        # The lights still name their tiles, of an atlas that is gone, and then of one that hasn't that many.
+        _at_gone = 1;
+        assert_eq(at_wrong(ctx, e + 8, e + 32, n, 0, &dark, &lit), 0, "light everywhere without it");
+        if (s == 1) {
+            var small = SrShadowAtlas_new(ctx, 64, 32);
+            assert_eq(fncall1(at_use_fn, small), 0, "an atlas of four tiles");
+            assert_eq(at_wrong(ctx, e + 8, e + 32, n, 0, &dark, &lit), 0, "light everywhere: 7 to 12 aren't in it");
+            assert_eq(fncall1(at_use_fn, 0), 0, "that one gone too");
+            SrShadowAtlas_drop(ctx, small);
+        }
+        _at_gone = 0;
+        assert(gs_clean() == 1, "no error");
+        s = s + 1;
+    }
+    if (at_sun_fn != 0) { at_sun_scenes(ctx, sp, &ms, count); }
+    if (at_sun_fn != 0 && walls_too == 1) { at_ramp_scenes(ctx, sp); }
+    i = 0;
+    while (i < 12) {
+        SrMesh_drop(ctx, ms[i]);
+        i = i + 1;
+    }
+    SrShadowAtlas_drop(ctx, a);
+    SrShadowPipeline_drop(ctx, sp);
+    assert(gs_clean() == 1, "no error");
+    return 0;
+}
+
+# ── one tile, and the others left alone ──────────────────────────────────────────────
+
+# How many texels of the atlas a (4 × 4 tiles of 16) are not what the model says: tile tile has the depths of the
+# SrShadowMap map (16 × 16), every other tile those of the 16,384 bytes at was, which get the atlas's then.
+fn at_tile_wrong(ctx, a, tile, map, was): i64 {
+    var got = fl_alloc(16384);
+    var one: u8[1024];
+    var bad = gpu_render_target_read(ctx, load64(a), got, 16384) != 0;
+    bad = bad + (gpu_render_target_read(ctx, load64(map), &one, 1024) != 0);
+    var i = 0;
+    while (i < 4096) {
+        var x = i % 64;
+        var y = i / 64;
+        var want = load32(was + i * 4);
+        if (x / 16 + y / 16 * 4 == tile) { want = load32(&one + (y % 16 * 16 + x % 16) * 4); }
+        if (load32(got + i * 4) != want) { bad = bad + 1; }
+        i = i + 1;
+    }
+    memcpy(was, got, 16384);
+    fl_free(got);
+    return bad;
+}
+
+# A pipeline's way into a tile against its way into a map, which the other tests know: to_tile_fn(a, tile, keep) renders
+# something into a tile, to_map_fn(map, keep) the same into a map (keep: load_depth); each 0, or an error. The same
+# depths, bit for bit, in that tile and nothing in any other; cleared first, or not; and no tile that isn't there.
+fn at_tile_scenes(ctx, to_tile_fn, to_map_fn) {
+    test_group("cyrius: class G, a tile of an atlas has what a map would have, and the others what they had (2.4.0)");
+    var a = SrShadowAtlas_new(ctx, 64, 16);
+    var map = SrShadowMap_new(ctx, 16);
+    var was = fl_alloc(16384);
+    memset(was, 0, 16384);
+    var order: i64[4];
+    order[0] = 6;
+    order[1] = 0;
+    order[2] = 15;
+    order[3] = 6;
+    var bad = 0;
+    var i = 0;
+    while (i < 4) {
+        bad = bad + (fncall2(to_map_fn, map, 0) != 0) + (fncall3(to_tile_fn, a, order[i], 0) != 0);
+        bad = bad + at_tile_wrong(ctx, a, order[i], map, was);
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "tiles 6, 0 and 15, and 6 once more");
+    var some = 0;
+    i = 0;
+    while (i < 256) {
+        if ((load32(was + i % 16 * 4 + i / 16 * 256) & 0xFFFFFFFF) != 0x3F800000) { some = some + 1; }
+        i = i + 1;
+    }
+    assert(some > 8 && some < 248, "there is something in tile 0, and not everywhere");
+    # Kept: depths that are nearer than anything stay, so a tile that is all 0 is as it was, and a cleared one isn't.
+    assert_eq(fncall3(to_tile_fn, a, 5, 1), 0, "into a tile nobody has cleared (all 0), kept");
+    var got = fl_alloc(16384);
+    gpu_render_target_read(ctx, load64(a), got, 16384);
+    assert_eq(memeq(got, was, 16384), 1, "nothing is nearer than that");
+    fl_free(got);
+    assert_eq(fncall3(to_tile_fn, a, 16, 0), SR_ERR_OTHER, "tile 16 of 16 refused");
+    assert_eq(fncall3(to_tile_fn, a, 0 - 1, 0), SR_ERR_OTHER, "tile -1 refused");
+    SrShadowAtlas_drop(ctx, a);
+    var big = SrShadowAtlas_new(ctx, 64, 100);
+    assert_eq(fncall3(to_tile_fn, big, 0, 0), SR_ERR_OTHER, "a tile larger than its atlas refused");
+    SrShadowAtlas_drop(ctx, big);
+    SrShadowMap_drop(ctx, map);
+    fl_free(was);
+    assert(gs_clean() == 1, "no error");
+    return 0;
+}

@@ -24,8 +24,9 @@ status: `docs/development/state.md`. The port's working notes: `docs/development
 **Layout.**
 - The **repository root is the Cyrius project**: `cyrius.cyml`, `src/`, `tests/`, and `shaders/` (Rust's WGSL,
   each embedded by `[embed]`; M6: verbatim but for the colour grading in `postprocess.wgsl`, the GGX term of the two PBR
-  shaders and `pbr.wgsl`'s shadow cascades, ADR 0002 #91, #92, #94; and `model.wgsl`, `hair.wgsl` and `prefilter.wgsl`,
-  soorat's own, #90, #95, #97. What several shaders share is one text in each: `gen_layout.py --check` compares it).
+  shaders and what `pbr.wgsl` takes shadows from, ADR 0002 #91, #92, #94, #99, #100; and `model.wgsl`, `hair.wgsl`,
+  `prefilter.wgsl` and `clear_depth.wgsl`, soorat's own, #90, #95, #97, #99. What several shaders share is one text in
+  each: `gen_layout.py --check` compares it).
 - **`rust-old/` is the frozen Rust 1.2.0 source: the functionality reference, not the oracle** (ADR 0003).
   - It says *what* to port: the surface, the behaviour, the tests. **Never edit it**, and **never delete it until the
     port is finished.**

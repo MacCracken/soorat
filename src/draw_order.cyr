@@ -1,0 +1,38 @@
+# draw_order.cyr — in which order to draw (Cyrius only, 2.4.0; ADR 0002 #101). Rust 1.2.0 draws in the order it is
+# given.
+#
+# What is solid goes first, the nearest first: a pixel that something nearer has already filled isn't shaded again, and
+# shading is most of what a frame costs. What is blended goes after it, the farthest first, as it must. Materials don't
+# count: to change one costs the processor less than a microsecond, one surface more on a full screen the card
+# milliseconds.
+
+# The most things sr_draw_order puts in order: 2^29.
+const SR_DRAW_ORDER_MOST = 0x20000000;
+
+# Writes the order in which to draw count things into order (count words of 8 bytes, each then a number from 0 to
+# count − 1): those that aren't blended, by rising depth, then those that are, by falling depth, each as they were where
+# depths are the same. depths are count f32: how far away each is, by any measure that grows with the distance from the
+# camera, that of its middle for instance; one that is no number counts as farthest. blended is count bytes, 1 for what
+# is blended, or 0 when nothing is. 1, or 0 with order as it was for a count out of range. It needs no memory of its
+# own.
+fn sr_draw_order(depths, blended, count, order): i64 {
+    if (count < 0 || count > SR_DRAW_ORDER_MOST) { return 0; }
+    var i = 0;
+    while (i < count) {
+        var b = load32(depths + i * 4) & 0xFFFFFFFF;
+        if ((b & 0x7FFFFFFF) > 0x7F800000) { b = 0x7FFFFFFF; }
+        var k = _sr_f32_ord(b) + 0x80000000;                           # 0 to 2^32 − 1
+        var after = 0;
+        if (blended != 0) { after = load8(blended + i) == 1; }
+        if (after == 1) { k = 0xFFFFFFFF - k; }
+        store64(order + i * 8, (after << 61) | (k << 29) | i);
+        i = i + 1;
+    }
+    _sr_sort_i64(order, count);
+    i = 0;
+    while (i < count) {
+        store64(order + i * 8, load64(order + i * 8) & (SR_DRAW_ORDER_MOST - 1));
+        i = i + 1;
+    }
+    return 1;
+}

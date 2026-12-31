@@ -36,6 +36,7 @@ SR_WGSL_PBR_SKINNED = "shaders/pbr_skinned.wgsl"
 SR_WGSL_MODEL = "shaders/model.wgsl"
 SR_WGSL_HAIR = "shaders/hair.wgsl"
 SR_WGSL_PREFILTER = "shaders/prefilter.wgsl"
+SR_WGSL_CLEAR_DEPTH = "shaders/clear_depth.wgsl"
 
 # stdlib leaves, vendored into lib/ by `cyrius deps` and prepended to every compile:
 #   math / ganita — f64_sqrt and the f32 tier (f32_to / f32_from, ganita_f32_*), port plan §9.1
@@ -198,6 +199,8 @@ modules = [
     "src/terrain.cyr",
     "src/animation.cyr",
     "src/shadow_math.cyr",
+    "src/shadow_tiles.cyr",
+    "src/draw_order.cyr",
     "src/env_cpu.cyr",
     "src/pbr_material.cyr",
     "src/mesh_uniforms.cyr",
@@ -237,6 +240,8 @@ modules = [
     "src/terrain.cyr",
     "src/animation.cyr",
     "src/shadow_math.cyr",
+    "src/shadow_tiles.cyr",
+    "src/draw_order.cyr",
     "src/env_cpu.cyr",
     "src/pbr_material.cyr",
     "src/mesh_uniforms.cyr",
@@ -278,6 +283,8 @@ modules = [
     "src/terrain.cyr",
     "src/animation.cyr",
     "src/shadow_math.cyr",
+    "src/shadow_tiles.cyr",
+    "src/draw_order.cyr",
     "src/env_cpu.cyr",
     "src/pbr_material.cyr",
     "src/mesh_uniforms.cyr",
@@ -319,6 +326,8 @@ modules = [
     "src/terrain.cyr",
     "src/animation.cyr",
     "src/shadow_math.cyr",
+    "src/shadow_tiles.cyr",
+    "src/draw_order.cyr",
     "src/env_cpu.cyr",
     "src/pbr_material.cyr",
     "src/mesh_uniforms.cyr",
@@ -360,6 +369,8 @@ modules = [
     "src/terrain.cyr",
     "src/animation.cyr",
     "src/shadow_math.cyr",
+    "src/shadow_tiles.cyr",
+    "src/draw_order.cyr",
     "src/env_cpu.cyr",
     "src/pbr_material.cyr",
     "src/mesh_uniforms.cyr",
@@ -401,6 +412,8 @@ modules = [
     "src/terrain.cyr",
     "src/animation.cyr",
     "src/shadow_math.cyr",
+    "src/shadow_tiles.cyr",
+    "src/draw_order.cyr",
     "src/env_cpu.cyr",
     "src/pbr_material.cyr",
     "src/mesh_uniforms.cyr",
@@ -443,6 +456,8 @@ modules = [
     "src/terrain.cyr",
     "src/animation.cyr",
     "src/shadow_math.cyr",
+    "src/shadow_tiles.cyr",
+    "src/draw_order.cyr",
     "src/env_cpu.cyr",
     "src/pbr_material.cyr",
     "src/mesh_uniforms.cyr",
@@ -483,6 +498,8 @@ modules = [
     "src/terrain.cyr",
     "src/animation.cyr",
     "src/shadow_math.cyr",
+    "src/shadow_tiles.cyr",
+    "src/draw_order.cyr",
     "src/env_cpu.cyr",
     "src/pbr_material.cyr",
     "src/mesh_uniforms.cyr",
@@ -524,6 +541,8 @@ modules = [
     "src/terrain.cyr",
     "src/animation.cyr",
     "src/shadow_math.cyr",
+    "src/shadow_tiles.cyr",
+    "src/draw_order.cyr",
     "src/env_cpu.cyr",
     "src/pbr_material.cyr",
     "src/mesh_uniforms.cyr",
@@ -565,6 +584,8 @@ modules = [
     "src/terrain.cyr",
     "src/animation.cyr",
     "src/shadow_math.cyr",
+    "src/shadow_tiles.cyr",
+    "src/draw_order.cyr",
     "src/env_cpu.cyr",
     "src/pbr_material.cyr",
     "src/mesh_uniforms.cyr",
@@ -586,6 +607,7 @@ modules = [
     "src/line_pipeline.cyr",
     "src/shadow.cyr",
     "src/model_pipeline.cyr",
+    "src/prepass.cyr",
     "src/hair.cyr",
     "src/environment.cyr",
     "src/hdr.cyr",
@@ -601,7 +623,7 @@ modules = [
 embed = [
     "SR_WGSL_SPRITE", "SR_WGSL_LINE", "SR_WGSL_PBR", "SR_WGSL_SHADOW", "SR_WGSL_BLOOM", "SR_WGSL_POSTPROCESS", "SR_WGSL_SSAO",
     "SR_WGSL_GPU_PARTICLES", "SR_WGSL_MODEL", "SR_WGSL_HAIR",
-    "SR_WGSL_PREFILTER",
+    "SR_WGSL_PREFILTER", "SR_WGSL_CLEAR_DEPTH",
 ]
 
 # `ranga` (ADR 0002 #66): the gpu profile plus Texture::from_pixel_buffer, which src/texture_ranga.cyr includes ranga for.
@@ -629,6 +651,8 @@ modules = [
     "src/terrain.cyr",
     "src/animation.cyr",
     "src/shadow_math.cyr",
+    "src/shadow_tiles.cyr",
+    "src/draw_order.cyr",
     "src/env_cpu.cyr",
     "src/pbr_material.cyr",
     "src/mesh_uniforms.cyr",
@@ -651,6 +675,7 @@ modules = [
     "src/line_pipeline.cyr",
     "src/shadow.cyr",
     "src/model_pipeline.cyr",
+    "src/prepass.cyr",
     "src/hair.cyr",
     "src/environment.cyr",
     "src/hdr.cyr",
@@ -666,7 +691,7 @@ modules = [
 embed = [
     "SR_WGSL_SPRITE", "SR_WGSL_LINE", "SR_WGSL_PBR", "SR_WGSL_SHADOW", "SR_WGSL_BLOOM", "SR_WGSL_POSTPROCESS", "SR_WGSL_SSAO",
     "SR_WGSL_GPU_PARTICLES", "SR_WGSL_MODEL", "SR_WGSL_HAIR",
-    "SR_WGSL_PREFILTER",
+    "SR_WGSL_PREFILTER", "SR_WGSL_CLEAR_DEPTH",
 ]
 
 # `gpu-optics` (M6, the maintainer's call 2026-12-03: a function needing two optional features lives in a combined
@@ -695,6 +720,8 @@ modules = [
     "src/terrain.cyr",
     "src/animation.cyr",
     "src/shadow_math.cyr",
+    "src/shadow_tiles.cyr",
+    "src/draw_order.cyr",
     "src/env_cpu.cyr",
     "src/pbr_material.cyr",
     "src/mesh_uniforms.cyr",
@@ -716,6 +743,7 @@ modules = [
     "src/line_pipeline.cyr",
     "src/shadow.cyr",
     "src/model_pipeline.cyr",
+    "src/prepass.cyr",
     "src/hair.cyr",
     "src/environment.cyr",
     "src/hdr.cyr",
@@ -734,7 +762,7 @@ modules = [
 embed = [
     "SR_WGSL_SPRITE", "SR_WGSL_LINE", "SR_WGSL_PBR", "SR_WGSL_SHADOW", "SR_WGSL_BLOOM", "SR_WGSL_POSTPROCESS", "SR_WGSL_SSAO",
     "SR_WGSL_GPU_PARTICLES", "SR_WGSL_MODEL", "SR_WGSL_HAIR",
-    "SR_WGSL_PREFILTER",
+    "SR_WGSL_PREFILTER", "SR_WGSL_CLEAR_DEPTH",
 ]
 
 # `gpu-gltf` (M6, as `gpu-optics`): the `gpu` profile plus the `gltf` modules and Model / load_model's bridge; a
@@ -763,6 +791,8 @@ modules = [
     "src/terrain.cyr",
     "src/animation.cyr",
     "src/shadow_math.cyr",
+    "src/shadow_tiles.cyr",
+    "src/draw_order.cyr",
     "src/env_cpu.cyr",
     "src/pbr_material.cyr",
     "src/mesh_uniforms.cyr",
@@ -784,6 +814,7 @@ modules = [
     "src/line_pipeline.cyr",
     "src/shadow.cyr",
     "src/model_pipeline.cyr",
+    "src/prepass.cyr",
     "src/hair.cyr",
     "src/environment.cyr",
     "src/hdr.cyr",
@@ -803,7 +834,7 @@ modules = [
 embed = [
     "SR_WGSL_SPRITE", "SR_WGSL_LINE", "SR_WGSL_PBR", "SR_WGSL_SHADOW", "SR_WGSL_BLOOM", "SR_WGSL_POSTPROCESS", "SR_WGSL_SSAO",
     "SR_WGSL_GPU_PARTICLES", "SR_WGSL_MODEL", "SR_WGSL_HAIR",
-    "SR_WGSL_PREFILTER",
+    "SR_WGSL_PREFILTER", "SR_WGSL_CLEAR_DEPTH",
 ]
 
 # `screenshot` (M8 part e; ADR 0003 #7's M8 decision, probes P33 and P35): the `gpu` profile plus the six selah-typed
@@ -833,6 +864,8 @@ modules = [
     "src/terrain.cyr",
     "src/animation.cyr",
     "src/shadow_math.cyr",
+    "src/shadow_tiles.cyr",
+    "src/draw_order.cyr",
     "src/env_cpu.cyr",
     "src/pbr_material.cyr",
     "src/mesh_uniforms.cyr",
@@ -854,6 +887,7 @@ modules = [
     "src/line_pipeline.cyr",
     "src/shadow.cyr",
     "src/model_pipeline.cyr",
+    "src/prepass.cyr",
     "src/hair.cyr",
     "src/environment.cyr",
     "src/hdr.cyr",
@@ -870,7 +904,7 @@ modules = [
 embed = [
     "SR_WGSL_SPRITE", "SR_WGSL_LINE", "SR_WGSL_PBR", "SR_WGSL_SHADOW", "SR_WGSL_BLOOM", "SR_WGSL_POSTPROCESS", "SR_WGSL_SSAO",
     "SR_WGSL_GPU_PARTICLES", "SR_WGSL_MODEL", "SR_WGSL_HAIR",
-    "SR_WGSL_PREFILTER",
+    "SR_WGSL_PREFILTER", "SR_WGSL_CLEAR_DEPTH",
 ]
 
 # `drm` (M9 part b; ADR 0002 #85, probe P36): the core plus drm.rs, src/drm.cyr, which includes agnodrm 1.9.0's
@@ -900,6 +934,8 @@ modules = [
     "src/terrain.cyr",
     "src/animation.cyr",
     "src/shadow_math.cyr",
+    "src/shadow_tiles.cyr",
+    "src/draw_order.cyr",
     "src/env_cpu.cyr",
     "src/pbr_material.cyr",
     "src/mesh_uniforms.cyr",

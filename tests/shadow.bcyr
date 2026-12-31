@@ -66,6 +66,18 @@ fn main(): i64 {
     }
     bench_batch_stop(b4, 100000);
     bench_report(b4);
+
+    var b5 = bench_new("shadow/spot_light_matrix");
+    var cone = 0x3F19999A;                         # 0.6 radians, from 0.1 to 25 away
+    bench_batch_start(b5);
+    i = 0;
+    while (i < 100000) {
+        sr_spot_light_matrix(p, d, cone, 0x3DCCCCCD, 0x41C80000, out);
+        _sink = load32(out);
+        i = i + 1;
+    }
+    bench_batch_stop(b5, 100000);
+    bench_report(b5);
     return 0;
 }
 

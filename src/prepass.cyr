@@ -1,0 +1,89 @@
+# prepass.cyr — draws the model pipeline's draws so that only what is seen is shaded (Cyrius only, 2.4.0; ADR 0002
+# #101): first how far away everything solid is, then the colours of what lies just there. Rust 1.2.0 has none of it.
+#
+# **OPTIONAL**: the `[lib.gpu]` profile (ADR 0002 #63), after src/model_pipeline.cyr, on mabda's @public API. The shader
+# is shaders/model.wgsl, its fs_solid and fs_cut.
+#
+# **When to use it.** Where light is dear (many lamps, each with a shadow) and things cover each other in ways that no
+# order gets right: a room full of furniture, a tree. All triangles go through the card twice for it. Where
+# SrModelPipeline_sort puts things right that alone is cheaper; both together do no harm. The picture is the same but
+# for one thing: of two solid surfaces in exactly the same place the later one is seen, and otherwise the earlier one.
+
+# The render pipelines for the depths of what is solid, for those of what a picture cuts out, and for the colours
+# (eight each, by bent + 2 · two-sided + 4 · mirrored, as the model pipeline's), and the SrModelPipeline whose draws it
+# takes.
+struct SrPrepass {
+    solid_0; solid_1; solid_2; solid_3; solid_4; solid_5; solid_6; solid_7; cut_0; cut_1; cut_2; cut_3; cut_4; cut_5;
+    cut_6; cut_7; color_0; color_1; color_2; color_3; color_4; color_5; color_6; color_7; model;
+}
+
+# Releases what q holds that is not 0, then q (q may be 0). The model pipeline is the caller's.
+fn SrPrepass_drop(ctx, q) {
+    if (q == 0) { return 0; }
+    var k = 0;
+    while (k < offsetof(SrPrepass, model)) {
+        if (load64(q + k) != 0) { gpu_render_pipeline_release(ctx, load64(q + k)); }
+        k = k + 8;
+    }
+    fl_free(q);
+    return 0;
+}
+
+# Pipelines that draw the draws of the model pipeline p, which has to outlive them, depths first, into targets of p's
+# format and samples: Ok(an SrPrepass, freed with SrPrepass_drop), Err(SR_ERR_SHADER) when the shader module is refused,
+# or Err(SR_ERR_PIPELINE) when a pipeline is, or memory runs out.
+fn SrPrepass_new(ctx, p): Result {
+    _sr_debug("soorat::prepass: creating pipelines");
+    var q = fl_alloc(sizeof(SrPrepass));
+    if (q == 0) { return Err(SR_ERR_PIPELINE); }
+    memset(q, 0, sizeof(SrPrepass));
+    store64(q + offsetof(SrPrepass, model), p);
+    var m = gpu_shader_module_create(ctx, SR_WGSL_MODEL(), SR_WGSL_MODEL_len());
+    if (m == 0) {
+        SrPrepass_drop(ctx, q);
+        return Err(SR_ERR_SHADER);
+    }
+    var ok = _sr_mo_colors(ctx, p, m, "fs_solid", GPU_COMPARE_LESS, 0, q);
+    if (ok == 1) { ok = _sr_mo_colors(ctx, p, m, "fs_cut", GPU_COMPARE_LESS, 0, q + offsetof(SrPrepass, cut_0)); }
+    if (ok == 1) {
+        var to = q + offsetof(SrPrepass, color_0);
+        ok = _sr_mo_colors(ctx, p, m, "fs_main", GPU_COMPARE_EQUAL, GPU_WRITE_ALL, to);
+    }
+    gpu_shader_module_release(ctx, m);
+    if (ok == 0) {
+        SrPrepass_drop(ctx, q);
+        return Err(SR_ERR_PIPELINE);
+    }
+    return Ok(q);
+}
+
+# Draws the count SrModelDraw at draws, in one pass on params (an SrModelPassParams), as SrModelPipeline_draw does, but
+# the depths of all that isn't blended first: 0, or SR_ERR_OTHER. What is blended has to go last, the farthest first
+# (SrModelPipeline_sort).
+fn SrPrepass_draw(q, ctx, params, draws, count): i64 {
+    _sr_debug("soorat::prepass: drawing models, depths first");
+    var p = load64(q + offsetof(SrPrepass, model));
+    var pass = _sr_mo_begin(p, ctx, params);
+    if (pass == 0) { return SR_ERR_OTHER; }
+    var last: u8[24];
+    memset(&last, 0, 24);
+    var bad = 0;
+    var i = 0;
+    while (i < 2 * count && bad == 0) {
+        var d = draws + i % count * sizeof(SrModelDraw);
+        var m = load64(d + 8);
+        if (m == 0) {
+            bad = 1;
+        } elif (i >= count) {
+            var colors = q + offsetof(SrPrepass, color_0);
+            if (load64(m + 40) == 1) { colors = p; }
+            bad = _sr_mo_one(p, ctx, pass, d, colors, &last);
+        } elif (load64(m + 40) == 0) {
+            bad = _sr_mo_one(p, ctx, pass, d, q + load64(m + 24) * offsetof(SrPrepass, cut_0), &last);
+        }
+        i = i + 1;
+    }
+    if (gpu_render_pass_end(ctx, pass) != 0) { bad = 1; }
+    if (bad != 0) { return SR_ERR_OTHER; }
+    return 0;
+}

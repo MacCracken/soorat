@@ -36,8 +36,10 @@
 # is room for, and how many hairs and points each it has now.
 struct SrHair { rows; look; bind_group; room; hairs; points; }
 
-# The bytes of an SrHairLook that say how the hair looks, before those that say how much there is of it.
+# The bytes of an SrHairLook that say how the hair looks, before those that say how much there is of it; and where the
+# last word of the look is, behind those.
 const _SR_HA_LOOK = 52;
+const _SR_HA_FIBER = 60;
 
 # Releases the hair h (h may be 0).
 fn SrHair_drop(ctx, h) {
@@ -57,6 +59,11 @@ fn SrHair_drop(ctx, h) {
 #   number. Without that a head looks as if it were in one piece;
 # - shine_color, shine and hardness: the shine's colour, how strong it is (1 is all of the light where it is brightest)
 #   and how narrow, above 0: from about 20 to 100;
+# - fiber: 0, or, for the light of single hairs in place of that shine (2.4.0; ADR 0002 #102), how wide one spreads it,
+#   in radians: real hair 0.09 to 0.17. shine is then the share of the light that takes this way (0 to 1), the rest
+#   being Kajiya and Kay's colour, which stands for light that went from hair to hair; shine_color tints the first,
+#   white shine; and a colour is what is left of white light that went through the middle of a hair, so it can be
+#   lighter than for the other. The sky shines on such hair as well, by the prefiltered map of the image-based lighting;
 # - fade: how fast light fades within the hair, for each metre: to 1/e in 1/fade metres. 0 and it doesn't.
 # Its hairs and points are soorat's own, whatever is in them. Ok(an SrHair, freed with SrHair_drop), or
 # Err(SR_ERR_OTHER) for a room below one point or past what the card binds (128 MiB: 8 million points), or when memory
@@ -73,6 +80,7 @@ fn SrHair_new(p, ctx, look, hairs, points): Result {
     var u: u8[64];
     memset(&u, 0, 64);
     memcpy(&u, look, _SR_HA_LOOK);
+    store32(&u + _SR_HA_FIBER, load32(look + _SR_HA_FIBER));
     store64(h + 8, _sr_uniform_buffer(ctx, &u, 64));
     var g = 0;
     if (load64(h) != 0 && load64(h + 8) != 0) {
@@ -114,7 +122,12 @@ fn SrHair_update(h, ctx, rows, hairs, points): i64 {
 
 # Has h look as the SrHairLook at look (SrHair_new): 0, or SR_ERR_OTHER with h as it was.
 fn SrHair_update_look(h, ctx, look): i64 {
-    if (gpu_buffer_write(ctx, load64(h + 8), 0, look, _SR_HA_LOOK) != 0) { return SR_ERR_OTHER; }
+    var u: u8[64];
+    memcpy(&u, look, _SR_HA_LOOK);
+    store32(&u + _SR_HA_LOOK, load64(h + 32));
+    store32(&u + _SR_HA_LOOK + 4, load64(h + 40));
+    store32(&u + _SR_HA_FIBER, load32(look + _SR_HA_FIBER));
+    if (gpu_buffer_write(ctx, load64(h + 8), 0, &u, 64) != 0) { return SR_ERR_OTHER; }
     return 0;
 }
 
@@ -125,12 +138,12 @@ fn SrHair_update_look(h, ctx, look): i64 {
 struct SrHairDraw { hair; slot; }
 
 # The render pipelines for how far away the hair is, for its colours and for shadows, the bind group layouts, the
-# uniform buffers, group 0's bind groups for the two passes, the pass descriptor, how many samples a pixel has, and the
-# cascades' two words (src/mesh_pipeline.cyr).
+# uniform buffers, group 0's bind groups for the two passes, the pass descriptor, how many samples a pixel has, and what
+# it takes shadows from (src/mesh_pipeline.cyr).
 struct SrHairPipeline {
     depth; color; cast; uniform_layout; hair_layout; shadow_layout; ibl_layout; caster_layout;
     camera_buffer; light_buffer; shadow_buffer; caster_buffer; uniform_bind_group; caster_bind_group; pass_desc;
-    samples; cascade_buffer; no_cascade;
+    samples; sources: SrShadowSources;
 }
 
 # A slot of the cameras' (hair.wgsl's HairCameraUniforms) and one of the casters' (HairCasterUniforms), in bytes.
@@ -160,7 +173,7 @@ fn SrHairPipeline_drop(ctx, p) {
         k = k + 8;
     }
     gpu_pass_desc_free(load64(p + offsetof(SrHairPipeline, pass_desc)));
-    _sr_cas_drop(ctx, p + offsetof(SrHairPipeline, cascade_buffer));
+    _sr_src_drop(ctx, p + offsetof(SrHairPipeline, sources));
     fl_free(p);
     return 0;
 }
@@ -180,7 +193,7 @@ fn _sr_ha_layouts(ctx, p): i64 {
         gpu_bgl_uniform(l[0], 0, vf, 1, _SR_HA_CAMERA);                 # camera: a slot
         gpu_bgl_uniform(l[0], 1, GPU_STAGE_FRAGMENT, 0, 0);             # lights
         gpu_bgl_uniform(l[0], 2, GPU_STAGE_FRAGMENT, 0, 0);             # shadow pass
-        _sr_cas_layout(l[0], 4);
+        _sr_src_layout(l[0], 4);
         gpu_bgl_storage(l[1], 0, GPU_STAGE_VERTEX, 1, 0, 0);            # the rows
         gpu_bgl_uniform(l[1], 1, vf, 0, 64);                            # the look
         gpu_bgl_texture(l[2], 0, GPU_STAGE_FRAGMENT, GPU_SAMPLE_DEPTH, GPU_VIEW_2D, 0);
@@ -249,16 +262,15 @@ fn _sr_ha_build(ctx, p, m, fmt): i64 {
     return 1;
 }
 
-# p's group 0 for the colour pass, of its uniform buffers and the cascades c (an SrCascadedShadowMap, or 0 for none),
-# or 0.
-fn _sr_ha_group(ctx, p, c): i64 {
+# p's group 0 for the colour pass, of its uniform buffers and what it takes shadows from, or 0.
+fn _sr_ha_group(ctx, p): i64 {
     var at = p + offsetof(SrHairPipeline, camera_buffer);
     var g = gpu_bind_group_new(load64(p + offsetof(SrHairPipeline, uniform_layout)));
     if (g == 0) { return 0; }
     gpu_bg_buffer(g, 0, load64(at), 0, _SR_HA_CAMERA);
     gpu_bg_buffer(g, 1, load64(at + 8), 0, 0);
     gpu_bg_buffer(g, 2, load64(at + 16), 0, 0);
-    return _sr_group_create(ctx, _sr_cas_entries(g, 4, p + offsetof(SrHairPipeline, cascade_buffer), c));
+    return _sr_group_create(ctx, _sr_src_entries(g, 4, p + offsetof(SrHairPipeline, sources)));
 }
 
 # Creates p's uniform buffers (no picture and no size in any slot: a hair in one that isn't written has no pixels),
@@ -272,14 +284,14 @@ fn _sr_ha_uniforms(ctx, p): i64 {
     store64(at + 16, _sr_uniform_buffer(ctx, SrShadowPassUniforms_default(&b), 80));
     memset(&b, 0, 544);
     store64(at + 24, _sr_slot_buffer(ctx, &b, _SR_HA_CASTER));
-    var ok = _sr_cas_new(ctx, p + offsetof(SrHairPipeline, cascade_buffer));
+    var ok = _sr_src_new(ctx, p + offsetof(SrHairPipeline, sources));
     var i = 0;
     while (i < 4) {
         if (load64(at + i * 8) == 0) { ok = 0; }
         i = i + 1;
     }
     if (ok == 0) { return 0; }
-    store64(p + offsetof(SrHairPipeline, uniform_bind_group), _sr_ha_group(ctx, p, 0));
+    store64(p + offsetof(SrHairPipeline, uniform_bind_group), _sr_ha_group(ctx, p));
     var c = gpu_bind_group_new(load64(p + offsetof(SrHairPipeline, caster_layout)));
     if (c == 0) { return 0; }
     gpu_bg_buffer(c, 0, load64(at + 24), 0, _SR_HA_CASTER);
@@ -321,7 +333,7 @@ fn SrHairPipeline_new(ctx, surface_format, samples): Result {
 }
 
 # The layout of the image-based lighting's bind group (group 3), for SrIblBindGroup_new: as the model pipeline's, whose
-# groups fit too. Hair takes the irradiance map alone from it.
+# groups fit too. Hair takes the irradiance map from it, and with a fiber the prefiltered one.
 #must_use
 fn SrHairPipeline_ibl_bind_group_layout(p): i64 {
     return load64(p + offsetof(SrHairPipeline, ibl_layout));
@@ -412,7 +424,14 @@ fn SrHairPipeline_update_shadow_pass(p, ctx, shadow): i64 {
 # again when c is 0: as SrMeshPipeline_update_cascades. 0, or SR_ERR_OTHER with p as it was.
 fn SrHairPipeline_update_cascades(p, ctx, c): i64 {
     var group = p + offsetof(SrHairPipeline, uniform_bind_group);
-    return _sr_cas_use(ctx, p + offsetof(SrHairPipeline, cascade_buffer), group, _sr_ha_group(ctx, p, c), c);
+    return _sr_src_cascades(ctx, p, p + offsetof(SrHairPipeline, sources), group, &_sr_ha_group, c);
+}
+
+# Has p's hair take the shadows of those lights that have a tile from the atlas a (an SrShadowAtlas), or no light's when
+# a is 0: as SrMeshPipeline_update_atlas, but fading as the first light's does. 0, or SR_ERR_OTHER with p as it was.
+fn SrHairPipeline_update_atlas(p, ctx, a): i64 {
+    var group = p + offsetof(SrHairPipeline, uniform_bind_group);
+    return _sr_src_atlas(ctx, p, p + offsetof(SrHairPipeline, sources), group, &_sr_ha_group, a);
 }
 
 # ── drawing ──────────────────────────────────────────────────────────────────────────
@@ -477,22 +496,44 @@ fn SrHairPipeline_draw(p, ctx, params, draws, count): i64 {
 # The map is cleared to 1 first, or kept when load_depth is 1, as after the meshes' shadows. 0, or SR_ERR_OTHER.
 fn SrHairPipeline_render_shadows(p, ctx, shadow_map, draws, count, load_depth): i64 {
     _sr_debug("soorat::hair: rendering shadow pass");
+    if (_sr_ha_sizes(p, ctx, load64(shadow_map + 16), draws, count) != 0) { return SR_ERR_OTHER; }
+    var pass = _sr_shp_begin(load64(p + offsetof(SrHairPipeline, pass_desc)), ctx, shadow_map, load_depth);
+    return _sr_ha_cast(p, ctx, pass, draws, count);
+}
+
+# SrHairPipeline_render_shadows into the tile tile of the atlas a (an SrShadowAtlas) alone, as
+# SrModelPipeline_render_shadows_tile: load_depth 0 clears just the tile first, 1 keeps what is in it, as after the
+# meshes' shadows. 0, or SR_ERR_OTHER, for a tile out of range too.
+fn SrHairPipeline_render_shadows_tile(p, ctx, a, tile, draws, count, load_depth): i64 {
+    _sr_debug("soorat::hair: rendering a tile of a shadow atlas");
+    if (_sr_ha_sizes(p, ctx, load64(a + 24), draws, count) != 0) { return SR_ERR_OTHER; }
+    var pass = _sr_shp_begin_tile(load64(p + offsetof(SrHairPipeline, pass_desc)), ctx, a, tile, load_depth);
+    return _sr_ha_cast(p, ctx, pass, draws, count);
+}
+
+# Writes the side of what the count SrHairDraw at draws cast into, side texels, into their casters' slots: 0, or 1 for a
+# slot out of range or a refused write.
+fn _sr_ha_sizes(p, ctx, side, draws, count): i64 {
     var size: u8[8];
-    store32(&size, f32_from_i64(load64(shadow_map + 16)));
+    store32(&size, f32_from_i64(side));
     store32(&size + 4, load32(&size));
     var bad = 0;
     var i = 0;
     while (i < count && bad == 0) {
         var slot = load64(draws + i * sizeof(SrHairDraw) + 8);
-        if (slot < 0 || slot >= SR_DRAW_SLOTS) { return SR_ERR_OTHER; }
+        if (slot < 0 || slot >= SR_DRAW_SLOTS) { return 1; }
         var ub = load64(p + offsetof(SrHairPipeline, caster_buffer));
         if (gpu_buffer_write(ctx, ub, slot * SR_DRAW_SLOT_STRIDE + 128, &size, 8) != 0) { bad = 1; }
         i = i + 1;
     }
-    if (bad == 1) { return SR_ERR_OTHER; }
-    var pass = _sr_shp_begin(load64(p + offsetof(SrHairPipeline, pass_desc)), ctx, shadow_map, load_depth);
+    return bad;
+}
+
+# Draws the count SrHairDraw at draws as casters in pass (0: it was refused) and ends it: 0, or SR_ERR_OTHER.
+fn _sr_ha_cast(p, ctx, pass, draws, count): i64 {
     if (pass == 0) { return SR_ERR_OTHER; }
-    i = 0;
+    var bad = 0;
+    var i = 0;
     while (i < count && bad == 0) {
         bad = _sr_ha_record(p, ctx, pass, draws + i * sizeof(SrHairDraw), 1);
         i = i + 1;
