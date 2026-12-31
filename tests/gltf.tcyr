@@ -2,9 +2,9 @@
 # src/gltf.cyr and src/gltf_check.cyr: the glTF 2.0 specification's verdicts (Part 0e, ADR 0002 #62: an invalid asset
 # is refused, a valid one loads), exact JSON numbers, the JSON text's rules, what the loaders can't read, repeated keys
 # and nesting, the CUBICSPLINE tangents the loader keeps (#13), images, materials, the readers (exact flat normals,
-# normalized integers, COLOR_0, data URL images, a clip's duration, an integer read as its binary64) and memory. The
-# fixtures are the golden corpus's (tests/golden/gltf/: the recorded ones and scripts/oracle/gen_gltf.py's spec_*);
-# tests/parity.tcyr replays their rows.
+# normalized integers, COLOR_0, data URL images, a clip's duration, an integer read as its binary64), memory, and the
+# check's steps on files that name the same thing again and again. The fixtures are the golden corpus's
+# (tests/golden/gltf/: the recorded ones and scripts/oracle/gen_gltf.py's spec_*); tests/parity.tcyr replays their rows.
 
 include "tests/lib.cyr"
 include "src/gltf.cyr"
@@ -255,6 +255,231 @@ fn t_chain(d, n, cyc): i64 {
     }
     memcpy(p, "{}]}", 4);
     return p + 4 - d;
+}
+
+# ── files that name the same thing again and again ──
+
+# Copies the C string s to p: the address after it.
+fn t_put(p, s): i64 {
+    memcpy(p, s, strlen(s));
+    return p + strlen(s);
+}
+
+# Writes at p the C string s n times, with commas between: the address after them.
+fn t_times(p, s, n): i64 {
+    var i = 0;
+    while (i < n) {
+        if (i > 0) { p = t_put(p, ","); }
+        p = t_put(p, s);
+        i = i + 1;
+    }
+    return p;
+}
+
+# The same with a number between the C strings a and b, from k up.
+fn t_count(p, a, k, b, n): i64 {
+    var i = 0;
+    while (i < n) {
+        if (i > 0) { p = t_put(p, ","); }
+        p = t_put(t_digits(t_put(p, a), k + i), b);
+        i = i + 1;
+    }
+    return p;
+}
+
+# Writes a GLB of one of twelve shapes into BUF, in each of which k short pieces of JSON name something again: its
+# length. The accessors are zeros but for 4 and 8 (1, 1, 1, 1), 5 (0 to 255) and 9 on (each vertex four other joints).
+fn t_shape(shape, k): i64 {
+    var js = BUF + 20;
+    var p = t_put(js, "{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":19456}],\"bufferViews\":[");
+    p = t_put(p, "{\"buffer\":0,\"byteLength\":1024},{\"buffer\":0,\"byteOffset\":1024,\"byteLength\":2048,");
+    p = t_put(p, "\"byteStride\":8},{\"buffer\":0,\"byteOffset\":3072,\"byteLength\":16384,\"byteStride\":16}],");
+    p = t_put(p, "\"accessors\":[{\"componentType\":5126,\"type\":\"VEC3\",\"count\":1024,\"min\":[0,0,0],");
+    p = t_put(p, "\"max\":[0,0,0]},{\"componentType\":5121,\"type\":\"VEC4\",\"count\":1024},");
+    p = t_put(p, "{\"componentType\":5126,\"type\":\"VEC4\",\"count\":1024},");
+    p = t_put(p, "{\"componentType\":5123,\"type\":\"SCALAR\",\"count\":3072},");
+    p = t_put(p, "{\"bufferView\":2,\"componentType\":5126,\"type\":\"VEC4\",\"count\":1024},");
+    p = t_put(p, "{\"bufferView\":0,\"componentType\":5126,\"type\":\"SCALAR\",\"count\":256,\"min\":[0],");
+    p = t_put(p, "\"max\":[255]},{\"componentType\":5126,\"type\":\"VEC3\",\"count\":256},");
+    p = t_put(p, "{\"componentType\":5126,\"type\":\"VEC3\",\"count\":64,\"min\":[0,0,0],\"max\":[0,0,0]},");
+    p = t_put(p, "{\"bufferView\":2,\"componentType\":5126,\"type\":\"VEC4\",\"count\":64}");
+    var bent = "{\"mode\":0,\"attributes\":{\"POSITION\":0,\"JOINTS_0\":1,\"WEIGHTS_0\":2}}";
+    var node = "{\"mesh\":0,\"skin\":0}";
+    var i = 0;
+    if (shape == 7) {
+        while (i < k) {
+            p = t_digits(t_put(p, ",{\"bufferView\":1,\"byteOffset\":"), i * 8);
+            p = t_put(p, ",\"componentType\":5123,\"type\":\"VEC4\",\"count\":64}");
+            i = i + 1;
+        }
+    }
+    p = t_put(p, "]");
+    if (shape <= 3) {
+        var prims = 1;
+        if (shape == 1) { prims = k; }
+        p = t_put(t_times(t_put(p, ",\"meshes\":[{\"primitives\":["), bent, prims), "]}]");
+    }
+    if (shape <= 1) {
+        p = t_times(t_put(p, ",\"skins\":[{\"joints\":[0]}],\"nodes\":[{},"), node, k);
+    } elif (shape == 2) {
+        p = t_count(t_put(p, ",\"skins\":[{\"joints\":["), "", 1, "", k);
+        p = t_count(t_put(p, "]}],\"scenes\":[{\"nodes\":["), "", k + 1, "", k);
+        p = t_count(t_put(p, ",0]}],\"nodes\":[{\"children\":["), "", 1, "", k);
+        p = t_times(t_put(t_times(t_put(p, "]},"), "{}", k), ","), node, k);
+    } elif (shape == 3) {
+        p = t_times(t_put(p, ",\"skins\":[{\"joints\":[0]}],\"scenes\":["), "{\"nodes\":[1,0]}", k);
+        p = t_count(t_put(p, "],\"nodes\":[{},{\"children\":["), "", 2, "", k);
+        p = t_times(t_put(p, "]},"), node, k);
+    } elif (shape == 4) {
+        var all = alloc(256);
+        var e = t_put(all, "{\"indices\":3,\"attributes\":{\"POSITION\":0,\"COLOR_0\":2,\"JOINTS_0\":1,");
+        store8(t_put(e, "\"WEIGHTS_0\":2,\"TANGENT\":4}}"), 0);
+        p = t_put(t_times(t_put(p, ",\"meshes\":[{\"primitives\":["), all, k), "]}");
+    } elif (shape == 5) {
+        p = t_put(p, ",\"meshes\":[{\"primitives\":[{\"mode\":0,\"attributes\":{\"POSITION\":0},\"targets\":[");
+        p = t_put(t_times(p, "{\"POSITION\":0}", k), "]}]}");
+    } elif (shape == 6 || shape == 7) {
+        p = t_put(p, ",\"meshes\":[{\"primitives\":[{\"mode\":0,\"attributes\":{");
+        if (shape == 6) {
+            p = t_count(t_put(p, "\"POSITION\":0,"), "\"WEIGHTS_", 0, "\":2", k);
+            p = t_count(t_put(p, ","), "\"JOINTS_", 0, "\":1", k);
+        } else {
+            p = t_count(t_put(p, "\"POSITION\":7,"), "\"WEIGHTS_", 0, "\":8", k);
+            i = 0;
+            while (i < k) {
+                p = t_digits(t_put(t_digits(t_put(p, ",\"JOINTS_"), i), "\":"), 9 + i);
+                i = i + 1;
+            }
+        }
+        p = t_put(p, "}}]}");
+    } elif (shape == 8) {
+        p = t_put(p, ",\"nodes\":[{}],\"animations\":[{\"channels\":[{\"sampler\":0,\"target\":{\"node\":0,");
+        p = t_put(p, "\"path\":\"scale\"}}],\"samplers\":[");
+        p = t_put(t_times(p, "{\"input\":5,\"output\":6}", k), "]}");
+    } elif (shape == 9) {
+        p = t_count(t_put(p, ",\"skins\":[{\"skeleton\":0,\"joints\":["), "", 0, "", k + 1);
+        p = t_put(t_count(t_put(p, "]}],\"nodes\":["), "{\"children\":[", 1, "]}", k), ",{}");
+    } elif (shape == 10) {
+        p = t_count(t_put(p, ",\"extensionsUsed\":["), "\"a_name_", 0, "\"", k);
+        var ext = alloc(64);
+        store8(t_put(t_digits(t_put(ext, "{\"extensions\":{\"a_name_"), k - 1), "\":{}}}"), 0);
+        p = t_times(t_put(p, "],\"nodes\":["), ext, k);
+    } else {
+        p = t_put(p, ",\"meshes\":[{\"primitives\":[{\"mode\":0,\"attributes\":{\"POSITION\":0,");
+        p = t_count(t_put(t_count(p, "\"_", 0, "\":0", k), "},\"targets\":[{"), "\"_", 0, "\":0", k);
+        p = t_put(p, "}]}]}");
+    }
+    p = t_put(p, "]}");
+    while ((p - js) % 4 != 0) { p = t_put(p, " "); }
+    memcpy(BUF, "glTF", 4);
+    store32(BUF + 4, 2);
+    store32(BUF + 8, p + 8 + 19456 - BUF);
+    store32(BUF + 12, p - js);
+    store32(BUF + 16, 0x4E4F534A);
+    store32(p, 19456);
+    store32(p + 4, 0x004E4942);
+    p = p + 8;
+    i = 0;
+    while (i < 256) {
+        store32(p + i * 4, f32_from(f64_from(i)));
+        i = i + 1;
+    }
+    i = 0;
+    while (i < 1024) {
+        store16(p + 1024 + i * 2, i);
+        i = i + 1;
+    }
+    i = 0;
+    while (i < 4096) {
+        store32(p + 3072 + i * 4, 0x3F800000);
+        i = i + 1;
+    }
+    return p + 19456 - BUF;
+}
+
+# How many steps the check takes for each byte that t_shape(shape, 4 * k) is longer than t_shape(shape, k); 2^40 when
+# it refuses one of them.
+fn t_steps(shape, k): i64 {
+    var n = t_shape(shape, k);
+    if (_sr_gl_load(BUF, n) == 0) { return 1 << 40; }
+    var steps = _sr_gc_steps;
+    var m = t_shape(shape, 4 * k);
+    if (_sr_gl_load(BUF, m) == 0) { return 1 << 40; }
+    return (_sr_gc_steps - steps) / (m - n);
+}
+
+# What the check says of the JSON text a then b: 0 when it takes it, or the reason.
+fn t_why(a, b): i64 {
+    var p = t_put(t_put(BUF, a), b);
+    if (_sr_gl_load(BUF, p - BUF) == 1) { return 0; }
+    return sr_gltf_last_error();
+}
+
+# 1 when the check gives the reason r for the JSON text a then b.
+fn t_says(a, b, r): i64 {
+    var why = t_why(a, b);
+    if (why == 0) { return 0; }
+    return streq(why, r);
+}
+
+# ── a decode arena that refuses once ──
+
+var ONCE: i64[5];                                        # an Allocator over the reader's own
+var ONCE_AT = 0;                                         # it refuses the check a block after this many others
+var ONCE_REAL = 0;
+
+# 1 when this block is the refused one. Those of the JSON tree, which there isn't yet, are not counted: a text refused
+# for want of memory is read again.
+fn once_now(): i64 {
+    if (_sr_gl_root == 0) { return 0; }
+    ONCE_AT = ONCE_AT - 1;
+    if (ONCE_AT == 0 - 1) { return 1; }
+    return 0;
+}
+
+# alloc_fn of ONCE.
+fn once_alloc(ctx, size): i64 {
+    if (once_now() == 1) { return 0; }
+    return alloc_via(ONCE_REAL, size);
+}
+
+# realloc_fn of ONCE.
+fn once_realloc(ctx, old, old_size, new_size): i64 {
+    if (once_now() == 1) { return 0; }
+    return realloc_via(ONCE_REAL, old, old_size, new_size);
+}
+
+# free_fn of ONCE: nothing, as an arena's.
+fn once_free(ctx, p): i64 { return 0; }
+
+# reset_fn of ONCE.
+fn once_reset(ctx): i64 { return reset_via(ONCE_REAL); }
+
+# Checks the n bytes at BUF once for each allocation of the check's, with that one refused: how many there are, or −1
+# when it didn't say so.
+fn t_refuse_each(n): i64 {
+    store64(&ONCE, &once_alloc);
+    store64(&ONCE + 8, &once_realloc);
+    store64(&ONCE + 16, &once_free);
+    store64(&ONCE + 24, &once_reset);
+    ONCE_REAL = _sr_gl_arena;
+    _sr_gl_arena = &ONCE;
+    var k = 0;
+    var r = 0;
+    while (r == 0) {
+        ONCE_AT = k;
+        r = _sr_gl_load(BUF, n);
+        if (r == 1 && ONCE_AT < 0) { k = 0 - 1; }
+        if (r == 0) {
+            k = k + 1;
+            if (streq(sr_gltf_last_error(), "out of memory") == 0) {
+                k = 0 - 1;
+                r = 1;
+            }
+        }
+    }
+    _sr_gl_arena = ONCE_REAL;
+    return k;
 }
 
 # ── blocks that end at unreadable memory ──
@@ -619,6 +844,178 @@ fn main() {
     cl = t_chain(BUF, 20000, 1);
     reset_via(A);
     assert_eq(sr_load_gltf_meshes(BUF, cl, A, out), SR_ERR_MODEL, "node 0 below the last: a cycle");
+
+    # Until 2.4.1 each of these was gone through anew for everything that names it: 8 KB of JSON could take a minute.
+    test_group("nothing_is_gone_through_twice");
+    var most = 8;                                        # steps a byte: at most four; 2.4.0 took 52 to 11,656
+    assert_lte(t_steps(0, 48), most, "nodes with one mesh and one skin");
+    assert_lte(t_steps(1, 48), most, "nodes with one mesh of many primitives");
+    assert_lte(t_steps(2, 48), most, "nodes with a skin of many joints, in a scene of many roots");
+    assert_lte(t_steps(3, 48), most, "nodes below one root in many scenes");
+    assert_lte(t_steps(4, 48), most, "primitives on the same accessors");
+    assert_lte(t_steps(5, 48), most, "morph targets on the same accessor");
+    assert_lte(t_steps(6, 48), most, "one pair of joints and weights as many sets");
+    assert_lte(t_steps(7, 48), most, "many joints at one vertex");
+    assert_lte(t_steps(8, 48), most, "samplers on the same times and values");
+    assert_lte(t_steps(9, 512), most, "joints far below their skeleton");
+    assert_lte(t_steps(10, 512), most, "nodes with one of many extensions");
+    assert_lte(t_steps(11, 512), most, "a morph target of many attributes");
+
+    # What is known about a mesh is its largest joint index, not that it fits: a skin that is too short for it is
+    # refused after one that isn't. Accessors 3 and 5 have joint 4, 5 as a sparse value; 4's data is in another file.
+    test_group("a_joint_index_and_each_skin");
+    var past = "a joint index past its skin's joints";
+    var none = "a skinned primitive without JOINTS_0 and WEIGHTS_0";
+    var bones = alloc(4096);
+    var bp = t_put(bones, "{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":12,\"uri\":\"data:");
+    bp = t_put(bp, "application/octet-stream;base64,AAECAAAAAAAEAAAA\"},{\"byteLength\":12,\"uri\":\"x.bin\"}],");
+    bp = t_put(bp, "\"bufferViews\":[{\"buffer\":0,\"byteLength\":12},{\"buffer\":1,\"byteLength\":12},");
+    bp = t_put(bp, "{\"buffer\":0,\"byteOffset\":2,\"byteLength\":1},{\"buffer\":0,\"byteOffset\":8,");
+    bp = t_put(bp, "\"byteLength\":4}],\"accessors\":[{\"componentType\":5126,\"type\":\"VEC3\",\"count\":3,");
+    bp = t_put(bp, "\"min\":[0,0,0],\"max\":[0,0,0]},{\"componentType\":5121,\"type\":\"VEC4\",\"count\":3},");
+    bp = t_put(bp, "{\"componentType\":5126,\"type\":\"VEC4\",\"count\":3},{\"bufferView\":0,");
+    bp = t_put(bp, "\"componentType\":5121,\"type\":\"VEC4\",\"count\":3},{\"bufferView\":1,");
+    bp = t_put(bp, "\"componentType\":5121,\"type\":\"VEC4\",\"count\":3},{\"componentType\":5121,");
+    bp = t_put(bp, "\"type\":\"VEC4\",\"count\":3,\"sparse\":{\"count\":1,\"indices\":{\"bufferView\":2,");
+    bp = t_put(bp, "\"componentType\":5121},\"values\":{\"bufferView\":3}}}],\"meshes\":[");
+    bp = t_count(bp, "{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"WEIGHTS_0\":2,\"JOINTS_0\":", 3, "}}]}", 3);
+    bp = t_put(bp, ",{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"JOINTS_0\":1,\"WEIGHTS_0\":2,");
+    bp = t_put(bp, "\"JOINTS_1\":3,\"WEIGHTS_1\":2}}]},{\"primitives\":[{\"attributes\":{\"POSITION\":0,");
+    bp = t_put(bp, "\"JOINTS_0\":3,\"WEIGHTS_0\":2}},{\"attributes\":{\"POSITION\":0}}]},{\"primitives\":[");
+    bp = t_put(bp, "{\"attributes\":{\"POSITION\":0}},{\"attributes\":{\"POSITION\":0,\"JOINTS_0\":3,");
+    bp = t_put(bp, "\"WEIGHTS_0\":2}}]}],\"skins\":[{\"joints\":[0,1,2,3,4]},{\"joints\":[0,1,2,3]},");
+    bp = t_put(bp, "{\"joints\":[0]}],\"nodes\":[{\"children\":[1,2,3,4]},{},{},{},{},");
+    store8(bp, 0);
+    assert_eq(t_why(bones, "{\"mesh\":0,\"skin\":0},{\"mesh\":2,\"skin\":0},{\"mesh\":3,\"skin\":0}]}"), 0, "five fit");
+    assert(t_says(bones, "{\"mesh\":0,\"skin\":1}]}", past) == 1, "four don't");
+    assert(t_says(bones, "{\"mesh\":0,\"skin\":0},{\"mesh\":0,\"skin\":1}]}", past) == 1, "nor after five");
+    assert(t_says(bones, "{\"mesh\":0,\"skin\":1},{\"mesh\":0,\"skin\":0}]}", past) == 1, "nor before them");
+    assert(t_says(bones, "{\"mesh\":2,\"skin\":0},{\"mesh\":2,\"skin\":1}]}", past) == 1, "a sparse one");
+    assert(t_says(bones, "{\"mesh\":3,\"skin\":0},{\"mesh\":3,\"skin\":1}]}", past) == 1, "one of the second set");
+    assert_eq(t_why(bones, "{\"mesh\":1,\"skin\":2}]}"), 0, "one that can't be read is let pass");
+    assert(t_says(bones, "{\"mesh\":4,\"skin\":0}]}", none) == 1, "a mesh whose second primitive has none");
+    assert(t_says(bones, "{\"mesh\":4,\"skin\":1}]}", past) == 1, "the first one's index comes before that");
+    assert(t_says(bones, "{\"mesh\":5,\"skin\":1}]}", none) == 1, "but not where the first has none");
+
+    # A yes to one question is no yes to another, nor one for fewer vertices.
+    test_group("an_accessor_and_each_use");
+    var uses = alloc(4096);
+    var up = t_put(uses, "{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":48,\"uri\":\"data:");
+    up = t_put(up, "application/octet-stream;base64,AAAAQAAAAAAAAAAAAAAAAAAAgL8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+    up = t_put(up, "AIA/\"},{\"byteLength\":3,\"uri\":\"data:application/octet-stream;base64,////\"}],");
+    up = t_put(up, "\"bufferViews\":[{\"buffer\":0,\"byteLength\":48,\"byteStride\":16},{\"buffer\":1,");
+    up = t_put(up, "\"byteLength\":3}],\"accessors\":[{\"componentType\":5126,\"type\":\"VEC3\",\"count\":1,");
+    up = t_put(up, "\"min\":[0,0,0],\"max\":[0,0,0]},{\"componentType\":5126,\"type\":\"VEC4\",\"count\":1},");
+    up = t_put(up, "{\"bufferView\":0,\"componentType\":5126,\"type\":\"VEC4\",\"count\":1},{\"bufferView\":0,");
+    up = t_put(up, "\"byteOffset\":16,\"componentType\":5126,\"type\":\"VEC4\",\"count\":1},");
+    up = t_put(up, "{\"componentType\":5121,\"type\":\"VEC4\",\"count\":1},{\"componentType\":5126,");
+    up = t_put(up, "\"type\":\"VEC3\",\"count\":300,\"min\":[0,0,0],\"max\":[0,0,0]},{\"bufferView\":1,");
+    up = t_put(up, "\"componentType\":5121,\"type\":\"SCALAR\",\"count\":3},{\"componentType\":5126,");
+    up = t_put(up, "\"type\":\"VEC3\",\"count\":255,\"min\":[0,0,0],\"max\":[0,0,0]},{\"componentType\":5121,");
+    up = t_put(up, "\"type\":\"SCALAR\",\"count\":3}],\"meshes\":[{\"primitives\":[{\"mode\":0,\"attributes\":{");
+    up = t_put(up, "\"POSITION\":0,\"COLOR_0\":1,\"COLOR_1\":2,\"COLOR_2\":3}},{\"mode\":0,\"attributes\":{");
+    store8(up, 0);
+    assert_eq(t_why(uses, "\"POSITION\":0}}]}]}"), 0, "2 and -1 as further colours");
+    var unit = "a COLOR_0 component outside [0, 1]";
+    assert(t_says(uses, "\"POSITION\":0,\"COLOR_0\":2}}]}]}", unit) == 1, "2 as COLOR_0");
+    assert(t_says(uses, "\"POSITION\":0,\"COLOR_0\":3}}]}]}", unit) == 1, "-1 as COLOR_0");
+    var minus = "\"POSITION\":0,\"JOINTS_0\":4,\"WEIGHTS_0\":3}}]}]}";
+    assert(t_says(uses, minus, "a negative weight") == 1, "-1 as a weight");
+    assert(t_says(uses, "\"POSITION\":0,\"TANGENT\":2}}]}]}", "a TANGENT w that is not ±1") == 1, "a w of 0");
+    var few = "\"POSITION\":7}},{\"indices\":8,\"attributes\":{\"POSITION\":7}},{\"indices\":6,\"attributes\":{";
+    var tail = alloc(1024);
+    store8(t_put(t_put(tail, few), "\"POSITION\":7}}]}]}"), 0);
+    assert(t_says(uses, tail, "an index past the vertex count") == 1, "index 255 of 255 vertices");
+    store8(t_put(t_put(tail, few), "\"POSITION\":5}}]}]}"), 0);
+    assert(t_says(uses, tail, "a primitive restart index") == 1, "of 300, where it restarts");
+
+    # Accessor 1: joints (0, 1, 2, 0), (0, 0, 0, 0) and (4, 0, 0, 0). 2: weights (255, 0, 0, 0); 3: (128, 127, 0, 0);
+    # 4: zeros. A list of sets is known as a whole, and not by its beginning.
+    test_group("a_list_of_sets_and_each_other");
+    var twice = "a joint repeats with a nonzero weight";
+    var sum = "unorm weights that don't sum to 1";
+    var sets = alloc(4096);
+    var sp = t_put(sets, "{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":12,\"uri\":\"data:");
+    sp = t_put(sp, "application/octet-stream;base64,AAECAAAAAAAEAAAA\"},{\"byteLength\":12,\"uri\":\"data:");
+    sp = t_put(sp, "application/octet-stream;base64,/wAAAP8AAAD/AAAA\"},{\"byteLength\":12,\"uri\":\"data:");
+    sp = t_put(sp, "application/octet-stream;base64,gH8AAIB/AACAfwAA\"}],\"bufferViews\":[");
+    sp = t_put(t_count(sp, "{\"byteLength\":12,\"buffer\":", 0, "}", 3), "],\"accessors\":[{\"componentType\":5126,");
+    sp = t_put(sp, "\"type\":\"VEC3\",\"count\":3,\"min\":[0,0,0],\"max\":[0,0,0]},{\"bufferView\":0,");
+    sp = t_put(sp, "\"componentType\":5121,\"type\":\"VEC4\",\"count\":3},");
+    var unorm = "{\"componentType\":5121,\"normalized\":true,\"type\":\"VEC4\",\"count\":3";
+    sp = t_put(t_put(sp, unorm), ",\"bufferView\":1},");
+    sp = t_put(t_put(sp, unorm), ",\"bufferView\":2},");
+    sp = t_put(t_put(sp, unorm), "}],\"meshes\":[");
+    sp = t_put(sp, "{\"primitives\":[{\"mode\":0,\"attributes\":{\"POSITION\":0,\"JOINTS_0\":1,\"WEIGHTS_0\":2}},");
+    sp = t_put(sp, "{\"mode\":0,\"attributes\":{\"POSITION\":0,\"JOINTS_0\":1,\"WEIGHTS_0\":");
+    store8(sp, 0);
+    assert_eq(t_why(sets, "2}}]}]}"), 0, "one weight at each vertex");
+    assert(t_says(sets, "3}}]}]}", twice) == 1, "two, of joint 0 both");
+    assert(t_says(sets, "2,\"JOINTS_1\":1,\"WEIGHTS_1\":2}}]}]}", twice) == 1, "the first list twice in one");
+    assert(t_says(sets, "4}}]}]}", sum) == 1, "none");
+    var zs = "2,\"JOINTS_1\":1,\"WEIGHTS_1\":4,\"JOINTS_2\":1,\"WEIGHTS_2\":4,\"JOINTS_3\":1,\"WEIGHTS_3\":4";
+    store8(t_put(t_put(tail, zs), "}}]}]}"), 0);
+    assert_eq(t_why(sets, tail), 0, "none in three sets beside the first");
+    var tq = t_put(t_put(tail, zs), "}},{\"mode\":0,\"attributes\":{\"POSITION\":0,\"JOINTS_0\":1,");
+    store8(t_put(tq, "\"WEIGHTS_0\":4}}]}]}"), 0);
+    assert(t_says(sets, tail, sum) == 1, "but not in one of them alone");
+
+    test_group("roots_scenes_and_skeletons");
+    var away = "a skinned node's joints are outside its scene";
+    var tree = "a skin's skeleton is not every joint's ancestor";
+    var wood = alloc(4096);
+    var cp = t_put(wood, "{\"asset\":{\"version\":\"2.0\"},\"accessors\":[{\"componentType\":5126,\"type\":");
+    cp = t_put(cp, "\"VEC3\",\"count\":3,\"min\":[0,0,0],\"max\":[0,0,0]},{\"componentType\":5121,\"type\":");
+    cp = t_put(cp, "\"VEC4\",\"count\":3},{\"componentType\":5126,\"type\":\"VEC4\",\"count\":3}],\"meshes\":[");
+    cp = t_put(cp, "{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"JOINTS_0\":1,\"WEIGHTS_0\":2}}]}],");
+    cp = t_put(cp, "\"nodes\":[{\"children\":[1,3]},{\"children\":[2]},{},{},{\"children\":[5,6]},");
+    cp = t_put(cp, "{\"mesh\":0,\"skin\":0},{\"mesh\":0,\"skin\":1},{}],\"skins\":[{\"joints\":[2,1]},{\"joints\":");
+    store8(cp, 0);
+    var places = "[7]}],\"scenes\":[{\"nodes\":[4,7,0]},{\"nodes\":[0]},{},{\"nodes\":[0,7,4]}]}";
+    assert_eq(t_why(wood, places), 0, "all there");
+    assert_eq(t_why(wood, "[5]}],\"scenes\":[{\"nodes\":[4,0]}]}"), 0, "a joint below the mesh's own root");
+    assert(t_says(wood, "[7]}],\"scenes\":[{\"nodes\":[4,7,0]},{\"nodes\":[4,7]}]}", away) == 1, "one skin's not");
+    assert(t_says(wood, "[7]}],\"scenes\":[{\"nodes\":[4,7,0]},{\"nodes\":[0,4]}]}", away) == 1, "nor the other's");
+    assert_eq(t_why(wood, "[1,2],\"skeleton\":1}]}"), 0, "a skeleton that is a joint");
+    assert_eq(t_why(wood, "[1,2,3],\"skeleton\":0}]}"), 0, "and one above them");
+    assert(t_says(wood, "[2,3],\"skeleton\":1}]}", tree) == 1, "one beside a joint");
+    assert(t_says(wood, "[2,1],\"skeleton\":2}]}", tree) == 1, "one below a joint");
+    assert(t_says(wood, "[2,1],\"skeleton\":7}]}", tree) == 1, "one in another tree");
+
+    # Names of six, seven, eight and fourteen bytes: seven go to a word.
+    test_group("names_that_begin_alike");
+    var ex = alloc(256);
+    var xp = t_put(ex, "{\"asset\":{\"version\":\"2.0\"},\"extensionsUsed\":[\"\",\"E_abcd\",\"E_abcde\",");
+    store8(t_put(xp, "\"E_abcdef\",\"E_abcdefghijkl\""), 0);
+    var not_in = "an extension is not listed in extensionsUsed";
+    var again = "an array's items are not unique";
+    assert_eq(t_why(ex, "],\"nodes\":[{\"extensions\":{\"\":{},\"E_abcde\":{},\"E_abcdefghijkl\":{}}}]}"), 0, "listed");
+    assert(t_says(ex, "],\"nodes\":[{\"extensions\":{\"E_abc\":{}}}]}", not_in) == 1, "five bytes of one");
+    assert(t_says(ex, "],\"nodes\":[{\"extensions\":{\"E_abcdefg\":{}}}]}", not_in) == 1, "nine of one");
+    assert(t_says(ex, "],\"nodes\":[{\"extensions\":{\"E_abcdefghijk\":{}}}]}", not_in) == 1, "thirteen");
+    assert(t_says(ex, "],\"nodes\":[{\"extensions\":{\"\\u0000\":{}}}]}", not_in) == 1, "a zero byte is not none");
+    assert(t_says(ex, ",\"E_abcdefghijkl\"]}", again) == 1, "the longest twice");
+    assert(t_says(ex, ",\"E_abcde\"]}", again) == 1, "the one of seven twice");
+    assert(t_says(ex, ",\"\"]}", again) == 1, "none at all twice");
+    var nm = "{\"asset\":{\"version\":\"2.0\"},\"accessors\":[{\"componentType\":5126,\"type\":\"VEC3\",";
+    var mo = alloc(1024);
+    var mp = t_put(mo, "\"count\":1,\"min\":[0,0,0],\"max\":[0,0,0]}],\"meshes\":[{\"primitives\":[{\"mode\":0,");
+    mp = t_put(mp, "\"attributes\":{\"POSITION\":0,\"_LONGER_\":0},\"targets\":[{\"_LONGER_\":0},{}]},{");
+    mp = t_put(mp, "\"mode\":0,\"attributes\":{");
+    store8(t_put(mp, "\"POSITION\":0,\"_LONGER_\":0},\"targets\":[{},{\"_LONGER_\":0,\"POSITION\":0}]}]}]}"), 0);
+    assert_eq(t_why(nm, mo), 0, "a morph target's among the attributes");
+    store8(t_put(mp, "\"POSITION\":0},\"targets\":[{},{\"_LONGER_\":0}]}]}]}"), 0);
+    var lacks = "a morph target's semantic is not among the attributes";
+    assert(t_says(nm, mo, lacks) == 1, "of its own primitive");
+
+    test_group("each_allocation_refused");
+    assert_gt(t_refuse_each(t_shape(1, 2)), 20, "a skinned mesh");
+    assert_gt(t_refuse_each(t_shape(2, 6)), 20, "in a scene");
+    assert_gt(t_refuse_each(t_shape(4, 2)), 20, "primitives");
+    assert_gt(t_refuse_each(t_shape(7, 5)), 20, "sets");
+    assert_gt(t_refuse_each(t_shape(9, 3)), 20, "a skeleton");
+    assert_gt(t_refuse_each(t_shape(10, 40)), 20, "enough names for a longer table");
+    assert_gt(t_refuse_each(t_shape(11, 40)), 20, "and in a target");
 
     test_group("json_text_check");
     assert(refused("raw_control.glb", out) == 1, "a raw control byte in a string");

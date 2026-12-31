@@ -68,6 +68,13 @@ We are porting **away from Rust to Cyrius**.
   noise far out or close up (an independent review found that). And a shader's time goes in steps, by how many registers
   it takes: `RADV_DEBUG=shaderstats MESA_SHADER_CACHE_DISABLE=true` prints them ("Subgroups per SIMD"); one `length` more
   in `slant` cost a fifth of a frame, also where it never ran.
+- **2.4.1 (2026-12-31):** CHANGELOG `[2.4.1]`. `src/gltf_check.cyr` keeps what it finds out: `_sr_gc_all` and
+  `_sr_gc_max` for an accessor, `_sr_gc_bends` for a mesh, and `_sr_gc_num`, which gives a list a number, so that "was
+  this list there before?" is one look into a table (combinations of joints and weights, pairs of roots, names). A new
+  loop there over something that a file can name again belongs behind one of them. Patterns worth keeping: `_sr_gc_steps`
+  counts the work, and `t_steps` in tests/gltf.tcyr holds it against the bytes that a file grows by, which needs no
+  clock; and an old check against a new one, as two programs that say the reason for each of 220,000 random small files
+  that share accessors, meshes and skins, shows a changed verdict in minutes.
 - **Rust 1.2.0** (tag `1.2.0`) is frozen in `rust-old/` as the functionality reference.
 - **The Cyrius port (2.0.0) has M0–M8 ported: the CPU track, the GPU core, shadows with image-based lighting, and
   post-processing, particles and screenshots. Part 0 is complete** (2026-12-03). M9 is complete too. The

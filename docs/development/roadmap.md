@@ -12,7 +12,12 @@ cleanliness check on three targets, and gets a CHANGELOG entry. A behaviour that
 
 ## 2.4.x — repairs
 
-Fixes, and no new functions. Nothing is known to be wrong.
+Fixes, and no new functions.
+
+- [ ] **A limit on what a glTF file may have checked**: 370 bytes can still keep the check busy for 10 s, and a megabyte
+      for minutes (the [threat model](threat-model.md), 2.4.1). What would do is a lower limit than 2^28 components, or
+      one in proportion to the file's size as `sr_load_gltf_model` has for its places, with each further combination of
+      joints and weights counted. It refuses files that are read today, so the maintainer decides it.
 
 ## 2.5.0 — Skies, and pictures that hold still
 

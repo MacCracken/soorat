@@ -5,6 +5,62 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.4.1] - 2026-12-31
+
+One repair, for every program that loads glTF: a small file can no longer keep the loaders busy for minutes by naming the
+same thing again and again. The same files are read and refused, with the same reasons. No public function or signature
+changes, and the toolchain and dependency versions are 2.4.0's.
+
+### Fixed
+- **gltf_check** — whatever a glTF file named again was gone through again. kiran's issue
+  ([archived](docs/development/issues/archived/2026-12-31-a-skinned-mesh-is-checked-once-for-each-node.md)) has the
+  case of 2,000 nodes with one mesh and one skin, where every joint index was compared once for each node. The same held
+  for eleven more, most of them worse. What is found out is kept now:
+  - about an accessor: that its values are finite, its tangents' w ±1, its colours in [0, 1], its weights not negative or
+    its times increasing, and its largest index or joint. Primitives, morph targets and animation samplers share those;
+  - about a mesh: its largest joint index, which each node's skin is held against;
+  - about a list: each combination of `JOINTS_n` and `WEIGHTS_n`, and in one primitive the same pair as many sets; each
+    pair of roots that a skinned node and its joints have, which the scenes must hold together; and the names in
+    `extensionsUsed` and among a primitive's attributes, which nodes and morph targets look up.
+
+  And a joint's place below its skeleton is one comparison, not a walk; so is a joint that repeats at a vertex with many
+  sets.
+- **What is left**, because only a limit that refuses more files would end it (threat model, roadmap): different
+  combinations of the same few joints and weights are each checked (29 KB: 12 s), and a document may still ask for 2^28
+  components (370 bytes: 10 s).
+
+### Performance
+The check of one file, on a busy development machine (the least of three runs; 2.4.0's longer ones once):
+
+| File | Size | 2.4.0 | 2.4.1 |
+|---|---|---|---|
+| 2,000 nodes with one skinned mesh of 30,000 corners (the issue's) | 1.5 MB | 7.0 s | 43 ms |
+| 5,000 nodes with one mesh of 2,000 small skinned primitives | 271 KB | over 100 s | 31 ms |
+| 1,000 nodes with a skin of 1,000 joints, in a scene of 2,001 roots | 44 KB | 70 s | 5.6 ms |
+| 500 primitives with the same 3,145,728 indices | 21 KB | 37 s | 87 ms |
+| 500 morph targets on one accessor of 1,048,576 positions | 7.7 KB | 35 s | 0.32 s |
+| 500 primitives on that accessor | 20 KB | 23 s | 0.17 s |
+| one pair of joints and weights as 200 sets of 262,144 vertices | 6.3 KB | 25 s | 0.22 s |
+| 200 primitives with that pair | 13 KB | 14 s | 0.12 s |
+| 25,000 nodes that each name one of 25,000 extensions | 939 KB | 25 s | 49 ms |
+| 2,000 samplers with the same 30,000 times and values | 166 KB | 9.7 s | 14 ms |
+| a morph target of 40,000 attributes | 858 KB | 9.0 s | 51 ms |
+| 800 sets of different joints at 800 vertices | 118 KB | 7.0 s | 0.14 s |
+| four skins of 25,000 joints, each joint below the last | 1.1 MB | 2.6 s | 81 ms |
+
+An ordinary model loads as fast as before or faster, in instructions, which don't depend on what else runs: a figure of
+18,000 corners with eight clips takes 6 % fewer (its samplers share their times); a face with 50 morph targets, a level of
+600 nodes and the issue's mesh on one node lie between 0.3 % fewer and as many; a file of 2 KB takes 1 % more, a
+microsecond.
+
+### Tests
+- `tests/gltf.tcyr` counts the check's steps (`_sr_gc_steps`) for twelve such files and holds them against their size: a
+  byte more costs four at the most, where 2.4.0 took 52 to 11,656. Further groups have the reasons: a joint index that
+  fits one skin and not another on the same mesh, an accessor that suits one use and not the next, lists and names that
+  begin alike, scenes and skeletons, and each of the check's allocations refused.
+- 220,000 random small files that share accessors, meshes and skins, and 240,000 damaged fixtures, got the same answer
+  with the same reason from 2.4.0's check and this one.
+
 ## [2.4.0] - 2026-12-30
 
 Every lamp can throw shadows now, not only the sun; what a frame hides no longer has to be paid for; and hair can have

@@ -29,6 +29,13 @@
 > document can ask for many pieces (96 bytes each): it takes them from the caller's allocator, which should have a cap.
 > Its places are exact, and nested matrices of far-apart numbers make exact numbers long: siblings share them, and the
 > work is limited by the file's size, about 3 s a megabyte at the worst on the dev box.
+>
+> **2.4.1.** The glTF check went over an accessor, a skin's joints or a scene anew for everything that names it, so that
+> a file of a few kilobytes could take minutes. It goes over each once for a question now. **What is left:** primitives
+> that combine the same few `JOINTS_n` and `WEIGHTS_n` accessors in different ways, each of which is checked over all
+> vertices (29 KB with 400 combinations of 262,144 vertices: 12 s on the dev box; a megabyte could take minutes), and the
+> 2^28 components that a document may have at all, which 370 bytes can ask for (10 s). Only a lower limit would end both
+> (roadmap, 2.4.x). Until then a program that reads models from strangers does so in a process that it can end.
 
 Soorat runs inside games, editors and visualization tools that load content
 they did not author. The relevant failure modes are crashes (panics, wgpu
