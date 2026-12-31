@@ -124,6 +124,8 @@ layout rules) through an independent model.
 ### Benchmarks
 
 - Run `taskset -c 10 cyrius bench` twice, logging each run to `build/logs/` first; the second run is the one recorded.
+- After changing a bench, run them once as CI does, `CYRIUS_DCE=1 sh scripts/zero_warnings.sh cyrius bench`: a compiler
+  warning in one fails CI, and neither `cyrius bench` nor `cyrius audit` fails for it.
 - Record it: `python3 -I -B scripts/bench_record.py . --append LOG --commit <sha>+wip` adds it to `bench-history.csv`.
 - Regenerate the record with `python3 -I -B scripts/bench_record.py .`; `--check` is the gate.
 - A Cyrius-only bench needs an `EXTRA` entry in `scripts/bench_record.py`.
