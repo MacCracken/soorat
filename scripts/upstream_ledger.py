@@ -79,7 +79,7 @@ NO_STANDIN = {
     "L39": "none: shipped in mabda 4.5.1; src/surface.cyr makes a surface of its own per window",
     "L40": "none: shipped in mabda 4.5.1; src/surface.cyr configures the first listed alpha mode",
     "L41": "none: resolved in mabda 4.5.2; soorat gives its builders and descriptors back (2.1.0)",
-    "L42": "none: a timing of passes that soorat doesn't have (2.4.0); not sent to mabda yet",
+    "L42": "none: a timing of passes that soorat doesn't have (2.4.0)",
 }
 
 

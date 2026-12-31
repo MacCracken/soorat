@@ -264,8 +264,7 @@ feature: prakash 2.16.0 (`optics`), impetus 2.1.0 (`physics-debug`), goonj 2.4.0
 (`ranga`), selah 1.1.0 (`screenshot`) and agnodrm 1.9.0 (`drm`). The `serde` and `gltf` bundles need bayan, which their
 consumers add to their own stdlib leaves. Each bundle's sidecar (`dist/*.deps`) names the stdlib leaves it needs.
 
-**Open upstream requests** (ledger, plan §10): mabda's native render path (L7, its v5.0) and timestamps in a pass (L42,
-not sent yet); a shared Wayland library (L15);
+**Open upstream requests** (ledger, plan §10): mabda's native render path (L7, its v5.0) and timestamps in a pass (L42); a shared Wayland library (L15);
 and two name clashes that end with the dependencies' next major versions, agnodrm/sigil (L19) and goonj/pravash (L20).
 L8 (cyrius's f32 returns) and L9 (selah's public encoder) have shipped and wait for soorat's own next major.
 
