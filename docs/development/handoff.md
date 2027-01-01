@@ -75,6 +75,17 @@ We are porting **away from Rust to Cyrius**.
   counts the work, and `t_steps` in tests/gltf.tcyr holds it against the bytes that a file grows by, which needs no
   clock; and an old check against a new one, as two programs that say the reason for each of 220,000 random small files
   that share accessors, meshes and skins, shows a changed verdict in minutes.
+- **2.4.2 (2026-12-31):** CHANGELOG `[2.4.2]`, ADR 0002 #62 and #90. What a glTF file may ask for is limited by its size:
+  `_sr_gl_spend`, `_sr_gl_take`, `_sr_gl_bmul` and `_sr_gl_badd` in `src/gltf.cyr`. **A new loop over something that a
+  file can name again, every block made of a file and every big number goes through one of them**; a loop over the JSON
+  itself needn't. `_sr_gs_check` and `_sr_gc_made_int` write into bayan's tree (a node is a tag and a value), so look at
+  them when bayan changes. Patterns worth keeping: make a file of one megabyte for each loop, not only for the cases an
+  issue names, and measure cycles for each unit counted, which shows what is counted too low; measure the limit on models
+  packed without their pictures; and try ordinary files of a kind that nobody has given you. Chains of 128 turned nodes
+  and plain levels below a root that turns z up into y up would both have been refused by the first form of this limit,
+  since nearly every node of theirs took the exact path: the repair was to need it less and make it cheaper, not to
+  allow more. What a small file asks for is counted by hand in tests/gltf.tcyr, number by number, so a count that is
+  forgotten fails there. An independent review found six more faults after all tests passed.
 - **Rust 1.2.0** (tag `1.2.0`) is frozen in `rust-old/` as the functionality reference.
 - **The Cyrius port (2.0.0) has M0–M8 ported: the CPU track, the GPU core, shadows with image-based lighting, and
   post-processing, particles and screenshots. Part 0 is complete** (2026-12-03). M9 is complete too. The

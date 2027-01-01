@@ -19,7 +19,8 @@
   normals for SSAO (CHANGELOG `[2.3.0]`). **2.4.0** (2026-12-30) has shadows of point and spot lights, surfaces that no
   longer shade themselves, draws in the right order or depths first, and the light of single hairs (CHANGELOG
   `[2.4.0]`). **2.4.1** (2026-12-31) has the glTF check go over nothing twice, where a small file could take minutes
-  (CHANGELOG `[2.4.1]`). `VERSION` is the single source;
+  (CHANGELOG `[2.4.1]`). **2.4.2** (2026-12-31) limits what a glTF file may ask for by its size, and refuses one that
+  asks for more (CHANGELOG `[2.4.2]`). `VERSION` is the single source;
   `cyrius.cyml` reads it through `${file:VERSION}`. Open work: [roadmap.md](roadmap.md).
 
 ## Port progress
@@ -64,6 +65,7 @@ Decisions: [ADR 0001](../adr/0001-cyrius-port-with-rust-oracle.md),
 | 2.3.0: hair, changing meshes, and 1.1.0's backlog | ✅ 2026-12-30. tawami's two issues ([archived](issues/archived/); ADR 0002 #93, #95); cascades read by the shaders (#94), SSAO's normals (#96), GGX-filtered reflections and irradiance (#97), heat maps centred on their points (#98); mirrored models put right; the slow benches profiled; a recorded bench run |
 | 2.4.0: shadows of lamps, drawing what is seen, single hairs | ✅ 2026-12-30. Tiles of a shadow atlas for every light (ADR 0002 #99); a Rust 1.2.0 defect put right, surfaces that shade themselves (#100); draw order, depths first and many slots with one write (#101); fibres after Marschner (#102); the actions of CI and release at their latest versions; the roadmap sorted by release; a recorded bench run |
 | 2.4.1: small glTF files that took minutes | ✅ 2026-12-31. kiran's issue about skinned nodes ([archived](issues/archived/)) and eleven more of its kind in `src/gltf_check.cyr`: what is found out about an accessor, a mesh or a list is kept (ADR 0002 #62). The same files are taken and refused, with the same reasons |
+| 2.4.2: a limit on what a glTF file may ask for | ✅ 2026-12-31, the maintainer's decision. 2^20 units of work and 64 for each byte, for the check and the loaders together (ADR 0002 #62, #90): about a second a megabyte at the worst. Of 480 models found and 259 packed again, none needs more than a quarter of what it may |
 | 2.1.0: cyrius 6.7.24 and the upstream fixes | ✅ 2026-12-26. ganita's correctly rounded functions, prakash's allocation-free colours, mabda's R8 and R16F targets, limits and size queries, agnodrm's connector and render-node queries, bayan's options: each in place of its stand-in; the 25 pending golden rows replay; `sr_list_render_nodes` and `sr_list_connectors` are new; module state moved off the bump heap |
 
 The milestone notes below are as they were written: a version, a count or a "waits on" is of that date.

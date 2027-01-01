@@ -85,6 +85,209 @@ fn agrees(name): i64 {
     return 1;
 }
 
+# ── bounds of the places ──
+
+var SEED = 0;
+
+# An f32 (bits) from −1 to 1, one of 2^20.
+fn some(): i64 {
+    SEED = (SEED * 6364136223846793005 + 1442695040888963407) & 0x7FFFFFFFFFFFFFFF;
+    var x: f64 = f64_from(((SEED >> 24) & 0xFFFFF) - 524288);
+    var s: f64 = 0.0000019073486328125;                        # 2^-19
+    return f32_from(x * s);
+}
+
+# Writes the C string s at p: the address after it.
+fn say(p, s): i64 {
+    memcpy(p, s, strlen(s));
+    return p + strlen(s);
+}
+
+# Writes n numbers from some(), as decimals of six digits after the digits whole and with commas between, at p: the
+# address after them.
+fn numbers(p, n, whole): i64 {
+    while (n > 0) {
+        n = n - 1;
+        var x: f64 = f32_to(some());
+        var m: f64 = 1000000.0;
+        var v = f64_to(x * m);
+        if (v < 0) {
+            p = say(p, "-");
+            v = 0 - v;
+        }
+        p = say(say(p, whole), ".");
+        var d = 100000;
+        while (d > 0) {
+            store8(p, 48 + (v / d) % 10);
+            p = p + 1;
+            d = d / 10;
+        }
+        if (n > 0) { p = say(p, ","); }
+    }
+    return p;
+}
+
+# 1 when the big x is no further from the f64 v than the f64 e.
+fn within(x, v: f64, e: f64): i64 {
+    var bv = _sr_bn_f64(v);
+    var be = _sr_bn_f64(e);
+    var d = _sr_bn_add(x, bv, 1);
+    if (_sr_bn_is0(d) == 0) { store64(d + 8, 0); }             # its sign
+    var r = _sr_bn_add(be, d, 1);
+    var ok = 1;
+    if (_sr_bn_is0(r) == 0 && _sr_bn_sgn(r) == 1) { ok = 0; }
+    _sr_bn_free3(bv, be, d);
+    _sr_bn_free(r);
+    return ok;
+}
+
+# Walks a chain of 128 nodes of numbers from some(), turned (kind 0), scaled by 1 to 2 besides (1), matrices (2), or
+# turned with none but the last moved and made large (3), or only scaled and moved (4), and compares each level's f64
+# transform with the exact one: how many of its 1,536 entries the bounds leave undecided, or −1 when one of them, or a
+# row's, is smaller than the error.
+fn bound_holds(kind): i64 {
+    SEED = 20261231 + kind;
+    var p = say(BUF, "{\"asset\":{\"version\":\"2.0\"},\"accessors\":[{\"componentType\":5126,\"type\":\"VEC3\"," +
+      "\"count\":3,");
+    p = say(p, "\"min\":[0,0,0],\"max\":[0,0,0]}]," +
+      "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}],\"nodes\":[");
+    var d = 0;
+    while (d < 128) {
+        p = say(p, "{");
+        if (d < 127) {
+            p = say(p, "\"children\":[");
+            store8(p, 48 + (d + 1) / 100);
+            store8(p + 1, 48 + ((d + 1) / 10) % 10);
+            store8(p + 2, 48 + (d + 1) % 10);
+            if (d + 1 < 100) {                                 # no leading zero in JSON
+                store8(p, load8(p + 1));
+                store8(p + 1, load8(p + 2));
+                p = p - 1;
+            }
+            if (d + 1 < 10) {
+                store8(p + 1, load8(p + 2));
+                p = p - 1;
+            }
+            p = say(p + 3, "],");
+        } else {
+            p = say(p, "\"mesh\":0,");
+        }
+        if (kind == 2) {
+            p = say(numbers(say(p, "\"matrix\":["), 3, "0"), ",0,");
+            p = say(numbers(p, 3, "0"), ",0,");
+            p = say(numbers(p, 3, "0"), ",0,");
+            p = say(numbers(p, 3, "0"), ",1]},");
+        } else {
+            if (kind != 3 || d == 127) { p = say(numbers(say(p, "\"translation\":["), 3, "0"), "],"); }
+            if (kind != 4) { p = say(p, "\"rotation\":["); }
+            if (kind != 4 && d % 3 == 0) { p = say(p, "0.6,0,0,0.8]"); }
+            if (kind != 4 && d % 3 == 1) { p = say(p, "-0.5,0.5,0.1,0.7]"); }
+            if (kind != 4 && d % 3 == 2) { p = say(p, "0.1,0.3,-0.9,0.3]"); }
+            if (kind == 4) { p = say(numbers(say(p, "\"scale\":["), 3, "1"), "]"); }
+            if (kind == 1) { p = say(numbers(say(p, ",\"scale\":["), 3, "1"), "]"); }
+            if (kind == 3 && d == 127) { p = say(p, ",\"scale\":[1000,1000,1000]"); }
+            p = say(p, "},");
+        }
+        d = d + 1;
+    }
+    p = say(p - 1, "]}");
+    reset_via(A);
+    var any = _SR_GL_WORK_ANY;
+    _SR_GL_WORK_ANY = 1 << 30;                                 # 128 scales one in another leave f64 nothing to decide
+    var loaded = sr_load_gltf_model(BUF, p - BUF, A, &OUT);
+    _SR_GL_WORK_ANY = any;
+    if (loaded != 0) { return 0 - 1; }
+    var left = 0;
+    var ex = 0;
+    d = 0;
+    while (d < 128) {
+        var q = _sr_gm_lv + d * _SR_GM_LV;                     # the last walk's levels are still there
+        var l = _sr_gm_local(load64(q + 192));
+        if (d > 0) {
+            var m = _sr_bn_matmul(ex, l);
+            _sr_bn_free16(l);
+            _sr_bn_free16(ex);
+            l = m;
+        }
+        ex = l;
+        var r = 0;
+        while (r < 3) {
+            var c = 0;
+            while (c < 4) {
+                var v: f64 = load64(q + (c * 3 + r) * 8);
+                var e: f64 = load64(q + 96 + (c * 3 + r) * 8);
+                var rb: f64 = load64(q + 216 + r * 8);
+                if (within(load64(ex + (c * 4 + r) * 8), v, e) == 0) { left = 0 - 1000000; }
+                if (c < 3 && within(load64(ex + (c * 4 + r) * 8), v, rb) == 0) { left = 0 - 1000000; }
+                if (_sr_gm_decide(v, e) < 0) { left = left + 1; }
+                c = c + 1;
+            }
+            r = r + 1;
+        }
+        d = d + 1;
+    }
+    _sr_bn_free16(ex);
+    if (left < 0) { return 0 - 1; }
+    # The real errors are far below their bounds, so this is asked of the bounds: each turn brings its own error, which
+    # are all alike here, and what is made large has large ones.
+    var b0: f64 = load64(_sr_gm_lv + 216);
+    var all: f64 = 127.0;
+    var b126: f64 = load64(_sr_gm_lv + 126 * _SR_GM_LV + 216);
+    var b127: f64 = load64(_sr_gm_lv + 127 * _SR_GM_LV + 216);
+    var times: f64 = 1000.0;
+    if (kind == 3 && b127 < b126 * times) { return 0 - 1; }
+    if (kind == 0 && b127 < b0 * all) { return 0 - 1; }
+    return left;
+}
+
+# Loads a model of one triangle on each of n nodes, moved and with turned 1 turned as well, below a root that turns z up
+# into y up by f32's root of ½: what it counts.
+fn level(n, turned): i64 {
+    var p = say(BUF, "{\"asset\":{\"version\":\"2.0\"},\"accessors\":[{\"componentType\":5126,\"type\":\"VEC3\"," +
+      "\"count\":3,");
+    p = say(p, "\"min\":[0,0,0],\"max\":[0,0,0]}]," +
+      "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}],\"nodes\":[");
+    var i = 0;
+    while (i < n) {
+        p = say(p, "{\"mesh\":0,\"translation\":[5.5,");
+        store8(p, 49 + i % 9);
+        p = say(p + 1, ".25,0]");
+        if (turned == 1) { p = say(p, ",\"rotation\":[0,0,0.38268343,0.9238795]"); }
+        p = say(p, "},");
+        i = i + 1;
+    }
+    p = say(p, "{\"rotation\":[-0.70710677,0,0,0.70710677],\"children\":[");
+    i = 0;
+    while (i < n) {
+        if (i >= 10) {
+            store8(p, 48 + i / 10);
+            p = p + 1;
+        }
+        store8(p, 48 + i % 10);
+        store8(p + 1, ',');
+        p = p + 2;
+        i = i + 1;
+    }
+    p = say(p - 1, "]}]}");
+    reset_via(A);
+    if (sr_load_gltf_model(BUF, p - BUF, A, &OUT) != 0) { return 0 - 1; }
+    return _SR_GL_WORK_ANY + (p - BUF) * _SR_GL_WORK - _sr_gl_left;
+}
+
+# 1 when _sr_gm_gain says of the columns (a, 0, 0), (b, 1, 0) and (0, 0, c) a number from least to 2^-30 above most.
+fn gain_is(a: f64, b: f64, c: f64, least: f64, most: f64): i64 {
+    var m: f64[9];
+    memset(&m, 0, 72);
+    m[0] = a;
+    m[3] = b;
+    m[4] = 1.0;
+    m[8] = c;
+    var g: f64 = _sr_gm_gain(&m);
+    var above: f64 = most * 1.000000000931322574615478515625;
+    if (g >= least && g <= above) { return 1; }
+    return 0;
+}
+
 # ── refused allocations ──
 
 # CAPPED is an allocator that gives CAP blocks of A's and then none.
@@ -278,17 +481,61 @@ fn main() {
     assert_streq(sr_gltf_last_error(), "a node to draw lies more than 128 nodes deep", "with its reason");
     assert_eq(sr_load_gltf_meshes(BUF, LEN, A, &OUT), 0, "which its shapes alone don't mind");
 
+    # f64 with its bounds decides the places of ordinary figures however deep they are, and its bounds hold (until 2.4.2
+    # some 40 rotations took them past an f32, and every node below needed exact numbers).
+    test_group("places_of_deep_chains");
+    var turned = bound_holds(0);
+    assert(turned >= 0, "128 turned nodes, each error within its bounds");
+    assert_lte(turned, 4, "of 1,536 entries hardly one is left undecided (some 1,000 by the entries' bounds alone)");
+    assert(bound_holds(1) >= 0, "scaled ones");
+    assert(bound_holds(2) >= 0, "matrices");
+    # How much a matrix lengthens a vector at most: its largest singular value. Columns at right angles give it exactly;
+    # of (1, 0), (1, 1) it is the golden ratio, and the bound √3, as their products' rows sum to 2 and 3.
+    assert(gain_is(1.0, 0.0, 1.0, 1.0, 1.0) == 1, "nothing is lengthened by 1");
+    assert(gain_is(1000.0, 0.0, 2.0, 1000.0, 1000.0) == 1, "the longest column of three");
+    assert(gain_is(0.5, 0.0, 3.0, 3.0, 3.0) == 1, "wherever it stands");
+    assert(gain_is(1.0, 1.0, 1.0, 1.6180339887498949, 1.7320508075688773) == 1, "slanted ones");
+    assert(bound_holds(3) >= 0, "turned ones of which the last is moved and made large");
+
+    assert(bound_holds(4) >= 0, "scaled ones that aren't turned");
+
+    # Below a root that turns z up into y up by rounded numbers no node's place can be told in f64: what should be 0 is
+    # 0.00000006 times something. Each counts some 600, or 800 when it is turned itself; a plain level of such nodes
+    # takes 50 bytes for each, which may ask for 3,200.
+    test_group("a_level_below_a_turned_root");
+    var few = level(10, 0);
+    var each = (level(60, 0) - few) / 50;
+    assert(each > 500 && each < 800, "a node that is moved");
+    few = level(10, 1);
+    each = (level(60, 1) - few) / 50;
+    assert(each > 700 && each < 1600, "and one that is turned");
+    # An infinity (a scale past f32's range) makes 0 times it no number, as IEEE 754 has it.
+    var far = say(BUF, "{\"asset\":{\"version\":\"2.0\"},\"accessors\":[{\"componentType\":5126,\"type\":\"VEC3\",");
+    far = say(far, "\"count\":3,\"min\":[0,0,0],\"max\":[0,0,0]}]," +
+      "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}],");
+    far = say(far, "\"nodes\":[{\"children\":[1],\"scale\":[1e39,1,1]},{\"mesh\":0,\"translation\":[0,2,3]}]}");
+    reset_via(A);
+    assert_eq(sr_load_gltf_model(BUF, far - BUF, A, &OUT), 0, "a node below an infinite scale");
+    assert_eq(load32(piece(0) + 32) & 0xFFFFFFFF, 0x7F800000, "is infinite across");
+    assert_eq(load32(piece(0) + 32 + 48) & 0x7FFFFFFF, 0x7FC00000, "and 0 times that from the middle");
+    var endless = 0 - _sr_gl_left;
+    store8(far - 42, '8');                                     # 1e38
+    reset_via(A);
+    assert_eq(sr_load_gltf_model(BUF, far - BUF, A, &OUT), 0, "below the scale 10^38");
+    assert_eq(load32(piece(0) + 32) & 0xFFFFFFFF, 0x7E967699, "it is that");
+    assert_gt(endless, 0 - _sr_gl_left, "and the product counts less, as terms with a 0 are left out");
+
     # Siblings share what is above them, and a file can't ask for more exact arithmetic than its size allows.
     test_group("exact_places_cost_what_the_file_weighs");
     assert_eq(model("spec_model_wide.glb"), 0, "nine places, each beside a midpoint");
-    var used = (1 << 24) + LEN * _SR_GM_WORK - _sr_gm_left;
-    assert(used > 10000 && used < 200000, "20 exact products, not 12 for each");
-    var work = _SR_GM_WORK;
-    _SR_GM_WORK = (used / 2 - (1 << 24)) / LEN;
+    var used = _SR_GL_WORK_ANY + LEN * _SR_GL_WORK - _sr_gl_left;
+    assert(used > 20000 && used < 400000, "20 exact products, not 12 for each");
+    var any = _SR_GL_WORK_ANY;
+    _SR_GL_WORK_ANY = used / 2 - LEN * _SR_GL_WORK;
     assert_eq(model("spec_model_wide.glb"), SR_ERR_MODEL, "with half of that");
     var why = sr_gltf_last_error();
-    assert(why != 0 && streq(why, "its nodes' places take more exact arithmetic than its size allows") == 1, "refused");
-    _SR_GM_WORK = work;
+    assert(why != 0 && streq(why, "it asks for more work than its size allows") == 1, "refused");
+    _SR_GL_WORK_ANY = any;
     assert_eq(model("spec_model_places.glb"), 0, "and the next file loads");
 
     test_group("refused_allocations");

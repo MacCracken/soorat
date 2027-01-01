@@ -41,9 +41,9 @@ var _sr_gc_vmin = 0;
 var _sr_gc_bdp = 0;      # per buffer: its data, and the data's length (−1: unavailable)
 var _sr_gc_bdl = 0;
 var _sr_gc_use = 0;      # per accessor: _SR_GU_* bits
-var _sr_gc_el = 0;       # per accessor: 1 when its data is readable in place (_sr_gc_get), 0 when unavailable
-var _sr_gc_ad = 0;       # per accessor, 48 bytes (_sr_gc_read): its first element (0: zeros) and stride, and its sparse
-# count, indices, their componentType, and values
+var _sr_gc_el = 0;       # per accessor: 1 when its data is readable in place (_sr_gc_elem), 0 when unavailable
+var _sr_gc_ad = 0;       # per accessor, 56 bytes (_sr_gc_read): its first element (0: zeros) and stride, its sparse
+# count, indices, their componentType, and values, and the place among the indices that _sr_gc_elem last looked at
 var _sr_gc_ncs = 0;      # the components of the accessors read so far (_SR_GC_MAX_TOTAL bounds them)
 var _sr_gc_at = 0;       # per accessor: type (_SR_GT_*), count, componentType, normalized
 var _sr_gc_ac = 0;
@@ -64,6 +64,8 @@ var _sr_gc_mt = 0;       # per mesh: morph targets, and its largest joint index 
 var _sr_gc_mj = 0;
 var _sr_gc_steps = 0;    # how far the checks below have gone: components looked at, names, scenes and nodes compared.
 # Nothing reads it but the tests, which hold it against a document's size (a time would depend on the machine)
+var _sr_gs_fat = 0;      # an object of very many members that is being checked, and its members that were looked at
+var _sr_gs_lean = 0;     # (_sr_gs_check)
 var _sr_gc_jp = 0;       # the JSON text, which a number's node points into
 
 enum SrGltfUse {
@@ -144,6 +146,7 @@ enum SrGltfRange {
 # 1 when v is an integer (an INT, or a FLOAT whose decimal is integral: `100.0`, `1e2`), its exact value in _sr_gc_iv.
 # A FLOAT's value is its decimal's, not its binary64's, which differs past 2^53. An integer outside i64 is refused
 # (0, with the reason set), however it is written: soorat reads every integer as an i64 (ADR 0002 #62).
+# An accepted FLOAT's node is an INT then: its text is read once, however long it is and whatever names its object.
 #must_use
 fn _sr_gc_int(v): i64 {
     var t = _sr_jtag(v);
@@ -166,10 +169,7 @@ fn _sr_gc_int(v): i64 {
     if (_sr_gc_dec(v, &d) == 0) { return 0; }
     var dl = load64(&d + 16);
     var e = load64(&d + 24);
-    if (dl == 0) {
-        _sr_gc_iv = 0;
-        return 1;
-    }
+    if (dl == 0) { return _sr_gc_made_int(v, 0); }
     if (dl > e) { return 0; }
     if (e > 19) { return _sr_gl_fail("an integer is outside i64"); }
     # Accumulated as −|value|, so that −2^63 fits: n·10 − dig stays in i64 while n ≥ ⌈(−2^63 + dig) / 10⌉, which is
@@ -188,6 +188,14 @@ fn _sr_gc_int(v): i64 {
         if (n == lo) { return _sr_gl_fail("an integer is outside i64"); }
         n = 0 - n;
     }
+    return _sr_gc_made_int(v, n);
+}
+
+# Makes the FLOAT node v the INT n, with n in _sr_gc_iv: 1. (A bayan node is a cell of three words: its tag, its value
+# and, for a number, where its text is.)
+fn _sr_gc_made_int(v, n): i64 {
+    store64(v, JTAG_INT);
+    store64(v + 8, n);
     _sr_gc_iv = n;
     return 1;
 }
@@ -511,7 +519,7 @@ fn _sr_gc_seen_room(n): i64 {
 
 # The slot of the pair (a, b) in the table of numbers, or the free one where it would go: a, b and the number, 0 in a
 # free slot. Half of them are free at least. Where a pair goes depends on the table's address as well, which a file
-# can't know: its names can't be chosen to go all to one place. (The numbers don't depend on it.)
+# can't know. (The numbers don't depend on it.)
 #must_use
 fn _sr_gc_num_slot(a, b): i64 {
     var z = ((a * 0x9E3779B97F4A7C15) ^ b ^ _sr_gc_nt) * 0xBF58476D1CE4E5B9;
@@ -586,9 +594,44 @@ fn _sr_gc_num_str(a, s): i64 {
 
 # ── the schema ─────────────────────────────────────────────────────────────────────────
 
+# A member is found by going over its object's members, and a few bytes name an accessor or a material once more: an
+# object of a hundred thousand members that glTF doesn't know, which a file may have, took 13 s in a megabyte. So one of
+# more than _SR_GS_MANY, which is more than any glTF object has, keeps only what its check looked at (2.4.2). Nothing
+# reads another member later.
+const _SR_GS_MANY = 32;
+
+# Checks the object o with the validator vf.
+fn _sr_gs_check(o, vf) {
+    if (bayan_json_v_obj_len(o) <= _SR_GS_MANY) { return fncall1(vf, o); }
+    var fat = _sr_gs_fat;
+    var lean = _sr_gs_lean;
+    var mine = bayan_json_v_obj_new_a(_sr_gl_arena);
+    if (mine == 0) { return _sr_gl_fail("out of memory"); }
+    _sr_gs_fat = o;
+    _sr_gs_lean = mine;
+    fncall1(vf, o);
+    store64(o + 8, load64(mine + 8));                        # a bayan object's second word is the list of its members
+    _sr_gs_fat = fat;
+    _sr_gs_lean = lean;
+    return 0;
+}
+
+# Puts obj's member key, which there is, among those that _sr_gs_check keeps.
+fn _sr_gs_keep(obj, key) {
+    if (_sr_jg(_sr_gs_lean, key) != 0) { return 0; }
+    var i = 0;
+    while (i < bayan_json_v_obj_len(obj) && str_eq_cstr(bayan_json_v_obj_key(obj, i), key) == 0) { i = i + 1; }
+    var k = bayan_json_v_obj_key(obj, i);
+    if (bayan_json_v_obj_set_a(_sr_gl_arena, _sr_gs_lean, k, bayan_json_v_obj_val(obj, i)) != 0) {
+        return _sr_gl_fail("out of memory");
+    }
+    return 0;
+}
+
 # obj's member key, or 0 when absent (a failure when req is 1). A null is a value, and every check below refuses it.
 fn _sr_gs_get(o, key, req): i64 {
     var v = _sr_jg(o, key);
+    if (o == _sr_gs_fat && v != 0) { _sr_gs_keep(o, key); }
     if (v == 0 && req == 1) { return _sr_gl_fail("a required property is missing"); }
     return v;
 }
@@ -714,7 +757,7 @@ fn _sr_gs_obj(o, key, req, vf): i64 {
     var v = _sr_gs_get(o, key, req);
     if (v == 0) { return 0; }
     if (_sr_jtag(v) != JTAG_OBJ) { return _sr_gl_fail("an object property is not an object"); }
-    fncall1(vf, v);
+    _sr_gs_check(v, vf);
     return v;
 }
 
@@ -729,7 +772,7 @@ fn _sr_gs_objs(o, key, req, vf): i64 {
     while (i < n) {
         var e = _sr_jat(v, i);
         if (_sr_jtag(e) != JTAG_OBJ) { return _sr_gl_fail("an array holds a non-object"); }
-        fncall1(vf, e);
+        _sr_gs_check(e, vf);
         i = i + 1;
     }
     return v;
@@ -1355,7 +1398,7 @@ fn _sr_gc_uses(): i64 {
     _sr_gc_act = alloc_via(_sr_gl_arena, na * 8 + 8);
     _sr_gc_an = alloc_via(_sr_gl_arena, na * 8 + 8);
     _sr_gc_el = alloc_via(_sr_gl_arena, na * 8 + 8);
-    _sr_gc_ad = alloc_via(_sr_gl_arena, na * 48 + 8);
+    _sr_gc_ad = alloc_via(_sr_gl_arena, na * 56 + 8);
     _sr_gc_ncs = 0;
     _sr_gl_rc = alloc_via(_sr_gl_arena, na * 16 + 8);
     if (_sr_gl_rc == 0) { return _sr_gl_fail("out of memory"); }
@@ -1565,13 +1608,18 @@ fn _sr_gc_comp(p, ct): i64 {
 }
 
 # What this loader reads: at most 2^26 components in one accessor, and 2^28 in all, each accessor counted once. Past
-# them an asset is refused as too large to read (a loader's limit, not the specification's: ADR 0002 #62), which bounds
-# the checks' time when a few bytes of JSON declare accessors of zeros (no bufferView), or many on one view. For that
-# each question about an accessor is answered with one pass over it, whatever names it (_sr_gc_all, _sr_gc_max); only
-# JOINTS_n and WEIGHTS_n are gone through once more for every other way that primitives combine them (_sr_gc_weights).
+# them an asset is refused as too large to read (a loader's limit, not the specification's: ADR 0002 #62). What the
+# checks look at is limited by the file's size as well (src/gltf.cyr's _sr_gl_spend).
 enum SrGltfLimits {
     _SR_GC_MAX_ACCESSOR = 67108864;
     _SR_GC_MAX_TOTAL = 268435456;
+}
+
+# Counts n more components looked at, as steps and as the file's work: 1, or 0 when it may ask for no more (the reason
+# set).
+fn _sr_gc_spend(n): i64 {
+    _sr_gc_steps = _sr_gc_steps + n;
+    return _sr_gl_spend(n);
 }
 
 # The position of e among the sc strictly increasing sparse indices of componentType ict at ip, or −1.
@@ -1593,25 +1641,81 @@ fn _sr_gc_sfind(ip, ict, sc, e): i64 {
     return 0 - 1;
 }
 
-# Component i (element i / components, component i % components) of accessor ai, raw (an integer, or f32 bits), read
-# in place from its views (_sr_gc_read): the sparse value when a sparse index names the element, else the view's, else
-# zero (no bufferView).
+var _SR_GC_ZERO: i64[8];                                 # an element that has neither a view nor a sparse value
+
+# Where element e of accessor ai is, read in place from its views (_sr_gc_read): the sparse value when a sparse index
+# names the element, else the view's, else zeros (no bufferView). Each accessor is gone over from its first element up,
+# and the place among its sparse indices goes up with e: one that has been passed is looked for from the start.
 #must_use
-fn _sr_gc_get(ai, i): i64 {
-    var ct = load64(_sr_gc_act + ai * 8);
-    var t = load64(_sr_gc_at + ai * 8);
-    var nc = _sr_gc_ncomp(t);
-    var e = i / nc;
-    var co = _sr_gc_coff(ct, t, i % nc);
-    var d = _sr_gc_ad + ai * 48;
+fn _sr_gc_elem(ai, e): i64 {
+    var d = _sr_gc_ad + ai * 56;
     var sc = load64(d + 16);
     if (sc > 0) {
-        var j = _sr_gc_sfind(load64(d + 24), load64(d + 32), sc, e);
-        if (j >= 0) { return _sr_gc_comp(load64(d + 40) + j * _sr_gc_esize(ct, t) + co, ct); }
+        var ip = load64(d + 24);
+        var ict = load64(d + 32);
+        var isz = _sr_gc_csize(ict);
+        var j = load64(d + 48);
+        if (j > 0 && _sr_gc_comp(ip + (j - 1) * isz, ict) >= e) { j = 0; }
+        while (j < sc && _sr_gc_comp(ip + j * isz, ict) < e) { j = j + 1; }
+        store64(d + 48, j);
+        if (j < sc && _sr_gc_comp(ip + j * isz, ict) == e) {
+            return load64(d + 40) + j * _sr_gc_esize(load64(_sr_gc_act + ai * 8), load64(_sr_gc_at + ai * 8));
+        }
     }
-    var p = load64(d);
-    if (p == 0) { return 0; }
-    return _sr_gc_comp(p + e * load64(d + 8) + co, ct);
+    if (load64(d) == 0) { return &_SR_GC_ZERO; }
+    return load64(d) + e * load64(d + 8);
+}
+
+# How many elements of accessor ai a question is about whose answer doesn't depend on their order or number: every one;
+# or, without a bufferView, the sparse values and one for all the zeros. An accessor of zeros takes 60 bytes of JSON
+# whatever its count is, so they are not gone over one by one.
+#must_use
+fn _sr_gc_kinds(ai): i64 {
+    var d = _sr_gc_ad + ai * 56;
+    var cnt = load64(_sr_gc_ac + ai * 8);
+    if (load64(d) == 0 && load64(d + 16) < cnt) { return load64(d + 16) + 1; }
+    return cnt;
+}
+
+# What going over them for one component counts: one each, and six more for a sparse value among a view's elements, as
+# each of them begins anew somewhere else.
+#must_use
+fn _sr_gc_looks(ai): i64 {
+    var d = _sr_gc_ad + ai * 56;
+    if (load64(d) != 0) { return load64(_sr_gc_ac + ai * 8) + 6 * load64(d + 16); }
+    return _sr_gc_kinds(ai);
+}
+
+# From the k-th of them on some lie evenly in memory: how many, from _sr_gc_p on, _sr_gc_step bytes apart. A loop goes
+# over those and asks again.
+var _sr_gc_p = 0;
+var _sr_gc_step = 0;
+fn _sr_gc_run(ai, k): i64 {
+    var d = _sr_gc_ad + ai * 56;
+    var sc = load64(d + 16);
+    _sr_gc_step = _sr_gc_esize(load64(_sr_gc_act + ai * 8), load64(_sr_gc_at + ai * 8));
+    if (load64(d) == 0) {
+        if (k < sc) {
+            _sr_gc_p = load64(d + 40) + k * _sr_gc_step;
+            return sc - k;
+        }
+        _sr_gc_p = &_SR_GC_ZERO;
+        return 1;
+    }
+    _sr_gc_p = _sr_gc_elem(ai, k);
+    var ip = load64(d + 24);
+    var ict = load64(d + 32);
+    var isz = _sr_gc_csize(ict);
+    var j = load64(d + 48);                                  # the first sparse index from k on
+    var n = load64(_sr_gc_ac + ai * 8) - k;
+    if (j < sc) { n = _sr_gc_comp(ip + j * isz, ict) - k; }
+    if (n > 0) {
+        _sr_gc_step = load64(d + 8);
+        return n;
+    }
+    n = 1;
+    while (j + n < sc && _sr_gc_comp(ip + (j + n) * isz, ict) == k + n) { n = n + 1; }
+    return n;
 }
 
 # Accessor ai's data, read in place: its descriptor in _sr_gc_ad and 1 in _sr_gc_el, and 1; 0 when a view it reads is
@@ -1630,8 +1734,8 @@ fn _sr_gc_read(ai): i64 {
         return 0 - 1;
     }
     _sr_gc_ncs = _sr_gc_ncs + cnt * nc;
-    var d = _sr_gc_ad + ai * 48;
-    memset(d, 0, 48);
+    var d = _sr_gc_ad + ai * 56;
+    memset(d, 0, 56);
     var bv = _sr_jg(a, "bufferView");
     if (bv != 0) {
         var vi = _sr_jint(bv);
@@ -1654,6 +1758,7 @@ fn _sr_gc_read(ai): i64 {
         var ict = _sr_jint(_sr_jg(si, "componentType"));
         var isz = _sr_gc_csize(ict);
         ip = ip + _sr_jint_or(si, "byteOffset", 0);
+        if (_sr_gc_spend(sc) == 0) { return 0 - 1; }
         var prev = 0 - 1;
         var j = 0;
         while (j < sc) {
@@ -1694,35 +1799,68 @@ fn _sr_gc_fin(x): i64 {
 fn _sr_gc_bounds(ai): i64 {
     var a = _sr_gl_item(SR_GL_C_ACCESSORS, ai);
     var ct = load64(_sr_gc_act + ai * 8);
-    var nc = _sr_gc_ncomp(load64(_sr_gc_at + ai * 8));
-    var cnt = load64(_sr_gc_ac + ai * 8);
+    var t = load64(_sr_gc_at + ai * 8);
+    var nc = _sr_gc_ncomp(t);
+    var n = _sr_gc_kinds(ai);
+    if (_sr_gc_spend(_sr_gc_looks(ai) * nc) == 0) { return 0; }
+    var lo: i64[16];                                         # of each component: integers, or f64 bits
+    var hi: i64[16];
+    var nan: i64[16];
+    var c = 0;
+    while (c < nc) {
+        var co = _sr_gc_coff(ct, t, c);
+        var l: f64 = f32_to(0x7F800000);
+        var h: f64 = f32_to(0xFF800000);
+        var least = 0xFFFFFFFF;
+        var most = 0 - 32768;
+        var e = 0;
+        nan[c] = 0;
+        while (e < n) {
+            var end = e + _sr_gc_run(ai, e);
+            var p = _sr_gc_p + co;
+            var step = _sr_gc_step;
+            while (e < end && ct == 5126) {
+                var x: f64 = f32_to(load32(p));
+                if (x < l) { l = x; }
+                if (x > h) { h = x; }
+                if (x != x) { nan[c] = 1; }
+                p = p + step;
+                e = e + 1;
+            }
+            while (e < end) {
+                var y = _sr_gc_comp(p, ct);
+                if (y < least) { least = y; }
+                if (y > most) { most = y; }
+                p = p + step;
+                e = e + 1;
+            }
+        }
+        lo[c] = least;
+        hi[c] = most;
+        if (ct == 5126) {
+            store64(&lo + c * 8, l);
+            store64(&hi + c * 8, h);
+        }
+        c = c + 1;
+    }
     var w = 0;
     while (w < 2) {
         var arr = _sr_jg(a, "min");
-        if (w == 1) { arr = _sr_jg(a, "max"); }
-        var c = 0;
+        var best = &lo;
+        if (w == 1) {
+            arr = _sr_jg(a, "max");
+            best = &hi;
+        }
+        c = 0;
         while (arr != 0 && c < nc) {
             var jv = _sr_jat(arr, c);
-            var best = _sr_gc_get(ai, c);
-            var e = 0;
-            while (e < cnt) {
-                var x = _sr_gc_get(ai, e * nc + c);
-                if (ct == 5126) {
-                    if (_sr_gc_nan(x) == 1) { return _sr_gl_fail("an accessor with min or max holds a NaN"); }
-                    if (w == 0 && _sr_f32_lt(x, best) == 1) { best = x; }
-                    if (w == 1 && _sr_f32_lt(best, x) == 1) { best = x; }
-                } else {
-                    if (w == 0 && x < best) { best = x; }
-                    if (w == 1 && x > best) { best = x; }
-                }
-                e = e + 1;
-            }
             if (ct == 5126) {
-                var bf: f64 = f32_to(best);
+                if (nan[c] == 1) { return _sr_gl_fail("an accessor with min or max holds a NaN"); }
+                var bf: f64 = load64(best + c * 8);
                 var jf: f64 = f32_to(_sr_gc_f32(jv));
                 if (bf != jf) { return _sr_gl_fail("an accessor's min or max doesn't match its data"); }
             } else {
-                if (_sr_gc_int(jv) == 0 || _sr_gc_iv != best) {
+                if (_sr_gc_int(jv) == 0 || _sr_gc_iv != load64(best + c * 8)) {
                     return _sr_gl_fail("an accessor's min or max doesn't match its data");
                 }
             }
@@ -1905,50 +2043,78 @@ fn _sr_gc_attr_ok(ai, kind, morph): i64 {
 
 # 1 when accessor ai's float data answers the question q with yes (or is unavailable, or isn't float): every component
 # is finite, every fourth one ±1 (_SR_GQ_TANGENT), each in [0, 1] (_SR_GQ_UNIT), or none below 0 (_SR_GQ_NONNEG). A yes
-# is kept: many primitives can share an accessor, and a no ends the check.
+# is kept: many primitives can share an accessor, and a no ends the check, as more work than the file may ask for does
+# (the reason set).
 fn _sr_gc_all(ai, q): i64 {
     if (load64(_sr_gc_act + ai * 8) != 5126 || load64(_sr_gc_el + ai * 8) == 0) { return 1; }
     var known = load64(_sr_gc_ok + ai * 8);
     if ((known & q) != 0) { return 1; }
-    var n = load64(_sr_gc_ac + ai * 8) * _sr_gc_ncomp(load64(_sr_gc_at + ai * 8));
-    var i = 0;
-    var step = 1;
-    if (q == _SR_GQ_TANGENT) {
-        i = 3;
-        step = 4;
-    }
-    _sr_gc_steps = _sr_gc_steps + n / step;
-    if (q == _SR_GQ_FINITE) {                                # the one that every accessor is asked
-        while (i < n) {
-            if (_sr_gc_fin(_sr_gc_get(ai, i)) == 0) { return 0; }
-            i = i + 1;
+    var nc = _sr_gc_ncomp(load64(_sr_gc_at + ai * 8));
+    var n = _sr_gc_kinds(ai);
+    var looks = _sr_gc_looks(ai);
+    if (q != _SR_GQ_TANGENT) { looks = looks * nc; }
+    if (_sr_gc_spend(looks) == 0) { return 0; }
+    var p = 0;
+    var step = 0;
+    var end = 0;
+    var k = 0;
+    while (k < n) {
+        if (k == end) {
+            end = k + _sr_gc_run(ai, k);
+            p = _sr_gc_p;
+            step = _sr_gc_step;
         }
-    }
-    while (i < n) {
-        var x = _sr_gc_get(ai, i);
-        if (q == _SR_GQ_TANGENT) {
-            if ((x & 0x7FFFFFFF) != 0x3F800000) { return 0; }
+        var c = 0;
+        if (q == _SR_GQ_FINITE) {                            # the one that every accessor is asked
+            while (c < nc) {
+                if (_sr_gc_fin(load32(p + c * 4)) == 0) { return 0; }
+                c = c + 1;
+            }
+        } elif (q == _SR_GQ_TANGENT) {
+            if ((load32(p + 12) & 0x7FFFFFFF) != 0x3F800000) { return 0; }
         } else {
-            if (_sr_f32_lt(x, 0) == 1) { return 0; }
-            if (q == _SR_GQ_UNIT && _sr_f32_lt(0x3F800000, x) == 1) { return 0; }
+            while (c < nc) {
+                var x = load32(p + c * 4) & 0xFFFFFFFF;
+                if (_sr_f32_lt(x, 0) == 1) { return 0; }
+                if (q == _SR_GQ_UNIT && _sr_f32_lt(0x3F800000, x) == 1) { return 0; }
+                c = c + 1;
+            }
         }
-        i = i + step;
+        p = p + step;
+        k = k + 1;
     }
     store64(_sr_gc_ok + ai * 8, known | q);
     return 1;
 }
 
-# The largest component of accessor ai's unsigned integers, or −1 when its data is unavailable. Worked out once.
+# The largest component of accessor ai's unsigned integers (SCALAR or VEC4), or −1 when its data is unavailable or the
+# file may ask for no more work (the reason set). Worked out once.
 fn _sr_gc_max(ai): i64 {
     var m = load64(_sr_gc_mx + ai * 8);
     if (m >= 0 || load64(_sr_gc_el + ai * 8) == 0) { return m; }
-    var n = load64(_sr_gc_ac + ai * 8) * _sr_gc_ncomp(load64(_sr_gc_at + ai * 8));
-    _sr_gc_steps = _sr_gc_steps + n;
-    var i = 0;
-    while (i < n) {
-        var x = _sr_gc_get(ai, i);
-        if (x > m) { m = x; }
-        i = i + 1;
+    var nc = _sr_gc_ncomp(load64(_sr_gc_at + ai * 8));
+    var ct = load64(_sr_gc_act + ai * 8);
+    var cs = _sr_gc_csize(ct);
+    var n = _sr_gc_kinds(ai);
+    if (_sr_gc_spend(_sr_gc_looks(ai) * nc) == 0) { return m; }
+    var p = 0;
+    var step = 0;
+    var end = 0;
+    var k = 0;
+    while (k < n) {
+        if (k == end) {
+            end = k + _sr_gc_run(ai, k);
+            p = _sr_gc_p;
+            step = _sr_gc_step;
+        }
+        var c = 0;
+        while (c < nc) {
+            var x = _sr_gc_comp(p + c * cs, ct);
+            if (x > m) { m = x; }
+            c = c + 1;
+        }
+        p = p + step;
+        k = k + 1;
     }
     store64(_sr_gc_mx + ai * 8, m);
     return m;
@@ -1995,13 +2161,15 @@ fn _sr_gc_weights(ja, wa, np): i64 {
             store64(ja + m * 8, jk);
             store64(wa + m * 8, wk);
             m = m + 1;
-            if (_sr_gc_max(jk) >= room) { room = _sr_gc_max(jk) + 1; }
+            var top = _sr_gc_max(jk);
+            if (_sr_gl_left < 0) { return 0; }
+            if (top >= room) { room = top + 1; }
         }
         k = k + 1;
     }
     if (_sr_gc_seen_room(room) == 0) { return 0; }
     var n = load64(_sr_gc_ac + load64(ja) * 8);
-    _sr_gc_steps = _sr_gc_steps + n * m * 4;
+    if (_sr_gc_spend(n * m * 8) == 0) { return 0; }
     var vtx = 0;
     while (vtx < n) {
         var total = 0;
@@ -2010,11 +2178,16 @@ fn _sr_gc_weights(ja, wa, np): i64 {
         while (k < m) {
             var jai = load64(ja + k * 8);
             var wi = load64(wa + k * 8);
+            var jct = load64(_sr_gc_act + jai * 8);
             var wct = load64(_sr_gc_act + wi * 8);
+            var jp = _sr_gc_elem(jai, vtx);
+            var wp = _sr_gc_elem(wi, vtx);
+            var jcs = _sr_gc_csize(jct);
+            var wcs = _sr_gc_csize(wct);
             var c = 0;
             while (c < 4) {
-                var jc = _sr_gc_get(jai, vtx * 4 + c);
-                var wc = _sr_gc_get(wi, vtx * 4 + c);
+                var jc = _sr_gc_comp(jp + c * jcs, jct);
+                var wc = _sr_gc_comp(wp + c * wcs, wct);
                 var nz = 0;
                 if (wct == 5126) {
                     if ((wc & 0x7FFFFFFF) != 0) { nz = 1; }
@@ -2114,6 +2287,7 @@ fn _sr_gc_primitive(p, ntp): i64 {
         n = load64(_sr_gc_ac + ii * 8);
         # The largest decides both: a restart index is the largest there can be, so where it is a vertex every one is.
         var top = _sr_gc_max(ii);
+        if (_sr_gl_left < 0) { return 0; }
         if (top >= nverts) { return _sr_gl_fail("an index past the vertex count"); }
         if (top == restart) { return _sr_gl_fail("a primitive restart index"); }
     }
@@ -2493,6 +2667,7 @@ fn _sr_gc_bends(mi, nj): i64 {
             while (k < bayan_json_v_obj_len(at)) {
                 if (_sr_gl_semantic(bayan_json_v_obj_key(at, k)) == 6) {
                     var x = _sr_gc_max(_sr_jint(bayan_json_v_obj_val(at, k)));
+                    if (_sr_gl_left < 0) { return 0; }
                     if (x > top) { top = x; }
                 }
                 k = k + 1;
@@ -2532,20 +2707,20 @@ fn _sr_gc_skins(): i64 {
             }
             if (load64(_sr_gc_ac + ai * 8) < nj) { return _sr_gl_fail("a skin has fewer bind matrices than joints"); }
             var el = load64(_sr_gc_el + ai * 8);
+            if (el != 0 && _sr_gc_spend(nj * 16) == 0) { return 0; }
             q = 0;
             while (el != 0 && q < nj) {
+                var ip = _sr_gc_elem(ai, q);
                 var c = 0;
                 while (c < 16) {
-                    if (_sr_gc_fin(_sr_gc_get(ai, q * 16 + c)) == 0) {
-                        return _sr_gl_fail("a bind matrix that isn't finite");
-                    }
+                    if (_sr_gc_fin(load32(ip + c * 4)) == 0) { return _sr_gl_fail("a bind matrix that isn't finite"); }
                     c = c + 1;
                 }
                 var z = 0;
-                if ((_sr_gc_get(ai, q * 16 + 3) & 0x7FFFFFFF) != 0) { z = 1; }
-                if ((_sr_gc_get(ai, q * 16 + 7) & 0x7FFFFFFF) != 0) { z = 1; }
-                if ((_sr_gc_get(ai, q * 16 + 11) & 0x7FFFFFFF) != 0) { z = 1; }
-                if (_sr_gc_get(ai, q * 16 + 15) != 0x3F800000) { z = 1; }
+                if ((load32(ip + 12) & 0x7FFFFFFF) != 0) { z = 1; }
+                if ((load32(ip + 28) & 0x7FFFFFFF) != 0) { z = 1; }
+                if ((load32(ip + 44) & 0x7FFFFFFF) != 0) { z = 1; }
+                if ((load32(ip + 60) & 0xFFFFFFFF) != 0x3F800000) { z = 1; }
                 if (z == 1) { return _sr_gl_fail("a bind matrix's last row is not (0, 0, 0, 1)"); }
                 q = q + 1;
             }
@@ -2576,15 +2751,25 @@ fn _sr_gc_times(ia): i64 {
     var known = load64(_sr_gc_ok + ia * 8);
     if (load64(_sr_gc_el + ia * 8) == 0 || (known & _SR_GQ_TIMES) != 0) { return 1; }
     var cnt = load64(_sr_gc_ac + ia * 8);
-    _sr_gc_steps = _sr_gc_steps + cnt;
+    if (_sr_gc_spend(_sr_gc_looks(ia)) == 0) { return 0; }
+    var view = load64(_sr_gc_ad + ia * 56) != 0;
     var before = 0;
+    var p = 0;
+    var end = 0;
     var e = 0;
     while (e < cnt) {
-        var x = _sr_gc_get(ia, e);
+        # In order, so without a view element by element: times that go up have one zero at most; the second ends this.
+        if (view == 0) { p = _sr_gc_elem(ia, e); }
+        if (view == 1 && e == end) {
+            end = e + _sr_gc_run(ia, e);
+            p = _sr_gc_p;
+        }
+        var x = load32(p) & 0xFFFFFFFF;
         if (_sr_gc_fin(x) == 0) { return _sr_gl_fail("an animation time that isn't finite"); }
         if (_sr_f32_lt(x, 0) == 1) { return _sr_gl_fail("a negative animation time"); }
         if (e > 0 && _sr_f32_le(x, before) == 1) { return _sr_gl_fail("animation times that don't strictly increase"); }
         before = x;
+        p = p + _sr_gc_step;
         e = e + 1;
     }
     store64(_sr_gc_ok + ia * 8, known | _SR_GQ_TIMES);

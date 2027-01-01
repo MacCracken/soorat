@@ -34,8 +34,21 @@
 > a file of a few kilobytes could take minutes. It goes over each once for a question now. **What is left:** primitives
 > that combine the same few `JOINTS_n` and `WEIGHTS_n` accessors in different ways, each of which is checked over all
 > vertices (29 KB with 400 combinations of 262,144 vertices: 12 s on the dev box; a megabyte could take minutes), and the
-> 2^28 components that a document may have at all, which 370 bytes can ask for (10 s). Only a lower limit would end both
-> (roadmap, 2.4.x). Until then a program that reads models from strangers does so in a process that it can end.
+> 2^28 components that a document may have at all, which 370 bytes can ask for (10 s). Only a lower limit would end both.
+>
+> **2.4.2.** It has that limit, the check and the loaders together: what they do for a file is counted, and a file that
+> asks for more than its size allows is refused ("it asks for more work than its size allows"). It may ask for 2^20, and
+> 64 more for each of its bytes, where one is a component looked at for one question, 8 bytes of memory made, or about as
+> much exact arithmetic (`src/gltf.cyr`, `_sr_gl_spend`; ADR 0002 #62). So **a file takes about a second for each
+> megabyte at the most, and some 20 ms besides**, and takes at most 8 MiB and 512 times its size from the caller's
+> allocator. A caller still sets its own cap on a file's size, and on that memory if half a gigabyte for a megabyte is
+> too much. The search for such files found more than 2.4.1 had named, all ended by this: many accessors over one list of
+> sparse indices, pictures on views over the same bytes, channels on one sampler, a joint of many skins, normals and
+> matrices that need exact arithmetic (one matrix, 130 bytes, could take 0.1 s), an object of 100,000 members that glTF
+> doesn't know, and a number of 500,000 digits, whose object many others name.
+> **What is left:** a JSON number of 20 digits that lies halfway between two doubles takes some 40 µs in cyrius' stdlib
+> (`_f64p_exact`), and a file with a repeated key is read twice: a megabyte of such numbers takes 1.5 to 3 s before
+> anything is counted.
 
 Soorat runs inside games, editors and visualization tools that load content
 they did not author. The relevant failure modes are crashes (panics, wgpu

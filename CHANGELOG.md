@@ -5,6 +5,103 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.4.2] - 2026-12-31
+
+A glTF file can no longer ask for more work or memory than its size allows, which ends what 2.4.1 left open: a few hundred
+bytes that kept the loaders busy for 12 s, and 21 KB that asked for 6.8 GB. **Some files that were read until now are
+refused**, in `sr_load_gltf_meshes`, `sr_load_gltf_animations`, `sr_load_gltf_model` and `sr_load_model` (the next
+section says which). No model that a program wrote was found among them. No signature changes, and the toolchain and
+dependency versions are 2.4.1's.
+
+### Which files are refused from now on
+- A file whose reading takes **more than 1,048,576 steps and 64 more for each of its bytes** (a GLB's whole length, its
+  pictures too; a `.gltf`'s text). The reason is "it asks for more work than its size allows". One step is:
+  - one number of an accessor looked at, once for each thing the specification has to say about it: its least and
+    largest value, that it is finite, a tangent's fourth number, a first colour's range, a weight that isn't negative,
+    the largest index or joint, times that increase. An accessor without a `bufferView` counts its sparse values and one
+    element for all its zeros, whatever its `count` is; a sparse value among a view's elements counts seven times;
+  - one of the 8 numbers of a vertex's `JOINTS_n` and `WEIGHTS_n`, for each different combination of such accessors;
+  - 8 bytes of what the file makes: a vertex is 48 bytes, and 96 more with bones, an index 4, a keyframe 40 and its
+    values, a piece 96, a picture its bytes; and the same for the loader's own copy of an accessor;
+  - about as much exact arithmetic; a normal that the file leaves out is 32.
+
+  In practice that is a file that is made into **over 512 times its size**, and 8 MiB besides: for instance a mesh of
+  more than some 380 primitives that all name one list of positions and normals, each with its own part of the indices,
+  since each gets a copy of all the vertices. Split by the vertices they use, they load.
+- Of 480 models (the Khronos samples, and what katachi, ayatsuri, tawami and kiran made on the development machine), and
+  259 of the samples packed again without their pictures, none is refused that 2.4.1 takes, and all give the same bytes.
+  The median takes 0.3 % of what it may, and the most, three grids of spheres that share one sphere's vertices, 25 %. Made
+  for the test: 20,000 small nodes and nothing else take 21 %, chains of 128 turned nodes 15 %.
+- The limit of 2^28 components in a document, and of 2^26 in an accessor, stays. The exact arithmetic for places in
+  `sr_load_gltf_model` had a limit of its own, which was higher; it is part of this one now, and is needed far less often
+  (below).
+
+### Fixed
+- **gltf_check**, **gltf**, **gltf_scene** — beside the three cases that 2.4.1 named, a megabyte could take from 3 s to
+  over 15 s in more than ten other ways. Where doing a thing once was enough, no file is refused for it:
+  - the zeros of accessors without a `bufferView` are not gone over one by one;
+  - sparse indices are walked along with the elements, not searched for each;
+  - a number that is written `4.000…` is read once, not for everything that names its object;
+  - an object with more members than any glTF object has (over 32) keeps those that its check looked at, so that
+    finding one doesn't go over 100,000 others;
+  - a joint that several skins have is worked out once, and its parent is looked up, not searched among the children of
+    every joint.
+- **gltf** — one joint's matrix, in a file of 130 bytes, could take 0.1 s: where two of its entries nearly cancel, as in
+  a symmetric one, the rounding of their difference was sought from 0 up, in 30 exact comparisons. The difference is
+  worked out accurately now, and one comparison is left at the most.
+- **gltf_scene** — ordinary models needed exact arithmetic for the places of nearly all their nodes in two cases, and
+  need it less or pay less for it, with the same bits:
+  - nodes more than some 35 levels deep, since the bound on f64's error grew by up to √3 with every rotation. The error
+    of a row as a whole doesn't grow so, and is bounded as well now;
+  - nodes below a root that turns z up into y up, or that cancel a move above them, where an entry is exactly or nearly
+    0. The exact product leaves out the factors that are 0, and a node that is only moved isn't treated as turned.
+- Without memory for its own copy of an accessor the loader said that the data is in an external resource; it says "out
+  of memory" now.
+- **What is left:** a megabyte of JSON numbers that lie halfway between two doubles still takes 1.5 to 3 s, in cyrius'
+  own reading of numbers (roadmap, 2.4.x).
+
+### Performance
+`sr_load_gltf_model` on files made for it, on a busy development machine (2.4.2's the lesser of two runs; 2.4.1's were
+stopped after 20 s):
+
+| File | Size | 2.4.1 | 2.4.2 |
+|---|---|---|---|
+| 250 million zeros that no view holds | 388 B | 12.8 s | 0.1 ms |
+| 400 pairs of joints and weights, 262,144 vertices | 29 KB | 15 s | refused after 13 ms |
+| 500 primitives on 262,143 positions and normals | 21 KB | 3.9 s, 6.8 GB | refused after 4 ms |
+| a joint's matrix with entries that nearly cancel | 130 B | 0.11 s | 0.05 ms |
+| accessors over one list of 26,000 sparse indices | 1 MB | over 20 s | refused after 0.27 s |
+| accessors on a view of 58,000 unknown members | 1 MB | over 20 s | 0.05 s |
+| accessors on a view whose length has 500,000 digits | 1 MB | over 20 s | 0.03 s |
+| 16 skins of the same 6,800 joints beside a tie | 1 MB | 18 s | 0.64 s |
+| 35,000 skins of a joint with 58,000 children | 1 MB | over 20 s | 0.11 s |
+| channels on one sampler of 26,000 times | 1 MB | 19 s, 13 GB | refused after 0.22 s |
+| pictures on views over the same 500 KB | 0.9 MB | 9.7 s, 2.7 GB | refused after 0.14 s |
+| normals beside a tie | 1 MB | 3.2 s | refused after 0.31 s |
+| places that need long exact numbers | 1 MB | 6.7 s | refused after 0.76 s |
+| chains of 128 turned nodes, a mesh on each | 0.9 MB | 3.4 s | 0.13 s |
+| 20,000 nodes below a root that turns z up into y up | 0.9 MB | 0.35 s | 0.13 s |
+
+Ordinary files take fewer instructions, since an accessor is gone over in one piece and its bytes are copied in words:
+
+| File | 2.4.1 | 2.4.2 | |
+|---|---|---|---|
+| Khronos' BrainStem (34,000 vertices, a clip) | 1,873 M | 450 M | −76 % |
+| Khronos' VirtualCity | 977 M | 332 M | −66 % |
+| Khronos' Fox (three clips) | 56.7 M | 29.6 M | −48 % |
+| a figure with clips (ayatsuri) | 46.0 M | 17.9 M | −61 % |
+| a model with four pictures (katachi) | 25.7 M | 10.2 M | −60 % |
+| a small file of every object type (2.4 KB) | 1.95 M | 1.92 M | −1 % |
+
+### Tests
+- tests/gltf.tcyr counts by hand, number by number, what a small figure asks for, and holds files to the limit to the byte:
+  refused a byte short, loaded with it. Eleven kinds of file that name something large again and again load when they
+  are few and are refused when they are many; six fixtures are refused wherever their allowance runs out, always for
+  that reason.
+- tests/gltf_scene.tcyr holds f64's bounds for the places of chains of 128 nodes against exact numbers.
+- 70,000 random files and damaged fixtures gave the same answer, with the same reason and the same bytes, from 2.4.1 and
+  from this version, among them chains of nodes and matrices whose entries nearly cancel.
+
 ## [2.4.1] - 2026-12-31
 
 One repair, for every program that loads glTF: a small file can no longer keep the loaders busy for minutes by naming the

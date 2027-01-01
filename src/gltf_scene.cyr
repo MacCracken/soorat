@@ -4,13 +4,14 @@
 #
 # **OPTIONAL**: the `[lib.gltf]` and `[lib.gpu-gltf]` profiles, after src/gltf.cyr and src/gltf_check.cyr, whose verdict
 # it shares: what they refuse it refuses. It reads more of a file, so it also refuses one whose JOINTS_0, WEIGHTS_0 or
-# (with normals) TANGENT is in an external resource. And it has two limits of its own: a node to draw, or one a skeleton
-# hangs on, is at most SR_MAX_JOINTS nodes deep, and the exact arithmetic of the places is limited by the file's size
-# (_SR_GM_WORK), which only a file made for that reaches. The document is read once for all of it.
+# (with normals) TANGENT is in an external resource, and one with a node to draw, or one a skeleton hangs on, more than
+# SR_MAX_JOINTS nodes deep. The document is read once for all of it, and all of it counts as one file's work
+# (src/gltf.cyr's _sr_gl_spend): one that either loader takes alone can ask for too much here, if it nearly does there.
 #
 # Everything comes from the caller's allocator a, as the loaders' results do, and nothing of it points into the
-# loader's own memory. A document can describe far more than its size (many nodes with one mesh), so a caller loading
-# untrusted assets passes an allocator with a cap. Not thread-safe, as the loaders: one load at a time.
+# loader's own memory. A document can describe more than its size (many nodes with one mesh), but no more than 512 times
+# it and 8 MiB (src/gltf.cyr's _sr_gl_spend): a caller for whom that is too much passes an allocator with a cap. Not
+# thread-safe, as the loaders: one load at a time.
 
 # One of a material's pictures: its image (an index into the model's images) or −1 for none, the vertices' texture
 # coordinate set it is for (soorat's vertices have set 0 alone), and its sampler as glTF numbers it (§5.26): wrap_s and
@@ -57,38 +58,48 @@ struct SrGltfModel {
 # - in f64 with a bound on each entry's error (_sr_gm_step): where the value less and plus its bound narrow to one
 #   nonzero f32, or the entry is an exact zero, that is the answer;
 # - where they don't, in exact numbers (src/crsum.cyr's bigs), made down from the nearest ancestor that has them.
-# Exact numbers grow with the depth, and a crafted file can ask for them at every node, so their work is limited by the
-# document's size (_SR_GM_WORK).
+# Exact numbers grow with the depth, and a crafted file can ask for them at every node, so they count as work that the
+# file's size limits (src/gltf.cyr's _sr_gl_spend).
 #
 # A level of the walk (_SR_GM_LV bytes): 12 f64 at 0 (the global transform's columns, rows 0–2; row 3 is 0, 0, 0, 1),
-# their 12 bounds at 96, the node's JSON at 192, the next child to look at at 200, and its exact transform at 208 (a
-# block of 16 bigs, 0 until one is needed).
+# their 12 bounds at 96, the node's JSON at 192, the next child to look at at 200, its exact transform at 208 (a block
+# of 16 bigs, 0 until one is needed), and at 216 for each row a bound on the length of its first three errors together.
 
-var _SR_GM_LV = 216;
-var _SR_GM_EPS: f64 = 0x3CD0000000000000;        # 2^-50: four times the error of three sums and a product, relatively
+var _SR_GM_LV = 240;
+var _SR_GM_EPS: f64 = 0x3CC0000000000000;        # 2^-51: the roundings of a product and three sums, 2^-53 each
 var _SR_GM_UP: f64 = 0x3FF0000000001000;         # 1 + 2^-40, above the rounding of a bound's own arithmetic
 var _SR_GM_TINY: f64 = 0x0170000000000000;       # 2^-1000, above what underflow loses
-
-# The limbs an exact transform may cost, for a document of n bytes: some seconds a megabyte, where a file's own nodes
-# need less than a tenth of it.
-var _SR_GM_WORK = 256;
+var _SR_GM_LEVEL = 500;                          # what an exact local transform counts as work besides its product,
+var _SR_GM_TURN = 20;                            # and what each of its limbs does when it turns or scales
 
 var _sr_gm_lv = 0;       # the walk's levels, SR_MAX_JOINTS of them
 var _sr_gm_js = 0;       # one SrJoint: a node's translation, rotation and scale
 var _sr_gm_want = 0;     # per node: 2 its place is wanted, 1 one below it is, 0 neither
 var _sr_gm_pl = 0;       # per node: its place (16 f32), 0 without one
-var _sr_gm_left = 0;     # the exact limbs still allowed
 var _sr_gm_flip = 0;     # per node: the sign (−1, 0, 1) of its global transform's determinant
+
+# 1 when node nd has neither a matrix nor a rotation or scale: it is moved at most.
+#must_use
+fn _sr_gm_moved(nd): i64 {
+    return _sr_jopt(nd, "matrix") == 0 && _sr_jopt(nd, "rotation") == 0 && _sr_jopt(nd, "scale") == 0;
+}
 
 # Node nd's local transform exactly, as a new block of 16 bigs, or 0: its matrix, or its translation, rotation and
 # scale (compose_trs's formula).
 fn _sr_gm_local(nd): i64 {
-    if (_sr_jopt(nd, "matrix") == 0) {
+    var f[64];
+    if (_sr_gm_moved(nd) == 1) {
+        memcpy(&f, SR_IDENTITY_MAT4, 64);
+        var d[16];
+        store64(&d, 0);
+        store64(&d + 8, 0);
+        _sr_gl_node_f32s(nd, "translation", 3, &d, &f + 48);
+    } elif (_sr_jopt(nd, "matrix") == 0) {
         _sr_gl_joint(nd, SR_IDENTITY_MAT4, _sr_gm_js);        # no matrix: nothing is decomposed, so it can't fail
         return _sr_bn_local(_sr_gm_js);
+    } else {
+        _sr_gl_node_f32s(nd, "matrix", 16, 0, &f);
     }
-    var f[64];
-    _sr_gl_node_f32s(nd, "matrix", 16, 0, &f);
     var m = _sr_bn_new16();
     if (m == 0) { return 0; }
     var i = 0;
@@ -102,9 +113,56 @@ fn _sr_gm_local(nd): i64 {
     return 0;
 }
 
+# The product of two exact transforms, as a new block of 16 bigs, or 0: src/animation.cyr's, but counted as work and
+# without the many terms of these in which a factor is 0. 0 · ∞ is no 0, so a term with an infinity (a number past an
+# f32's range) stays, and where there is one the last row has its terms, too.
+fn _sr_gm_mul(a, b): i64 {
+    var i = 0;
+    var rows = 3;
+    while (i < 16) {
+        if (load64(load64(a + i * 8)) != 0 || load64(load64(b + i * 8)) != 0) { rows = 4; }
+        i = i + 1;
+    }
+    var m = _sr_bn_new16();
+    if (m == 0) { return 0; }
+    i = 0;
+    while (i < 16) {
+        var row = i % 4;
+        var acc = 0;
+        var ok = 1;
+        var k = 0;
+        while (k < 4 && ok == 1 && row < rows) {
+            var x = load64(a + (k * 4 + row) * 8);
+            var y = load64(b + (i - row + k) * 8);
+            var none = _sr_bn_is0(x) | _sr_bn_is0(y);
+            if (none == 0 || load64(x) != 0 || load64(y) != 0) {
+                var pr = _sr_gl_bmul(x, y);
+                if (acc != 0) {
+                    var sum = _sr_gl_badd(acc, pr, 0);
+                    _sr_bn_free(pr);
+                    _sr_bn_free(acc);
+                    pr = sum;
+                }
+                acc = pr;
+                if (acc == 0) { ok = 0; }
+            }
+            k = k + 1;
+        }
+        if (acc == 0 && ok == 1) {                             # no term, or the last row: 0, 0, 0, 1
+            acc = _sr_bn_new(0);
+            if (i == 15) { acc = _sr_bn_addf(acc, _sr_bn_copy(load64(b + 120))); }
+        }
+        store64(m + i * 8, acc);
+        i = i + 1;
+    }
+    if (_sr_bn_ok16(m) == 1) { return m; }
+    _sr_bn_free16(m);
+    return 0;
+}
+
 # Node nd's local transform in f64: 12 values at v and their bounds at e (a level's layout). A matrix's are exact; a
-# rotation's and scale's lie within src/animation.cyr's bound for the whole block (_sr_local64_rec), its known zeros and
-# the translation exact.
+# rotation's and scale's lie within src/animation.cyr's bound for the whole block (_sr_local64_rec: one for its error as
+# a matrix, by which no vector is lengthened more, and so for each entry), its known zeros and the translation exact.
 fn _sr_gm_local64(nd, v, e) {
     var f[64];
     var l[128];
@@ -151,23 +209,89 @@ fn _sr_gm_zero(v: f64, e: f64): i64 {
     return 0;
 }
 
-# The product of the parent's transform (values pv, bounds pe) and a local one (lv, le) into v and e. An entry is a sum
-# of up to four terms: its error is what the factors' bounds make of it, the f64 rounding (within 4·2^-53 of the terms'
-# absolute sum), and what underflow loses; none when every term has a factor that is exactly 0.
-fn _sr_gm_step(pv, pe, lv, le, v, e) {
+# An upper bound on the length of the vector (x, y, z).
+#must_use
+fn _sr_gm_len(x: f64, y: f64, z: f64): f64 {
+    var s: f64 = (((x * x) + (y * y)) + (z * z)) + _SR_GM_TINY;
+    var r: f64 = f64_sqrt(s);
+    var up: f64 = r * _SR_GM_UP;
+    return up;
+}
+
+# An upper bound on how much the 3×3 of the columns at lv lengthens a vector: the root of the largest sum of a row's
+# absolute values in the matrix of the columns' products, which is no smaller than that matrix's largest eigenvalue. It
+# is 1 for a rotation, where the entries' absolute values sum to as much as √3.
+#must_use
+fn _sr_gm_gain(lv): f64 {
+    var most: f64 = 0.0;
+    var i = 0;
+    while (i < 3) {
+        var sum: f64 = 0.0;
+        var j = 0;
+        while (j < 3) {
+            var a: f64 = load64(lv + i * 24);
+            var b: f64 = load64(lv + i * 24 + 8);
+            var c: f64 = load64(lv + i * 24 + 16);
+            var d: f64 = load64(lv + j * 24);
+            var e: f64 = load64(lv + j * 24 + 8);
+            var f: f64 = load64(lv + j * 24 + 16);
+            var g: f64 = ((a * d) + (b * e)) + (c * f);
+            var ag: f64 = _sr_abs64(g);
+            sum = sum + ag;
+            j = j + 1;
+        }
+        if (sum > most || sum != sum) { most = sum; }
+        i = i + 1;
+    }
+    var r: f64 = f64_sqrt((most * _SR_GM_UP) + _SR_GM_TINY);
+    var up: f64 = r * _SR_GM_UP;
+    return up;
+}
+
+# The bound of a local transform's 3×3 as a matrix, from its entries' at le: the largest, as all but the known zeros'
+# are that one (_sr_gm_local64).
+#must_use
+fn _sr_gm_block(le): f64 {
+    var most: f64 = 0.0;
+    var i = 0;
+    while (i < 9) {
+        var x: f64 = load64(le + i * 8);
+        if (x > most) { most = x; }
+        i = i + 1;
+    }
+    return most;
+}
+
+# The product of the level before q's transform and a local one (lv, le) into level q: its values, their bounds and its
+# rows'. An entry is a sum of up to four terms: its error is what the factors' bounds make of it, the f64 rounding
+# (within 2^-51 of the terms' absolute sum), and what underflow loses; none when every term has a factor that is exactly
+# 0.
+# That bound grows by as much as √3 with every rotation, so that 40 of them leave nothing of f64's 53 bits. A row's
+# error as a vector doesn't: the product with a matrix lengthens it by at most _sr_gm_gain, 1 for a rotation. So each
+# row's length is bounded, too, and an entry's error is the smaller of the two (2.4.2). A local translation is exact
+# (_sr_gm_local64), and its product with the row's error is at most that of their lengths.
+fn _sr_gm_step(q, lv, le) {
     var zero: f64 = 0.0;
-    var c = 0;
-    while (c < 4) {
-        var q = 0;
-        while (q < 3) {
+    var pv = q - _SR_GM_LV;
+    var pe = pv + 96;
+    var gain: f64 = _sr_gm_gain(lv);
+    var off: f64 = _sr_gm_block(le);                           # how much the local errors lengthen a vector at most
+    var far: f64 = _sr_gm_len(load64(lv + 72), load64(lv + 80), load64(lv + 88));
+    var r = 0;
+    while (r < 3) {
+        var rb: f64 = load64(pv + 216 + r * 8);
+        var long: f64 = _sr_gm_len(load64(pv + r * 8), load64(pv + 24 + r * 8), load64(pv + 48 + r * 8));
+        var ms: f64[4];                                        # each entry's terms' absolute sum
+        var c = 0;
+        while (c < 4) {
             var sum: f64 = 0.0;
             var mag: f64 = 0.0;
             var err: f64 = 0.0;
             var any = 0;
             var k = 0;
             while (k < 3) {
-                var p: f64 = load64(pv + (k * 3 + q) * 8);
-                var ep: f64 = load64(pe + (k * 3 + q) * 8);
+                var p: f64 = load64(pv + (k * 3 + r) * 8);
+                var ep: f64 = load64(pe + (k * 3 + r) * 8);
                 var l: f64 = load64(lv + (c * 3 + k) * 8);
                 var el: f64 = load64(le + (c * 3 + k) * 8);
                 if (_sr_gm_zero(p, ep) == 0 && _sr_gm_zero(l, el) == 0) {
@@ -182,9 +306,10 @@ fn _sr_gm_step(pv, pe, lv, le, v, e) {
                 }
                 k = k + 1;
             }
+            var w: f64 = zero;
             if (c == 3) {
-                var o: f64 = load64(pv + (9 + q) * 8);
-                var eo: f64 = load64(pe + (9 + q) * 8);
+                var o: f64 = load64(pv + (9 + r) * 8);
+                var eo: f64 = load64(pe + (9 + r) * 8);
                 if (_sr_gm_zero(o, eo) == 0) {
                     var ao: f64 = _sr_abs64(o);
                     any = 1;
@@ -192,16 +317,28 @@ fn _sr_gm_step(pv, pe, lv, le, v, e) {
                     mag = mag + ao;
                     err = err + eo;
                 }
+                w = ((((rb * far) + eo) + (mag * _SR_GM_EPS)) * _SR_GM_UP) + _SR_GM_TINY;
             }
+            ms[c] = mag;
             var b: f64 = zero;
             if (any == 1) { b = ((err + (mag * _SR_GM_EPS)) * _SR_GM_UP) + _SR_GM_TINY; }
-            store64(v + (c * 3 + q) * 8, sum);
-            store64(e + (c * 3 + q) * 8, b);
-            q = q + 1;
+            if (c == 3 && w < b) { b = w; }
+            store64(q + (c * 3 + r) * 8, sum);
+            store64(q + 96 + (c * 3 + r) * 8, b);
+            c = c + 1;
         }
-        c = c + 1;
+        var mags: f64 = _sr_gm_len(ms[0], ms[1], ms[2]);
+        var nb: f64 = ((((rb * (gain + off)) + (long * off)) + (mags * _SR_GM_EPS)) * _SR_GM_UP) + _SR_GM_TINY;
+        store64(q + 216 + r * 8, nb);
+        c = 0;
+        while (c < 3) {
+            var be: f64 = load64(q + 96 + (c * 3 + r) * 8);
+            if (nb < be) { store64(q + 96 + (c * 3 + r) * 8, nb); }
+            c = c + 1;
+        }
+        r = r + 1;
     }
-    return v;
+    return q;
 }
 
 # The f32 (bits) that a value within e of v rounds to, a zero +0, or −1 when that isn't decided (its sign or a rounding,
@@ -228,23 +365,22 @@ fn _sr_gm_exact(d): i64 {
     if (load64(_sr_gm_lv + i * _SR_GM_LV + 208) != 0) { i = i + 1; }
     while (i <= d) {
         var q = _sr_gm_lv + i * _SR_GM_LV;
-        var m = _sr_gm_local(load64(q + 192));
+        if (_sr_gl_spend(_SR_GM_LEVEL) == 0) { return 0; }
+        var nd = load64(q + 192);
+        var m = _sr_gm_local(nd);
+        var k = 0;
+        while (k < 16 && m != 0 && _sr_gm_moved(nd) == 0 && _sr_jopt(nd, "matrix") == 0) {
+            _sr_gl_left = _sr_gl_left - _SR_GM_TURN * load64(load64(m + k * 8) + 24);
+            k = k + 1;
+        }
         if (m != 0 && i > 0) {
             var l = m;
-            var p = load64(q - _SR_GM_LV + 208);
-            var n = 1024;                                      # what a product costs besides its limbs
-            var k = 0;
-            while (k < 16) {
-                n = n + 4 * load64(load64(p + k * 8) + 24);
-                k = k + 1;
-            }
-            _sr_gm_left = _sr_gm_left - n;
-            m = 0;
-            if (_sr_gm_left >= 0) { m = _sr_bn_matmul(p, l); }
+            m = _sr_gm_mul(load64(q - _SR_GM_LV + 208), l);
             _sr_bn_free16(l);
-            if (_sr_gm_left < 0) {
-                return _sr_gl_fail("its nodes' places take more exact arithmetic than its size allows");
-            }
+        }
+        if (_sr_gl_spend(0) == 0) {
+            _sr_bn_free16(m);
+            return 0;
         }
         if (m == 0) { return _sr_gl_fail("out of memory"); }
         store64(q + 208, m);
@@ -298,10 +434,14 @@ fn _sr_gm_enter(x, d): i64 {
     store64(q + 208, 0);
     if (d == 0) {
         _sr_gm_local64(load64(q + 192), q, q + 96);
+        var b: f64 = _sr_gm_block(q + 96);
+        store64(q + 216, b);
+        store64(q + 224, b);
+        store64(q + 232, b);
     } else {
         var l[192];
         _sr_gm_local64(load64(q + 192), &l, &l + 96);
-        _sr_gm_step(q - _SR_GM_LV, q - _SR_GM_LV + 96, &l, &l + 96, q, q + 96);
+        _sr_gm_step(q, &l, &l + 96);
     }
     if (load64(_sr_gm_want + x * 8) != 2) { return 1; }
     var out = alloc_via(_sr_gl_arena, 64);
@@ -417,7 +557,7 @@ fn _sr_gm_above(s, si, a): i64 {
     var js = load64(s);
     var n = load64(s + 8);
     var nodes = _sr_jg(_sr_gl_item(SR_GL_C_SKINS, si), "joints");
-    var ab = alloc_via(a, n * 64 + 8);
+    var ab = _sr_gl_take(a, n * 64 + 8);
     var root = alloc_via(_sr_gl_arena, n * 8 + 8);            # each joint's root joint, −1 while unknown
     if (ab == 0 || root == 0) { return _sr_gl_fail("out of memory"); }
     memset(root, 0xFF, n * 8);
@@ -496,11 +636,8 @@ fn _sr_gm_skin(p, m, a): i64 {
         return 0 - 1;
     }
     var n = load64(m + 8);
-    var vs = alloc_via(a, n * sizeof(SrSkinnedVertex3D) + 8);
-    if (vs == 0) {
-        _sr_gl_fail("out of memory");
-        return 0 - 1;
-    }
+    var vs = _sr_gl_take(a, n * sizeof(SrSkinnedVertex3D) + 8);
+    if (vs == 0) { return 0 - 1; }
     var k = 0;
     while (k < n) {
         var v = vs + k * sizeof(SrSkinnedVertex3D);
@@ -660,8 +797,8 @@ fn _sr_gm_pieces(on, a, out): i64 {
         }
         i = i + 1;
     }
-    var ps = alloc_via(a, total * sizeof(SrGltfPiece) + 8);
-    if (ps == 0) { return _sr_gl_fail("out of memory"); }
+    var ps = _sr_gl_take(a, total * sizeof(SrGltfPiece) + 8);
+    if (ps == 0) { return 0; }
     var np = 0;
     i = 0;
     while (i < nn) {
@@ -703,9 +840,8 @@ fn _sr_gm_pieces(on, a, out): i64 {
     return 1;
 }
 
-# What sr_load_gltf_model adds to the loaders' results of a document of len bytes, into out from a: 1, or 0 on an error
-# (the message set).
-fn _sr_gm_rest(len, a, out): i64 {
+# What sr_load_gltf_model adds to the loaders' results, into out from a: 1, or 0 on an error (the message set).
+fn _sr_gm_rest(a, out): i64 {
     var nn = _sr_gl_n(SR_GL_C_NODES);
     _sr_gm_lv = alloc_via(_sr_gl_arena, SR_MAX_JOINTS * _SR_GM_LV);
     _sr_gm_js = alloc_via(_sr_gl_arena, sizeof(SrJoint));
@@ -717,17 +853,16 @@ fn _sr_gm_rest(len, a, out): i64 {
     }
     memset(_sr_gm_want, 0, nn * 8 + 8);
     memset(_sr_gm_pl, 0, nn * 8 + 8);
-    _sr_gm_left = (1 << 24) + len * _SR_GM_WORK;
     var on = _sr_gm_shown();
     if (on == 0) { return 0; }
     if (_sr_gm_places(on, out) == 0) { return 0; }
     var nm = load64(out + 8);
     var ns = load64(out + offsetof(SrGltfModel, skeleton_count));
     var nt = _sr_gl_n(SR_GL_C_MATERIALS);
-    var sk = alloc_via(a, nm * 8 + 8);
-    var ab = alloc_via(a, ns * 8 + 8);
-    var mt = alloc_via(a, nt * sizeof(SrGltfMaterial) + 8);
-    if (sk == 0 || ab == 0 || mt == 0) { return _sr_gl_fail("out of memory"); }
+    var sk = _sr_gl_take(a, nm * 8 + 8);
+    var ab = _sr_gl_take(a, ns * 8 + 8);
+    var mt = _sr_gl_take(a, nt * sizeof(SrGltfMaterial) + 8);
+    if (sk == 0 || ab == 0 || mt == 0) { return 0; }
     var i = 0;
     while (i < nm) {
         var vs = _sr_gm_skin(load64(_sr_gl_prims + i * 8), load64(out) + i * sizeof(SrMeshData), a);
@@ -756,15 +891,15 @@ fn _sr_gm_rest(len, a, out): i64 {
 
 # The whole model of the glTF in [bytes, bytes + len), into out (an SrGltfModel) from the allocator a: 0, or
 # SR_ERR_MODEL (sr_gltf_last_error() says why: an invalid document, data it needs in an external file, a joint a
-# skeleton can't hold, a node too deep, exact arithmetic past what a file of its size is allowed, or out of memory), out
-# then all zeros.
+# skeleton can't hold, a node too deep, more work than a file of its size may ask for, or out of memory), out then all
+# zeros.
 fn sr_load_gltf_model(bytes, len, a, out): i64 {
     memset(out, 0, sizeof(SrGltfModel));
     _sr_debug("soorat::gltf_loader: loading gltf model");
     if (_sr_gl_load(bytes, len) == 0) { return SR_ERR_MODEL; }
     if (_sr_gl_meshes(a, out) == 0) {
         if (_sr_gl_anims(a, out + offsetof(SrGltfModel, skeletons)) == 0) {
-            if (_sr_gm_rest(len, a, out) == 1) { return 0; }
+            if (_sr_gm_rest(a, out) == 1) { return 0; }
         }
     }
     memset(out, 0, sizeof(SrGltfModel));

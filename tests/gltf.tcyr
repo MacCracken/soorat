@@ -78,7 +78,9 @@ fn exact_agrees(name, out): i64 {
     }
     var wide: f64 = f32_to(0x58800000);
     _sr_gl_dc_slack = wide;
+    _SR_GL_WORK_ANY = 1 << 40;                               # all of it exact is more work than such files may ask for
     var r = anims(name, out);
+    _SR_GL_WORK_ANY = 1048576;
     var unit: f64 = 1.0;
     _sr_gl_dc_slack = unit;
     if (r != 0) { return 0; }
@@ -101,6 +103,7 @@ fn no_bigs(name, slack, step, out): i64 {
     var k = 0;
     var r = 0 - 2;
     _sr_gl_dc_slack = wide;
+    _SR_GL_WORK_ANY = 1 << 40;
     while (r == 0 - 2) {
         reset_via(A);
         _sr_bn_fail_in = k;
@@ -115,6 +118,7 @@ fn no_bigs(name, slack, step, out): i64 {
     }
     _sr_bn_fail_in = 0 - 1;
     _sr_gl_dc_slack = unit;
+    _SR_GL_WORK_ANY = 1048576;
     return r;
 }
 
@@ -415,12 +419,415 @@ fn t_why(a, b): i64 {
     return sr_gltf_last_error();
 }
 
+# A document that head begins, of one accessor over the four bytes b64 that is n numbers of componentType ct between lo
+# and hi: its text, in a block of its own.
+fn t_bytes(head, b64, ct, n, lo, hi): i64 {
+    var d = alloc(1024);
+    var p = t_put(t_put(t_put(d, head), b64), "\"}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":4}],\"accessors\":[");
+    p = t_put(t_put(p, "{\"bufferView\":0,\"type\":\"SCALAR\",\"componentType\":"), ct);
+    p = t_put(t_digits(t_put(p, ",\"count\":"), n), ",\"min\":");
+    p = t_put(t_put(t_put(t_put(p, lo), ",\"max\":"), hi), "}]}");
+    store8(p, 0);
+    return d;
+}
+
 # 1 when the check gives the reason r for the JSON text a then b.
 fn t_says(a, b, r): i64 {
     var why = t_why(a, b);
     if (why == 0) { return 0; }
     return streq(why, r);
 }
+
+# ── files that ask for more than their size allows ──
+# The rule (src/gltf.cyr, _sr_gl_spend) is 2^20 and 64 a byte, written out here: the tests are about these numbers.
+
+var MODEL: u8[112];                                      # an SrGltfModel
+
+# What a file of n bytes may ask for.
+fn may(n): i64 { return 1048576 + n * 64; }
+
+# The start of a document whose accessor 0 is n zero positions, at p: the address after it.
+fn w_zeros(p, n): i64 {
+    p = t_put(p, "{\"asset\":{\"version\":\"2.0\"},\"accessors\":[{\"componentType\":5126,\"type\":\"VEC3\",");
+    return t_put(t_digits(t_put(p, "\"min\":[0,0,0],\"max\":[0,0,0],\"count\":"), n), "}");
+}
+
+# k primitives of triangles on the same n positions, into BUF: the document's length.
+fn w_copies(n, k): i64 {
+    var p = t_put(w_zeros(BUF, n), "],\"meshes\":[{\"primitives\":[");
+    return t_put(t_times(p, "{\"attributes\":{\"POSITION\":0}}", k), "]}]}") - BUF;
+}
+
+# What w_copies(n, k) asks for, counted by hand: 3 components for min and max and 3 for being finite, as zeros are
+# looked at once; a copy of the positions; each primitive's indices and vertices, and 32 for each triangle's normal;
+# the lists of meshes (40 bytes each) and of their skinned vertices (a word each); and one each for the empty lists of
+# images, skeletons, clips, what is above those, materials and pieces. 8 bytes of memory count one, and a block has 8
+# spare, the indices' 4.
+fn w_copies_ask(n, k): i64 {
+    var each = (n * 4 + 4) / 8 + (n * 48 + 8) / 8 + n / 3 * 32;
+    return 6 + (n * 12 + 8) / 8 + k * each + (k * 40 + 8) / 8 + (k * 8 + 8) / 8 + 6;
+}
+
+# k primitives, the i-th with joints i mod 20 and weights i / 20 of 20 each, all zeros at n vertices, into BUF: the
+# document's length.
+fn w_pairs(n, k): i64 {
+    var p = w_zeros(BUF, n);
+    var i = 0;
+    while (i < 20) {
+        p = t_put(t_digits(t_put(p, ",{\"componentType\":5121,\"type\":\"VEC4\",\"count\":"), n), "}");
+        i = i + 1;
+    }
+    while (i < 40) {
+        p = t_put(t_digits(t_put(p, ",{\"componentType\":5126,\"type\":\"VEC4\",\"count\":"), n), "}");
+        i = i + 1;
+    }
+    p = t_put(p, "],\"meshes\":[{\"primitives\":[");
+    i = 0;
+    while (i < k) {
+        if (i > 0) { p = t_put(p, ","); }
+        p = t_digits(t_put(p, "{\"mode\":0,\"attributes\":{\"POSITION\":0,\"JOINTS_0\":"), 1 + i % 20);
+        p = t_put(t_digits(t_put(p, ",\"WEIGHTS_0\":"), 21 + i / 20), "}}");
+        i = i + 1;
+    }
+    return t_put(p, "]}]}") - BUF;
+}
+
+# What w_pairs(n, k) has the check look at, by hand: 6 for the positions; 4 for each joints accessor's largest; 8 for
+# each weights accessor, finite and not negative; and for each pair 8 numbers a vertex.
+fn w_pairs_ask(n, k): i64 {
+    var joints = 20;
+    if (k < 20) { joints = k; }
+    return 6 + joints * 4 + (k + 19) / 20 * 8 + k * n * 8;
+}
+
+# 1 when the reader's reason is that a file asks for too much.
+fn too_much(): i64 {
+    var why = sr_gltf_last_error();
+    if (why == 0) { return 0; }
+    return streq(why, "it asks for more work than its size allows");
+}
+
+# 1 when the n bytes at BUF, which ask for ask, are checked, and with each loader taken or refused, as n allows.
+fn as_it_may(n, ask, loads): i64 {
+    var want = ask <= may(n);
+    reset_via(A);
+    var got = 0;
+    if (loads == 1) {
+        got = sr_load_gltf_model(BUF, n, A, &MODEL) == 0;
+    } else {
+        got = _sr_gl_load(BUF, n);
+    }
+    if (got == 0 && too_much() == 0) { return 0; }
+    return got == want;
+}
+
+# Fills the n bytes at BUF up to m with spaces: m.
+fn padded(n, m): i64 {
+    memset(BUF + n, ' ', m - n);
+    return m;
+}
+
+var BIN_AT = 0;                                          # where t_glb's data begins
+
+# A GLB at BUF of the JSON text from BUF + 20 to p and bl zero bytes: its length, with their place in BIN_AT.
+fn t_glb(p, bl): i64 {
+    while ((p - BUF) % 4 != 0) { p = t_put(p, " "); }
+    memcpy(BUF, "glTF", 4);
+    store32(BUF + 4, 2);
+    store32(BUF + 8, p + 8 + bl - BUF);
+    store32(BUF + 12, p - BUF - 20);
+    store32(BUF + 16, 0x4E4F534A);
+    store32(p, bl);
+    store32(p + 4, 0x004E4942);
+    memset(p + 8, 0, bl);
+    BIN_AT = p + 8;
+    return p + 8 + bl - BUF;
+}
+
+# The start of a GLB of bl bytes of data, all one view, after that the JSON text a: the address after it.
+fn w_bin(bl, a): i64 {
+    var p = t_put(BUF + 20, "{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":");
+    p = t_put(t_digits(p, bl), "}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":");
+    return t_put(t_put(t_digits(p, bl), "}"), a);
+}
+
+# A file of shape (0 to 10) in which each of k short pieces of JSON asks for the same large thing again, into BUF: its
+# length.
+fn w_shape(shape, k): i64 {
+    var tri = "{\"attributes\":{\"POSITION\":0}}";
+    var flat = "],\"accessors\":[{\"componentType\":5126,\"type\":\"VEC3\",\"count\":3,\"min\":[0,0,0]," +
+        "\"max\":[0,0,0]}";
+    var p = 0;
+    var i = 0;
+    if (shape == 0) {                                    # min and max over one view
+        p = t_put(w_bin(65536, "],\"accessors\":["), "");
+        p = t_times(p, "{\"bufferView\":0,\"componentType\":5121,\"type\":\"SCALAR\",\"count\":65536,\"max\":[0]}", k);
+        return t_glb(t_put(p, "]}"), 65536);
+    }
+    if (shape == 1) {                                    # sparse values over one list of indices
+        p = w_bin(65536, ",{\"buffer\":0,\"byteLength\":32768}],\"accessors\":[");
+        p = t_times(p, "{\"componentType\":5121,\"type\":\"SCALAR\",\"count\":32768,\"sparse\":{\"count\":32768," +
+          "\"indices\":{\"bufferView\":0,\"componentType\":5123},\"values\":{\"bufferView\":1}}}", k);
+        var n1 = t_glb(t_put(p, "]}"), 65536);
+        while (i < 32768) {
+            store16(BIN_AT + i * 2, i);
+            i = i + 1;
+        }
+        return n1;
+    }
+    if (shape == 2) {                                    # pictures on views over the same bytes
+        p = t_times(w_bin(65536, ","), "{\"buffer\":0,\"byteLength\":65536}", k);
+        p = t_count(t_put(p, "],\"images\":["), "{\"mimeType\":\"image/png\",\"bufferView\":", 0, "}", k);
+        return t_glb(t_put(p, "]}"), 65536);
+    }
+    if (shape == 3) {                                    # channels on one sampler of 1,024 times
+        p = w_bin(4096, "],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"type\":\"SCALAR\"," +
+          "\"count\":1024,");
+        p = t_put(p, "\"min\":[0],\"max\":[1023]},{\"componentType\":5126,\"type\":\"VEC3\",\"count\":1024}],");
+        p = t_count(t_put(p, "\"nodes\":[{\"children\":["), "", 1, "", k);
+        p = t_times(t_put(p, "]},"), "{}", k);
+        p = t_count(t_put(p, "],\"skins\":[{\"joints\":["), "", 1, "", k);
+        p = t_put(p, "]}],\"animations\":[{\"samplers\":[{\"input\":0,\"output\":1}],\"channels\":[");
+        p = t_count(p, "{\"sampler\":0,\"target\":{\"path\":\"scale\",\"node\":", 1, "}}", k);
+        var n3 = t_glb(t_put(p, "]}]}"), 4096);
+        while (i < 1024) {
+            store32(BIN_AT + i * 4, f32_from(f64_from(i)));
+            i = i + 1;
+        }
+        return n3;
+    }
+    if (shape == 4) {                                    # nodes with a mesh of k primitives: k^2 pieces
+        p = t_times(t_put(w_bin(4, flat), "],\"meshes\":[{\"primitives\":["), tri, k);
+        p = t_times(t_put(p, "]}],\"nodes\":["), "{\"mesh\":0}", k);
+        return t_glb(t_put(p, "]}"), 4);
+    }
+    if (shape == 5) {                                    # skins whose joint is the last of k nodes
+        p = t_count(w_bin(4, "],\"nodes\":["), "{\"children\":[", 1, "]}", k);
+        var end: u8[40];
+        store8(t_put(t_digits(t_put(&end, "{\"joints\":["), k), "]}"), 0);
+        p = t_times(t_put(p, ",{}],\"skins\":["), &end, k);
+        return t_glb(t_put(p, "]}"), 4);
+    }
+    if (shape == 6) {                                    # bent primitives on the same 1,024 vertices
+        p = w_bin(1024, "],\"accessors\":[{\"componentType\":5126,\"type\":\"VEC3\",\"count\":1023,\"min\":[0,0,0]," +
+          "\"max\":[0,0,0]},");
+        p = t_put(p, "{\"componentType\":5121,\"type\":\"VEC4\",\"count\":1023},{\"componentType\":5126," +
+          "\"type\":\"VEC4\",\"count\":1023},");
+        p = t_put(p, "{\"componentType\":5126,\"type\":\"VEC3\",\"count\":1023}],\"meshes\":[{\"primitives\":[");
+        p = t_times(p, "{\"attributes\":{\"POSITION\":0,\"NORMAL\":3,\"JOINTS_0\":1,\"WEIGHTS_0\":2}}", k);
+        return t_glb(t_put(p, "]}]}"), 1024);
+    }
+    if (shape == 7) {                                    # 16 k triangles whose normal lies beside a tie
+        p = w_bin(48 * k + 36, ",{\"buffer\":0,\"byteLength\":36}],\"accessors\":[{\"bufferView\":1," +
+          "\"componentType\":5126,");
+        p = t_put(p, "\"type\":\"VEC3\",\"count\":3,\"min\":[2820,720,-3113651],\"max\":[2821,5237309,1080104]},");
+        p = t_put(p, "{\"bufferView\":0,\"byteOffset\":36,\"componentType\":5121,\"type\":\"SCALAR\",\"count\":");
+        p = t_put(t_digits(p, 48 * k), "}],\"meshes\":[{\"primitives\":[{\"indices\":1," +
+          "\"attributes\":{\"POSITION\":0}}]}]}");
+        var n7 = t_glb(p, 48 * k + 36);
+        set3(BIN_AT, 0x45304000, 0x44340000, 0xC4812000);
+        set3(BIN_AT + 12, 0x45304000, 0x49920B38, 0xCA3E0ACC);
+        set3(BIN_AT + 24, 0x45305000, 0x4A9FD47A, 0x4983D940);
+        while (i < 48 * k) {
+            store8(BIN_AT + 36 + i, i % 3);
+            i = i + 1;
+        }
+        return n7;
+    }
+    if (shape == 8) {                                    # joints whose matrix needs exact arithmetic
+        p = t_count(w_bin(1024, "],\"nodes\":[{\"children\":["), "", 1, "", k);
+        p = t_times(t_put(p, "]},"), "{\"matrix\":[1,0,0.00309869647,0,0,1,0.000575244136,0,0,0,1,0,0,0,0,1]}", k);
+        p = t_count(t_put(p, "],\"skins\":[{\"joints\":["), "", 1, "", k);
+        return t_glb(t_put(p, "]}]}"), 1024);
+    }
+    if (shape == 9) {                                    # morph targets, each of a sparse accessor of its own
+        p = w_bin(65536, ",{\"buffer\":0,\"byteLength\":65536,\"byteStride\":12}]," +
+          "\"accessors\":[{\"componentType\":5126,\"type\":\"VEC3\",\"count\":5461,\"min\":[0,0,0]," +
+          "\"max\":[0,0,0]},");
+        p = t_times(p, "{\"bufferView\":1,\"componentType\":5126,\"type\":\"VEC3\",\"count\":5461,\"min\":[0,0,0]," +
+          "\"max\":[0,0,0]}", k);
+        p = t_put(p, "],\"meshes\":[{\"primitives\":[{\"mode\":0,\"attributes\":{\"POSITION\":0},\"targets\":[");
+        p = t_count(p, "{\"POSITION\":", 1, "}", k);
+        return t_glb(t_put(p, "]}]}]}"), 65536);
+    }
+    # A list of 12 k indices with each of k primitives: the indices are read once and written for each.
+    p = w_bin(k * 12, "],\"accessors\":[{\"componentType\":5126,\"type\":\"VEC3\",\"count\":3,\"min\":[0,0,0]," +
+      "\"max\":[0,0,0]},");
+    p = t_put(p, "{\"bufferView\":0,\"componentType\":5121,\"type\":\"SCALAR\",\"count\":");
+    p = t_put(t_digits(p, k * 12), "},");
+    p = t_put(p, "{\"componentType\":5126,\"type\":\"VEC3\",\"count\":3}],\"meshes\":[{\"primitives\":[");
+    p = t_times(p, "{\"indices\":1,\"attributes\":{\"POSITION\":0,\"NORMAL\":2}}", k);
+    return t_glb(t_put(p, "]}]}"), k * 12);
+}
+
+# sr_load_gltf_model on the n bytes at BUF, with nothing allowed but 64 a byte: 1 when it loads, 0 when it asks for too
+# much, or −1 for another reason, or when something is left in the model of a file that was refused.
+fn w_alone(n): i64 {
+    _SR_GL_WORK_ANY = 0;
+    reset_via(A);
+    memset(&MODEL, 0x55, 112);
+    var r = sr_load_gltf_model(BUF, n, A, &MODEL);
+    _SR_GL_WORK_ANY = 1048576;
+    if (r == 0) { return 1; }
+    var i = 0;
+    while (i < 14) {
+        if (load64(&MODEL + i * 8) != 0) { return 0 - 1; }
+        i = i + 1;
+    }
+    if (too_much() == 0) { return 0 - 1; }
+    return 0;
+}
+
+# A small figure of three corners and two bones, every kind of number in views of their own, into BUF: its length.
+fn w_figure(): i64 {
+    var p = t_put(BUF + 20, "{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":320}],\"bufferViews\":[");
+    p = t_put(p, "{\"buffer\":0,\"byteLength\":36,\"byteStride\":12},{\"buffer\":0,\"byteOffset\":36," +
+      "\"byteLength\":48,");
+    p = t_put(p, "\"byteStride\":16},{\"buffer\":0,\"byteOffset\":84,\"byteLength\":12},{\"buffer\":0," +
+      "\"byteOffset\":96,");
+    p = t_put(p, "\"byteLength\":3},{\"buffer\":0,\"byteOffset\":100,\"byteLength\":128},{\"buffer\":0," +
+      "\"byteOffset\":228,");
+    p = t_put(p, "\"byteLength\":32}],\"accessors\":[");
+    p = t_put(p, "{\"bufferView\":0,\"componentType\":5126,\"type\":\"VEC3\",\"count\":3,\"min\":[0,0,0]," +
+      "\"max\":[1,1,0]},");
+    p = t_put(p, "{\"bufferView\":0,\"componentType\":5126,\"type\":\"VEC3\",\"count\":3},");
+    p = t_times(p, "{\"bufferView\":1,\"componentType\":5126,\"type\":\"VEC4\",\"count\":3}", 3);
+    p = t_put(p, ",{\"bufferView\":2,\"componentType\":5121,\"type\":\"VEC4\",\"count\":3},");
+    p = t_put(p, "{\"bufferView\":3,\"componentType\":5121,\"type\":\"SCALAR\",\"count\":3},");
+    p = t_put(p, "{\"bufferView\":4,\"componentType\":5126,\"type\":\"MAT4\",\"count\":2},");
+    p = t_put(p, "{\"bufferView\":5,\"componentType\":5126,\"type\":\"SCALAR\",\"count\":2,\"min\":[0],\"max\":[1]},");
+    p = t_put(p, "{\"bufferView\":5,\"byteOffset\":8,\"componentType\":5126,\"type\":\"VEC3\",\"count\":2}],");
+    p = t_put(p, "\"meshes\":[{\"primitives\":[{\"indices\":6,\"attributes\":{\"POSITION\":0,\"NORMAL\":1," +
+      "\"TANGENT\":2,");
+    p = t_put(p, "\"COLOR_0\":3,\"WEIGHTS_0\":4,\"JOINTS_0\":5}}]}],\"nodes\":[{\"children\":[1]},{},{\"mesh\":0," +
+      "\"skin\":0}],");
+    p = t_put(p, "\"skins\":[{\"joints\":[0,1],\"inverseBindMatrices\":7}]," +
+      "\"animations\":[{\"samplers\":[{\"input\":8,");
+    p = t_put(p, "\"output\":9}],\"channels\":[{\"sampler\":0,\"target\":{\"node\":1,\"path\":\"scale\"}}]}]}");
+    var n = t_glb(p, 320);
+    store32(BIN_AT + 12, 0x3F800000);
+    store32(BIN_AT + 28, 0x3F800000);
+    var i = 0;
+    while (i < 3) {
+        store32(BIN_AT + 36 + i * 16 + 12, 0x3F800000);
+        store32(BIN_AT + 84 + i * 4, 0x01000000);
+        store8(BIN_AT + 96 + i, i);
+        i = i + 1;
+    }
+    i = 0;
+    while (i < 8) {
+        store32(BIN_AT + 100 + (i / 4) * 64 + (i % 4) * 20, 0x3F800000);
+        i = i + 1;
+    }
+    store32(BIN_AT + 232, 0x3F800000);
+    return n;
+}
+
+# What the joint of the document a then b counts, or 2^40 when it doesn't load, or its rotation isn't what the same
+# matrix gives with every comparison of it exact.
+fn t_joint(a, b, out): i64 {
+    var n = t_put(t_put(BUF, a), b) - BUF;
+    var q: u8[40];
+    reset_via(A);
+    _SR_GL_WORK_ANY = 1 << 40;
+    var r = sr_load_gltf_animations(BUF, n, A, out);
+    var took = (1 << 40) + n * 64 - _sr_gl_left;
+    if (r == 0) { memcpy(&q, load64(load64(out)) + 72, 40); }
+    var wide: f64 = f32_to(0x58800000);
+    var unit: f64 = 1.0;
+    _sr_gl_dc_slack = wide;
+    reset_via(A);
+    r = r | sr_load_gltf_animations(BUF, n, A, out);
+    _sr_gl_dc_slack = unit;
+    _SR_GL_WORK_ANY = 1048576;
+    if (r != 0) { return 1 << 40; }
+    if (memeq(&q, load64(load64(out)) + 72, 40) == 0) { return 1 << 40; }
+    return took;
+}
+
+# Loads the fixture name as a model with less and less allowed, in some 200 steps from all it asks for down to nothing:
+# what it asks for, or −1 when it was refused with enough, or wasn't with less, or for another reason.
+fn w_less(name): i64 {
+    var n = fixture(name);
+    reset_via(A);
+    _SR_GL_WORK_ANY = 1 << 40;
+    var ok = sr_load_gltf_model(BUF, n, A, &MODEL);
+    var ask = may(n) - 1048576 + (1 << 40) - _sr_gl_left;
+    _SR_GL_WORK_ANY = ask - n * 64;
+    reset_via(A);
+    ok = ok | sr_load_gltf_model(BUF, n, A, &MODEL);
+    var left = ask - 1;
+    while (ok == 0 && left >= 0) {
+        _SR_GL_WORK_ANY = left - n * 64;
+        reset_via(A);
+        if (sr_load_gltf_model(BUF, n, A, &MODEL) != SR_ERR_MODEL || too_much() == 0) { ok = 1; }
+        left = left - ask / 200 - 1;
+    }
+    _SR_GL_WORK_ANY = 1048576;
+    if (ok != 0) { return 0 - 1; }
+    return ask;
+}
+
+# Writes at p the JSON text s with n members that glTF doesn't know in place of each `#`, a comma after each: the
+# address after it.
+fn t_full(p, s, n): i64 {
+    while (load8(s) != 0) {
+        if (load8(s) == '#') {
+            if (n > 0) { p = t_put(t_count(p, "\"j", 0, "\":{\"a\":[1]}", n), ","); }
+        } else {
+            store8(p, load8(s));
+            p = p + 1;
+        }
+        s = s + 1;
+    }
+    return p;
+}
+
+# Loads a small model of every kind of object, with n unknown members at the start, in the middle or at the end of each,
+# into MODEL from a fresh part of A: the loader's answer.
+fn t_full_model(n): i64 {
+    var v = "],\"bufferViews\":[{#\"buffer\":0,#\"byteLength\":36},{\"byteLength\":8,#\"byteOffset\":36," +
+        "\"buffer\":0}],";
+    var p = t_full(BUF + 20, "{\"asset\":{#\"version\":\"2.0\"},#\"scene\":0,\"buffers\":[{#\"byteLength\":44}", n);
+    p = t_full(t_full(p, v, n), "\"accessors\":[{#\"bufferView\":0,\"componentType\":5126," +
+      "\"count\":3,#\"type\":\"VEC3\",", n);
+    p = t_full(p, "\"min\":[0,0,0],\"max\":[1,1,0]},{#\"componentType\":5126,\"type\":\"SCALAR\",\"count\":2,", n);
+    p = t_full(p, "\"min\":[0],\"max\":[2],\"sparse\":{#\"count\":1,\"indices\":{#\"bufferView\":1," +
+      "\"componentType\":5121},", n);
+    p = t_full(p, "\"values\":{#\"bufferView\":1,\"byteOffset\":4}}},{#\"componentType\":5126,\"type\":\"VEC3\",", n);
+    p = t_full(p, "\"count\":2}],\"materials\":[{#\"alphaMode\":\"MASK\",#\"alphaCutoff\":0.25," +
+      "\"pbrMetallicRoughness\":{", n);
+    p = t_full(p, "#\"roughnessFactor\":0.5,\"baseColorTexture\":{#\"index\":0}}," +
+      "\"normalTexture\":{\"index\":0,#\"scale\":3}}],", n);
+    p = t_full(p, "\"textures\":[{#\"sampler\":0,\"source\":0}],\"samplers\":[{#\"wrapS\":33071}]," +
+      "\"images\":[{#\"uri\":", n);
+    p = t_full(p, "\"data:image/png;base64,AQID\"}]," +
+      "\"meshes\":[{#\"primitives\":[{#\"attributes\":{\"POSITION\":0,", n);
+    p = t_full(p, "\"TEXCOORD_0\":3},#\"material\":0}]}],\"nodes\":[{#\"children\":[1]},{\"translation\":[1,2,3],#", n);
+    p = t_full(p, "\"mesh\":0}],\"skins\":[{#\"joints\":[0,1]}],\"scenes\":[{#\"nodes\":[0]}],\"animations\":[{#", n);
+    p = t_full(p, "\"name\":\"go\",\"samplers\":[{#\"input\":1,\"output\":2,#\"interpolation\":\"STEP\"}]," +
+      "\"channels\":[", n);
+    p = t_full(p, "{#\"sampler\":0,\"target\":{#\"node\":0,\"path\":\"scale\"}}]}]}", n);
+    var uv = ",{\"componentType\":5126,\"type\":\"VEC2\",\"count\":3}";
+    # The fourth accessor goes in before the materials.
+    var at = BUF + 20;
+    while (memeq(at, "],\"materials\"", 13) == 0) { at = at + 1; }
+    var i = p - 1;
+    while (i >= at) {
+        store8(i + strlen(uv), load8(i));
+        i = i - 1;
+    }
+    memcpy(at, uv, strlen(uv));
+    var len = t_glb(p + strlen(uv), 44);
+    set3(BIN_AT + 12, 0x3F800000, 0, 0);
+    set3(BIN_AT + 24, 0, 0x3F800000, 0);
+    store8(BIN_AT + 36, 1);
+    store32(BIN_AT + 40, 0x40000000);
+    return sr_load_gltf_model(BUF, len, A, &MODEL);
+}
+
+# 1 when the n bytes at the addresses kept at x + off and y + off are equal.
+fn t_same(x, y, off, n): i64 { return memeq(load64(x + off), load64(y + off), n); }
 
 # ── a decode arena that refuses once ──
 
@@ -860,6 +1267,259 @@ fn main() {
     assert_lte(t_steps(9, 512), most, "joints far below their skeleton");
     assert_lte(t_steps(10, 512), most, "nodes with one of many extensions");
     assert_lte(t_steps(11, 512), most, "a morph target of many attributes");
+
+    # A file may ask for 2^20 and 64 for each of its bytes (2.4.2). Until then 2^28 components were the one limit, which
+    # 368 bytes could ask for, and for primitives on the same vertices there was none.
+    test_group("a_file_asks_for_what_its_size_allows");
+    var ok = 1;
+    var took = 0;
+    var k = 1;
+    while (k <= 60) {
+        # 3,000 zero positions ask for 51,501 each time; the document grows by 30 bytes, 1,920 more that it may.
+        var cn = w_copies(3000, k);
+        var ask = w_copies_ask(3000, k);
+        if (as_it_may(cn, ask, 1) == 0) { ok = 0; }
+        if (ask <= may(cn)) { took = k; }
+        k = k + 1;
+    }
+    assert_eq(ok, 1, "primitives on the same positions: each number of them as counted by hand");
+    assert(took > 15 && took < 30, "some of them load, and then more don't");
+    took = 0;
+    k = 1;
+    while (k <= 400) {
+        # Each further pair of joints and weights asks for 32,768.
+        var pn = w_pairs(4096, k);
+        if (as_it_may(pn, w_pairs_ask(4096, k), 0) == 0) { ok = 0; }
+        if (w_pairs_ask(4096, k) <= may(pn)) { took = k; }
+        k = k + 7;
+    }
+    assert_eq(ok, 1, "pairs of joints and weights, the same");
+    assert(took > 20 && took < 60, "the first ones load");
+    # To the byte: what is refused at n bytes loads at the size that allows it, here by spaces after the JSON.
+    var bn = w_copies(3000, 47);
+    var need = (w_copies_ask(3000, 47) - 1048576) / 64;
+    assert_eq(may(need), w_copies_ask(3000, 47), "47 primitives ask for what some size allows, and no more");
+    assert_gt(need, bn, "which is more than theirs");
+    assert(as_it_may(padded(bn, need - 1), w_copies_ask(3000, 47), 1) == 1 && too_much() == 1, "refused a byte short");
+    assert(as_it_may(padded(bn, need), w_copies_ask(3000, 47), 1) == 1 && load64(&MODEL + 8) == 47, "loaded with it");
+    # The three files that were left in 2.4.1: 250 million zeros in some 400 bytes (10 s), 400 pairs of 262,144 vertices
+    # in 29 KB (12 s), and 500 primitives on 262,143 positions in 15 KB, 6 GB of vertices.
+    var zn = t_put(w_zeros(BUF, 16777216), ",") - BUF;
+    zn = t_times(BUF + zn, "{\"componentType\":5126,\"type\":\"VEC4\",\"count\":16777216}", 3) - BUF;
+    zn = t_put(BUF + zn, "],\"meshes\":[{\"primitives\":[{\"mode\":0,\"attributes\":{\"POSITION\":0," +
+      "\"TANGENT\":1}}]}]}") - BUF;
+    assert(zn < 480 && _sr_gl_load(BUF, zn) == 0, "250 million zeros: a tangent's w among them is refused");
+    assert_streq(sr_gltf_last_error(), "a TANGENT w that is not ±1", "for that");
+    zn = t_put(w_zeros(BUF, 16777216), ",") - BUF;
+    zn = t_times(BUF + zn, "{\"componentType\":5126,\"type\":\"VEC4\",\"count\":16777216}", 3) - BUF;
+    zn = t_put(BUF + zn, "],\"meshes\":[{\"primitives\":[{\"mode\":0,\"attributes\":{\"POSITION\":0,\"COLOR_0\":1," +
+      "\"COLOR_1\":2,\"COLOR_2\":3}}]}]}") - BUF;
+    assert(zn < 480 && _sr_gl_load(BUF, zn) == 1, "and as colours they are in order");
+    assert_lte(_sr_gc_steps, 64, "which takes no more steps than one vertex");
+    assert(as_it_may(w_pairs(262144, 400), w_pairs_ask(262144, 400), 0) == 1 && too_much() == 1, "29 KB of pairs");
+    assert(as_it_may(w_copies(262143, 500), w_copies_ask(262143, 500), 1) == 1 && too_much() == 1, "6 GB of vertices");
+    assert(sr_load_gltf_meshes(BUF, w_copies(262143, 500), A, out) == SR_ERR_MODEL && too_much() == 1, "shapes alone");
+
+    # Each kind of work is counted: where k pieces of JSON ask for it again, a few load and many don't, by their size.
+    test_group("whatever_it_asks_for");
+    assert(w_alone(w_shape(0, 2)) == 1 && w_alone(w_shape(0, 400)) == 0, "min and max over one view");
+    assert(w_alone(w_shape(1, 2)) == 1 && w_alone(w_shape(1, 400)) == 0, "one list of sparse indices");
+    assert(w_alone(w_shape(2, 20)) == 1 && w_alone(w_shape(2, 1600)) == 0, "pictures on views of the same bytes");
+    assert(w_alone(w_shape(3, 2)) == 1 && w_alone(w_shape(3, 100)) == 0, "channels on one sampler");
+    assert(w_alone(w_shape(4, 20)) == 1 && w_alone(w_shape(4, 400)) == 0, "a mesh of many pieces on many nodes");
+    assert(w_alone(w_shape(5, 20)) == 1 && w_alone(w_shape(5, 4000)) == 0, "a long way up to a skin's root");
+    assert(w_alone(w_shape(6, 1)) == 1 && w_alone(w_shape(6, 20)) == 0, "bent primitives on the same vertices");
+    assert(w_alone(w_shape(7, 1)) == 1 && w_alone(w_shape(7, 200)) == 0, "normals beside a tie");
+    assert(w_alone(w_shape(8, 1)) == 1 && w_alone(w_shape(8, 80)) == 0, "matrices beside a tie");
+    assert(w_alone(w_shape(9, 20)) == 1 && w_alone(w_shape(9, 800)) == 0, "morph targets on one view");
+    assert(w_alone(w_shape(10, 20)) == 1 && w_alone(w_shape(10, 1500)) == 0, "the same indices many times");
+
+    # What needs no limit, since it is done once: until 2.4.2 a number's text was read for everything that names its
+    # object, and an object's members were gone over to find one of them, however many there are.
+    test_group("long_numbers_and_full_objects");
+    var ln = t_put(BUF, "{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":8,\"uri\":\"x\"}]," +
+      "\"bufferViews\":[");
+    ln = t_put(ln, "{\"buffer\":0,\"byteLength\":8.");
+    memset(ln, '0', 20000);
+    ln = t_times(t_put(ln + 20000, "}],\"accessors\":["), "{\"bufferView\":0,\"componentType\":5121," +
+      "\"type\":\"SCALAR\",\"count\":8}", 200);
+    ln = t_put(ln, "]}");
+    fresh_arena();
+    assert_eq(_sr_gl_load(BUF, ln - BUF), 1, "200 accessors on a view whose length has 20,000 decimals");
+    assert_lte(_sr_ar_total(_sr_gl_arena), 1048576, "which are read once (each time took a block of 20,000)");
+    assert_eq(_sr_jtag(_sr_jg(_sr_gl_item(SR_GL_C_VIEWS, 0), "byteLength")), JTAG_INT, "it is an integer then");
+    reset_via(A);
+    assert_eq(t_full_model(0), 0, "a small model of every kind of object");
+    var m0: u8[112];
+    memcpy(&m0, &MODEL, 112);
+    assert(load64(&m0 + 8) == 1 && load64(&m0 + 24) == 1, "one shape and one picture");
+    assert(load64(&m0 + 40) == 1 && load64(&m0 + 56) == 1, "one skeleton and one clip");
+    var fold = 1;
+    while (fold <= 2) {
+        # Three times 11 members are more than the 32 that an object keeps as it is, once 11 are not.
+        assert_eq(t_full_model(fold * fold * 11), 0, "with unknown members in each");
+        var same = load64(&MODEL + 8) == 1 && load64(&MODEL + 24) == 1 && load64(&MODEL + 40) == 1;
+        same = same & (load64(&MODEL + 56) == 1 && load64(&MODEL + 104) == 1 && load64(&MODEL + 88) == 1);
+        same = same & t_same(load64(&m0), load64(&MODEL), 0, 144) & t_same(load64(&m0 + 16), load64(&MODEL + 16), 0, 3);
+        same = same & t_same(load64(&m0 + 32), load64(&MODEL + 32), 0, 224);
+        same = same & memeq(load64(&m0 + 80), load64(&MODEL + 80), sizeof(SrGltfMaterial));
+        same = same & memeq(load64(&m0 + 96), load64(&MODEL + 96), sizeof(SrGltfPiece));
+        var k0 = load64(load64(&m0 + 48) + 24);
+        var k1 = load64(load64(&MODEL + 48) + 24);
+        same = same & (load64(k0 + 24) == 3 && load64(k1 + 24) == 3 && load64(load64(&MODEL + 48) + 16) == 0x40000000);
+        assert_eq(same, 1, "the same shape, picture, bones, clip, material and place");
+        fold = fold + 1;
+    }
+    assert_lte(bayan_json_v_obj_len(_sr_gl_item(SR_GL_C_ACCESSORS, 0)), 32, "its accessor keeps the members it knows");
+    assert_lte(bayan_json_v_obj_len(_sr_gl_item(SR_GL_C_VIEWS, 1)), 32, "its view, too");
+    ln = t_full(BUF, "{\"asset\":{#\"copyright\":\"\"}}", 40);
+    assert(_sr_gl_load(BUF, ln - BUF) == 0, "a full object without what it needs");
+    assert_streq(sr_gltf_last_error(), "a required property is missing", "is refused for that");
+    ln = t_full(BUF, "{\"asset\":{\"version\":\"2.0\"},\"nodes\":[{#\"mesh\":0}]}", 40);
+    assert(_sr_gl_load(BUF, ln - BUF) == 0, "and one with what it mustn't have");
+    assert_streq(sr_gltf_last_error(), "an index is out of range", "for that");
+
+    # A joint that several skins have is worked out once: its matrix beside a tie takes some 9,000.
+    test_group("a_joint_of_many_skins");
+    var two = w_bin(1024, "],\"nodes\":[{\"children\":[1]}," +
+      "{\"matrix\":[1,0,0.00309869647,0,0,1,0.000575244136,0,0,0,1,0,0,0,0,1]}");
+    two = t_put(two, "],\"accessors\":[{\"componentType\":5126,\"type\":\"MAT4\",\"count\":3," +
+      "\"sparse\":{\"count\":2,\"indices\":");
+    two = t_put(two, "{\"bufferView\":0,\"byteOffset\":512,\"componentType\":5123},\"values\":{\"bufferView\":0}}}]");
+    two = t_put(two, ",\"skins\":[{\"joints\":[1]},{\"joints\":[0,1],\"inverseBindMatrices\":0},{\"joints\":[1,0]}]}");
+    var tn = t_glb(two, 1024);
+    var d16 = 0;
+    while (d16 < 2) {
+        store32(BIN_AT + d16 * 64, 0x40000000 + d16 * 0x800000);
+        store32(BIN_AT + d16 * 64 + 20, 0x3F800000);
+        store32(BIN_AT + d16 * 64 + 40, 0x3F800000);
+        store32(BIN_AT + d16 * 64 + 60, 0x3F800000);
+        store16(BIN_AT + 512 + d16 * 2, d16);
+        d16 = d16 + 1;
+    }
+    reset_via(A);
+    assert_eq(sr_load_gltf_animations(BUF, tn, A, out), 0, "three skins with one joint beside a tie");
+    var once = may(tn) - _sr_gl_left;
+    assert(once > 5000 && once < 14000, "worked out once");
+    var sks = load64(out);
+    var ja = load64(sks);
+    var jb = load64(sks + 16);
+    var jc = load64(sks + 32);
+    assert(memeq(ja + 72, jb + 112 + 72, 40) == 1 && memeq(ja + 72, jc + 72, 40) == 1, "the same transform in each");
+    assert(load64(ja) == 0 - 1 && load64(jb + 112) == 0 && load64(jc) == 1 && load64(jb) == 0 - 1, "its own parent");
+    assert(load32(jb + 8) == 0x40000000 && load32(jb + 112 + 8) == 0x40800000, "and its own bind matrix");
+    assert(load32(ja + 8) == 0x3F800000 && load32(jc + 8) == 0x3F800000, "the identity without one");
+
+    # Each number of a small figure, by hand. The check: the positions' least and largest 9, and finite 9; the normals
+    # 9; the tangents 12, and their last numbers 3; the colours 12 and 12, the weights 12 and 12; the largest of the
+    # joints 12 and of the indices 3; the one pair 24; the bind matrices 32; the times' least and largest 2, and that
+    # they go up 2; their values 6.
+    test_group("a_small_figure_counted_by_hand");
+    var fig = 9 + 9 + 9 + 15 + 24 + 24 + 12 + 3 + 24 + 32 + 2 + 2 + 6;
+    var fn_ = w_figure();
+    assert_eq(_sr_gl_load(BUF, fn_), 1, "it is taken");
+    assert_eq(may(fn_) - _sr_gl_left, fig, "the check");
+    # The loaders, in bytes over 8 with 8 spare in each block: no image and one mesh of 40; its own copies of positions
+    # and normals 36 each, colours 48 and indices 3; indices 12 and 4, vertices 144; a skeleton 16, bind matrices 128
+    # and joints 224; a clip 40 and its channel 40, times 8 and values 24, each twice; four keyframes of 40, as STEP may
+    # have. What a model has besides: a list of one mesh's bones and of one skeleton's 8 each, no material; joints 12,
+    # weights and tangents 48 each, vertices with bones 288; what is above two joints 128; and one piece of 96.
+    var made = 1 + 6 + 5 + 5 + 7 + 1 + 2 + 19 + 3 + 17 + 29 + 6 + 6 + 2 * 2 + 2 * 4 + 20;
+    made = made + 2 + 2 + 1 + 2 + 7 + 7 + 37 + 17 + 13;
+    reset_via(A);
+    assert_eq(sr_load_gltf_model(BUF, fn_, A, &MODEL), 0, "and loads");
+    assert_eq(may(fn_) - _sr_gl_left, fig + made, "with the loaders");
+    # With every smaller number allowed it is refused, by the check where that is what it lacks.
+    ok = 1;
+    k = 0;
+    while (k <= fig + made) {
+        _SR_GL_WORK_ANY = k - fn_ * 64;
+        if (_sr_gl_load(BUF, fn_) != (k >= fig)) { ok = 0; }
+        reset_via(A);
+        if ((sr_load_gltf_model(BUF, fn_, A, &MODEL) == 0) != (k >= fig + made)) { ok = 0; }
+        if (k < fig + made && too_much() == 0) { ok = 0; }
+        k = k + 1;
+    }
+    _SR_GL_WORK_ANY = 1048576;
+    assert_eq(ok, 1, "one less is too little, wherever it runs out");
+    # The same of a file whose indices are the last thing the check looks at: the zeros of its positions 3
+    # and 3 and of its normals 3, and 12.
+    fn_ = w_shape(10, 1);
+    k = 0;
+    while (k <= 21) {
+        _SR_GL_WORK_ANY = k - fn_ * 64;
+        if (_sr_gl_load(BUF, fn_) != (k >= 21)) { ok = 0; }
+        k = k + 1;
+    }
+    _SR_GL_WORK_ANY = 1048576;
+    assert_eq(ok, 1, "and one whose indices come last");
+    # Sparse values among a view's: the two indices, the four elements and six more for each sparse value.
+    var mix = "{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":4," +
+        "\"uri\":\"data:application/octet-stream;base64,";
+    var two_of = ",\"sparse\":{\"count\":2,\"indices\":{\"bufferView\":0,\"componentType\":5121}," +
+        "\"values\":{\"bufferView\":0,";
+    var top3: u8[200];
+    store8(t_put(t_put(t_put(&top3, "[3]"), two_of), "\"byteOffset\":1}}"), 0);
+    var mn = t_put(BUF, t_bytes(mix, "AAECAw==", "5121", 4, "[1]", &top3)) - BUF;
+    assert_eq(_sr_gl_load(BUF, mn), 1, "1 and 2 in place of 0 and 1, then 2 and 3: from 1 to 3");
+    assert_eq(may(mn) - _sr_gl_left, 2 + 4 + 6 * 2, "counts 18");
+    store8(t_put(t_put(t_put(&top3, "[6]"), two_of), "\"byteOffset\":2}}"), 0);
+    mn = t_put(BUF, t_bytes(mix, "AAIFBg==", "5121", 4, "[2]", &top3)) - BUF;
+    assert_eq(_sr_gl_load(BUF, mn), 1, "of 0, 2, 5, 6 the 0 and the 5 become 5 and 6: 2 between them is the least");
+    # Two that follow each other lie closer together than the view's do.
+    var wide_ = w_bin(64, ",{\"buffer\":0,\"byteLength\":64,\"byteStride\":16}],\"accessors\":[{\"bufferView\":1,");
+    wide_ = t_put(wide_, "\"componentType\":5126,\"type\":\"VEC3\",\"count\":4,\"min\":[0,0,0],\"max\":[3,2,1]," +
+      "\"sparse\":{\"count\":2,");
+    wide_ = t_put(wide_, "\"indices\":{\"bufferView\":0,\"byteOffset\":36,\"componentType\":5121}," +
+      "\"values\":{\"bufferView\":0}}}],");
+    wide_ = t_put(wide_, "\"meshes\":[{\"primitives\":[{\"mode\":0,\"attributes\":{\"POSITION\":0}}]}]}");
+    mn = t_glb(wide_, 64);
+    set3(BIN_AT, 0, 0x40000000, 0x3F800000);                 # the values (0, 2, 1) and (3, 0, 0), for 1 and 2
+    set3(BIN_AT + 12, 0x40400000, 0, 0);
+    store8(BIN_AT + 36, 1);
+    store8(BIN_AT + 37, 2);
+    _sr_gl_load(BUF, mn);
+    assert(sr_gltf_last_error() == 0, "0, 2, 1 and 3, 0, 0");
+    # A joint's matrix whose columns' length, √(1221479² + 16734000²) = 16778521, is an f32 midpoint: 256 for each look
+    # at one.
+    var rm = t_put(BUF, "{\"asset\":{\"version\":\"2.0\"}," +
+      "\"nodes\":[{\"matrix\":[1221479,16734000,0,0,-16734000,1221479,0,0,0,0,1,0,0,0,0,1]}");
+    rm = t_put(rm, "],\"skins\":[{\"joints\":[0]}]}");
+    reset_via(A);
+    assert_eq(sr_load_gltf_animations(BUF, rm - BUF, A, out), 0, "a length that is a midpoint");
+    rm = may(rm - BUF) - _sr_gl_left;
+    assert(rm >= 512 && rm < 16384, "counts for its exact rounding");
+
+    # Least and largest values: of whole numbers below and above zero, and of a NaN beside numbers that fit.
+    test_group("least_and_largest_of_what_there_is");
+    var low = "{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":4," +
+        "\"uri\":\"data:application/octet-stream;base64,";
+    assert_eq(t_why("", t_bytes(low, "+vv9+w==", "5120", 4, "[-6]", "[-3]")), 0, "-6, -5, -3, -5");
+    assert_eq(t_why("", t_bytes(low, "BQYHCQ==", "5121", 4, "[5]", "[9]")), 0, "5, 6, 7, 9");
+    var unlike = "an accessor's min or max doesn't match its data";
+    assert(t_says("", t_bytes(low, "+vv9+w==", "5120", 4, "[-6]", "[0]"), unlike) == 1, "0 isn't the largest of those");
+    assert(t_says("", t_bytes(low, "BQYHCQ==", "5121", 4, "[0]", "[9]"), unlike) == 1, "nor the least of these");
+    var nans = "an accessor with min or max holds a NaN";
+    assert(t_says("", t_bytes(low, "AADAfw==", "5126", 1, "[0]", "[0]"), nans) == 1,
+      "a NaN alone");
+
+    # Entries of a matrix that nearly cancel: each of these took 0.01 to 0.1 s until 2.4.2, as where the difference has
+    # no digit left in f64 its rounding was sought from 0 up, one exact comparison after another.
+    test_group("entries_that_nearly_cancel");
+    var near = "{\"asset\":{\"version\":\"2.0\"},\"skins\":[{\"joints\":[0]}],\"nodes\":[{\"matrix\":[";
+    assert_lte(t_joint(near, "1,1e-8,1e-12,0,1e-8,1,1e-20,0,1e-12,1e-20,1,0,0,0,0,1]}]}", out), 30000, "symmetric");
+    assert_lte(t_joint(near, "1,1e-12,2e-12,0,1e-12,1,3e-12,0,2e-12,3e-12,1,0,0,0,0,1]}]}", out), 30000, "all three");
+    assert_lte(t_joint(near, "1,1e-8,0,0,2.00001e-7,20,0,0,0,0,1,0,0,0,0,1]}]}", out), 30000, "unlike lengths");
+    assert_lte(t_joint(near, "1e19,1e19,0,0,1e19,1e19,1,0,1,0,1,0,0,0,0,1]}]}", out), 30000, "two columns alike");
+
+    # Wherever it runs out, the reason is that.
+    test_group("with_less_and_less_allowed");
+    assert_gt(w_less("spec_ok.glb"), 100, "every object type");
+    assert_gt(w_less("spec_model_bones.glb"), 500, "bones");
+    assert_gt(w_less("spec_matrix_exact.glb"), 5000, "exact matrices");
+    assert_gt(w_less("spec_mesh_flat_exact.glb"), 1000, "exact normals");
+    assert_gt(w_less("spec_model_wide.glb"), 20000, "exact places");
+    assert_gt(w_less("spec_mesh_layout.glb"), 200, "sparse and strided accessors");
 
     # What is known about a mesh is its largest joint index, not that it fits: a skin that is too short for it is
     # refused after one that isn't. Accessors 3 and 5 have joint 4, 5 as a sparse value; 4's data is in another file.
