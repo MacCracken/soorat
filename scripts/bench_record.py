@@ -25,7 +25,8 @@ one row per bench and run, every row of a run sharing its timestamp (`YYYY-MM-DD
 mean `cyrius bench` reports for the bench, in ns (its `[per op in ps: mean …]` line when there is one, which keeps
 sub-ns precision). `--append LOG` adds a run from the saved stdout of `cyrius bench` (taskset to one core, as the
 siblings', for a stable number), creating the file with its header the first time; then rerun the script to rewrite
-the record.
+the record. The `gpu/` rows are times on the card, which `cyrius bench` can't take: `sh scripts/gpu_test.sh times`
+prints them in the same form, so LOG is that log behind the other's (`cat bench.log times.log > both.log`).
 
 **Twins.** A twin is a `bench_new("<name>")` in tests/**/*.bcyr; by default it has the Rust bench's own name, and
 TWINS names the exceptions. BENCH_MILESTONE gives each criterion group its milestone (plan §3.1). **A milestone is done
@@ -94,6 +95,29 @@ EXTRA = {
                             "of 1,048,576 bytes; no Rust bench",
     "texture/load_ktx2_512": "2.5.0 (`gpu`): the same picture as a KTX2 file of BC7 blocks, its ten levels of 349,552 "
                              "bytes handed over as they are; no Rust bench",
+    "taa/begin_and_way_back": "2.6.0: a frame's place within its pixels, its camera's matrix moved by that, and the matrix "
+                              "back to the frame before; no Rust bench",
+    "decal/update_300": "2.6.0 (`gpu`): the boxes of 300 decals turned round and handed to a card that only copies them; "
+                        "no Rust bench",
+    "layers/load_ktx2_4x512": "2.6.0 (`gpu`): four 512 × 512 pictures in BC7 with their ten levels each, as layers of one "
+                              "texture, handed to a card that only copies them; no Rust bench",
+    # Times on the card (2.6.0; tests/gpu_times.cyr), at 1920 × 1080 on the development machine's Radeon, which is part of a
+    # Ryzen 7 5800H and shares its memory. Each is the fastest of six runs, as other programs use the card too.
+    "gpu/walk_models_hair_sky": "2.6.0, on the card: a walk past fences, a tree and 2,400 hairs, in the sun; no Rust bench",
+    "gpu/sky": "2.6.0, on the card: the sky behind that; no Rust bench",
+    "gpu/taa_motion": "2.6.0, on the card: how a crate, a bent mast and the hair have moved; no Rust bench",
+    "gpu/taa_resolve": "2.6.0, on the card: the mean over frames (temporal anti-aliasing); no Rust bench",
+    "gpu/normals": "2.3.0, on the card: the normals and depths for ambient occlusion; no Rust bench",
+    "gpu/ssao_16": "M8, on the card: SSAO of 16 samples, 1.2.0's shader; no Rust bench",
+    "gpu/gtao": "2.6.0, on the card: GTAO of 2 planes of 8 steps, every pixel; no Rust bench",
+    "gpu/gtao_quarter": "2.6.0, on the card: the same from one pixel of four; no Rust bench",
+    "gpu/floor_model": "2.1.2, on the card: a floor of one material with five pictures; no Rust bench",
+    "gpu/floor_ground_4": "2.6.0, on the card: the same floor of four materials with four pictures each; no Rust bench",
+    "gpu/decals_300": "2.6.0, on the card: 300 decals of 30 cm with colour, bumps and roughness; no Rust bench",
+    "gpu/decals_1000": "2.6.0, on the card: 1,000 of them; no Rust bench",
+    "gpu/clouds_32_steps": "2.6.0, on the card: clouds of 32 steps and 5 to the sun, one pixel of sixteen; no Rust bench",
+    "gpu/clouds_64_steps": "2.6.0, on the card: the same with 64 steps; no Rust bench",
+    "gpu/clouds_32_steps_fine": "2.6.0, on the card: 32 steps, one pixel of four; no Rust bench",
     # The acoustic renderers (M5 part a, the `acoustics` profile) have no Rust bench.
     "acoustic/ray_paths_64x8": "M5 (`acoustics`): 64 goonj ray paths of 8 bounces each, drawn as 512 lines; no Rust bench",
     "acoustic/portal": "M5 (`acoustics`): one goonj portal drawn as 7 lines; no Rust bench",
@@ -215,8 +239,8 @@ def read_history(path):
 
 
 def cyrius_benches(root):
-    """Every `bench_new("<name>")` in tests/**/*.bcyr."""
-    names = set()
+    """Every `bench_new("<name>")` in tests/**/*.bcyr, and every `tm_time("gpu/<name>"` of tests/gpu_times.cyr."""
+    names = set(re.findall(r'tm_time\("(gpu/[^"]+)"', (root / "tests" / "gpu_times.cyr").read_text(encoding="utf-8")))
     for path in sorted((root / "tests").rglob("*.bcyr")):
         names.update(re.findall(r'bench_new\("([^"]+)"', path.read_text(encoding="utf-8")))
     return names

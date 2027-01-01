@@ -1,0 +1,820 @@
+# gpu_show.cyr — pictures of what 2.6.0 draws, for looking at (scripts/gpu_test.sh show writes them to build/show/): a
+# bay with hills, whose ground is four materials by height and slope, with a painted path, decals on it and on a crate,
+# clouds over it with their shadow on the land, and the walk of tests/walk_scene.cyr; each with what it shows and
+# without. What is right is checked elsewhere; here, that all of it goes into one frame without an error, and that each
+# part changes the picture.
+
+include "tests/lib.cyr"
+include "src/compute.cyr"
+include "src/texture.cyr"
+include "src/layers.cyr"
+include "src/sprite_pipeline.cyr"
+include "src/mesh_pipeline.cyr"
+include "src/shadow.cyr"
+include "src/model_pipeline.cyr"
+include "src/hair.cyr"
+include "src/environment.cyr"
+include "src/hdr.cyr"
+include "src/prefilter.cyr"
+include "src/sky.cyr"
+include "src/taa.cyr"
+include "src/decal.cyr"
+include "src/ground.cyr"
+include "src/normal_pipeline.cyr"
+include "src/gtao.cyr"
+include "src/clouds.cyr"
+include "src/postprocess.cyr"
+include "src/selah_enc.cyr"
+include "src/screenshot.cyr"
+include "tests/shadow_scene.cyr"
+include "tests/sky_scene.cyr"
+include "tests/walk_scene.cyr"
+
+const SH_W = 960;
+const SH_H = 540;
+const SH_CELLS = 128;                     # the land's, each way, over SH_SIDE metres
+var SH_SIDE: f64 = 120.0;
+var _sh_ctx = 0;
+var _sh_taa = 0;
+var _sh_np = 0;
+var _sh_normals = 0;
+var _sh_gtao = 0;
+var _sh_decals = 0;
+var _sh_ground = 0;
+var _sh_clouds = 0;
+var _sh_post = 0;
+var _sh_screen = 0;                       # what a window would show
+var _sh_last = 0;                         # the picture drawn last, and the one before it, RGBA8
+var _sh_before = 0;
+var _sh_land = 0;                         # the land's mesh, its ground material and a plain one
+var _sh_soil = 0;
+var _sh_plain = 0;
+var _sh_crates = 0;
+var _sh_wood = 0;
+var _sh_scratch = 0;
+
+# What a frame has of it.
+const SH_TAA = 1;
+const SH_AO = 2;
+const SH_DECALS = 4;
+const SH_CLOUDS = 8;
+const SH_HAIR = 16;
+const SH_ALL = 31;
+
+# ── noise ────────────────────────────────────────────────────────────────────────────
+
+# A number from 0 to 1 for the whole numbers x, y and seed.
+fn sh_hash(x, y, seed): f64 {
+    var h = (x * 374761393 + y * 668265263 + seed * 974711) & 0x7FFFFFFF;
+    h = ((h ^ (h >> 13)) * 1274126177) & 0x7FFFFFFF;
+    return f64_from(((h ^ (h >> 16)) >> 4) & 0xFFFF) / 65535.0;
+}
+
+# Soft noise at (x, y), which repeats after `cells`.
+fn sh_noise(x: f64, y: f64, cells, seed): f64 {
+    var fx: f64 = f64_floor(x);
+    var fy: f64 = f64_floor(y);
+    var ix = f64_to(fx);
+    var iy = f64_to(fy);
+    var ax: f64 = x - fx;
+    var ay: f64 = y - fy;
+    ax = ax * ax * (3.0 - 2.0 * ax);
+    ay = ay * ay * (3.0 - 2.0 * ay);
+    var x0 = ((ix % cells) + cells) % cells;
+    var y0 = ((iy % cells) + cells) % cells;
+    var x1 = (x0 + 1) % cells;
+    var y1 = (y0 + 1) % cells;
+    var a: f64 = sh_hash(x0, y0, seed) * (1.0 - ax) + sh_hash(x1, y0, seed) * ax;
+    var b: f64 = sh_hash(x0, y1, seed) * (1.0 - ax) + sh_hash(x1, y1, seed) * ax;
+    return a * (1.0 - ay) + b * ay;
+}
+
+# Several of them on one another, each twice as fine and half as strong, for x and y from 0 to 1: 0 to 1.
+fn sh_rough(x: f64, y: f64, cells, turns, seed): f64 {
+    var sum: f64 = 0.0;
+    var all: f64 = 0.0;
+    var w: f64 = 1.0;
+    var i = 0;
+    while (i < turns) {
+        sum = sum + w * sh_noise(x * f64_from(cells), y * f64_from(cells), cells, seed + i);
+        all = all + w;
+        w = w * 0.5;
+        cells = cells * 2;
+        i = i + 1;
+    }
+    return sum / all;
+}
+
+# ── the land ─────────────────────────────────────────────────────────────────────────
+
+# How high the land is at (x, z), in metres from its middle: hills to the left and behind, a bay to the right.
+fn sh_height(x: f64, z: f64): f64 {
+    var u: f64 = x / SH_SIDE + 0.5;
+    var v: f64 = z / SH_SIDE + 0.5;
+    var hills: f64 = sh_rough(u, v, 4, 4, 11);
+    var back: f64 = (0.6 - v) * 20.0;
+    if (back < 0.0) { back = 0.0; }
+    var h: f64 = (hills - 0.42) * 15.0 + back * (hills + 0.15) - (u - 0.5) * 7.0 + 1.2;
+    # A flat place to stand on, in front.
+    var dx: f64 = x + 2.0;
+    var dz: f64 = z - 24.0;
+    var near: f64 = 1.0 - (dx * dx + dz * dz) / 260.0;
+    if (near > 0.0) { h = h * (1.0 - near * near) + 1.0 * near * near; }
+    return h;
+}
+
+# How far (x, z) is from the path, which winds from the front into the hills.
+fn sh_path(x: f64, z: f64): f64 {
+    var at: f64 = 0.0 - 3.0 + 5.0 * f64_sin(z * 0.09) - (24.0 - z) * 0.18;
+    var d: f64 = x - at;
+    return _sr_gt_abs(d);
+}
+
+# One material's pictures of 256 × 256, kind k (0 grass, 1 rock, 2 sand, 3 the path's earth): colours, normals,
+# roughness and heights at px, four of them, one after the other.
+fn sh_pictures(k, px) {
+    var n = 256;
+    var h = fl_alloc(n * n * 8);
+    var i = 0;
+    while (i < n * n) {
+        var x: f64 = f64_from(i % n) / 256.0;
+        var y: f64 = f64_from(i / n) / 256.0;
+        var v: f64 = sh_rough(x, y, 8, 5, 100 + 17 * k);
+        if (k == 0) { v = sh_rough(x, y, 32, 3, 77) * 0.6 + v * 0.4; }
+        if (k == 1) {
+            # Cracks: where a noise goes through its middle.
+            var c: f64 = _sr_gt_abs(sh_rough(x, y, 6, 3, 5) - 0.5) * 9.0;
+            if (c > 1.0) { c = 1.0; }
+            v = 0.25 + 0.6 * v;
+            v = v * (0.3 + 0.7 * c);
+        }
+        if (k == 2) { v = 0.5 + 0.18 * f64_sin((y * 14.0 + v * 1.5) * 6.283185307179586) + 0.25 * (v - 0.5); }
+        if (k == 3) {
+            var s: f64 = sh_noise(x * 24.0, y * 24.0, 24, 9);
+            v = v * 0.5;
+            if (s > 0.72) { v = 0.55 + (s - 0.72) * 1.4; }
+        }
+        store64(h + i * 8, load64(&v));
+        i = i + 1;
+    }
+    i = 0;
+    while (i < n * n) {
+        var v0: f64 = vw_f(h, i);
+        var r: f64 = 0.0;
+        var g: f64 = 0.0;
+        var b: f64 = 0.0;
+        var t: f64 = 0.55 + 0.75 * v0;
+        if (k == 0) {
+            r = 0.27 * t;
+            g = 0.43 * t;
+            b = 0.13 * t;
+        }
+        if (k == 1) {
+            r = 0.56 * t;
+            g = 0.53 * t;
+            b = 0.49 * t;
+        }
+        if (k == 2) {
+            r = 0.86 * t;
+            g = 0.74 * t;
+            b = 0.52 * t;
+        }
+        if (k == 3) {
+            r = 0.5 * t;
+            g = 0.37 * t;
+            b = 0.24 * t;
+        }
+        store32(px + i * 4, sh_byte(r) | sh_byte(g) << 8 | sh_byte(b) << 16 | 0xFF000000);
+        # The normal: how the height changes to the right and up.
+        var right: f64 = vw_f(h, i / n * n + (i + 1) % n) - v0;
+        var up: f64 = vw_f(h, ((i / n + n - 1) % n) * n + i % n) - v0;
+        var steep: f64 = 7.0;
+        var nx: f64 = 0.0 - right * steep;
+        var ny: f64 = 0.0 - up * steep;
+        var len: f64 = f64_sqrt(nx * nx + ny * ny + 1.0);
+        var q = sh_byte(nx / len * 0.5 + 0.5) | sh_byte(ny / len * 0.5 + 0.5) << 8 | sh_byte(0.5 / len + 0.5) << 16;
+        store32(px + n * n * 4 + i * 4, q | 0xFF000000);
+        var rough: f64 = 0.95 - 0.2 * v0;
+        store32(px + 2 * n * n * 4 + i * 4, sh_byte(0.6 + 0.4 * t) | sh_byte(rough) << 8 | 0xFF000000);
+        store32(px + 3 * n * n * 4 + i * 4, sh_byte(v0) | 0xFF000000);
+        i = i + 1;
+    }
+    fl_free(h);
+    return 0;
+}
+
+# v from 0 to 1 as a byte.
+fn sh_byte(v: f64): i64 {
+    if (v <= 0.0) { return 0; }
+    if (v >= 1.0) { return 255; }
+    return f64_to(v * 255.0 + 0.5);
+}
+
+# The land: its mesh, its weights by height, slope and path, and its material: 1, or 0.
+fn sh_make_land(a): i64 {
+    var ctx = _sh_ctx;
+    var n = SH_CELLS + 1;
+    var hs = fl_alloc(n * n * 4);
+    var step: f64 = SH_SIDE / f64_from(SH_CELLS);
+    var i = 0;
+    while (i < n * n) {
+        var x: f64 = f64_from(i % n) * step - SH_SIDE * 0.5;
+        var z: f64 = f64_from(i / n) * step - SH_SIDE * 0.5;
+        store32(hs + i * 4, f32_from(sh_height(x, z)));
+        i = i + 1;
+    }
+    var cfg: SrTerrainConfig;
+    SrTerrainConfig_default(&cfg);
+    store64(&cfg, SH_CELLS);
+    store64(&cfg + 8, SH_CELLS);
+    store32(&cfg + 16, f32_from(SH_SIDE));
+    store32(&cfg + 20, f32_from(SH_SIDE));
+    store32(&cfg + 24, 0x3F800000);
+    _sh_land = sr_create_terrain_mesh(ctx, &cfg, hs, n * n, a);
+    fl_free(hs);
+    var px = fl_alloc(256 * 256 * 16 * 4);
+    var ptrs: i64[4];
+    var layers: i64[4];
+    i = 0;
+    while (i < 4) {
+        sh_pictures(i, px + i * 256 * 256 * 16);
+        i = i + 1;
+    }
+    var k = 0;
+    while (k < 4) {
+        i = 0;
+        while (i < 4) {
+            ptrs[i] = px + i * 256 * 256 * 16 + k * 256 * 256 * 4;
+            i = i + 1;
+        }
+        var t, l = SrTextureLayers_from_rgba(ctx, &ptrs, 4, 256, k == 0);
+        if (is_ok(t) != 1) { return 0; }
+        layers[k] = l;
+        k = k + 1;
+    }
+    fl_free(px);
+    var w = fl_alloc(512 * 512 * 4);
+    i = 0;
+    while (i < 512 * 512) {
+        var x2: f64 = (f64_from(i % 512) + 0.5) / 512.0 * SH_SIDE - SH_SIDE * 0.5;
+        var z2: f64 = (f64_from(i / 512) + 0.5) / 512.0 * SH_SIDE - SH_SIDE * 0.5;
+        var h: f64 = sh_height(x2, z2);
+        var sx: f64 = sh_height(x2 + 0.5, z2) - h;
+        var sz: f64 = sh_height(x2, z2 + 0.5) - h;
+        var slope: f64 = f64_sqrt(sx * sx + sz * sz) * 2.0;
+        var rock: f64 = cl_step(slope, 0.5, 0.95);
+        var sand: f64 = 1.0 - cl_step(h, 0.1, 1.0);
+        var path: f64 = 1.0 - cl_step(sh_path(x2, z2), 0.5, 1.3);
+        var grass: f64 = 1.0 - rock;
+        sand = sand * (1.0 - rock);
+        grass = grass * (1.0 - sand);
+        rock = rock * (1.0 - path);
+        sand = sand * (1.0 - path);
+        grass = grass * (1.0 - path);
+        store32(w + i * 4, sh_byte(grass) | sh_byte(rock) << 8 | sh_byte(sand) << 16 | sh_byte(path) << 24);
+        i = i + 1;
+    }
+    var s = gpu_sampler_object_create(ctx, GPU_FILTER_LINEAR, GPU_ADDRESS_CLAMP, GPU_COMPARE_NONE);
+    var wt, weights = SrTexture_from_rgba_linear(ctx, w, 512 * 512 * 4, 512, 512, s);
+    fl_free(w);
+    var u: u8[160];
+    SrGroundUniforms_default(&u);
+    store32(&u + offsetof(SrGroundUniforms, size), f32_from(SH_SIDE));
+    store32(&u + offsetof(SrGroundUniforms, size) + 4, f32_from(SH_SIDE));
+    store32(&u + 32 + offsetof(SrGroundLayer, metres), 0x40C00000);
+    store32(&u + 64 + offsetof(SrGroundLayer, metres), 0x40400000);
+    var mt, m = SrGroundMaterial_new(_sh_ground, ctx, &u, &layers, weights);
+    if (is_ok(wt) != 1 || is_ok(mt) != 1) { return 0; }
+    _sh_soil = m;
+    return 1;
+}
+
+# 0 below a, 1 above b, softly between.
+fn cl_step(x: f64, a: f64, b: f64): f64 {
+    var t: f64 = (x - a) / (b - a);
+    if (t <= 0.0) { return 0.0; }
+    if (t >= 1.0) { return 1.0; }
+    return t * t * (3.0 - 2.0 * t);
+}
+
+# Crates, one on another, and a post.
+fn sh_make_crates(): i64 {
+    wk_begin(48);
+    wk_box(0.0 - 0.4, 0.0, 0.0 - 0.4, 0.4, 0.8, 0.4);
+    wk_box(0.55, 0.0, 0.0 - 0.3, 1.25, 0.7, 0.4);
+    wk_box(0.1, 0.8, 0.0 - 0.3, 0.7, 1.35, 0.3);
+    wk_box(0.0 - 1.1, 0.0, 0.0 - 0.9, 0.0 - 0.95, 1.9, 0.0 - 0.75);
+    wk_box(0.0 - 1.9, 1.55, 0.0 - 0.88, 0.0 - 0.3, 1.85, 0.0 - 0.84);
+    return wk_mesh();
+}
+
+# The decals' picture: a footprint, a bullet hole, a cross and a puddle, 128 × 128 each; and their bumps. Two textures.
+fn sh_make_decals(pics) {
+    var ctx = _sh_ctx;
+    var px = fl_alloc(256 * 256 * 4);
+    var h = fl_alloc(256 * 256 * 8);
+    var i = 0;
+    while (i < 65536) {
+        var x: f64 = (f64_from(i % 128) + 0.5) / 64.0 - 1.0;
+        var y: f64 = (f64_from((i / 256) % 128) + 0.5) / 64.0 - 1.0;
+        var which = (i % 256) / 128 + 2 * (i / 32768);
+        var c = 0;
+        var high: f64 = 0.0;
+        var d: f64 = f64_sqrt(x * x + y * y);
+        if (which == 0) {
+            # A foot's sole: the ball and the heel.
+            var b: f64 = (x - 0.05) * (x - 0.05) / 0.16 + (y + 0.35) * (y + 0.35) / 0.28;
+            var e: f64 = (x + 0.02) * (x + 0.02) / 0.09 + (y - 0.6) * (y - 0.6) / 0.07;
+            var f: f64 = b;
+            if (e < b) { f = e; }
+            high = 0.0 - (1.0 - cl_step(f, 0.7, 1.1));
+            c = sh_byte(0.0 - high * 0.35) << 24 | 0x0A1420;
+        }
+        if (which == 1) {
+            high = 0.0 - (1.0 - cl_step(d, 0.15, 0.3)) + 0.3 * (1.0 - cl_step(_sr_gt_abs(d - 0.38), 0.02, 0.14));
+            c = sh_byte(1.0 - cl_step(d, 0.3, 0.75)) << 24 | 0x101418;
+        }
+        if (which == 2) {
+            var p: f64 = _sr_gt_abs(x - y);
+            var q: f64 = _sr_gt_abs(x + y);
+            if (q < p) { p = q; }
+            var a: f64 = (1.0 - cl_step(p, 0.18, 0.26)) * (1.0 - cl_step(d, 0.85, 0.95));
+            c = sh_byte(a * (0.75 + 0.25 * sh_rough(x + 1.0, y + 1.0, 9, 2, 3))) << 24 | 0x2030D8;
+        }
+        if (which == 3) {
+            var r: f64 = d + 0.35 * (sh_rough(x + 1.0, y + 1.0, 3, 3, 40) - 0.5);
+            c = sh_byte((1.0 - cl_step(r, 0.62, 0.8)) * 0.72) << 24 | 0x1C2224;
+        }
+        store32(px + i * 4, c);
+        store64(h + i * 8, load64(&high));
+        i = i + 1;
+    }
+    var s = gpu_sampler_object_create(ctx, GPU_FILTER_LINEAR, GPU_ADDRESS_CLAMP, GPU_COMPARE_NONE);
+    var t, color = SrTexture_from_rgba_with_sampler(ctx, px, 262144, 256, 256, s);
+    i = 0;
+    while (i < 65536) {
+        var v: f64 = vw_f(h, i);
+        var nx: f64 = (v - vw_f(h, i / 256 * 256 + (i + 1) % 256)) * 6.0;
+        var ny: f64 = (v - vw_f(h, (i + 65536 - 256) % 65536)) * 6.0;
+        var len: f64 = f64_sqrt(nx * nx + ny * ny + 1.0);
+        store32(px + i * 4, sh_byte(nx / len * 0.5 + 0.5) | sh_byte(ny / len * 0.5 + 0.5) << 8 | 0xFFFF0000);
+        i = i + 1;
+    }
+    var nt, bumps = SrTexture_from_rgba_linear(ctx, px, 262144, 256, 256, sr_create_default_sampler(ctx));
+    fl_free(px);
+    fl_free(h);
+    store64(pics, color);
+    store64(pics + 8, bumps);
+    store64(pics + 16, 0);
+    return 0;
+}
+
+# Puts part `which` of the decals' picture at (x, z) of the ground, turned, sx × sz metres, as decal k of list.
+fn sh_on_ground(list, k, which, x: f64, z: f64, turn: f64, sx: f64, sz: f64, parts, roughness: f64) {
+    var d = list + k * sizeof(SrDecal);
+    SrDecal_default(d);
+    store32(d, f32_from(f64_cos(turn) * sx));
+    store32(d + 8, f32_from(0.0 - f64_sin(turn) * sx));
+    store32(d + 32, f32_from(f64_sin(turn) * sz));
+    store32(d + 40, f32_from(f64_cos(turn) * sz));
+    store32(d + 48, f32_from(x));
+    store32(d + 52, f32_from(sh_height(x, z)));
+    store32(d + 56, f32_from(z));
+    sh_part(d, which);
+    store32(d + offsetof(SrDecal, parts), parts);
+    store32(d + offsetof(SrDecal, roughness), f32_from(roughness));
+    return 0;
+}
+
+# The quarter `which` of the pictures for the decal d.
+fn sh_part(d, which) {
+    var u: f64 = f64_from(which & 1) * 0.5;
+    var v: f64 = f64_from(which >> 1) * 0.5;
+    store32(d + offsetof(SrDecal, place), f32_from(u + 0.002));
+    store32(d + offsetof(SrDecal, place) + 4, f32_from(v + 0.002));
+    store32(d + offsetof(SrDecal, place) + 8, f32_from(u + 0.498));
+    return store32(d + offsetof(SrDecal, place) + 12, f32_from(v + 0.498));
+}
+
+# Everything: 1, or 0.
+fn sh_make(): i64 {
+    var ctx = _sh_ctx;
+    var a = arena_allocator_growable(1 << 20);
+    var tt, taa = SrTaa_new(ctx, WK_MODEL, WK_HAIR, SH_W, SH_H);
+    var nt, np = SrNormalPipeline_new(ctx, WK_MODEL);
+    var at, ao = SrGtao_new(ctx, SH_W, SH_H, 2);
+    var dt, decals = SrDecalPipeline_new(ctx, WK_MODEL, 64);
+    var gt, ground = SrGroundPipeline_new(ctx, WK_MODEL);
+    var pt, post = SrPostProcessPipeline_new(ctx, MABDA_TEXFMT_RGBA8_SRGB);
+    if (is_ok(tt) != 1 || is_ok(nt) != 1 || is_ok(at) != 1 || is_ok(dt) != 1 || is_ok(gt) != 1 || is_ok(pt) != 1) {
+        return 0;
+    }
+    _sh_taa = taa;
+    _sh_np = np;
+    _sh_gtao = ao;
+    _sh_decals = decals;
+    _sh_ground = ground;
+    _sh_post = post;
+    SrTaa_follow_hair(taa, ctx, WK_STRANDS);
+    _sh_normals = SrHdrFramebuffer_new(ctx, SH_W, SH_H);
+    _sh_screen = gpu_render_target_create(ctx, SH_W, SH_H, MABDA_TEXFMT_RGBA8_SRGB, 1);
+    _sh_last = fl_alloc(SH_W * SH_H * 4);
+    _sh_before = fl_alloc(SH_W * SH_H * 4);
+    _sh_scratch = fl_alloc(64 * 160);
+    if (sh_make_land(a) != 1) { return 0; }
+    _sh_plain = wk_material(0.5, 0.5, 0.5, 1.0, 0, 0, 0);
+    _sh_wood = wk_material(0.42, 0.27, 0.15, 0.75, 0, 0, 0);
+    _sh_crates = sh_make_crates();
+    var pics: i64[3];
+    sh_make_decals(&pics);
+    if (SrDecalPipeline_set_surface(decals, ctx, WK_DEPTH, 0, &pics) != 0) { return 0; }
+    var list = fl_alloc(64 * sizeof(SrDecal));
+    var k = 0;
+    while (k < 20) {
+        # Footprints up the path, left and right in turn.
+        var z: f64 = 28.5 - f64_from(k) * 0.72;
+        var at_x: f64 = 0.0 - 3.0 + 5.0 * f64_sin(z * 0.09) - (24.0 - z) * 0.18 + 0.16 * f64_from((k & 1) * 2 - 1);
+        sh_on_ground(list, k, 0, at_x, z, 0.0 - 0.35, 0.2, 0.38, SR_DECAL_COLOR | SR_DECAL_NORMAL, 1.0);
+        store32(list + k * sizeof(SrDecal) + 20, 0x3F000000);
+        k = k + 1;
+    }
+    sh_on_ground(list, k, 3, 0.0 - 3.9, 25.6, 0.4, 2.3, 1.7, SR_DECAL_COLOR, 0.05);
+    store32(list + k * sizeof(SrDecal) + 20, 0x3F000000);
+    k = k + 1;
+    var i = 0;
+    while (i < 7) {
+        # A cross and six holes in the crates' fronts, which face +z at (1.2, y, 24.2).
+        var d = list + k * sizeof(SrDecal);
+        SrDecal_default(d);
+        var size: f64 = 0.16;
+        var x: f64 = 0.9 + sh_hash(i, 3, 8) * 1.3;
+        var y: f64 = 0.12 + sh_hash(i, 9, 8) * 0.5;
+        if (i == 0) {
+            size = 0.5;
+            x = 1.2;
+            y = 0.4;
+        }
+        store32(d, f32_from(size));
+        store32(d + 20, 0);
+        store32(d + 24, f32_from(0.3));
+        store32(d + 36, f32_from(0.0 - size));
+        store32(d + 40, 0);
+        store32(d + 48, f32_from(x));
+        store32(d + 52, f32_from(y + sh_height(1.2, 23.8)));
+        store32(d + 56, f32_from(24.2));
+        sh_part(d, 1 + (i == 0));
+        if (i > 0) { store32(d + offsetof(SrDecal, parts), SR_DECAL_COLOR | SR_DECAL_NORMAL); }
+        k = k + 1;
+        i = i + 1;
+    }
+    var rc = SrDecalPipeline_update(decals, ctx, list, k, _sh_scratch);
+    fl_free(list);
+    if (rc != 0) { return 0; }
+    return sh_make_clouds();
+}
+
+# A cover of 32 × 32 cells of 400 metres, and a noise of 48 × 48 × 48.
+fn sh_make_clouds(): i64 {
+    var ctx = _sh_ctx;
+    var px = fl_alloc(4096);
+    var i = 0;
+    while (i < 1024) {
+        var v: f64 = sh_rough(f64_from(i % 32) / 32.0, f64_from(i / 32) / 32.0, 5, 3, 61);
+        store32(px + i * 4, sh_byte(cl_step(v, 0.38, 0.72) * 0.85) | 0xFF000000);
+        i = i + 1;
+    }
+    var s = gpu_sampler_object_create(ctx, GPU_FILTER_LINEAR, GPU_ADDRESS_MIRROR, GPU_COMPARE_NONE);
+    var t, cover = SrTexture_from_rgba_linear(ctx, px, 4096, 32, 32, s);
+    fl_free(px);
+    var n = 48;
+    var all = n * n * n;
+    var order = fl_alloc(all * 8);
+    i = 0;
+    while (i < all) {
+        # Cells: how near the nearest of one point in each of 6 × 6 × 6 is, and finer ones in those.
+        var x: f64 = f64_from(i % n) / f64_from(n);
+        var z: f64 = f64_from(i / n % n) / f64_from(n);
+        var y: f64 = f64_from(i / n / n) / f64_from(n);
+        var v2: f64 = 1.0 - sh_cells(x, y, z, 5) - 0.45 * sh_cells(x, y, z, 11);
+        store64(order + i * 8, f64_to((v2 + 4.0) * 100000.0) * all + i);
+        i = i + 1;
+    }
+    _sr_sort_i64(order, all);
+    var bytes = fl_alloc(all);
+    i = 0;
+    while (i < all) {
+        store8(bytes + load64(order + i * 8) % all, i * 256 / all);
+        i = i + 1;
+    }
+    fl_free(order);
+    var nt, noise = SrCloudNoise_new(ctx, bytes, n, n);
+    fl_free(bytes);
+    var ct, c = SrClouds_new(ctx, cover, noise, SH_W, SH_H, 2, MABDA_TEXFMT_RGBA16F);
+    if (is_ok(t) != 1 || is_ok(nt) != 1 || is_ok(ct) != 1) { return 0; }
+    _sh_clouds = c;
+    return SrModelPipeline_update_clouds(WK_MODEL, ctx, c) + SrHairPipeline_update_clouds(WK_HAIR, ctx, c) == 0;
+}
+
+# How far (x, y, z), 0 to 1, is from the nearest of one point in each of cells³ cells, in cells.
+fn sh_cells(x: f64, y: f64, z: f64, cells): f64 {
+    var p: f64[3];
+    p[0] = x * f64_from(cells);
+    p[1] = y * f64_from(cells);
+    p[2] = z * f64_from(cells);
+    var best: f64 = 9.0;
+    var k = 0;
+    while (k < 27) {
+        var d: f64 = 0.0;
+        var h = cells;
+        var a = 0;
+        var c: i64[3];
+        var off = k;
+        while (a < 3) {
+            c[a] = f64_to(p[a]) + off % 3 - 1;
+            h = h * 53 + (c[a] + cells) % cells;
+            off = off / 3;
+            a = a + 1;
+        }
+        a = 0;
+        while (a < 3) {
+            var q: f64 = f64_from(c[a]) + sh_hash(h, a * 7, 19) - p[a];
+            d = d + q * q;
+            a = a + 1;
+        }
+        if (d < best) { best = d; }
+        k = k + 1;
+    }
+    return f64_sqrt(best);
+}
+
+# ── a frame ──────────────────────────────────────────────────────────────────────────
+
+# The sun's direction here, lower than the walk's: from the left behind.
+var _sh_sun: u8[12];
+
+# Draws the land as frame f sees it, with what `has` says: 0, or how many steps failed.
+fn sh_frame(f, has): i64 {
+    var ctx = _sh_ctx;
+    var c: VwCamera;
+    var m: u8[64];
+    vw_camera(&c, 0.0 - 1.4, sh_height(0.0 - 1.4, 30.0) + 1.75, 30.0, 0.0 - 0.02, 0.0 - 0.03, 0.0, 0.5,
+      f64_from(SH_W) / f64_from(SH_H));
+    vw_matrix(&c, 0.1, 400.0, &m);
+    var whole: u8[64];
+    memcpy(&whole, &m, 64);
+    if ((has & SH_TAA) != 0) { SrTaa_begin(_sh_taa, &m, &m); } else { SrHairPipeline_set_frame(WK_HAIR, 0); }
+    var cam: u8[192];
+    SrCameraUniforms_default(&cam);
+    memcpy(&cam, &m, 64);
+    store32(&cam + 128, f32_from(vw_f(&c, 0)));
+    store32(&cam + 132, f32_from(vw_f(&c, 1)));
+    store32(&cam + 136, f32_from(vw_f(&c, 2)));
+    var crate: u8[64];
+    memcpy(&crate, SR_IDENTITY_MAT4, 64);
+    store32(&crate + 48, f32_from(1.2));
+    store32(&crate + 52, f32_from(sh_height(1.2, 23.8) - 0.02));
+    store32(&crate + 56, f32_from(23.8));
+    var bad = SrModelPipeline_update_camera_at(WK_MODEL, ctx, 0, &cam);
+    SrCameraUniforms_set_model(&cam, &crate);
+    bad = bad + SrModelPipeline_update_camera_at(WK_MODEL, ctx, 1, &cam);
+    var draws: u8[64];
+    store64(&draws, _sh_land);
+    store64(&draws + 8, _sh_soil);
+    store64(&draws + 16, 0);
+    store64(&draws + 24, 0 - 1);
+    store64(&draws + 32, _sh_crates);
+    store64(&draws + 40, _sh_wood);
+    store64(&draws + 48, 1);
+    store64(&draws + 56, 0 - 1);
+    # Shadows.
+    var cast: u8[128];
+    memcpy(&cast, &WK_SUN, 64);
+    memcpy(&cast + 64, SR_IDENTITY_MAT4, 64);
+    bad = bad + SrModelPipeline_update_caster_at(WK_MODEL, ctx, 0, &cast);
+    memcpy(&cast + 64, &crate, 64);
+    bad = bad + SrModelPipeline_update_caster_at(WK_MODEL, ctx, 1, &cast);
+    bad = bad + SrModelPipeline_render_shadows(WK_MODEL, ctx, WK_SHADOW, &draws, 2, 0);
+    # Normals and ambient occlusion: the land's mesh with a plain material.
+    bad = bad + SrModelPipeline_update_occlusion(WK_MODEL, ctx, 0);
+    if ((has & SH_AO) != 0) {
+        store64(&draws + 8, _sh_plain);
+        var view: u8[64];
+        var proj: u8[64];
+        sh_view(&c, &view, &proj);
+        bad = bad + SrNormalPipeline_render(_sh_np, ctx, &view, _sh_normals, WK_DEPTH, &draws, 2);
+        store64(&draws + 8, _sh_soil);
+        var look: SrGtaoLook;
+        SrGtaoLook_default(&look);
+        var n = 0;
+        if ((has & SH_TAA) != 0) { n = f; }
+        bad = bad + SrGtao_update(_sh_gtao, ctx, &proj, &look, n);
+        bad = bad + SrGtao_render(_sh_gtao, ctx, WK_DEPTH, _sh_normals);
+        bad = bad + SrModelPipeline_update_occlusion(WK_MODEL, ctx, SrGtao_output(_sh_gtao));
+    }
+    # Clouds, which the wind moves.
+    var u: SrCloudUniforms;
+    SrCloudUniforms_default(&u);
+    if ((has & SH_CLOUDS) != 0) { u.extinction = f32_from(0.02); }
+    store32(&u, f32_from(0.0 - 6000.0));
+    store32(&u + 4, f32_from(0.0 - 9000.0));
+    store32(&u + offsetof(SrCloudUniforms, spacing), f32_from(400.0));
+    store32(&u + offsetof(SrCloudUniforms, spacing) + 4, f32_from(400.0));
+    store32(&u + offsetof(SrCloudUniforms, drift), f32_from(f64_from(f) * 0.2));
+    store32(&u + offsetof(SrCloudUniforms, top), f32_from(1900.0));
+    store32(&u + offsetof(SrCloudUniforms, metres), f32_from(1400.0));
+    var i = 0;
+    while (i < 3) {
+        store32(&u + offsetof(SrCloudUniforms, to_sun) + i * 4, load32(&_sh_sun + i * 4) ^ 0x80000000);
+        i = i + 1;
+    }
+    sh_color(&u + offsetof(SrCloudUniforms, sun), 11.0, 10.4, 9.4);
+    sh_color(&u + offsetof(SrCloudUniforms, sky), 0.5, 0.58, 0.7);
+    bad = bad + SrClouds_update(_sh_clouds, ctx, &u);
+    # The ground, what stands on it, what lies on both, the sky, the clouds.
+    var clear: u8[16];
+    memset(&clear, 0, 16);
+    var pp: SrModelPassParams;
+    pp.color_view = load64(WK_HDR);
+    pp.depth = WK_DEPTH;
+    pp.shadow_bind_group = WK_SHADOW_GROUP;
+    pp.ibl_bind_group = WK_IBL;
+    pp.clear_color = &clear;
+    pp.load_depth = 0;
+    bad = bad + SrModelPipeline_draw(WK_MODEL, ctx, &pp, &draws + 32, 1);
+    pp.clear_color = 0;
+    pp.load_depth = 1;
+    bad = bad + SrGroundPipeline_draw(_sh_ground, ctx, &pp, &draws, 1);
+    SrCameraUniforms_set_model(&cam, SR_IDENTITY_MAT4);
+    if ((has & SH_DECALS) != 0) { bad = bad + SrDecalPipeline_draw(_sh_decals, ctx, &pp, &cam); }
+    var light: u8[12];
+    sh_color(&light, 1.0, 1.0, 1.0);
+    bad = bad + SrSkyPipeline_update(WK_SKY, ctx, &m, &light, 0);
+    bad = bad + SrSkyPipeline_draw(WK_SKY, ctx, load64(WK_HDR), WK_DEPTH);
+    bad = bad + SrClouds_draw(_sh_clouds, ctx, load64(WK_HDR), WK_DEPTH, &cam);
+    return bad + sh_finish(has);
+}
+
+# The mean over frames, if there is one, and what a screen shows, into _sh_last: 0, or how many steps failed.
+fn sh_finish(has): i64 {
+    var ctx = _sh_ctx;
+    var bad = 0;
+    var from_there = WK_HDR;
+    if ((has & SH_TAA) != 0) {
+        bad = SrTaa_resolve(_sh_taa, ctx, WK_HDR, WK_DEPTH);
+        from_there = SrTaa_output(_sh_taa);
+    }
+    bad = bad + SrPostProcessPipeline_set_input(_sh_post, ctx, load64(from_there), load64(from_there + 8));
+    bad = bad + SrPostProcessPipeline_render(_sh_post, ctx, _sh_screen);
+    return bad + gpu_render_target_read(ctx, _sh_screen, _sh_last, SH_W * SH_H * 4);
+}
+
+# Three numbers as f32 at p.
+fn sh_color(p, r: f64, g: f64, b: f64) {
+    store32(p, f32_from(r));
+    store32(p + 4, f32_from(g));
+    return store32(p + 8, f32_from(b));
+}
+
+# Camera c's view matrix and projection (SrM4 each).
+fn sh_view(c, view, proj) {
+    memcpy(view, SR_IDENTITY_MAT4, 64);
+    var i = 0;
+    while (i < 3) {
+        var s: f64 = 0.0;
+        var k = 0;
+        while (k < 3) {
+            var a: f64 = vw_f(c, 3 + 3 * i + k);
+            if (i == 2) { a = 0.0 - a; }
+            store32(view + k * 16 + i * 4, f32_from(a));
+            s = s + a * vw_f(c, k);
+            k = k + 1;
+        }
+        store32(view + 48 + i * 4, f32_from(0.0 - s));
+        i = i + 1;
+    }
+    var own: VwCamera;
+    vw_camera(&own, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, vw_f(c, 12), vw_f(c, 13));
+    return vw_matrix(&own, 0.1, 400.0, proj);
+}
+
+# The sun and the sky for the land.
+fn sh_lights(): i64 {
+    var ctx = _sh_ctx;
+    sh_color(&_sh_sun, 0.55, 0.0 - 0.62, 0.0 - 0.56);
+    var sun: u8[12];
+    sh_color(&sun, 1.0, 0.94, 0.84);
+    var g: u8[64];
+    SrGpuLight_directional(&_sh_sun, &sun, 0x40900000, &g);
+    var la: u8[544];
+    SrLightArrayUniforms_default(&la);
+    SrLightArrayUniforms_set_lights(&la, &g, 1);
+    SrLightArrayUniforms_set_ambient(&la, &sun, 0x3F800000);
+    var at: u8[12];
+    sh_color(&at, 0.0, 2.0, 8.0);
+    sr_directional_light_matrix_at(&_sh_sun, &at, f32_from(42.0), f32_from(0.0 - 60.0), f32_from(90.0), &WK_SUN);
+    var pass: u8[80];
+    SrShadowPassUniforms_default(&pass);
+    memcpy(&pass, &WK_SUN, 64);
+    store32(&pass + 64, 0x45000000);
+    return SrModelPipeline_update_lights(WK_MODEL, ctx, &la) + SrModelPipeline_update_shadow_pass(WK_MODEL, ctx, &pass);
+}
+
+# ── the pictures ─────────────────────────────────────────────────────────────────────
+
+# Writes the picture drawn last to build/show/ under name: 1, or 0.
+fn sh_write(name): i64 {
+    var path: u8[96];
+    var n = strlen(name);
+    memcpy(&path, "build/show/", 11);
+    memcpy(&path + 11, name, n);
+    memcpy(&path + 11 + n, ".png", 5);
+    var len = 0;
+    var t, png = sr_encode_pixels(SH_W, SH_H, _sh_last, SH_W * SH_H * 4, SR_SCREENSHOT_FORMAT_PNG, &len);
+    if (is_ok(t) != 1) { return 0; }
+    var rc = sr_save_to_file(png, len, &path);
+    fl_free(png);
+    return rc == 0;
+}
+
+# The land over n frames with what `has` says, written under name; and how many pixels differ from the picture before.
+fn sh_picture(name, n, has): i64 {
+    SrTaa_forget(_sh_taa);
+    SrClouds_forget(_sh_clouds);
+    var was = _sh_before;
+    _sh_before = _sh_last;
+    _sh_last = was;
+    var bad = 0;
+    var f = 0;
+    while (f < n) {
+        bad = bad + sh_frame(f, has);
+        f = f + 1;
+    }
+    assert_eq(bad, 0, name);
+    assert_eq(sh_write(name), 1, "written");
+    var differ = 0;
+    var i = 0;
+    while (i < SH_W * SH_H) {
+        if (load32(_sh_last + i * 4) != load32(_sh_before + i * 4)) { differ = differ + 1; }
+        i = i + 1;
+    }
+    return differ;
+}
+
+# The walk past the fence, one look into each pixel and with the mean over frames.
+fn sh_walk(name, has) {
+    SrTaa_forget(_sh_taa);
+    var bad = 0;
+    var f = 0;
+    while (f < 30) {
+        var t: f64 = 0.6 + f64_from(f) / 60.0;
+        var was: f64 = t - 1.0 / 60.0;
+        if (f == 0) { was = t; }
+        var c: VwCamera;
+        var m: u8[64];
+        wk_camera(t, 1.4, &c);
+        vw_matrix(&c, 0.05, 200.0, &m);
+        if ((has & SH_TAA) != 0) { SrTaa_begin(_sh_taa, &m, &m); } else { SrHairPipeline_set_frame(WK_HAIR, 0); }
+        bad = bad + wk_write(t, &c, &m, 1) + wk_shadows() + wk_colors();
+        if ((has & SH_TAA) != 0) { bad = bad + wk_motion(_sh_taa, was); }
+        bad = bad + sh_finish(has);
+        f = f + 1;
+    }
+    assert_eq(bad, 0, name);
+    return assert_eq(sh_write(name), 1, "written");
+}
+
+# The launcher's entry. Exit code: failed assertions, or 77 without an adapter.
+fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
+    wgpu_ffi_init_table(fn_table_ptr);
+    if (preinit_ptr == 0) {
+        println("gpu_show: no adapter");
+        return 77;
+    }
+    var rt, ctx = gpu_context_from_preinit(preinit_ptr);
+    if (ctx == 0) {
+        println("gpu_show: no context");
+        return 77;
+    }
+    _sh_ctx = ctx;
+    gpu_error_clear();
+    sys_mkdir("build/show", 0x1ED);
+    test_group("cyrius: pictures of 2.6.0");
+    assert_eq(wk_make(ctx, SH_W, SH_H), 1, "the walk");
+    assert_eq(sh_make(), 1, "the land");
+    SrPostProcessPipeline_set_input(_sh_post, ctx, load64(WK_HDR), load64(WK_HDR + 8));
+    var p: u8[16];
+    SrPostProcessUniforms_new(0x3F333333, SR_TONE_MAP_MODE_ACES_FILMIC, &p);
+    SrPostProcessPipeline_update_uniforms(_sh_post, ctx, &p);
+    sh_walk("walk-one-look", 0);
+    sh_walk("walk-anti-aliased", SH_TAA);
+    assert_eq(sh_lights(), 0, "another sun");
+    sh_picture("land-all", 24, SH_ALL);
+    assert(sh_picture("land-no-clouds", 24, SH_ALL - SH_CLOUDS) > 50000, "clouds change the sky and the land");
+    sh_picture("land-all-again", 24, SH_ALL);
+    assert(sh_picture("land-no-decals", 24, SH_ALL - SH_DECALS) > 1000, "decals change a part of it");
+    sh_picture("land-all-again", 24, SH_ALL);
+    assert(sh_picture("land-no-occlusion", 24, SH_ALL - SH_AO) > 20000, "ambient occlusion changes the land");
+    assert_eq(gs_clean(), 1, "no error");
+    gpu_context_release(ctx);
+    return assert_summary();
+}

@@ -1,0 +1,450 @@
+# clouds.cyr — clouds with depth, seen from the ground, and their shadow on the land (Cyrius only, 2.6.0; ADR 0002 #109;
+# kiran's request). Rust 1.2.0 has none of it.
+#
+# **OPTIONAL**: the `[lib.gpu]` profile (ADR 0002 #63), after src/model_pipeline.cyr, src/hair.cyr, src/hdr.cyr,
+# src/decal.cyr and src/gtao.cyr, on mabda's @public API. The shader is shaders/clouds.wgsl (SR_WGSL_CLOUDS).
+#
+# **Everything is handed in**, and soorat depends on nobody for it. Where there are clouds, and how thick and how dense
+# they are, says badal; a noise for their edges makes hisab; where the sun is and how bright, badal and prakash. How
+# dense a cloud is at a point is badal's formula ("Clouds as Bodies" in its architecture/math.md), and so is how much
+# sun comes through: a game that works out the same on the processor (badal_cloud_layer_optical_depth) has the shadows
+# where the picture has them.
+#
+# **A frame.** SrClouds_update with what has changed: the wind has moved them, the sun stands elsewhere. Then the
+# surfaces and the hair are drawn in their shadow (SrModelPipeline_update_clouds and SrHairPipeline_update_clouds,
+# once); the sky; and then SrClouds_draw lays them over it, behind all that stands before them. What is blended goes
+# after that, and src/taa.cyr's mean last. One sample in each pixel: the depths of four can't be read.
+#
+# **What it costs** is bounded: `steps` looks along each ray, and `light_steps` towards the sun from each that is in a
+# cloud, for one of `coarse` × `coarse` pixels. Each frame looks elsewhere, and the last 16 are put together, moved by
+# the camera and the wind: after a cut SrClouds_forget.
+#
+# **What it can't do.** One layer of one kind: a second kind is a second SrClouds, drawn after it, and the land lies in
+# the shadow of one of them. Seen from the ground: a camera in the middle of a cloud gets one, but what is near is
+# coarse, and with `coarse` 2 or 4 a narrow thing in the cloud gets the cloud before it only roughly.
+
+# How a cloud is filled from its base to its top, as badal has it: evenly (stratus, altostratus, nimbostratus,
+# cirrostratus); a dome (cumulus); rolls (stratocumulus, altocumulus, cirrocumulus); thinning out above and below
+# (cirrus); an anvil on a tower (cumulonimbus).
+const SR_CLOUD_SHEET = 0;
+const SR_CLOUD_DOME = 1;
+const SR_CLOUD_ROLLS = 2;
+const SR_CLOUD_WISP = 3;
+const SR_CLOUD_ANVIL = 4;
+
+# A noise in space: mabda's array texture of its slices, one over the other, and its sampler, which repeats it.
+struct SrCloudNoise { texture; sampler; }
+
+# The clouds: their uniform buffer (an SrCloudUniforms) and their cover map (an SrTexture), which the surfaces'
+# pipelines read as well (src/model_pipeline.cyr, SrCloudSource: these two stay the first); the noise (an SrCloudNoise,
+# or 0) and what stands for none; the pipelines that work them out and lay them over the picture, their layout, the
+# view's buffer, a sampler and the pass descriptor; the targets: the light and how far away, this frame's and the last
+# one's; the picture's size and how much coarser those are; how far the wind had moved them at the last draw and has
+# now; whether there is a frame before, its number, whether there are any, and what the camera saw then; and after how
+# many metres each way the map is the same again (f64).
+struct SrClouds {
+    uniform_buffer; cover; noise; none; march; lay; layout; view_buffer; sampler; pass_desc; light; far; light_before;
+    far_before; width; height; coarse; drift: SrV2; drift_before: SrV2; known; frame; there; before: SrM4;
+    turn_x; turn_z;
+}
+
+# The bytes of clouds.wgsl's CloudView.
+const _SR_CL_VIEW = 208;
+
+# ── the noise ────────────────────────────────────────────────────────────────────────
+
+# Releases the noise n (n may be 0).
+fn SrCloudNoise_drop(ctx, n) {
+    if (n == 0) { return 0; }
+    if (load64(n) != 0) { gpu_texture_release(ctx, load64(n)); }
+    if (load64(n + 8) != 0) { gpu_sampler_object_release(ctx, load64(n + 8)); }
+    fl_free(n);
+    return 0;
+}
+
+# A noise from the size × size × slices bytes at bytes, 0 to 255 for 0 to 1: x runs fastest, then z, then the height y,
+# slice by slice. It is laid beside and over its own copy, so it has to repeat after its size (hisab's periodic ones
+# do); and there is as much cloud as the cover map says when its values are spread evenly over 0 to 255 (by their rank:
+# sort them, and give each its place in the order). 64 each way are enough for most skies. mabda has no textures in
+# space yet, so these are slices, and the shader reads two of them for each look. Ok(an SrCloudNoise, freed with
+# SrCloudNoise_drop), or Err(SR_ERR_TEXTURE) for a size below 1 or past the device's limit, a number of slices outside 1
+# to 256, or a refusal.
+fn SrCloudNoise_new(ctx, bytes, size, slices): Result {
+    _sr_debug("soorat::clouds: creating noise");
+    if (size < 1 || size > _sr_max_texture_side(ctx) || slices < 1 || slices > MABDA_MAX_TEXTURE_ARRAY_LAYERS) {
+        return Err(SR_ERR_TEXTURE);
+    }
+    var n = fl_alloc(sizeof(SrCloudNoise));
+    if (n == 0) { return Err(SR_ERR_TEXTURE); }
+    store64(n, gpu_texture_create_2d_array(ctx, size, size, MABDA_TEXFMT_R8, slices));
+    store64(n + 8, gpu_sampler_object_create(ctx, GPU_FILTER_LINEAR, GPU_ADDRESS_REPEAT, GPU_COMPARE_NONE));
+    var bad = load64(n) == 0 || load64(n + 8) == 0;
+    var i = 0;
+    while (i < slices && bad == 0) {
+        bad = gpu_texture_write_layer_level(ctx, load64(n), i, 0, bytes + i * size * size, size * size) != 0;
+        i = i + 1;
+    }
+    if (bad == 1) {
+        SrCloudNoise_drop(ctx, n);
+        return Err(SR_ERR_TEXTURE);
+    }
+    return Ok(n);
+}
+
+# ── the clouds ───────────────────────────────────────────────────────────────────────
+
+# No clouds into out (an SrCloudUniforms), but all else ready: a map whose cells lie 1,000 metres apart from the middle
+# of the world on, a dome from 1,000 to 2,000 metres, the sun straight above and white, a sky of a third of that, drawn
+# up to 30 km away, a noise that repeats after 1,500 metres, 32 steps and 5 towards the sun. A caller sets `extinction`,
+# in 1/m (badal_cloud_type_extinction: 0.128 for a cumulus, so less than a tenth of a percent comes through 60 metres of
+# it), and with it there are clouds. Returns out.
+fn SrCloudUniforms_default(out) {
+    memset(out, 0, sizeof(SrCloudUniforms));
+    store32(out + offsetof(SrCloudUniforms, spacing), 0x447A0000);
+    store32(out + offsetof(SrCloudUniforms, spacing) + 4, 0x447A0000);
+    store32(out + offsetof(SrCloudUniforms, base), 0x447A0000);
+    store32(out + offsetof(SrCloudUniforms, top), 0x44FA0000);
+    store32(out + offsetof(SrCloudUniforms, to_sun) + 4, _SR_F1);
+    var i = 0;
+    while (i < 3) {
+        store32(out + offsetof(SrCloudUniforms, sun) + i * 4, _SR_F1);
+        store32(out + offsetof(SrCloudUniforms, sky) + i * 4, 0x3EAAAAAB);
+        i = i + 1;
+    }
+    store32(out + offsetof(SrCloudUniforms, reaches), 0x46EA6000);
+    store32(out + offsetof(SrCloudUniforms, metres), 0x44BB8000);
+    store32(out + offsetof(SrCloudUniforms, shape), SR_CLOUD_DOME);
+    store32(out + offsetof(SrCloudUniforms, steps), 32);
+    store32(out + offsetof(SrCloudUniforms, light_steps), 5);
+    return out;
+}
+
+# Releases c's targets.
+fn _sr_cl_targets_drop(ctx, c) {
+    var k = offsetof(SrClouds, light);
+    while (k <= offsetof(SrClouds, far_before)) {
+        if (load64(c + k) != 0) { gpu_render_target_release(ctx, load64(c + k)); }
+        store64(c + k, 0);
+        k = k + 8;
+    }
+    return 0;
+}
+
+# Releases what c holds, then c (c may be 0). Its map and its noise are the caller's. A pipeline that it was given to by
+# SrModelPipeline_update_clouds or SrHairPipeline_update_clouds has to be given another one, or 0, first.
+fn SrClouds_drop(ctx, c) {
+    if (c == 0) { return 0; }
+    _sr_cl_targets_drop(ctx, c);
+    SrCloudNoise_drop(ctx, load64(c + offsetof(SrClouds, none)));
+    if (load64(c) != 0) { gpu_buffer_release(ctx, load64(c)); }
+    if (load64(c + offsetof(SrClouds, view_buffer)) != 0) {
+        gpu_buffer_release(ctx, load64(c + offsetof(SrClouds, view_buffer)));
+    }
+    if (load64(c + offsetof(SrClouds, sampler)) != 0) {
+        gpu_sampler_object_release(ctx, load64(c + offsetof(SrClouds, sampler)));
+    }
+    if (load64(c + offsetof(SrClouds, march)) != 0) {
+        gpu_render_pipeline_release(ctx, load64(c + offsetof(SrClouds, march)));
+    }
+    if (load64(c + offsetof(SrClouds, lay)) != 0) {
+        gpu_render_pipeline_release(ctx, load64(c + offsetof(SrClouds, lay)));
+    }
+    if (load64(c + offsetof(SrClouds, layout)) != 0) {
+        gpu_bind_group_layout_release(ctx, load64(c + offsetof(SrClouds, layout)));
+    }
+    gpu_pass_desc_free(load64(c + offsetof(SrClouds, pass_desc)));
+    fl_free(c);
+    return 0;
+}
+
+# The bind group layout of both pipelines, or 0.
+fn _sr_cl_groups(ctx): i64 {
+    var l = gpu_bind_group_layout_new();
+    if (l == 0) { return 0; }
+    gpu_bgl_uniform(l, 0, GPU_STAGE_FRAGMENT, 0, sizeof(SrCloudUniforms));
+    gpu_bgl_uniform(l, 1, GPU_STAGE_FRAGMENT, 0, _SR_CL_VIEW);
+    gpu_bgl_texture(l, 2, GPU_STAGE_FRAGMENT, GPU_SAMPLE_FLOAT, GPU_VIEW_2D, 0);
+    gpu_bgl_sampler(l, 3, GPU_STAGE_FRAGMENT, GPU_SAMPLER_FILTERING);
+    gpu_bgl_texture(l, 4, GPU_STAGE_FRAGMENT, GPU_SAMPLE_FLOAT, GPU_VIEW_2D_ARRAY, 0);
+    gpu_bgl_sampler(l, 5, GPU_STAGE_FRAGMENT, GPU_SAMPLER_FILTERING);
+    gpu_bgl_texture(l, 6, GPU_STAGE_FRAGMENT, GPU_SAMPLE_DEPTH, GPU_VIEW_2D, 0);
+    gpu_bgl_texture(l, 7, GPU_STAGE_FRAGMENT, GPU_SAMPLE_FLOAT, GPU_VIEW_2D, 0);
+    gpu_bgl_sampler(l, 8, GPU_STAGE_FRAGMENT, GPU_SAMPLER_FILTERING);
+    gpu_bgl_texture(l, 9, GPU_STAGE_FRAGMENT, GPU_SAMPLE_FLOAT, GPU_VIEW_2D, 0);
+    return _sr_layout_create(ctx, l);
+}
+
+# The pipeline that works the clouds out (kind 0: into their light and how far away they are), or the one that lays them
+# over a picture of the format fmt (1: their light and what is behind times what is seen of it; alpha stays), from the
+# shader module m. Or 0.
+fn _sr_cl_build(ctx, c, m, kind, fmt): i64 {
+    var d = gpu_pipeline_desc_new(m, "vs_main");
+    if (d == 0) { return 0; }
+    var fs = "fs_march";
+    if (kind == 1) { fs = "fs_lay"; }
+    var rc = gpu_pipeline_desc_fragment(d, m, fs);
+    if (rc == 0) { rc = gpu_pipeline_desc_primitive(d, GPU_TOPOLOGY_TRIANGLE_LIST, GPU_CULL_NONE, GPU_FRONT_CCW); }
+    if (kind == 0) {
+        if (rc == 0) { rc = gpu_pipeline_desc_target(d, SR_HDR_FRAMEBUFFER_FORMAT, GPU_BLEND_NONE, GPU_WRITE_ALL); }
+        if (rc == 0) { rc = gpu_pipeline_desc_target(d, SR_HDR_FRAMEBUFFER_FORMAT, GPU_BLEND_NONE, GPU_WRITE_ALL); }
+    } else {
+        if (rc == 0) { rc = gpu_pipeline_desc_target(d, fmt, GPU_BLEND_ALPHA, GPU_WRITE_ALL); }
+        if (rc == 0) {
+            rc = gpu_pipeline_desc_target_blend(d, 0, GPU_BLEND_OP_ADD, GPU_BLEND_FACTOR_ONE,
+              GPU_BLEND_FACTOR_SRC_ALPHA, GPU_BLEND_OP_ADD, GPU_BLEND_FACTOR_ZERO, GPU_BLEND_FACTOR_ONE);
+        }
+    }
+    if (rc == 0) { rc = gpu_pipeline_desc_bind_group_layout(d, 0, load64(c + offsetof(SrClouds, layout))); }
+    return _sr_render_pipeline_create(ctx, d, rc);
+}
+
+# Gives c targets for a picture of width × height pixels in place of those it has: 1, or 0 with c as it was.
+fn _sr_cl_targets(ctx, c, width, height): i64 {
+    var w = _sr_depth_side(width);
+    var h = _sr_depth_side(height);
+    var k = load64(c + offsetof(SrClouds, coarse));
+    var new: i64[4];
+    var ok = 1;
+    var i = 0;
+    while (i < 4) {
+        new[i] = gpu_render_target_create(ctx, (w + k - 1) / k, (h + k - 1) / k, SR_HDR_FRAMEBUFFER_FORMAT, 1);
+        if (new[i] == 0) { ok = 0; }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < 4) {
+        var at = c + offsetof(SrClouds, light) + i * 8;
+        if (ok == 1) {
+            if (load64(at) != 0) { gpu_render_target_release(ctx, load64(at)); }
+            store64(at, new[i]);
+        } elif (new[i] != 0) {
+            gpu_render_target_release(ctx, new[i]);
+        }
+        i = i + 1;
+    }
+    if (ok == 0) { return 0; }
+    store64(c + offsetof(SrClouds, width), w);
+    store64(c + offsetof(SrClouds, height), h);
+    store64(c + offsetof(SrClouds, known), 0);
+    return 1;
+}
+
+# Clouds for pictures of width × height pixels (each side at least 1) in the format surface_format (MABDA_TEXFMT_*), one
+# sample in each. cover is the map of how much of the sky they cover, an SrTexture whose red is 0 to 1, its first texel
+# the cell at SrCloudUniforms' origin, x to the right and z down; its sampler linear and mirrored
+# (`gpu_sampler_object_create` with GPU_FILTER_LINEAR and GPU_ADDRESS_MIRROR), so that the sky has no seam and no end.
+# noise is an SrCloudNoise, or 0: then they are as even as the map, and a sky half covered is a thin veil in place of
+# clouds with gaps, which lets less through than its shadow says. Both have to outlive this. coarse is 1, 2 or 4: how
+# many pixels, each way, are worked out as one; 4 does for most skies and takes a sixteenth of the time. There are none
+# until SrClouds_update says so. Ok(an SrClouds, freed with SrClouds_drop), Err(SR_ERR_SHADER) when the shader module is
+# refused, or Err(SR_ERR_PIPELINE) for any other coarse, when anything else is refused, or when memory runs out.
+fn SrClouds_new(ctx, cover, noise, width, height, coarse, surface_format): Result {
+    _sr_debug("soorat::clouds: creating clouds");
+    if (cover == 0 || (coarse != 1 && coarse != 2 && coarse != 4)) { return Err(SR_ERR_PIPELINE); }
+    var c = fl_alloc(sizeof(SrClouds));
+    if (c == 0) { return Err(SR_ERR_PIPELINE); }
+    memset(c, 0, sizeof(SrClouds));
+    store64(c + offsetof(SrClouds, cover), cover);
+    store64(c + offsetof(SrClouds, noise), noise);
+    store64(c + offsetof(SrClouds, coarse), coarse);
+    var m = gpu_shader_module_create(ctx, SR_WGSL_CLOUDS(), SR_WGSL_CLOUDS_len());
+    if (m == 0) {
+        SrClouds_drop(ctx, c);
+        return Err(SR_ERR_SHADER);
+    }
+    store64(c + offsetof(SrClouds, layout), _sr_cl_groups(ctx));
+    if (load64(c + offsetof(SrClouds, layout)) != 0) {
+        store64(c + offsetof(SrClouds, march), _sr_cl_build(ctx, c, m, 0, 0));
+        store64(c + offsetof(SrClouds, lay), _sr_cl_build(ctx, c, m, 1, surface_format));
+    }
+    gpu_shader_module_release(ctx, m);
+    var ok = load64(c + offsetof(SrClouds, march)) != 0 && load64(c + offsetof(SrClouds, lay)) != 0;
+    if (ok == 1) { ok = _sr_cl_targets(ctx, c, width, height); }
+    if (ok == 1) {
+        var u: u8[208];
+        memset(&u, 0, 208);
+        store64(c, _sr_uniform_buffer(ctx, &u, sizeof(SrCloudUniforms)));
+        store64(c + offsetof(SrClouds, view_buffer), _sr_uniform_buffer(ctx, &u, _SR_CL_VIEW));
+        store64(c + offsetof(SrClouds, sampler), _sr_hdr_sampler(ctx));
+        store64(c + offsetof(SrClouds, pass_desc), gpu_pass_desc_new());
+        var half = 128;
+        var t, none = SrCloudNoise_new(ctx, &half, 1, 1);
+        if (is_ok(t) == 1) { store64(c + offsetof(SrClouds, none), none); }
+        ok = load64(c) != 0 && load64(c + offsetof(SrClouds, view_buffer)) != 0
+        && load64(c + offsetof(SrClouds, sampler)) != 0 && load64(c + offsetof(SrClouds, pass_desc)) != 0
+        && load64(c + offsetof(SrClouds, none)) != 0;
+    }
+    if (ok == 0) {
+        SrClouds_drop(ctx, c);
+        return Err(SR_ERR_PIPELINE);
+    }
+    return Ok(c);
+}
+
+# Has c work for pictures of width × height pixels from the next draw on, which begins anew: 0, or SR_ERR_TEXTURE with c
+# as it was.
+fn SrClouds_resize(c, ctx, width, height): i64 {
+    if (_sr_cl_targets(ctx, c, width, height) == 0) { return SR_ERR_TEXTURE; }
+    return 0;
+}
+
+# Has the next SrClouds_draw begin anew, from its own frame alone: after a cut, or when the sky has changed at once.
+fn SrClouds_forget(c) {
+    store64(c + offsetof(SrClouds, known), 0);
+    return 0;
+}
+
+# Says what the clouds are like now (an SrCloudUniforms; its to_sun of length 1, its steps at most 256 and its
+# light_steps at most 16), for the next SrClouds_draw and for all surfaces that lie in their shadow: 0, or SR_ERR_OTHER
+# with c as it was. Where `top` isn't above `base`, or `extinction` above 0, there are none.
+#
+# `drift` is how far the wind has moved them, which the caller adds up, as badal has it. To keep its numbers small it
+# can be taken less whatever both the map and the noise repeat after: the map after twice its width, the noise after
+# `metres`. So with a noise whose `metres` go into twice the map's width a whole number of times, that width. For that a
+# step of more than one map's width from one draw to the next counts as one the other way round: `spacing` has to be a
+# real width also for a map of a single cell. `_noise` is the pipeline's.
+fn SrClouds_update(c, ctx, uniforms): i64 {
+    var u: u8[96];
+    memcpy(&u, uniforms, 96);
+    store32(&u + offsetof(SrCloudUniforms, steps), _sr_gt_count(load32(&u + offsetof(SrCloudUniforms, steps)), 256));
+    var n = _sr_gt_count(load32(&u + offsetof(SrCloudUniforms, light_steps)), 16);
+    store32(&u + offsetof(SrCloudUniforms, light_steps), n);
+    store32(&u + offsetof(SrCloudUniforms, _noise), load64(c + offsetof(SrClouds, noise)) != 0);
+    var taken: f64 = f32_to(load32(&u + offsetof(SrCloudUniforms, extinction)));
+    var top: f64 = f32_to(load32(&u + offsetof(SrCloudUniforms, top)));
+    var base: f64 = f32_to(load32(&u + offsetof(SrCloudUniforms, base)));
+    var there = taken > 0.0 && top > base;
+    if (there == 0) { store32(&u + offsetof(SrCloudUniforms, extinction), 0); }
+    if (gpu_buffer_write(ctx, load64(c), 0, &u, 96) != 0) { return SR_ERR_OTHER; }
+    memcpy(c + offsetof(SrClouds, drift), &u + offsetof(SrCloudUniforms, drift), 8);
+    store64(c + offsetof(SrClouds, there), there);
+    var cover = load64(c + offsetof(SrClouds, cover));
+    var i = 0;
+    while (i < 2) {
+        var cell: f64 = f32_to(load32(&u + offsetof(SrCloudUniforms, spacing) + i * 4));
+        var cells: f64 = f64_from(2 * load64(cover + offsetof(SrTexture, width) + i * 8));
+        var turn: f64 = cell * cells;
+        store64(c + offsetof(SrClouds, turn_x) + i * 8, turn);
+        i = i + 1;
+    }
+    return 0;
+}
+
+# What clouds.wgsl reads of the camera (an SrCameraUniforms) for c, into out (208 bytes): 1, or 0 for one without
+# perspective.
+fn _sr_cl_view(c, camera, out): i64 {
+    memset(out, 0, _SR_CL_VIEW);
+    memcpy(out, camera, 64);
+    memcpy(out + 64, c + offsetof(SrClouds, before), 64);
+    memcpy(out + 128, camera + 128, 12);
+    store32(out + 140, f32_from_i64(load64(c + offsetof(SrClouds, known))));
+    var f: f64[3];
+    _sr_de_axis(camera, 3, 0, &f);
+    var i = 0;
+    while (i < 3) {
+        store32(out + 144 + i * 4, f32_from(f[i]));
+        i = i + 1;
+    }
+    var k = load64(c + offsetof(SrClouds, coarse));
+    var w0 = load64(c + offsetof(SrClouds, width));
+    var h0 = load64(c + offsetof(SrClouds, height));
+    store32(out + 160, f32_from_i64(w0));
+    store32(out + 164, f32_from_i64(h0));
+    store32(out + 168, f32_from(f64_from(w0) / f64_from(k)));
+    store32(out + 172, f32_from(f64_from(h0) / f64_from(k)));
+    sr_jitter(load64(c + offsetof(SrClouds, frame)), out + 176);
+    sr_depth_scale(camera, out + 184);
+    i = 0;
+    while (i < 2) {
+        var now: f64 = f32_to(load32(c + offsetof(SrClouds, drift) + i * 4));
+        var gone: f64 = now - f32_to(load32(c + offsetof(SrClouds, drift_before) + i * 4));
+        # A whole turn of the map that the caller has taken off is no movement.
+        var turn: f64 = load64(c + offsetof(SrClouds, turn_x) + i * 8);
+        if (turn > 0.0) { gone = gone - turn * f64_floor(gone / turn + 0.5); }
+        store32(out + 192 + i * 4, f32_from(gone));
+        i = i + 1;
+    }
+    store32(out + 200, load64(c + offsetof(SrClouds, frame)));
+    store32(out + 204, k);
+    return (load32(out + 188) & 0x7FFFFFFF) != 0;
+}
+
+# The bind group of a pass that reads the clouds light and far, and the depths depth; or 0.
+fn _sr_cl_group(c, ctx, depth, light, far): i64 {
+    var g = gpu_bind_group_new(load64(c + offsetof(SrClouds, layout)));
+    if (g == 0) { return 0; }
+    var cover = load64(c + offsetof(SrClouds, cover));
+    var noise = load64(c + offsetof(SrClouds, noise));
+    if (noise == 0) { noise = load64(c + offsetof(SrClouds, none)); }
+    gpu_bg_buffer(g, 0, load64(c), 0, 0);
+    gpu_bg_buffer(g, 1, load64(c + offsetof(SrClouds, view_buffer)), 0, 0);
+    gpu_bg_texture(g, 2, load64(cover));
+    gpu_bg_sampler(g, 3, load64(cover + 8));
+    gpu_bg_texture(g, 4, load64(noise));
+    gpu_bg_sampler(g, 5, load64(noise + 8));
+    gpu_bg_texture(g, 6, depth);
+    gpu_bg_texture(g, 7, light);
+    gpu_bg_sampler(g, 8, load64(c + offsetof(SrClouds, sampler)));
+    gpu_bg_texture(g, 9, far);
+    return _sr_group_create(ctx, g);
+}
+
+# One full-screen pass of the pipeline pipe with the bind group of light and far, into the targets a and b (0: none),
+# which are kept: 0, or 1.
+fn _sr_cl_pass(c, ctx, pipe, depth, light, far, a, b): i64 {
+    var g = _sr_cl_group(c, ctx, depth, light, far);
+    if (g == 0) { return 1; }
+    var pd = load64(c + offsetof(SrClouds, pass_desc));
+    gpu_pass_desc_reset(pd);
+    var rc = gpu_pass_desc_color(pd, a, GPU_LOAD_LOAD, 0);
+    if (rc == 0 && b != 0) { rc = gpu_pass_desc_color(pd, b, GPU_LOAD_LOAD, 0); }
+    var pass = 0;
+    if (rc == 0) { pass = gpu_render_pass_begin_desc(ctx, pd); }
+    if (pass == 0) { rc = 1; }
+    if (pass != 0) {
+        if (gpu_render_pass_set_pipeline(ctx, pass, pipe) != 0) { rc = 1; }
+        if (gpu_render_pass_set_bind_group(ctx, pass, 0, g, 0, 0) != 0) { rc = 1; }
+        if (gpu_render_pass_draw_vertices(ctx, pass, 3, 1, 0, 0) != 0) { rc = 1; }
+        if (gpu_render_pass_end(ctx, pass) != 0) { rc = 1; }
+    }
+    gpu_bind_group_release(ctx, g);
+    return rc != 0;
+}
+
+# Draws the clouds over what is in color_view, where nothing in depth (the SrDepthBuffer that it was drawn with, one
+# sample) stands before them, seen by camera (an SrCameraUniforms, as the frame's surfaces have it; its model has no
+# part in this). 0, or SR_ERR_OTHER, for a camera without perspective too. Once in a frame. Without clouds it draws
+# nothing.
+fn SrClouds_draw(c, ctx, color_view, depth, camera): i64 {
+    _sr_debug("soorat::clouds: drawing clouds");
+    if (load64(c + offsetof(SrClouds, there)) == 0) {
+        store64(c + offsetof(SrClouds, known), 0);
+        return 0;
+    }
+    var v: u8[208];
+    if (_sr_cl_view(c, camera, &v) == 0) { return SR_ERR_OTHER; }
+    if (gpu_buffer_write(ctx, load64(c + offsetof(SrClouds, view_buffer)), 0, &v, _SR_CL_VIEW) != 0) {
+        return SR_ERR_OTHER;
+    }
+    store64(c + offsetof(SrClouds, known), 0);
+    var d = load64(depth);
+    var light = load64(c + offsetof(SrClouds, light));
+    var far = load64(c + offsetof(SrClouds, far));
+    var was = load64(c + offsetof(SrClouds, light_before));
+    var was_far = load64(c + offsetof(SrClouds, far_before));
+    if (_sr_cl_pass(c, ctx, load64(c + offsetof(SrClouds, march)), d, was, was_far, light, far) != 0) {
+        return SR_ERR_OTHER;
+    }
+    if (_sr_cl_pass(c, ctx, load64(c + offsetof(SrClouds, lay)), d, light, far, color_view, 0) != 0) {
+        return SR_ERR_OTHER;
+    }
+    store64(c + offsetof(SrClouds, light), was);
+    store64(c + offsetof(SrClouds, far), was_far);
+    store64(c + offsetof(SrClouds, light_before), light);
+    store64(c + offsetof(SrClouds, far_before), far);
+    memcpy(c + offsetof(SrClouds, before), camera, 64);
+    memcpy(c + offsetof(SrClouds, drift_before), c + offsetof(SrClouds, drift), 8);
+    store64(c + offsetof(SrClouds, frame), load64(c + offsetof(SrClouds, frame)) + 1);
+    store64(c + offsetof(SrClouds, known), 1);
+    return 0;
+}

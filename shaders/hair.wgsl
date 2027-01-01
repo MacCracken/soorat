@@ -34,6 +34,7 @@ struct HairCameraUniforms {
     normal_matrix_1: vec4<f32>,
     normal_matrix_2: vec4<f32>,
     picture: vec4<f32>,            // its size in pixels, how much broader the model makes a hair, samples in a pixel
+    turn: vec4<u32>,               // x: by how much this frame's pattern of thin hairs is moved (2.6.0); 0: as ever
 }
 
 struct GpuLight {
@@ -64,6 +65,30 @@ struct ShadowTile {
     place: vec4<f32>,              // where it is in the atlas: its corner, its width and its height (0 to 1)
 }
 
+// The clouds, as clouds.wgsl has them (2.6.0; ADR 0002 #109).
+struct CloudUniforms {
+    origin: vec2<f32>,             // where the cover map's first cell is, x and z, in metres
+    spacing: vec2<f32>,            // from one cell to the next
+    drift: vec2<f32>,              // how far the wind has moved the clouds
+    base: f32,
+    top: f32,
+    to_sun: vec3<f32>,             // of length 1, y up
+    extinction: f32,               // how much light a metre of cloud takes, in 1/m; 0: there are no clouds
+    sun: vec3<f32>,                // the sun's light
+    reaches: f32,                  // how far away clouds are drawn, in metres
+    sky: vec3<f32>,                // the light from all sides
+    metres: f32,                   // after how many the noise repeats
+    shape: u32,                    // CLOUD_*
+    steps: u32,
+    light_steps: u32,
+    noise: u32,                    // 1: there is one
+}
+
+const CLOUD_SHEET: u32 = 0u;
+const CLOUD_DOME: u32 = 1u;
+const CLOUD_ROLLS: u32 = 2u;
+const CLOUD_WISP: u32 = 3u;
+
 struct HairCasterUniforms {
     light_view_proj: mat4x4<f32>,
     model: mat4x4<f32>,
@@ -93,6 +118,9 @@ struct HairLook {
 @group(0) @binding(8) var t_cascade_3: texture_depth_2d;
 @group(0) @binding(9) var<uniform> shadow_tiles: array<ShadowTile, 128>;
 @group(0) @binding(10) var t_shadow_atlas: texture_depth_2d;
+@group(0) @binding(12) var<uniform> clouds: CloudUniforms;
+@group(0) @binding(13) var t_cloud_cover: texture_2d<f32>;
+@group(0) @binding(14) var s_cloud_cover: sampler;
 
 // The shadow map's own group 0.
 @group(0) @binding(0) var<uniform> caster: HairCasterUniforms;
@@ -215,9 +243,10 @@ fn ribbon(vertex: u32, hair: u32, view_proj: mat4x4<f32>, model: mat4x4<f32>, pi
 // are as that part says, rounded up in some rows and down in others: a row's threshold is the golden ratio times its
 // number, which over any run of rows comes out right to within three. Rows are counted along the hair (columns, for one
 // that lies). So it doesn't matter where across the picture the hair is, and it doesn't flicker when it moves. Each
-// hair begins elsewhere, so that several in one pixel cover it together.
-fn kept(position: vec4<f32>, hair: u32, steep: u32, cover: f32, samples: f32) -> u32 {
-    let row = u32(select(position.x, position.y, steep == 1u));
+// hair begins elsewhere, so that several in one pixel cover it together. `turn` moves the pattern on from one frame to
+// the next, for pictures that are averaged over frames.
+fn kept(position: vec4<f32>, hair: u32, steep: u32, cover: f32, samples: f32, turn: u32) -> u32 {
+    let row = u32(select(position.x, position.y, steep == 1u)) + turn;
     let threshold = f32((row * 2654435769u + hair * 3242174889u) >> 8u) / 16777216.0;
     let count = u32(min(clamp(cover, 0.0, 1.0) * samples + threshold, samples));
     if samples < 2.0 {
@@ -435,6 +464,59 @@ fn own_fading(light: GpuLight, world_pos: vec3<f32>) -> f32 {
     return reaches / 9.0;
 }
 
+// ── Clouds before the sun (soorat 2.6.0: ADR 0002 #109) ──────────────────────
+
+// The share of the sky that clouds cover over a place, by the cover map (badal's map: past its edges it goes on as its
+// mirror image, and the sampler does that).
+fn cloud_cover(at: vec2<f32>) -> f32 {
+    let size = vec2<f32>(textureDimensions(t_cloud_cover));
+    let uv = ((at - clouds.drift - clouds.origin) / clouds.spacing + 0.5) / size;
+    return clamp(textureSampleLevel(t_cloud_cover, s_cloud_cover, uv, 0.0).r, 0.0, 1.0);
+}
+
+// How much cloud there is above the share h of its height, for each metre of it: the integral of cloud_profile from h to
+// 1.
+fn cloud_above(h: f32) -> f32 {
+    let rest = 1.0 - h;
+    switch clouds.shape {
+        case CLOUD_SHEET: { return rest; }
+        case CLOUD_DOME: { return rest * rest * (2.0 + h) / 3.0; }
+        case CLOUD_ROLLS: { return rest * rest * (4.0 + h * (3.0 + h * (2.0 + h))) / 5.0; }
+        case CLOUD_WISP: { return rest * rest * (2.0 + 4.0 * h) / 3.0; }
+        default: {
+            if h <= 0.6 {
+                return 0.65 - 0.5 * h;
+            }
+            if h >= 0.8 {
+                return rest;
+            }
+            let s = 5.0 * h - 3.0;
+            return (7.0 + s * (-2.0 + s * s * (s - 2.0))) / 20.0;
+        }
+    }
+}
+
+// How much of the sun's direct light comes to a place through the clouds: badal's formula (its architecture/math.md,
+// "Clouds as Bodies"), which a game works out as well (badal_cloud_layer_optical_depth). Of the ground under a cover c
+// the share c lies under cloud; c is read where the ray passes the middle of the cloud above the place.
+fn sun_through_clouds(place: vec3<f32>) -> f32 {
+    if clouds.extinction <= 0.0 {
+        return 1.0;
+    }
+    if clouds.to_sun.y <= 0.0 {
+        return 0.0;
+    }
+    if place.y >= clouds.top {
+        return 1.0;
+    }
+    let bottom = max(place.y, clouds.base);
+    let up = 0.5 * (bottom + clouds.top) - place.y;
+    let aside = clamp(up * clouds.to_sun.xz / clouds.to_sun.y, vec2<f32>(-1e6), vec2<f32>(1e6));
+    let tall = clouds.top - clouds.base;
+    let depth = clouds.extinction * tall * cloud_above((bottom - clouds.base) / tall) / clouds.to_sun.y;
+    return 1.0 - cloud_cover(place.xz + aside) * (1.0 - exp(-depth));
+}
+
 // ── The light of single hairs (soorat 2.4.0: ADR 0002 #102) ─────────────────
 //
 // A hair is a fibre of glass with colour in it (Marschner and others, "Light Scattering from Human Hair Fibers", 2003;
@@ -549,7 +631,7 @@ struct HairFragment {
 // The nearest part of all ribbons, of those parts that are there.
 @fragment
 fn fs_hair_depth(in: HairVertex) -> @builtin(sample_mask) u32 {
-    return kept(in.clip_position, in.hair, in.steep, in.cover, camera.picture.w);
+    return kept(in.clip_position, in.hair, in.steep, in.cover, camera.picture.w, camera.turn.x);
 }
 
 // With t along the hair, l to the light and e to the eye:
@@ -568,7 +650,7 @@ fn fs_hair_depth(in: HairVertex) -> @builtin(sample_mask) u32 {
 @fragment
 fn fs_hair(in: HairVertex) -> HairFragment {
     // The depth alone doesn't say that this hair is what fs_hair_depth left here: something else can lie as deep.
-    let mask = kept(in.clip_position, in.hair, in.steep, in.cover, camera.picture.w);
+    let mask = kept(in.clip_position, in.hair, in.steep, in.cover, camera.picture.w, camera.turn.x);
     if mask == 0u {
         discard;
     }
@@ -618,6 +700,9 @@ fn fs_hair(in: HairVertex) -> HairFragment {
         } else if i == 0u && light_array.lights[0].position_type.w == LIGHT_DIRECTIONAL {
             part *= first_fading(in.world_position, 1.0 / in.clip_position.w);
         }
+        if i == 0u && light_array.lights[0].position_type.w == LIGHT_DIRECTIONAL {
+            part *= sun_through_clouds(in.world_position);
+        }
         light += part;
     }
 
@@ -642,7 +727,7 @@ fn vs_hair_shadow(@builtin(vertex_index) vertex: u32, @builtin(instance_index) h
 // A hair narrower than a texel shades just as many of them as it is broad.
 @fragment
 fn fs_hair_shadow(in: HairShadowVertex) {
-    if kept(in.clip_position, in.hair, in.steep, in.cover, 1.0) == 0u {
+    if kept(in.clip_position, in.hair, in.steep, in.cover, 1.0, 0u) == 0u {
         discard;
     }
 }

@@ -1,0 +1,479 @@
+# layers.tcyr — what 2.6.0 does on the processor for the card, on a card of paper (tests/paper_card.cyr), so on every
+# platform: pictures in layers from KTX2 files (src/layers.cyr; ADR 0002 #108), which are files from outside: each cut
+# off at every length and with headers that lie is refused before anything is made; a part of a texture painted over
+# (SrTexture_write_rect); a noise in slices (src/clouds.cyr, #109); decals' boxes and their inverses (src/decal.cyr,
+# #107); and the records that a caller begins with. tests/gpu_*.cyr draw with all of them.
+#
+# A file lies at the very end of readable memory here, so that a read past it ends the program.
+
+include "tests/lib.cyr"
+include "src/compute.cyr"
+include "src/texture.cyr"
+include "src/layers.cyr"
+include "src/sprite_pipeline.cyr"
+include "src/mesh_pipeline.cyr"
+include "src/shadow.cyr"
+include "src/model_pipeline.cyr"
+include "src/hair.cyr"
+include "src/environment.cyr"
+include "src/hdr.cyr"
+include "src/sky.cyr"
+include "src/taa.cyr"
+include "src/decal.cyr"
+include "src/ground.cyr"
+include "src/gtao.cyr"
+include "src/clouds.cyr"
+include "tests/support.cyr"
+include "tests/ktx2_files.cyr"
+include "tests/paper_card.cyr"
+
+var _ly_end = 0;                                         # the first byte that can't be read
+var _ly_seen = 0;                                        # how many levels were the file's own bytes
+var _ly_file = 0;
+var _ly_at = 0;                                          # the layer that the file is for
+
+# The n bytes at b, copied to the end of readable memory (tests/ktx2.tcyr's kt_edge says more).
+fn ly_edge(b, n): i64 {
+    if (_ly_end == 0) {
+        var size = 0x10000;
+        var guard = 0x10000;
+        #ifdef CYRIUS_TARGET_WIN
+        size = 0x1000;
+        guard = 0;
+        #endif
+        var m = cyr_mmap(0, size + guard, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, 0 - 1, 0);
+        if (guard > 0) { cyr_mprotect(m + size, guard, PROT_NONE); }
+        _ly_end = m + size;
+    }
+    memcpy(_ly_end - n, b, n);
+    return _ly_end - n;
+}
+
+# SrTextureLayers_from_ktx2 of the n bytes at b as layer at of 4: the layers, 0 for Err(SR_ERR_TEXTURE), or −1.
+fn ly_load(b, n, at): i64 {
+    var files: u8[64];
+    memset(&files, 0, 64);
+    store64(&files + at * 16, b);
+    store64(&files + at * 16 + 8, n);
+    _ly_at = at;
+    var t, v = SrTextureLayers_from_ktx2(&PC_CTX, &files, 4);
+    if (is_ok(t) == 1) { return v; }
+    if (v == SR_ERR_TEXTURE) { return 0; }
+    return 0 - 1;
+}
+
+# The paper card's look at a level: the bytes of the file's own.
+fn ly_see(t, level, src, n): i64 {
+    if (PC_LAYER == _ly_at && n == kx_level_len(_ly_file, level)) {
+        if (memeq(src, kx_level(_ly_file, level), n) == 1) { _ly_seen = _ly_seen + 1; }
+    }
+    return 0;
+}
+
+# hada's nine files, as they are and cut off.
+fn ly_files() {
+    test_group("cyrius: a KTX2 file as one layer of several");
+    var bad = 0;
+    var k = 0;
+    while (k < KX_FILES) {
+        var b = kx_file(k);
+        var n = KX_LEN;
+        pc_open();
+        PC_SEE = &ly_see;
+        _ly_seen = 0;
+        _ly_file = ly_edge(b, n);
+        var l = ly_load(_ly_file, n, k % 4);
+        assert(l > 0, kx_name(k));
+        if (l > 0) {
+            assert(_ly_seen == kx_levels(b) && PC_WRITES == _ly_seen, "each level its own bytes, into its layer");
+            assert(load64(l + offsetof(SrTextureLayers, filled)) == 1 << (k % 4), "and that layer alone is filled");
+            assert(load64(l + offsetof(SrTextureLayers, size)) == kx_width(b), "its size");
+            assert(load64(l + offsetof(SrTextureLayers, levels)) == kx_levels(b), "its levels");
+            SrTextureLayers_drop(&PC_CTX, l);
+        }
+        assert(pc_empty() == 1 && PC_BAD == 0, "dropped, nothing is left");
+        # Cut off at every length, each refused before the card hears of it. The file's end is its largest level's.
+        var i = 0;
+        while (i < n) {
+            if (ly_load(ly_edge(b, i), i, 0) != 0) { bad = bad + 1; }
+            i = i + 1;
+        }
+        if (PC_MADE != 2 || pc_empty() != 1) { bad = bad + 1; }
+        k = k + 1;
+    }
+    assert_eq(bad, 0, "cut off at every length: refused before anything is made");
+    return 0;
+}
+
+# A file with the 4 or 8 bytes at off changed to v is refused before anything is made: 1, or 0.
+fn ly_lie(off, size, v): i64 {
+    var b = kx_file(0);
+    var e = ly_edge(b, KX_LEN);
+    if (size == 4) { store32(e + off, v); } else { store64(e + off, v); }
+    pc_open();
+    var l = ly_load(e, KX_LEN, 1);
+    return l == 0 && PC_MADE == 0 && pc_empty() == 1;
+}
+
+# Headers that lie, and files that don't go together.
+fn ly_headers() {
+    test_group("cyrius: headers that lie");
+    var b = kx_file(0);
+    var n = KX_LEN;
+    assert(ly_lie(0, 4, 0) == 1 && ly_lie(4, 4, 0) == 1 && ly_lie(8, 4, 0) == 1, "no KTX2 file");
+    assert(ly_lie(12, 4, 97) == 1 && ly_lie(12, 4, 43) == 1 && ly_lie(12, 4, 0) == 1, "floats, texels, no format");
+    assert(ly_lie(20, 4, 20) == 1 && ly_lie(24, 4, 20) == 1, "not as wide as it is high");
+    assert(ly_lie(20, 4, 0) == 1 && ly_lie(20, 4, 0xFFFFFFFC) == 1, "no width, and far too much");
+    assert(ly_lie(28, 4, 2) == 1 && ly_lie(32, 4, 2) == 1 && ly_lie(36, 4, 6) == 1, "a volume, an array, a cube");
+    assert(ly_lie(40, 4, 0) == 1 && ly_lie(40, 4, 6) == 1 && ly_lie(40, 4, 0xFFFFFFFF) == 1, "levels");
+    assert(ly_lie(44, 4, 1) == 1 && ly_lie(44, 4, 2) == 1 && ly_lie(44, 4, 3) == 1, "packed");
+    var bad = 0;
+    var i = 0;
+    while (i < 5) {
+        var at = 80 + 24 * i;
+        if (ly_lie(at, 8, 0) == 0 || ly_lie(at, 8, 199) == 0) { bad = bad + 1; }             # into the index
+        if (ly_lie(at, 8, n) == 0 || ly_lie(at, 8, 0 - 16) == 0) { bad = bad + 1; }
+        if (ly_lie(at, 8, 0x7FFFFFFFFFFFFFF0) == 0 || ly_lie(at, 8, 0x8000000000000000) == 0) { bad = bad + 1; }
+        if (ly_lie(at + 8, 8, 0) == 0 || ly_lie(at + 8, 8, 0 - 1) == 0) { bad = bad + 1; }
+        if (ly_lie(at + 8, 8, 0x7FFFFFFFFFFFFFFF) == 0 || ly_lie(at + 8, 8, load64(b + at + 8) + 1) == 0) {
+            bad = bad + 1;
+        }
+        if (ly_lie(at + 16, 8, 0) == 0 || ly_lie(at + 16, 8, load64(b + at + 16) + 8) == 0) { bad = bad + 1; }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "where a level is, and how long, as it is and unpacked");
+    pc_open();
+    var odd = kx_make(145, 12, 12, 4, 1);
+    var l = ly_load(odd, KX_LEN, 0);
+    assert(l > 0 && PC_WRITES == 4, "12 x 12 with its four levels");
+    SrTextureLayers_drop(&PC_CTX, l);
+    odd = kx_make(145, 6, 6, 3, 1);
+    assert_eq(ly_load(odd, KX_LEN, 0), 0, "6 x 6 isn't a multiple of 4");
+    PC_SIDE = 8;
+    assert_eq(ly_load(b, n, 0), 0, "larger than the card takes");
+
+    # BC1 that says it can't be seen through: a block of three colours has black for a fourth, and the card nothing.
+    PC_SIDE = 4096;
+    var vk = 131;
+    while (vk <= 134) {
+        var size = 16;
+        while (size >= 1) {
+            # All of its colours are 0 and 0, three then; the last texel of this level is the fourth.
+            var solid = kx_make(vk, 16, 16, 5, 0);
+            var level = 0;
+            while ((16 >> level) != size) { level = level + 1; }
+            var last = solid + load64(solid + 80 + level * 24) + load64(solid + 88 + level * 24) - 4;
+            var within = size - 1;
+            if (within > 3) { within = 3; }
+            l = ly_load(solid, KX_LEN, 0);
+            assert(l > 0, "without one");
+            if (l > 0) { SrTextureLayers_drop(&PC_CTX, l); }
+            store32(last, 3 << (within * 10));
+            l = ly_load(solid, KX_LEN, 0);
+            assert((l > 0) == (vk > 132), "with one: refused, unless it may be seen through");
+            if (l > 0) { SrTextureLayers_drop(&PC_CTX, l); }
+            store32(last - 4, 0x0000FFFF);                 # the first colour above the second: four of them
+            l = ly_load(solid, KX_LEN, 0);
+            assert(l > 0, "a fourth colour like the others");
+            if (l > 0) { SrTextureLayers_drop(&PC_CTX, l); }
+            store32(last - 4, 0);
+            if (size < 4) {
+                store32(last, 3 << 30);
+                l = ly_load(solid, KX_LEN, 0);
+                assert(l > 0, "past the picture's edge it is no texel");
+                if (l > 0) { SrTextureLayers_drop(&PC_CTX, l); }
+            }
+            size = size / 2;
+        }
+        vk = vk + 1;
+    }
+
+    # The same where the sides of the smaller copies are 6, 3 and 1, 10 and 5: each texel of each level by itself.
+    var wide = 12;
+    while (wide <= 20) {
+        var many = sr_mip_level_count(wide, wide);
+        var lv = 0;
+        var off = 0;
+        while (lv < many) {
+            var has = mip_level_dim(wide, lv);
+            var across = (has + 3) / 4 * 4;
+            var tx = 0;
+            while (tx < across * across) {
+                var file = kx_make(132, wide, wide, many, 0);
+                var px = tx % across;
+                var py = tx / across;
+                var block = load64(file + 80 + lv * 24) + (py / 4 * (across / 4) + px / 4) * 8;
+                store32(file + block + 4, 3 << (py % 4 * 8 + px % 4 * 2));
+                l = ly_load(file, KX_LEN, 0);
+                if ((l > 0) != (px >= has || py >= has)) { off = off + 1; }
+                if (l > 0) { SrTextureLayers_drop(&PC_CTX, l); }
+                tx = tx + 1;
+            }
+            lv = lv + 1;
+        }
+        assert_eq(off, 0, "a hole in any texel of the picture is refused, and none beside it");
+        wide = wide + 8;
+    }
+
+    test_group("cyrius: files that don't go together");
+    pc_open();
+    var files: u8[112];
+    memset(&files, 0, 112);
+    store64(&files, b);
+    store64(&files + 8, n);
+    var other = kx_make(146, 16, 16, 5, 7);
+    store64(&files + 48, other);
+    store64(&files + 56, KX_LEN);
+    var t, v = SrTextureLayers_from_ktx2(&PC_CTX, &files, 4);
+    assert(is_ok(t) == 1 && PC_WRITES == 10 && PC_MADE == 2, "two that do: layers 0 and 3");
+    assert_eq(load64(v + offsetof(SrTextureLayers, filled)), 9, "filled");
+    SrTextureLayers_drop(&PC_CTX, v);
+    other = kx_make(145, 16, 16, 5, 7);
+    store64(&files + 48, other);
+    t, v = SrTextureLayers_from_ktx2(&PC_CTX, &files, 4);
+    assert(is_err_result(t) == 1 && v == SR_ERR_TEXTURE, "another format");
+    other = kx_make(146, 32, 32, 5, 7);
+    store64(&files + 48, other);
+    store64(&files + 56, KX_LEN);
+    t, v = SrTextureLayers_from_ktx2(&PC_CTX, &files, 4);
+    assert(is_err_result(t) == 1 && v == SR_ERR_TEXTURE, "another size");
+    other = kx_make(146, 16, 16, 4, 7);
+    store64(&files + 48, other);
+    store64(&files + 56, KX_LEN);
+    t, v = SrTextureLayers_from_ktx2(&PC_CTX, &files, 4);
+    assert(is_err_result(t) == 1 && v == SR_ERR_TEXTURE, "fewer levels");
+    t, v = SrTextureLayers_from_ktx2(&PC_CTX, &files + 16, 2);
+    assert(is_err_result(t) == 1 && v == SR_ERR_TEXTURE, "no file at all");
+    t, v = SrTextureLayers_from_ktx2(&PC_CTX, &files, 0);
+    assert(is_err_result(t) == 1 && v == SR_ERR_TEXTURE, "none");
+    t, v = SrTextureLayers_from_ktx2(&PC_CTX, &files, 7);
+    assert(is_err_result(t) == 1 && v == SR_ERR_TEXTURE, "seven");
+    assert(pc_empty() == 1 && PC_BAD == 0, "nothing is left of any");
+    return 0;
+}
+
+# A card that refuses, and no memory.
+fn ly_failures() {
+    test_group("cyrius: a card that refuses, and no memory");
+    var b = kx_file(0);
+    var n = KX_LEN;
+    pc_open();
+    PC_REFUSE_MAKE = 1;
+    assert(ly_load(b, n, 0) == 0 && pc_empty() == 1, "the texture");
+    pc_open();
+    PC_REFUSE_VIEW = 1;
+    assert(ly_load(b, n, 0) == 0 && pc_empty() == 1, "the view of it");
+    var k = 0;
+    while (k < 5) {
+        pc_open();
+        PC_REFUSE_WRITE = k;
+        assert(ly_load(b, n, 0) == 0 && pc_empty() == 1, "a level");
+        k = k + 1;
+    }
+    pc_open();
+    pc_without_bc();
+    assert(ly_load(b, n, 0) == 0 && pc_empty() == 1, "a card without blocks");
+    pc_open();
+    fl_poison_enable();
+    var live = fl_live_count();
+    fl_fail_after(0);
+    var l = ly_load(b, n, 0);
+    fl_fail_after(0 - 1);
+    assert(l == 0 && pc_empty() == 1 && fl_live_count() == live, "no memory: an Err, and nothing left");
+    var px: u8[16];
+    var one = &px;
+    fl_fail_after(0);
+    var t, v = SrTextureLayers_from_rgba(&PC_CTX, &one, 1, 2, 0);
+    fl_fail_after(0 - 1);
+    assert(is_err_result(t) == 1 && pc_empty() == 1 && fl_live_count() == live, "nor from texels");
+    fl_fail_after(0);
+    t, v = SrCloudNoise_new(&PC_CTX, &px, 2, 4);
+    fl_fail_after(0 - 1);
+    assert(is_err_result(t) == 1 && pc_empty() == 1 && fl_live_count() == live, "nor a noise");
+    fl_poison_disable();
+    t, v = SrTextureLayers_from_ktx2(0, &one, 1);
+    assert(is_err_result(t) == 1, "no context");
+    gpu_error_clear();
+    return 0;
+}
+
+var _ly_first = 0;
+
+# The first byte of each write.
+fn ly_first(t, level, src, n): i64 {
+    _ly_first = _ly_first * 16 + load8(src) % 16;
+    return 0;
+}
+
+# From texels, a part painted over, and a noise.
+fn ly_texels() {
+    test_group("cyrius: layers from texels, a part of a texture, and a noise in slices");
+    pc_open();
+    var px: u8[64];
+    memset(&px, 3, 64);
+    var two: i64[3];
+    two[0] = &px;
+    two[1] = 0;
+    two[2] = &px;
+    var t, l = SrTextureLayers_from_rgba(&PC_CTX, &two, 3, 4, 1);
+    assert(is_ok(t) == 1 && PC_WRITES == 2, "two pictures of three layers, each its first level");
+    assert_eq(load64(l + offsetof(SrTextureLayers, format)), MABDA_TEXFMT_RGBA8_SRGB, "colours");
+    assert_eq(load64(l + offsetof(SrTextureLayers, levels)), 3, "three levels");
+    assert_eq(load64(l + offsetof(SrTextureLayers, filled)), 5, "the first and the third");
+    SrTextureLayers_drop(&PC_CTX, l);
+    t, l = SrTextureLayers_from_rgba(&PC_CTX, &two, 3, 0, 1);
+    assert(is_err_result(t) == 1 && l == SR_ERR_TEXTURE, "no size");
+    var tt, tex = SrTexture_from_rgba_linear(&PC_CTX, &px, 64, 4, 4, sr_create_default_sampler(&PC_CTX));
+    assert(SrTexture_write_rect(tex, &PC_CTX, 3, 2, 1, 2, &px, 8) == 0 && PC_COPIES == 1, "its lower right corner");
+    assert_eq(SrTexture_write_rect(tex, &PC_CTX, 3, 2, 2, 2, &px, 16), SR_ERR_TEXTURE, "past it");
+    assert_eq(SrTexture_write_rect(tex, &PC_CTX, 3, 2, 1, 3, &px, 12), SR_ERR_TEXTURE, "below it");
+    var far = 0x7FFFFFFFFFFFFFFF;
+    assert_eq(SrTexture_write_rect(tex, &PC_CTX, 0, 0, far, far, &px, 4), SR_ERR_TEXTURE, "larger than numbers are");
+    assert_eq(SrTexture_write_rect(tex, &PC_CTX, 0, 0, 1, 1, 0, 4), SR_ERR_TEXTURE, "no texels");
+    assert(PC_COPIES == 1 && PC_TEXTURES == 1, "none of those got to the card, and no part is left");
+    SrTexture_drop(&PC_CTX, tex);
+    var i = 0;
+    while (i < 64) {
+        store8(&px + i, i / 4);
+        i = i + 1;
+    }
+    PC_SEE = &ly_first;
+    _ly_first = 0;
+    var nt, noise = SrCloudNoise_new(&PC_CTX, &px, 2, 5);
+    assert(is_ok(nt) == 1 && _ly_first == 0x01234, "five slices of four, one after the other");
+    SrCloudNoise_drop(&PC_CTX, noise);
+    nt, noise = SrCloudNoise_new(&PC_CTX, &px, 0, 1);
+    assert(is_err_result(nt) == 1 && noise == SR_ERR_TEXTURE, "no size");
+    nt, noise = SrCloudNoise_new(&PC_CTX, &px, 2, 0);
+    assert(is_err_result(nt) == 1 && noise == SR_ERR_TEXTURE, "no slices");
+    assert(pc_empty() == 1 && PC_BAD == 0, "nothing is left");
+    return 0;
+}
+
+var _ly_seed = 5;
+
+# A number from −2 to 2.
+fn ly_any(): f64 {
+    _ly_seed = (_ly_seed * 1103515245 + 12345) & 0x7FFFFFFF;
+    return f64_from((_ly_seed >> 8) % 4001) / 1000.0 - 2.0;
+}
+
+# Decals' boxes: what a place in the box is in the world, and back.
+fn ly_boxes() {
+    test_group("cyrius: a decal's box and its inverse");
+    var bad = 0;
+    var mirrored = 0;
+    var k = 0;
+    while (k < 200) {
+        var m: u8[64];
+        var b: u8[96];
+        memcpy(&m, SR_IDENTITY_MAT4, 64);
+        var i = 0;
+        while (i < 12) {
+            var v: f64 = ly_any();
+            if (i >= 9) { v = v * 1000.0; }                 # its place, up to 2 km away
+            store32(&m + i / 3 * 16 + i % 3 * 4, f32_from(v));
+            i = i + 1;
+        }
+        var side = _sr_de_box(&m, &b);
+        # A place in the box, by the rows to the world and by those back.
+        var p: f64[3];
+        var w: f64[3];
+        i = 0;
+        while (i < 3) {
+            p[i] = ly_any() / 4.0;
+            i = i + 1;
+        }
+        i = 0;
+        while (i < 3) {
+            var s: f64 = f32_to(load32(&b + i * 16 + 12));
+            var j = 0;
+            while (j < 3) {
+                s = s + f32_to(load32(&b + i * 16 + j * 4)) * p[j];
+                if (load32(&b + i * 16 + j * 4) != load32(&m + j * 16 + i * 4)) { bad = bad + 1; }
+                j = j + 1;
+            }
+            w[i] = s;
+            i = i + 1;
+        }
+        # As much is lost as the numbers on the way are larger than what comes out.
+        i = 0;
+        while (i < 3) {
+            var back: f64 = f32_to(load32(&b + 48 + i * 16 + 12));
+            var most: f64 = _sr_abs64(back);
+            var j2 = 0;
+            while (j2 < 3) {
+                var part: f64 = f32_to(load32(&b + 48 + i * 16 + j2 * 4)) * w[j2];
+                var size: f64 = _sr_abs64(part);
+                back = back + part;
+                most = most + size;
+                j2 = j2 + 1;
+            }
+            var off: f64 = _sr_abs64(back - p[i]);
+            if ((off <= 0.000001 * (most + 1.0)) == false) { bad = bad + 1; }
+            i = i + 1;
+        }
+        if (side < 0) { mirrored = mirrored + 1; }
+        if (side == 0) { bad = bad + 1; }
+        k = k + 1;
+    }
+    assert_eq(bad, 0, "200 boxes, there and back");
+    assert(mirrored > 60 && mirrored < 140, "about half of them mirrored");
+    var id: u8[64];
+    var r: u8[96];
+    memcpy(&id, SR_IDENTITY_MAT4, 64);
+    assert_eq(_sr_de_box(&id, &r), 1, "the unit cube");
+    store32(&id, 0xBF800000);
+    assert_eq(_sr_de_box(&id, &r), 0 - 1, "mirrored");
+    store32(&id, 0);
+    assert_eq(_sr_de_box(&id, &r), 0, "as flat as a picture");
+    store32(&id, 0x7FC00000);
+    assert_eq(_sr_de_box(&id, &r), 0, "a NaN");
+    store32(&id, 0x3F800000);
+    store32(&id + 52, 0x7F800000);
+    assert_eq(_sr_de_box(&id, &r), 0, "infinitely far away");
+    return 0;
+}
+
+# The records that a caller begins with.
+fn ly_defaults() {
+    test_group("cyrius: what a caller begins with");
+    var d: SrDecal;
+    SrDecal_default(&d);
+    assert(memeq(&d, SR_IDENTITY_MAT4, 64) == 1 && d.parts == SR_DECAL_COLOR, "a decal: the unit cube, a colour");
+    assert(load64(&d + 64) == 0 && load64(&d + 72) == 0x3F8000003F800000, "all of the pictures");
+    var u: u8[160];
+    SrGroundUniforms_default(&u);
+    var bad = 0;
+    var i = 0;
+    while (i < 4) {
+        if (load32(&u + i * 32 + offsetof(SrGroundLayer, metres)) != 0x40000000) { bad = bad + 1; }
+        if (load32(&u + i * 32 + offsetof(SrGroundLayer, metallic)) != 0) { bad = bad + 1; }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "ground: four materials that repeat every two metres");
+    var c: SrCloudUniforms;
+    SrCloudUniforms_default(&c);
+    assert(load32(&c + offsetof(SrCloudUniforms, extinction)) == 0 && c.steps == 32, "clouds: none yet");
+    var g: SrGtaoLook;
+    SrGtaoLook_default(&g);
+    assert(g.slices == 2 && g.steps == 8, "ambient occlusion: two planes of eight steps");
+    assert(_sr_gt_count(0, 16) == 1 && _sr_gt_count(17, 16) == 16 && _sr_gt_count(5, 16) == 5, "held to that");
+    return 0;
+}
+
+# Runs the checks.
+fn main(): i64 {
+    alloc_init();
+    ly_files();
+    ly_headers();
+    ly_failures();
+    ly_texels();
+    ly_boxes();
+    ly_defaults();
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

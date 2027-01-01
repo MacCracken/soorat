@@ -1,0 +1,1251 @@
+# gpu_taa.cyr — temporal anti-aliasing (src/taa.cyr, shaders/taa.wgsl, motion.wgsl and hair_motion.wgsl; 2.6.0, ADR
+# 0002 #105) on a real device (scripts/gpu_test.sh taa), on mabda's @public API, with mabda's error channel clear after
+# each check.
+#
+# **What is expected never comes from the shaders:**
+# - **an edge** that stands still has in each pixel the part of it that is covered, as the 16 places of Halton's
+#   sequence see it: which of them lie on which side of the edge is counted here. Colours are averaged as
+#   c / (1 + the largest channel). The same for a wire a quarter of a pixel broad, at places where most frames miss it;
+# - **how far things moved** is plane and solid geometry: a place on a thing, seen by this frame's camera and by the
+#   last one's (tests/sky_scene.cyr, in f64 from where the cameras are), for meshes, meshes with bones and hair;
+# - **what moves** leaves no trail: two pixels beside it, all is as if it had never been there, and two pixels within,
+#   it is as if it had always been there. What was hidden and comes to light is this frame's alone;
+# - **a walk** (tests/walk_scene.cyr) is held against the mean of 64 looks into each pixel, drawn without any of this.
+#   Its error has to be far below that of one look.
+
+include "tests/lib.cyr"
+include "src/compute.cyr"
+include "src/texture.cyr"
+include "src/sprite_pipeline.cyr"
+include "src/mesh_pipeline.cyr"
+include "src/shadow.cyr"
+include "src/model_pipeline.cyr"
+include "src/hair.cyr"
+include "src/environment.cyr"
+include "src/hdr.cyr"
+include "src/prefilter.cyr"
+include "src/sky.cyr"
+include "src/taa.cyr"
+include "src/selah_enc.cyr"
+include "src/screenshot.cyr"
+include "tests/shadow_scene.cyr"
+include "tests/sky_scene.cyr"
+include "tests/walk_scene.cyr"
+
+const TX_W = 64;
+const TX_H = 48;
+var _tx_ctx = 0;
+var _tx_taa = 0;
+var _tx_hdr = 0;
+var _tx_depth = 0;
+var _tx_img = 0;                          # the finished picture, or how things moved, read back
+var _tx_models: u8[256];                  # the models of the slots 0 to 3, and those of the frame before
+var _tx_before: u8[256];
+
+# ── making things ────────────────────────────────────────────────────────────────────
+
+# A quad over the pixels from (x0, y0) to (x1, y1) at depth z, for a camera that is the identity.
+fn tx_quad(x0: f64, y0: f64, x1: f64, y1: f64, z: f64): i64 {
+    var w: f64 = f64_from(TX_W) * 0.5;
+    var h: f64 = f64_from(TX_H) * 0.5;
+    wk_begin(48);
+    wk_corner(x0 / w - 1.0, 1.0 - y1 / h, z, 0.0, 0.0, 1.0, 0.0, 1.0);
+    wk_corner(x1 / w - 1.0, 1.0 - y1 / h, z, 0.0, 0.0, 1.0, 1.0, 1.0);
+    wk_corner(x1 / w - 1.0, 1.0 - y0 / h, z, 0.0, 0.0, 1.0, 1.0, 0.0);
+    wk_corner(x0 / w - 1.0, 1.0 - y0 / h, z, 0.0, 0.0, 1.0, 0.0, 0.0);
+    wk_face();
+    return wk_mesh();
+}
+
+# The numbers of a material that is the light (r, g, b) and nothing else, into u (64 bytes).
+fn tx_numbers(r: f64, g: f64, b: f64, u) {
+    SrModelMaterialUniforms_default(u);
+    store64(u, 0);
+    store32(u + 8, 0);
+    store32(u + 16, f32_from(r));
+    store32(u + 20, f32_from(g));
+    store32(u + 24, f32_from(b));
+    return u;
+}
+
+# A material that is the light (r, g, b), seen from both sides.
+fn tx_glow(r: f64, g: f64, b: f64): i64 {
+    var u: u8[64];
+    var pics: i64[5];
+    var i = 0;
+    while (i < 5) {
+        pics[i] = 0;
+        i = i + 1;
+    }
+    var t, m = SrModelMaterial_new(WK_MODEL, _tx_ctx, tx_numbers(r, g, b, &u), &pics, 1);
+    if (is_ok(t) != 1) { return 0; }
+    return m;
+}
+
+# Sets slot i's model to a move by (x, y, z), and the one it had to what it was.
+fn tx_place(i, x: f64, y: f64, z: f64) {
+    memcpy(&_tx_before + i * 64, &_tx_models + i * 64, 64);
+    var m = &_tx_models + i * 64;
+    memcpy(m, SR_IDENTITY_MAT4, 64);
+    store32(m + 48, f32_from(x));
+    store32(m + 52, f32_from(y));
+    store32(m + 56, f32_from(z));
+    return 0;
+}
+
+# All four models the identity, now and before.
+fn tx_home() {
+    var i = 0;
+    while (i < 8) {
+        var to = &_tx_models;
+        if (i >= 4) { to = &_tx_before; }
+        memcpy(to + i % 4 * 64, SR_IDENTITY_MAT4, 64);
+        i = i + 1;
+    }
+    return 0;
+}
+
+# A frame: the count draws at draws seen with view_proj, the last `moving` of them followed; and the finished picture
+# into _tx_img. 0, or how many steps failed.
+fn tx_frame(view_proj, draws, count, moving): i64 {
+    var bad = tx_draw(view_proj, draws, count, moving);
+    bad = bad + SrTaa_resolve(_tx_taa, _tx_ctx, _tx_hdr, _tx_depth);
+    var out = load64(SrTaa_output(_tx_taa));
+    return bad + gpu_render_target_read(_tx_ctx, out, _tx_img, TX_W * TX_H * 8);
+}
+
+# The same without the finished picture.
+fn tx_draw(view_proj, draws, count, moving): i64 {
+    var ctx = _tx_ctx;
+    var cam: u8[192];
+    SrCameraUniforms_default(&cam);
+    SrTaa_begin(_tx_taa, view_proj, &cam);
+    store32(&cam + 136, 0x53800000);
+    var bad = 0;
+    var i = 0;
+    while (i < 4) {
+        SrCameraUniforms_set_model(&cam, &_tx_models + i * 64);
+        bad = bad + SrModelPipeline_update_camera_at(WK_MODEL, ctx, i, &cam);
+        i = i + 1;
+    }
+    var clear: u8[16];
+    memset(&clear, 0, 16);
+    store32(&clear + 12, 0x3F800000);
+    var pp: SrModelPassParams;
+    pp.color_view = load64(_tx_hdr);
+    pp.depth = _tx_depth;
+    pp.shadow_bind_group = WK_SHADOW_GROUP;
+    pp.ibl_bind_group = WK_IBL;
+    pp.clear_color = &clear;
+    pp.load_depth = 0;
+    bad = bad + SrModelPipeline_draw(WK_MODEL, ctx, &pp, draws, count);
+    if (moving > 0) {
+        bad = bad + SrTaa_update_before(_tx_taa, ctx, 0, &_tx_before, 4);
+        var from_there = draws + (count - moving) * 32;
+        bad = bad + SrTaa_render_motion(_tx_taa, ctx, _tx_depth, from_there, moving, 0, 0);
+    }
+    return bad;
+}
+
+# `count` upright bars of `wide` pixels, one every `each`, the first from x0 on, from top to bottom, at the depth z: an
+# SrMesh.
+fn tx_bars(count, x0: f64, wide: f64, each: f64, z: f64): i64 {
+    var w: f64 = f64_from(TX_W) * 0.5;
+    wk_begin(48);
+    var i = 0;
+    while (i < count) {
+        var a: f64 = (x0 + f64_from(i) * each) / w - 1.0;
+        var b: f64 = a + wide / w;
+        wk_corner(a, 0.0 - 2.0, z, 0.0, 0.0, 1.0, 0.0, 1.0);
+        wk_corner(b, 0.0 - 2.0, z, 0.0, 0.0, 1.0, 1.0, 1.0);
+        wk_corner(b, 2.0, z, 0.0, 0.0, 1.0, 1.0, 0.0);
+        wk_corner(a, 2.0, z, 0.0, 0.0, 1.0, 0.0, 0.0);
+        wk_face();
+        i = i + 1;
+    }
+    return wk_mesh();
+}
+
+# Shadows that come more than once, which nobody says have moved: of two bars, of a railing, of a pattern that runs on
+# and on. The ground is as bright behind them as it was, and a pattern keeps its contrast. (Each bar covers a pixel for
+# two frames and more. One that does so for a single frame can't be told from a wire, and leaves up to a third.) And
+# wires while the camera turns.
+fn tx_goes_by() {
+    var d: u8[128];
+    var ground = tx_glow(0.25, 0.25, 0.25);
+    var dark = tx_glow(0.0625, 0.0625, 0.0625);
+    test_group("cyrius: two bars' shadow, a railing's, and a pattern that runs on");
+    var k = 0;
+    var bad = 0;
+    while (k < 5) {
+        # How many, how wide, one every so many pixels, and how far in a frame, in tenths.
+        var what: i64[20];
+        memcpy(&what, "\x02\x1E\x3C\x0A\x02\x28\x64\x0A\x08\x3C\x78\x14\x28\x50\xA0\x14\x28\x3C\x78\x14", 20);
+        var many = load8(&what + k * 4);
+        var wide: f64 = f64_from(load8(&what + k * 4 + 1)) / 10.0;
+        var each: f64 = f64_from(load8(&what + k * 4 + 2)) / 10.0;
+        var on: f64 = f64_from(load8(&what + k * 4 + 3)) / 10.0;
+        var width: f64 = f64_from(many) * each;
+        tx_home();
+        tx_set(&d, 0, tx_quad(0.0 - 4.0, 0.0 - 4.0, 70.0, 60.0, 0.9), ground, 0, 0 - 1);
+        var from: f64 = 0.0 - width;
+        if (k > 2) { from = 0.0 - width + 70.0; }          # it has always been there
+        tx_set(&d, 1, tx_bars(many, from + 0.3, wide, each, 0.899), dark, 1, 0 - 1);
+        SrTaa_forget(_tx_taa);
+        var f = 0;
+        var frames = 24 + f64_to((width + 30.0) / on);
+        if (k > 2) { frames = 60; }
+        while (f < frames) {
+            var gone = f - 24;
+            if (k > 2) { gone = f; }
+            if (gone < 0) { gone = 0; }
+            tx_place(1, f64_from(gone) * on / 32.0, 0.0, 0.0);
+            bad = bad + tx_frame(SR_IDENTITY_MAT4, &d, 2, 0);
+            f = f + 1;
+        }
+        var least = 0x7C00;
+        var most = 0;
+        var i = 0;
+        while (i < TX_W * TX_H) {
+            # The last bar has gone past pixel 27.
+            var v = load16(_tx_img + i * 8);
+            if (k > 2 || i % TX_W < 26) {
+                if (v < least) { least = v; }
+                if (v > most) { most = v; }
+            }
+            i = i + 1;
+        }
+        print("    from ", 9);
+        print_num(f64_to(f32_to(f16_to(least)) * 10000.0));
+        print(" to ", 4);
+        print_num(f64_to(f32_to(f16_to(most)) * 10000.0));
+        println(", in 1/10000");
+        if (k < 3) { assert(least >= 0x33F8 && most <= 0x3408, "nothing is left of them behind the last"); }
+        if (k > 2) { assert(least <= 0x3010 && most >= 0x33F0, "as dark as it is, and as bright"); }
+        k = k + 1;
+    }
+    assert_eq(bad, 0, "drawn");
+
+    test_group("cyrius: a thin wire while the camera turns");
+    var wire = 0;
+    var dim = tx_glow(1.0, 1.0, 1.0);
+    while (wire < 2) {
+        # A quarter of a pixel broad, and six tenths, 10 metres away: a pixel is 1/4.8 of a metre there.
+        var broad: f64 = 0.25;
+        if (wire == 1) { broad = 0.6; }
+        var half: f64 = broad / 9.6;
+        wk_begin(48);
+        wk_box(0.0 - half, 0.0 - 8.0, 0.0 - 10.02, half, 8.0, 0.0 - 10.0);
+        tx_home();
+        tx_set(&d, 0, wk_mesh(), dim, 0, 0 - 1);
+        SrTaa_forget(_tx_taa);
+        var sum: f64 = 0.0;
+        var n = 0;
+        while (n < 56) {
+            var c: VwCamera;
+            var m: u8[64];
+            # 0.3 pixels in each frame.
+            vw_camera(&c, 0.0, 0.0, 0.0, (f64_from(n) - 30.0) * 0.3 / 48.0, 0.0, 0.0, 0.5,
+              f64_from(TX_W) / f64_from(TX_H));
+            vw_matrix(&c, 0.1, 50.0, &m);
+            bad = bad + tx_frame(&m, &d, 1, 0);
+            if (n >= 24) {
+                # All the light of the middle row, over what the wire sends there, each as it is averaged.
+                var x = 0;
+                while (x < TX_W) {
+                    sum = sum + tx_shown(x, 24, 1) / (0.5 * broad * 32.0);
+                    x = x + 1;
+                }
+            }
+            n = n + 1;
+        }
+        print("    of its light is kept, in 1/1000: ", 37);
+        print_num(f64_to(sum * 1000.0));
+        println("");
+        if (wire == 0) { assert(sum > 0.35, "a third of a wire a quarter of a pixel broad"); }
+        if (wire == 1) { assert(sum > 0.65, "two thirds of one a little broader"); }
+        wire = wire + 1;
+    }
+    assert_eq(bad, 0, "drawn");
+    tx_home();
+    return 0;
+}
+
+# Draw i of the list at d.
+fn tx_set(d, i, mesh, material, slot, figure) {
+    store64(d + i * 32, mesh);
+    store64(d + i * 32 + 8, material);
+    store64(d + i * 32 + 16, slot);
+    store64(d + i * 32 + 24, figure);
+    return 0;
+}
+
+# Channel c of the finished pixel (x, y) as it is averaged.
+fn tx_shown(x, y, c): f64 {
+    var s: f64[3];
+    wk_shown(_tx_img + (y * TX_W + x) * 8, &s);
+    return s[c];
+}
+
+# Which part of the 16 places have their x (c = 0) or y (1) below `at` of a pixel (0 to 1), by the sequence itself.
+fn tx_part(c, at: f64): f64 {
+    var n = 0;
+    var k = 1;
+    while (k <= 16) {
+        # The place a frame sees in the picture is the pixel's middle less the jitter: 1 − the mirrored number.
+        var x: f64 = 0.0;
+        var b: f64 = f64_from(2 + c);
+        var p: f64 = 1.0 / b;
+        var i = k;
+        while (i > 0) {
+            x = x + p * f64_from(i % (2 + c));
+            i = i / (2 + c);
+            p = p / b;
+        }
+        if (1.0 - x < at) { n = n + 1; }
+        k = k + 1;
+    }
+    return f64_from(n) / 16.0;
+}
+
+# ── what stands still ────────────────────────────────────────────────────────────────
+
+# Edges between pixels and a wire.
+fn tx_still() {
+    var ctx = _tx_ctx;
+    test_group("cyrius: an edge that stands still: each pixel the part that is covered");
+    tx_home();
+    var d: u8[128];
+    var white = tx_glow(1.0, 1.0, 1.0);
+    tx_set(&d, 0, tx_quad(10.3, 8.6, 40.75, 30.2, 0.5), white, 0, 0 - 1);
+    SrTaa_forget(_tx_taa);
+    var bad = 0;
+    var i = 0;
+    while (i < 16) {
+        bad = bad + tx_frame(SR_IDENTITY_MAT4, &d, 1, 0);
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "16 frames");
+    var half: f64 = 0.5;                                    # white is ½ of what a tone map shows
+    # What a frame has around a pixel holds the mean back a little while it has few frames in it.
+    var near: f64 = 0.02;
+    var one: f64 = 1.0;
+    # Of pixel 10 what lies right of 0.3 is covered, of pixel 40 what lies left of 0.75; down likewise.
+    assert_eq(vw_near(tx_shown(10, 20, 0), (one - tx_part(0, 0.3)) * half, near), 1, "its left edge");
+    assert_eq(vw_near(tx_shown(40, 20, 1), tx_part(0, 0.75) * half, near), 1, "its right edge");
+    assert_eq(vw_near(tx_shown(25, 8, 2), (one - tx_part(1, 0.6)) * half, near), 1, "its upper edge");
+    assert_eq(vw_near(tx_shown(25, 30, 0), tx_part(1, 0.2) * half, near), 1, "its lower edge");
+    var wrong = 0;
+    i = 0;
+    while (i < TX_W * TX_H) {
+        var x = i % TX_W;
+        var y = i / TX_W;
+        var inside = x > 10 && x < 40 && y > 8 && y < 30;
+        var outside = x < 10 || x > 40 || y < 8 || y > 30;
+        if (inside == 1 && load16(_tx_img + i * 8) != 0x3C00) { wrong = wrong + 1; }
+        if (outside == 1 && load16(_tx_img + i * 8) != 0) { wrong = wrong + 1; }
+        if (load16(_tx_img + i * 8 + 6) != 0x4C00) { wrong = wrong + 1; }
+        i = i + 1;
+    }
+    assert_eq(wrong, 0, "all white within and all black around it, and 16 frames in each pixel");
+    i = 0;
+    while (i < 40) {
+        bad = bad + tx_frame(SR_IDENTITY_MAT4, &d, 1, 0);
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "40 more");
+    # Each frame counts for 1/16 then, the last ones a little more.
+    assert_eq(vw_near(tx_shown(10, 20, 0), (one - tx_part(0, 0.3)) * half, 0.03), 1, "the edge stays");
+
+    test_group("cyrius: a wire a quarter of a pixel broad");
+    tx_set(&d, 0, tx_quad(20.1, 4.0, 20.35, 40.0, 0.5), white, 0, 0 - 1);
+    SrTaa_forget(_tx_taa);
+    i = 0;
+    var least: f64 = one;
+    var most: f64 = 0.0;
+    var dim: u8[64];
+    while (i < 128) {
+        # It glows for a while, before the last 64 frames: its own jumps are small beside that, until that is forgotten.
+        if (i == 48) { SrModelMaterial_update(white, ctx, tx_numbers(1000.0, 1000.0, 1000.0, &dim)); }
+        if (i == 64) { SrModelMaterial_update(white, ctx, tx_numbers(1.0, 1.0, 1.0, &dim)); }
+        bad = bad + tx_frame(SR_IDENTITY_MAT4, &d, 1, 0);
+        if ((i >= 32 && i < 48) || i >= 112) {
+            var v: f64 = tx_shown(20, 20, 0);
+            if (v < least) { least = v; }
+            if (v > most) { most = v; }
+        }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "128 frames, 4 of every 16 of which see it");
+    var part: f64 = (tx_part(0, 0.35) - tx_part(0, 0.1)) * half;
+    assert(part > 0.1 && part < 0.15, "a quarter of white");
+    assert(least > part * 0.65 && most < part * 1.45, "it stays a quarter as bright in each of 16");
+    assert_eq(gs_clean(), 1, "no error");
+    return 0;
+}
+
+# ── how far things moved ─────────────────────────────────────────────────────────────
+
+# Where the place q (3 f64) of a thing at the model `m` (a move) is for the camera c: into out as vw_see has it.
+fn tx_see(c, q, m, out) {
+    var p: f64[3];
+    var i = 0;
+    while (i < 3) {
+        p[i] = vw_f(q, i) + f32_to(load32(m + 48 + i * 4));
+        i = i + 1;
+    }
+    return vw_see(c, &p, TX_W, TX_H, out);
+}
+
+# Reads how things moved, and counts the pixels that say so but not as far as geometry does: a thing in the plane
+# z = `plane` of its own axes has gone from the model `was` with the camera c0 to `is_now` with c1. *said: how many do.
+fn tx_wrong(c0, c1, was, is_now, plane: f64, said): i64 {
+    gpu_render_target_read(_tx_ctx, load64(_tx_taa + offsetof(SrTaa, motion_target)), _tx_img, TX_W * TX_H * 8);
+    var jx: f64 = f32_to(load32(_tx_taa + offsetof(SrTaa, jitter)));
+    var jy: f64 = f32_to(load32(_tx_taa + offsetof(SrTaa, jitter) + 4));
+    var bad = 0;
+    var n = 0;
+    var i = 0;
+    while (i < TX_W * TX_H) {
+        if (load16(_tx_img + i * 8 + 6) != 0) {
+            n = n + 1;
+            # The ray through what this frame's pixel sees: its middle less the jitter.
+            var x: f64 = f64_from(i % TX_W) + 0.5 - jx;
+            var y: f64 = f64_from(i / TX_W) + 0.5 - jy;
+            var r: f64[3];
+            vw_ray(c1, x, y, TX_W, TX_H, &r);
+            var far: f64 = plane + f32_to(load32(is_now + 56)) - vw_f(c1, 2);
+            far = far / r[2];
+            var q: f64[3];
+            var k = 0;
+            while (k < 3) {
+                q[k] = vw_f(c1, k) + far * r[k] - f32_to(load32(is_now + 48 + k * 4));
+                k = k + 1;
+            }
+            var s: f64[3];
+            tx_see(c0, &q, was, &s);
+            # f16 has 11 binary digits, and the matrices f32's 24.
+            var dx: f64 = vw_texel(_tx_img, i, 0) - (x - s[0]);
+            var dy: f64 = vw_texel(_tx_img, i, 1) - (y - s[1]);
+            var da: f64 = vw_texel(_tx_img, i, 2) - s[2];
+            var ax: f64 = _sr_abs64(dx);
+            var ay: f64 = _sr_abs64(dy);
+            var aa: f64 = _sr_abs64(da);
+            if ((ax <= 0.01 && ay <= 0.01 && aa <= 0.01) == false) {
+                if (bad < 3) {
+                    print("    pixel ", 10);
+                    print_num(i % TX_W);
+                    print(", ", 2);
+                    print_num(i / TX_W);
+                    print(" is off by 1/1000: ", 19);
+                    print_num(f64_to(dx * 1000.0));
+                    print(" ", 1);
+                    print_num(f64_to(dy * 1000.0));
+                    print(" ", 1);
+                    print_num(f64_to(da * 1000.0));
+                    println("");
+                }
+                bad = bad + 1;
+            }
+        }
+        i = i + 1;
+    }
+    store64(said, n);
+    return bad;
+}
+
+# A flat sheet, a sheet with bones and a hair, each moved while the camera moves too.
+fn tx_motion() {
+    var ctx = _tx_ctx;
+    var c0: VwCamera;
+    var c1: VwCamera;
+    var m: u8[64];
+    var aspect: f64 = f64_from(TX_W) / f64_from(TX_H);
+    vw_camera(&c0, 0.1, 0.05, 3.0, 0.05, 0.02, 0.03, 0.6, aspect);
+    vw_camera(&c1, 0.16, 0.0, 2.9, 0.02, 0.06, 0.0 - 0.02, 0.6, aspect);
+    var d: u8[128];
+    var white = tx_glow(1.0, 1.0, 1.0);
+    var said = 0;
+
+    test_group("cyrius: how far a mesh has moved");
+    tx_home();
+    wk_begin(48);
+    wk_box(0.0 - 0.8, 0.0 - 0.6, 0.0, 0.8, 0.6, 0.0);
+    _wk_ni = 6;                                             # its front alone
+    var sheet = wk_mesh();
+    tx_set(&d, 0, sheet, white, 1, 0 - 1);
+    SrTaa_forget(_tx_taa);
+    tx_place(1, 0.3, 0.1, 0.0);
+    assert_eq(tx_frame(vw_matrix(&c0, 0.1, 50.0, &m), &d, 1, 1), 0, "a first frame");
+    tx_place(1, 0.1, 0.0 - 0.15, 0.4);
+    assert_eq(tx_draw(vw_matrix(&c1, 0.1, 50.0, &m), &d, 1, 1), 0, "the next");
+    assert_eq(tx_wrong(&c0, &c1, &_tx_before + 64, &_tx_models + 64, 0.0, &said), 0, "each pixel");
+    assert(said > 400, "and many of them");
+
+    vw_camera(&c0, 0.1, 0.05, 3.0, 3.1, 0.02, 0.03, 0.6, aspect);
+    SrTaa_forget(_tx_taa);
+    SrTaa_begin(_tx_taa, vw_matrix(&c0, 0.1, 50.0, &m), &m);
+    store64(_tx_taa + offsetof(SrTaa, known), 1);
+    assert_eq(tx_draw(vw_matrix(&c1, 0.1, 50.0, &m), &d, 1, 1), 0, "from a camera that had its back to it");
+    gpu_render_target_read(ctx, load64(_tx_taa + offsetof(SrTaa, motion_target)), _tx_img, TX_W * TX_H * 8);
+    var bad = 0;
+    said = 0;
+    var i = 0;
+    while (i < TX_W * TX_H) {
+        if (load16(_tx_img + i * 8 + 6) != 0) {
+            said = said + 1;
+            if (load16(_tx_img + i * 8) != 0x7BFF) { bad = bad + 1; }
+        }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "it comes from further off than any picture is wide");
+    assert(said > 400, "all of it");
+    vw_camera(&c0, 0.1, 0.05, 3.0, 0.05, 0.02, 0.03, 0.6, aspect);
+
+    test_group("cyrius: how far a mesh that bones bend has moved");
+    wk_begin(96);
+    wk_box(0.0 - 0.8, 0.0 - 0.6, 0.0, 0.8, 0.6, 0.0);
+    _wk_ni = 6;
+    i = 0;
+    while (i < 4) {
+        # Half of each of two joints that do the same together.
+        store32(_wk_v + i * 96 + 64, 3);
+        store32(_wk_v + i * 96 + 68, 5);
+        store32(_wk_v + i * 96 + 80, 0x3E800000);            # a quarter: their sum needn't be 1
+        store32(_wk_v + i * 96 + 84, 0x3E800000);
+        i = i + 1;
+    }
+    i = 0;
+    var skin = wk_mesh();
+    tx_set(&d, 0, skin, white, 0, 2);
+    tx_home();
+    var js: u8[8208];
+    var ends: u8[128];                                      # the means of the two joints, before and now
+    memcpy(&ends, SR_IDENTITY_MAT4, 64);
+    memcpy(&ends + 64, SR_IDENTITY_MAT4, 64);
+    i = 0;
+    while (i < 2) {
+        SrJointUniforms_default(&js);
+        store32(&js, 0x40C00000);
+        var k = 0;
+        while (k < 6) {
+            memcpy(&js + 16 + k * 64, SR_IDENTITY_MAT4, 64);
+            k = k + 1;
+        }
+        var step: f64 = f64_from(i) * 0.3;
+        store32(&js + 16 + 3 * 64 + 48, f32_from(0.5 - step));
+        store32(&js + 16 + 5 * 64 + 48, f32_from(0.1));
+        store32(&js + 16 + 3 * 64 + 52, f32_from(step));
+        store32(&js + 16 + 5 * 64 + 56, f32_from(step));
+        store32(&ends + i * 64 + 48, f32_from((0.6 - step) * 0.5));
+        store32(&ends + i * 64 + 52, f32_from(step * 0.5));
+        store32(&ends + i * 64 + 56, f32_from(step * 0.5));
+        if (i == 0) { assert_eq(SrTaa_update_figure_before(_tx_taa, ctx, 2, &js), 0, "where its bones were"); }
+        i = i + 1;
+    }
+    assert_eq(SrModelPipeline_update_figure_at(WK_MODEL, ctx, 2, &js), 0, "where they are");
+    SrTaa_forget(_tx_taa);
+    SrTaa_begin(_tx_taa, vw_matrix(&c0, 0.1, 50.0, &m), &m);
+    store64(_tx_taa + offsetof(SrTaa, known), 1);
+    assert_eq(tx_draw(vw_matrix(&c1, 0.1, 50.0, &m), &d, 1, 1), 0, "drawn");
+    assert_eq(tx_wrong(&c0, &c1, &ends, &ends + 64, 0.0, &said), 0, "each pixel");
+    assert(said > 400, "and many of them");
+    store32(&js, 0x43010000);
+    assert_eq(SrTaa_update_figure_before(_tx_taa, ctx, 2, &js), SR_ERR_OTHER, "129 joints");
+    store32(&js, 0);
+    assert_eq(SrTaa_update_figure_before(_tx_taa, ctx, 64, &js), SR_ERR_OTHER, "figure 64");
+    assert_eq(SrTaa_update_before(_tx_taa, ctx, 63, &ends, 2), SR_ERR_OTHER, "slot 64");
+    return 0;
+}
+
+# How far hair has moved: a few broad ones that are moved as they are.
+fn tx_hair() {
+    var ctx = _tx_ctx;
+    var c0: VwCamera;
+    var c1: VwCamera;
+    var m: u8[64];
+    var aspect: f64 = f64_from(TX_W) / f64_from(TX_H);
+    vw_camera(&c0, 0.1, 0.05, 3.0, 0.05, 0.02, 0.03, 0.6, aspect);
+    vw_camera(&c1, 0.16, 0.0, 2.9, 0.02, 0.06, 0.0 - 0.02, 0.6, aspect);
+    test_group("cyrius: how far hair has moved");
+    var look: u8[64];
+    SrHairLook_default(&look);
+    var t, h = SrHair_new(WK_HAIR, ctx, &look, 5, 4);
+    assert_eq(is_ok(t), 1, "five hairs");
+    var hd: SrHairDraw;
+    hd.hair = h;
+    hd.slot = 1;
+    var was: u8[64];
+    var is_now: u8[64];
+    memcpy(&was, SR_IDENTITY_MAT4, 64);
+    memcpy(&is_now, SR_IDENTITY_MAT4, 64);
+    store32(&is_now + 48, f32_from(0.25));
+    store32(&is_now + 52, f32_from(0.0 - 0.2));
+    store32(&is_now + 56, f32_from(0.3));
+    var round = 0;
+    while (round < 3) {
+        # 0: its rows have moved. 1: its rows are as they were, and its model has. 2: it has fewer hairs than before.
+        var f = 0;
+        while (f < 2) {
+            var moved: f64 = 0.0;
+            if (f == 1 && round != 1) { moved = 1.0; }
+            var i = 0;
+            while (i < 20) {
+                var q = _wk_rows + i * 16;
+                store32(q, f32_from(f64_from(i / 4) * 0.35 - 0.7 + moved * 0.25));
+                store32(q + 4, f32_from(0.8 - f64_from(i % 4) * 0.5 - moved * 0.2));
+                store32(q + 8, f32_from(moved * 0.3));
+                store32(q + 12, f32_from(0.12));
+                i = i + 1;
+            }
+            if (round == 0 && f == 0) { assert_eq(SrTaa_follow_hair(_tx_taa, ctx, h), 0, "followed"); }
+            if (f == 0 || round == 0) { assert_eq(SrHair_update(h, ctx, _wk_rows, 5, 4), 0, "its rows"); }
+            if (f == 1 && round == 2) { assert_eq(SrHair_update(h, ctx, _wk_rows, 4, 4), 0, "one hair less"); }
+            var c = &c0;
+            if (f == 1) { c = &c1; }
+            if (f == 0) { SrTaa_forget(_tx_taa); }
+            var cam: u8[192];
+            SrCameraUniforms_default(&cam);
+            SrTaa_begin(_tx_taa, vw_matrix(c, 0.1, 50.0, &m), &cam);
+            if (round == 1 && f == 1) { memcpy(&cam + 64, &is_now, 64); }
+            var bad = SrHairPipeline_update_camera_at(WK_HAIR, ctx, 1, &cam, TX_W, TX_H);
+            # The hair's slots are its own: a mesh in slot 1 may have stood anywhere.
+            bad = bad + SrTaa_update_before(_tx_taa, ctx, 1, &WK_SUN, 1);
+            bad = bad + SrTaa_update_hair_before(_tx_taa, ctx, 1, &was, 1);
+            var clear: u8[16];
+            memset(&clear, 0, 16);
+            var pp: SrModelPassParams;
+            pp.color_view = load64(_tx_hdr);
+            pp.depth = _tx_depth;
+            pp.shadow_bind_group = WK_SHADOW_GROUP;
+            pp.ibl_bind_group = WK_IBL;
+            pp.clear_color = &clear;
+            pp.load_depth = 0;
+            bad = bad + SrHairPipeline_draw(WK_HAIR, ctx, &pp, &hd, 1);
+            bad = bad + SrTaa_render_motion(_tx_taa, ctx, _tx_depth, 0, 0, &hd, 1);
+            # A second round of the same hair, and a second picture of it, say the same.
+            bad = bad + SrTaa_render_motion(_tx_taa, ctx, _tx_depth, 0, 0, &hd, 1);
+            # The first time it had none before, and in the last frame others, or it wasn't written.
+            var has = (round == 0) == f;
+            assert_eq(_sr_taa_has_moved(_tx_taa, h), has, "its rows before count for all of a frame");
+            assert_eq(_sr_taa_has_moved(0 - 1, h), has, "and for another picture's");
+            if (f == 0) { bad = bad + SrTaa_resolve(_tx_taa, ctx, _tx_hdr, _tx_depth); }
+            assert_eq(bad, 0, "drawn");
+            f = f + 1;
+        }
+        var from_there = &was;
+        if (round == 2) { from_there = &is_now; }
+        var said = 0;
+        var wrong = tx_hair_wrong(&c0, &c1, from_there, &is_now, &said);
+        if (round == 0) { assert_eq(wrong, 0, "its rows have moved: each pixel"); }
+        if (round == 1) { assert_eq(wrong, 0, "its model has, and its rows haven't: each pixel"); }
+        if (round == 2) { assert_eq(wrong, 0, "it has other hairs now: as if they had always been there"); }
+        assert(said > 150, "and many of them");
+        round = round + 1;
+    }
+    SrHair_drop(ctx, h);
+    var t2, h2 = SrHair_new(WK_HAIR, ctx, &look, 5, 4);
+    SrHair_update(h2, ctx, _wk_rows, 5, 4);
+    SrHair_update(h2, ctx, _wk_rows, 5, 4);
+    hd.hair = h2;
+    assert_eq(SrTaa_render_motion(_tx_taa, ctx, _tx_depth, 0, 0, &hd, 1), SR_ERR_OTHER, "hair that isn't followed");
+    assert_eq(SrTaa_follow_hair(_tx_taa, ctx, h2), 0, "followed from now on");
+    assert_eq(_sr_taa_has_moved(_tx_taa, h2), 0, "what it was before isn't known");
+    SrHair_drop(ctx, h2);
+    gs_clean();
+    return 0;
+}
+
+# As tx_wrong for hair: what moves is the line in the middle of a ribbon, which faces whoever
+# looks; across it, all of a ribbon moves as its middle does. So each pixel is held against the nearest place on a hair.
+fn tx_hair_wrong(c0, c1, was, is_now, said): i64 {
+    gpu_render_target_read(_tx_ctx, load64(_tx_taa + offsetof(SrTaa, motion_target)), _tx_img, TX_W * TX_H * 8);
+    var jx: f64 = f32_to(load32(_tx_taa + offsetof(SrTaa, jitter)));
+    var jy: f64 = f32_to(load32(_tx_taa + offsetof(SrTaa, jitter) + 4));
+    var bad = 0;
+    var n = 0;
+    var i = 0;
+    while (i < TX_W * TX_H) {
+        if (load16(_tx_img + i * 8 + 6) != 0) {
+            n = n + 1;
+            var x: f64 = f64_from(i % TX_W) + 0.5 - jx;
+            var y: f64 = f64_from(i / TX_W) + 0.5 - jy;
+            var best: f64 = 1000000.0;
+            var gx: f64 = 0.0;
+            var gy: f64 = 0.0;
+            var k = 0;
+            while (k < 5 * 120) {
+                var q: f64[3];
+                q[0] = f64_from(k / 120) * 0.35 - 0.7;
+                q[1] = 0.8 - f64_from(k % 120) * 1.5 / 119.0;
+                q[2] = 0.0;
+                var s: f64[3];
+                var b: f64[3];
+                tx_see(c1, &q, is_now, &s);
+                tx_see(c0, &q, was, &b);
+                var dx: f64 = x - s[0];
+                var dy: f64 = y - s[1];
+                var far: f64 = dx * dx + dy * dy;
+                if (far < best) {
+                    best = far;
+                    gx = s[0] - b[0];
+                    gy = s[1] - b[1];
+                }
+                k = k + 1;
+            }
+            # Between two of those places, and where a ribbon's end is cut across, it differs by a little.
+            if (vw_near(vw_texel(_tx_img, i, 0), gx, 0.12) == 0 || vw_near(vw_texel(_tx_img, i, 1), gy, 0.12) == 0) {
+                bad = bad + 1;
+            }
+        }
+        i = i + 1;
+    }
+    store64(said, n);
+    return bad;
+}
+
+# The sky, which is endlessly far away however near the far plane is, seen by a camera that runs past it.
+fn tx_sky() {
+    var ctx = _tx_ctx;
+    test_group("cyrius: the sky stands still while the camera runs");
+    var d: u8[32];
+    var c: VwCamera;
+    var m: u8[64];
+    SrTaa_forget(_tx_taa);
+    var bad = 0;
+    var f = 0;
+    while (f < 20) {
+        vw_camera(&c, f64_from(f) * 0.5, 0.0, 0.0, 0.3, 0.1, 0.0, 0.5, f64_from(TX_W) / f64_from(TX_H));
+        bad = bad + tx_frame(vw_matrix(&c, 0.1, 2.0, &m), &d, 0, 0);
+        f = f + 1;
+    }
+    assert_eq(bad, 0, "20 frames, half a metre further in each, the far plane 2 metres away");
+    var wrong = 0;
+    var i = 0;
+    while (i < TX_W * TX_H) {
+        if (load16(_tx_img + i * 8 + 6) != 0x4C00) { wrong = wrong + 1; }
+        i = i + 1;
+    }
+    assert_eq(wrong, 0, "16 frames in every pixel, as where nothing moves");
+    return 0;
+}
+
+# ── what is let go ───────────────────────────────────────────────────────────────────
+
+# Things that move, change or come to light.
+fn tx_let_go() {
+    var ctx = _tx_ctx;
+    var d: u8[128];
+    var white = tx_glow(1.0, 1.0, 1.0);
+    var blue = tx_glow(0.0, 0.25, 2.0);
+    test_group("cyrius: a thing that moves leaves no trail, and keeps its edges");
+    tx_home();
+    tx_set(&d, 0, tx_quad(0.0 - 4.0, 0.0 - 4.0, 70.0, 60.0, 0.9), blue, 0, 0 - 1);
+    tx_set(&d, 1, tx_quad(4.3, 10.4, 20.3, 30.4, 0.5), white, 1, 0 - 1);
+    SrTaa_forget(_tx_taa);
+    var bad = 0;
+    var f = 0;
+    while (f < 20) {
+        # 1.5 pixels to the right and half a one up in each frame.
+        tx_place(1, f64_from(f) * 1.5 / 32.0, f64_from(f) * 0.5 / 24.0, 0.0);
+        bad = bad + tx_frame(SR_IDENTITY_MAT4, &d, 2, 1);
+        f = f + 1;
+    }
+    assert_eq(bad, 0, "20 frames");
+    # It ends 28.5 to the right and 9.5 up: from (32.8, 0.9) to (48.8, 20.9).
+    var wrong = 0;
+    var i = 0;
+    while (i < TX_W * TX_H) {
+        var x = i % TX_W;
+        var y = i / TX_W;
+        var inside = x >= 35 && x <= 46 && y >= 3 && y <= 18;
+        var outside = x <= 30 || x >= 51 || y >= 23;
+        var q = _tx_img + i * 8;
+        if (inside == 1 && (load16(q) != 0x3C00 || load16(q + 4) != 0x3C00)) { wrong = wrong + 1; }
+        # Less than 1/500 of it may be left.
+        if (outside == 1 && (load16(q) > 0x1400 || load16(q + 2) > 0x3408 || load16(q + 4) < 0x3FF8)) {
+            wrong = wrong + 1;
+        }
+        i = i + 1;
+    }
+    assert_eq(wrong, 0, "two pixels from its edges nothing is left of it");
+    # Pixel 32 is covered to a fifth from the right, pixel 48 to four fifths from the left. The last five frames count.
+    var l: f64 = tx_shown(32, 10, 0);
+    var r: f64 = tx_shown(48, 10, 0);
+    assert_eq(load16(_tx_img + (12 * TX_W + 31) * 8 + 6), 0x3C00, "what it uncovered last has one frame in it");
+    gpu_render_target_read(ctx, load64(_tx_taa + offsetof(SrTaa, motion_target)), _tx_img, TX_W * TX_H * 8);
+    assert_eq(load16(_tx_img + (12 * TX_W + 40) * 8 + 4), 0x6002, "without perspective depth is distance: 1 + 1024/2");
+    assert(l > 0.01 && l < 0.35, "its left edge is between the two colours");
+    assert(r > 0.15 && r < 0.49, "its right edge too");
+
+    test_group("cyrius: a light that goes out is out in the next frame");
+    tx_home();
+    tx_set(&d, 0, tx_quad(0.0 - 4.0, 0.0 - 4.0, 70.0, 60.0, 0.9), white, 0, 0 - 1);
+    SrTaa_forget(_tx_taa);
+    f = 0;
+    while (f < 20) {
+        bad = bad + tx_frame(SR_IDENTITY_MAT4, &d, 1, 0);
+        f = f + 1;
+    }
+    var u: u8[64];
+    SrModelMaterial_update(white, ctx, tx_numbers(0.25, 0.25, 0.25, &u));
+    bad = bad + tx_frame(SR_IDENTITY_MAT4, &d, 1, 0);
+    wrong = 0;
+    i = 0;
+    while (i < TX_W * TX_H) {
+        if (load16(_tx_img + i * 8) < 0x33FE || load16(_tx_img + i * 8) > 0x3402) { wrong = wrong + 1; }
+        i = i + 1;
+    }
+    assert_eq(bad + wrong, 0, "every pixel a quarter as bright, and nothing left of what it was");
+    SrModelMaterial_update(white, ctx, tx_numbers(1.0, 1.0, 1.0, &u));
+
+    test_group("cyrius: a light that flashes, and a shadow that goes by");
+    # A flash of one frame after 2 frames and after 24; then a darker piece at nearly the same depth, which nobody says
+    # has moved, 2 pixels on in each frame, as a shadow does.
+    SrModelMaterial_update(white, ctx, tx_numbers(0.25, 0.25, 0.25, &u));
+    var dark = tx_glow(0.0625, 0.0625, 0.0625);
+    var early = 0;
+    while (early < 2) {
+        tx_home();
+        SrTaa_forget(_tx_taa);
+        f = 0;
+        while (f < 2 + 22 * early) {
+            bad = bad + tx_frame(SR_IDENTITY_MAT4, &d, 1, 0);
+            f = f + 1;
+        }
+        SrModelMaterial_update(white, ctx, tx_numbers(0.75, 0.75, 0.75, &u));
+        bad = bad + tx_frame(SR_IDENTITY_MAT4, &d, 1, 0);
+        assert(load16(_tx_img + 8 * 1000) > 0x39F0, "it is there at once");
+        SrModelMaterial_update(white, ctx, tx_numbers(0.25, 0.25, 0.25, &u));
+        f = 0;
+        wrong = 0;
+        while (f < 6) {
+            bad = bad + tx_frame(SR_IDENTITY_MAT4, &d, 1, 0);
+            i = 0;
+            while (i < TX_W * TX_H) {
+                if (load16(_tx_img + i * 8) < 0x33F8 || load16(_tx_img + i * 8) > 0x3408) { wrong = wrong + 1; }
+                i = i + 1;
+            }
+            f = f + 1;
+        }
+        assert_eq(bad + wrong, 0, "and gone in the next frame, every pixel, for good");
+        # A light that is switched on and, ten frames later, off again: two jumps.
+        SrTaa_forget(_tx_taa);
+        f = 0;
+        while (f < 2 + 22 * early) {
+            bad = bad + tx_frame(SR_IDENTITY_MAT4, &d, 1, 0);
+            f = f + 1;
+        }
+        SrModelMaterial_update(white, ctx, tx_numbers(0.75, 0.75, 0.75, &u));
+        f = 0;
+        while (f < 10) {
+            bad = bad + tx_frame(SR_IDENTITY_MAT4, &d, 1, 0);
+            f = f + 1;
+        }
+        SrModelMaterial_update(white, ctx, tx_numbers(0.25, 0.25, 0.25, &u));
+        bad = bad + tx_frame(SR_IDENTITY_MAT4, &d, 1, 0);
+        assert(load16(_tx_img + 8 * 1000) < 0x3408, "on for a while, and off");
+        tx_set(&d, 1, tx_quad(0.0 - 3.7, 10.4, 4.3, 30.4, 0.899), dark, 1, 0 - 1);
+        SrTaa_forget(_tx_taa);
+        f = 0;
+        while (f < 24 * early) {
+            bad = bad + tx_frame(SR_IDENTITY_MAT4, &d, 1, 0);
+            f = f + 1;
+        }
+        f = 0;
+        wrong = 0;
+        var least = 0x3400;
+        var last_left: f64 = 0.0;
+        while (f < 30) {
+            tx_place(1, f64_from(f) * 2.0 / 32.0, 0.0, 0.0);
+            bad = bad + tx_frame(SR_IDENTITY_MAT4, &d, 2, 0);
+            i = 0;
+            while (i < TX_W * TX_H) {
+                # Its left edge is at 2 f − 3.7. In the two rows that its upper and lower edges go through it comes and
+                # goes with every look, and is taken for something thin.
+                if (i % TX_W <= 2 * f - 7 && i / TX_W != 10 && i / TX_W != 30) {
+                    if (load16(_tx_img + i * 8) < 0x33D0) { wrong = wrong + 1; }
+                    if (load16(_tx_img + i * 8) < least) { least = load16(_tx_img + i * 8); }
+                }
+                i = i + 1;
+            }
+            f = f + 1;
+        }
+        last_left = f32_to(f16_to(least)) * 4000.0;
+        print("    behind a shadow there is at least, of 1000 parts, ", 54);
+        print_num(f64_to(last_left));
+        println("");
+        assert_eq(bad + wrong, 0, "three pixels behind it nothing is missing");
+        early = early + 1;
+    }
+    SrModelMaterial_update(white, ctx, tx_numbers(1.0, 1.0, 1.0, &u));
+
+    test_group("cyrius: a frame that is begun and not finished");
+    # Stripes, and a camera that walks past them; without and with two frames between that nobody sees.
+    var run = 0;
+    var seen = fl_alloc(TX_W * TX_H * 8);
+    while (run < 2) {
+        var walk: VwCamera;
+        var wm: u8[64];
+        store64(_tx_taa + offsetof(SrTaa, frame), 0);
+        SrTaa_forget(_tx_taa);
+        wk_begin(48);
+        var stripe = 0;
+        while (stripe < 12) {
+            var left: f64 = f64_from(stripe) * 1.5 - 9.0;
+            wk_box(left, 0.0 - 8.0, 0.0 - 10.1, left + 0.75, 8.0, 0.0 - 10.0);
+            stripe = stripe + 1;
+        }
+        tx_set(&d, 0, wk_mesh(), white, 0, 0 - 1);
+        f = 0;
+        while (f < 8) {
+            vw_camera(&walk, f64_from(f) * 0.13, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, f64_from(TX_W) / f64_from(TX_H));
+            vw_matrix(&walk, 0.1, 50.0, &wm);
+            if (run == 1 && f == 7) {
+                var away: VwCamera;
+                var am: u8[64];
+                vw_camera(&away, 0.91, 0.3, 0.0, 0.1, 0.0, 0.0, 0.5, f64_from(TX_W) / f64_from(TX_H));
+                vw_matrix(&away, 0.1, 50.0, &am);
+                SrTaa_begin(_tx_taa, &am, &am);
+                SrTaa_begin(_tx_taa, &wm, &am);
+                store64(_tx_taa + offsetof(SrTaa, frame), 7);
+            }
+            bad = bad + tx_frame(&wm, &d, 1, 0);
+            f = f + 1;
+        }
+        if (run == 0) { memcpy(seen, _tx_img, TX_W * TX_H * 8); }
+        run = run + 1;
+    }
+    assert_eq(bad, 0, "drawn");
+    assert_eq(memeq(seen, _tx_img, TX_W * TX_H * 8), 1, "the next one follows from the last that was finished");
+    fl_free(seen);
+    var odd = SrDepthBuffer_new(ctx, 9, 9);
+    var am2: u8[64];
+    SrTaa_begin(_tx_taa, SR_IDENTITY_MAT4, &am2);
+    assert_eq(SrTaa_resolve(_tx_taa, ctx, _tx_hdr, odd), SR_ERR_OTHER, "depths of another size");
+    assert_eq(load64(_tx_taa + offsetof(SrTaa, known)), 0, "after which it begins anew");
+    gpu_error_clear();
+    SrDepthBuffer_drop(ctx, odd);
+    tx_home();
+
+    test_group("cyrius: what comes to light begins anew");
+    # In perspective, where it is known how far away things are: a near thing of stripes before a far one of others, and
+    # in the last frame it is gone to the right by 16 pixels.
+    var c: VwCamera;
+    var m: u8[64];
+    vw_camera(&c, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, f64_from(TX_W) / f64_from(TX_H));
+    vw_matrix(&c, 0.1, 50.0, &m);
+    wk_begin(48);
+    var k = 0;
+    while (k < 12) {
+        var at: f64 = f64_from(k) * 1.5 - 9.0;
+        wk_box(at, 0.0 - 8.0, 0.0 - 10.1, at + 0.75, 8.0, 0.0 - 10.0);
+        k = k + 1;
+    }
+    tx_set(&d, 0, wk_mesh(), blue, 0, 0 - 1);
+    wk_begin(48);
+    wk_box(0.0 - 0.5, 0.0 - 0.6, 0.0 - 2.1, 0.5, 0.6, 0.0 - 2.0);
+    tx_set(&d, 1, wk_mesh(), white, 1, 0 - 1);
+    SrTaa_forget(_tx_taa);
+    tx_home();
+    f = 0;
+    while (f < 18) {
+        var far: f64 = 0.0;
+        if (f == 17) { far = 1.0 / 1.5; }                   # 1 metre is 24 pixels there
+        tx_place(1, far, 0.0, 0.0);
+        bad = bad + tx_frame(&m, &d, 2, 1);
+        f = f + 1;
+    }
+    assert_eq(bad, 0, "18 frames");
+    var own = fl_alloc(TX_W * TX_H * 8);
+    gpu_render_target_read(ctx, load64(_tx_hdr), own, TX_W * TX_H * 8);
+    # It covered the pixels from 20 to 44, and covers those from 36 to 60 now.
+    wrong = 0;
+    var old = 0;
+    i = 0;
+    while (i < TX_W * TX_H) {
+        var px = i % TX_W;
+        var py = i / TX_W;
+        if (px >= 22 && px <= 33 && py >= 12 && py <= 36) {
+            if (load64(own + i * 8) << 16 != load64(_tx_img + i * 8) << 16) { wrong = wrong + 1; }
+            if (load16(_tx_img + i * 8 + 6) != 0x3C00) { wrong = wrong + 1; }
+        }
+        if (px < 17 && load16(_tx_img + i * 8 + 6) != 0x4C00) { old = old + 1; }
+        i = i + 1;
+    }
+    assert_eq(wrong, 0, "where it was there is this frame, and nothing else");
+    assert_eq(old, 0, "and beside that the last 16");
+    fl_free(own);
+    SrTaa_forget(_tx_taa);
+    assert_eq(tx_frame(&m, &d, 2, 1), 0, "forgotten");
+    wrong = 0;
+    i = 0;
+    while (i < TX_W * TX_H) {
+        if (load16(_tx_img + i * 8 + 6) != 0x3C00) { wrong = wrong + 1; }
+        i = i + 1;
+    }
+    assert_eq(wrong, 0, "one frame in every pixel");
+    tx_goes_by();
+    assert_eq(gs_clean(), 1, "no error");
+    return 0;
+}
+
+# Colours that are none, sizes, refusals.
+fn tx_rest() {
+    var ctx = _tx_ctx;
+    var d: u8[128];
+    test_group("cyrius: a colour that is no number doesn't stay");
+    tx_home();
+    var half: u8[64];
+    var gray = tx_glow(0.5, 0.5, 0.5);
+    tx_set(&d, 0, tx_quad(0.0 - 4.0, 0.0 - 4.0, 70.0, 60.0, 0.9), gray, 0, 0 - 1);
+    SrTaa_forget(_tx_taa);
+    var bad = tx_frame(SR_IDENTITY_MAT4, &d, 1, 0);
+    # Pictures of NaNs and numbers below 0, and then of infinities, in place of a frame's colours.
+    var fb = SrHdrFramebuffer_new(ctx, TX_W, TX_H);
+    var px = fl_alloc(TX_W * TX_H * 8);
+    var wrong = 0;
+    var i = 0;
+    var kind = 0;
+    while (kind < 2) {
+        i = 0;
+        while (i < TX_W * TX_H * 4) {
+            var h = 0x7E00;
+            if (i % 5 == 1) { h = 0xFE00; }
+            if (i % 5 == 2) { h = 0xFC00; }
+            if (i % 5 == 3) { h = 0xBC00; }
+            if (kind == 1) { h = 0x7C00; }
+            store16(px + i * 2, h);
+            i = i + 1;
+        }
+        bad = bad + gpu_texture_write(ctx, load64(fb), px, TX_W * TX_H * 8);
+        var cam: u8[64];
+        SrTaa_begin(_tx_taa, SR_IDENTITY_MAT4, &cam);
+        bad = bad + SrTaa_resolve(_tx_taa, ctx, fb, _tx_depth);
+        gpu_render_target_read(ctx, load64(SrTaa_output(_tx_taa)), _tx_img, TX_W * TX_H * 8);
+        i = 0;
+        while (i < TX_W * TX_H * 4) {
+            var got = load16(_tx_img + i * 2);
+            if (got > 0x7BFF) { wrong = wrong + 1; }
+            if (kind == 0 && i % 4 != 3 && got > 0x3808) { wrong = wrong + 1; }
+            i = i + 1;
+        }
+        kind = kind + 1;
+    }
+    assert_eq(bad + wrong, 0, "no NaN, no infinity and nothing below 0 comes out, nor anything brighter than it was");
+    var f = 0;
+    while (f < 100) {
+        bad = bad + tx_frame(SR_IDENTITY_MAT4, &d, 1, 0);
+        f = f + 1;
+    }
+    wrong = 0;
+    i = 0;
+    while (i < TX_W * TX_H) {
+        if (load16(_tx_img + i * 8) < 0x37F8 || load16(_tx_img + i * 8) > 0x3808) { wrong = wrong + 1; }
+        i = i + 1;
+    }
+    assert_eq(bad + wrong, 0, "and 100 frames later all is as gray as it was");
+    SrHdrFramebuffer_drop(ctx, fb);
+    fl_free(px);
+
+    test_group("cyrius: its size");
+    var out = SrTaa_output(_tx_taa);
+    assert_eq(SrTaa_resize(_tx_taa, ctx, 100, 20), 0, "another one");
+    assert(SrTaa_output(_tx_taa) == out && load64(out + 16) == 100 && load64(out + 24) == 20, "the same record");
+    assert_eq(load64(_tx_taa + offsetof(SrTaa, known)), 0, "it begins anew");
+    assert_eq(SrTaa_resize(_tx_taa, ctx, 9000, 20), SR_ERR_TEXTURE, "too large");
+    gpu_error_clear();
+    assert(load64(out + 16) == 100, "as it was then");
+    assert_eq(SrTaa_resize(_tx_taa, ctx, TX_W, TX_H), 0, "back");
+    bad = tx_frame(SR_IDENTITY_MAT4, &d, 1, 0) + tx_frame(SR_IDENTITY_MAT4, &d, 1, 0);
+    assert_eq(bad, 0, "and it goes on");
+    assert_eq(load16(_tx_img + 8 * 1000), 0x3800, "gray");
+
+    test_group("cyrius: refusals");
+    var z: u8[32];
+    tx_set(&z, 0, load64(&d), load64(&d + 8), 64, 0 - 1);
+    assert_eq(SrTaa_render_motion(_tx_taa, ctx, _tx_depth, &z, 1, 0, 0), SR_ERR_OTHER, "slot 64");
+    tx_set(&z, 0, load64(&d), load64(&d + 8), 0, 64);
+    assert_eq(SrTaa_render_motion(_tx_taa, ctx, _tx_depth, &z, 1, 0, 0), SR_ERR_OTHER, "figure 64");
+    var xt, x = SrTaa_new(ctx, WK_MODEL, 0, 9000, 8);
+    assert(is_err_result(xt) == 1 && x == SR_ERR_PIPELINE, "a picture too large: Err(Pipeline)");
+    gpu_error_clear();
+    xt, x = SrTaa_new(ctx, WK_MODEL, 0, 8, 8);
+    assert_eq(is_ok(xt), 1, "one without hair");
+    assert_eq(SrTaa_follow_hair(x, ctx, WK_STRANDS), SR_ERR_OTHER, "follows none");
+    SrTaa_drop(ctx, x);
+    assert_eq(gs_clean(), 1, "no error");
+    return 0;
+}
+
+# ── a walk ───────────────────────────────────────────────────────────────────────────
+
+var _tx_ref = 0;
+
+# The mean of 64 looks into each pixel of the walk at the time t, seen by a camera that walks at speed, into _tx_ref (3
+# f64 a pixel, as they are averaged).
+fn tx_reference(t: f64, speed: f64) {
+    var n = WK_W * WK_H;
+    memset(_tx_ref, 0, n * 24);
+    var k = 0;
+    while (k < 64) {
+        var c: VwCamera;
+        var m: u8[64];
+        wk_camera(t, speed, &c);
+        vw_matrix(&c, 0.05, 200.0, &m);
+        var jx: f64 = (f64_from(k % 8) + 0.5) / 8.0 - 0.5;
+        var jy: f64 = (f64_from(k / 8) + 0.5) / 8.0 - 0.5;
+        sr_jittered(&m, f32_from(jx), f32_from(jy), WK_W, WK_H, &m);
+        SrHairPipeline_set_frame(WK_HAIR, k * 7);
+        wk_write(t, &c, &m, 0);
+        wk_colors();
+        gpu_render_target_read(_tx_ctx, load64(WK_HDR), _tx_img, n * 8);
+        var i = 0;
+        while (i < n) {
+            var s: f64[3];
+            wk_shown(_tx_img + i * 8, &s);
+            var ch = 0;
+            while (ch < 3) {
+                var q = _tx_ref + (i * 3 + ch) * 8;
+                var v: f64 = load64(q);
+                store64(q, v + s[ch] / 64.0);
+                ch = ch + 1;
+            }
+            i = i + 1;
+        }
+        k = k + 1;
+    }
+    return 0;
+}
+
+# The root of the mean square of how far the picture in target is from _tx_ref.
+fn tx_error(target): f64 {
+    var n = WK_W * WK_H;
+    gpu_render_target_read(_tx_ctx, target, _tx_img, n * 8);
+    var sum: f64 = 0.0;
+    var i = 0;
+    while (i < n) {
+        var s: f64[3];
+        wk_shown(_tx_img + i * 8, &s);
+        var ch = 0;
+        while (ch < 3) {
+            var r: f64 = load64(_tx_ref + (i * 3 + ch) * 8);
+            sum = sum + (s[ch] - r) * (s[ch] - r);
+            ch = ch + 1;
+        }
+        i = i + 1;
+    }
+    return f64_sqrt(sum / f64_from(3 * n));
+}
+
+# Prints an error in parts of 10,000.
+fn tx_print(what, e: f64) {
+    print("    ", 4);
+    print(what, strlen(what));
+    print(": ", 2);
+    print_num(f64_to(e * 10000.0 + 0.5));
+    println(" parts of 10,000");
+    return 0;
+}
+
+# 24 frames of a walk at speed metres a second with the time running, or standing still: the last one against its
+# reference, one look and the finished picture.
+fn tx_walk(taa, speed: f64, runs, one, finished) {
+    SrTaa_forget(taa);
+    var bad = 0;
+    var t: f64 = 0.5;
+    var was: f64 = 0.5;
+    var c: VwCamera;
+    var m: u8[64];
+    var f = 0;
+    while (f < 24) {
+        was = t;
+        if (runs == 1) { t = 0.5 + f64_from(f) / 60.0; }
+        if (f == 0) { was = t; }
+        wk_camera(t, speed, &c);
+        SrTaa_begin(taa, vw_matrix(&c, 0.05, 200.0, &m), &m);
+        bad = bad + wk_write(t, &c, &m, 1) + wk_shadows() + wk_colors() + wk_motion(taa, was);
+        bad = bad + SrTaa_resolve(taa, _tx_ctx, WK_HDR, WK_DEPTH);
+        f = f + 1;
+    }
+    assert_eq(bad, 0, "24 frames");
+    tx_reference(t, speed);
+    var e: f64 = tx_error(load64(SrTaa_output(taa)));
+    store64(finished, load64(&e));
+    SrHairPipeline_set_frame(WK_HAIR, 0);
+    wk_camera(t, speed, &c);
+    wk_write(t, &c, vw_matrix(&c, 0.05, 200.0, &m), 0);
+    wk_colors();
+    e = tx_error(load64(WK_HDR));
+    store64(one, load64(&e));
+    return 0;
+}
+
+# The walk, standing still, and standing still while things move.
+fn tx_walks() {
+    var ctx = _tx_ctx;
+    wk_lights();
+    _tx_ref = fl_alloc(WK_W * WK_H * 24);
+    var t, taa = SrTaa_new(ctx, WK_MODEL, WK_HAIR, WK_W, WK_H);
+    assert_eq(is_ok(t), 1, "for the walk");
+    assert_eq(SrTaa_follow_hair(taa, ctx, WK_STRANDS), 0, "its hair followed");
+    var one: f64 = 0.0;
+    var fin: f64 = 0.0;
+    test_group("cyrius: a walk past a fence, leaves and hair");
+    tx_walk(taa, 1.4, 1, &one, &fin);
+    tx_print("one look into each pixel", one);
+    tx_print("the finished picture", fin);
+    assert(fin < one * 0.56, "its error is little over half of one look's");
+    test_group("cyrius: standing still");
+    tx_walk(taa, 0.0, 0, &one, &fin);
+    tx_print("one look into each pixel", one);
+    tx_print("the finished picture", fin);
+    assert(fin < one * 0.28, "less than three tenths");
+    test_group("cyrius: standing still while a crate, a mast and hair move");
+    tx_walk(taa, 0.0, 1, &one, &fin);
+    tx_print("one look into each pixel", one);
+    tx_print("the finished picture", fin);
+    assert(fin < one * 0.38, "less than two fifths");
+    SrTaa_drop(ctx, taa);
+    assert_eq(gs_clean(), 1, "no error");
+    return 0;
+}
+
+# The launcher's entry. Exit code: failed assertions, or 77 without an adapter.
+fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
+    wgpu_ffi_init_table(fn_table_ptr);
+    if (preinit_ptr == 0) {
+        println("gpu_taa: no adapter");
+        return 77;
+    }
+    var rt, ctx = gpu_context_from_preinit(preinit_ptr);
+    if (ctx == 0) {
+        println("gpu_taa: no context");
+        return 77;
+    }
+    _tx_ctx = ctx;
+    gpu_error_clear();
+    test_group("cyrius: temporal anti-aliasing, and what it follows");
+    assert_eq(wk_make(ctx, 320, 180), 1, "the walk's pipelines and things");
+    var t, taa = SrTaa_new(ctx, WK_MODEL, WK_HAIR, TX_W, TX_H);
+    assert_eq(is_ok(t), 1, "Ok(it)");
+    assert_eq(gs_clean(), 1, "no error");
+    if (is_ok(t) != 1) { return assert_summary(); }
+    _tx_taa = taa;
+    _tx_hdr = SrHdrFramebuffer_new(ctx, TX_W, TX_H);
+    _tx_depth = SrDepthBuffer_new(ctx, TX_W, TX_H);
+    _tx_img = fl_alloc(WK_W * WK_H * 8);
+    var dark: u8[544];
+    memset(&dark, 0, 544);
+    assert_eq(SrModelPipeline_update_lights(WK_MODEL, ctx, &dark), 0, "no lights: things are what they emit");
+    tx_still();
+    tx_motion();
+    tx_hair();
+    tx_sky();
+    tx_let_go();
+    tx_rest();
+    tx_walks();
+    SrTaa_drop(ctx, taa);
+    gpu_context_release(ctx);
+    return assert_summary();
+}

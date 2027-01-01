@@ -240,6 +240,29 @@ fn SrTexture_from_ktx2(ctx, bytes, len, sampler): Result {
     return Ok(t);
 }
 
+# Writes the len bytes at rgba, width × height RGBA8 texels row by row, into t (an SrTexture of RGBA8 with one level, as
+# its from_rgba functions make it) from texel (x, y) on, and leaves the rest of it: for a picture that is painted while
+# it is seen, as the weights of src/ground.cyr. It counts for all that is drawn after it. 0, or SR_ERR_TEXTURE with t as
+# it was: for a rectangle that isn't within t, another len than width · height · 4, a compressed texture, or a refusal.
+# Cyrius only (2.6.0; ADR 0002 #108).
+fn SrTexture_write_rect(t, ctx, x, y, width, height, rgba, len): i64 {
+    var w = load64(t + 16);
+    var h = load64(t + 24);
+    if (x < 0 || y < 0 || width < 1 || height < 1) { return SR_ERR_TEXTURE; }
+    if (x > w || y > h || width > w - x || height > h - y) { return SR_ERR_TEXTURE; }
+    if (len != width * height * 4 || rgba == 0) { return SR_ERR_TEXTURE; }
+    var fmt = gpu_texture_format(ctx, load64(t));
+    if (fmt != MABDA_TEXFMT_RGBA8 && fmt != MABDA_TEXFMT_RGBA8_SRGB) { return SR_ERR_TEXTURE; }
+    # mabda writes whole textures, and copies parts of them: so the part is one for a moment.
+    var part = gpu_texture_create_2d_sampleable(ctx, width, height, fmt);
+    if (part == 0) { return SR_ERR_TEXTURE; }
+    var bad = gpu_texture_write(ctx, part, rgba, len) != 0;
+    if (bad == 0) { bad = gpu_texture_copy_rect(ctx, part, 0, 0, load64(t), x, y, width, height) != 0; }
+    gpu_texture_release(ctx, part);
+    if (bad == 1) { return SR_ERR_TEXTURE; }
+    return 0;
+}
+
 # A bind group for t in layout (a mabda bind group layout): its texture at binding 0 and its sampler at binding 1, the
 # layout of SpritePipeline's texture group; mabda's handle, or 0 when it is refused. Mirrors `Texture::bind_group`.
 fn SrTexture_bind_group(t, ctx, layout): i64 {

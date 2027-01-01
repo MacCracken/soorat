@@ -1,0 +1,616 @@
+# gpu_gtao.cyr — ambient occlusion (src/gtao.cyr, shaders/gtao.wgsl; 2.6.0, ADR 0002 #106) on a real device
+# (scripts/gpu_test.sh gtao), on mabda's @public API, with mabda's error channel clear after each check.
+#
+# **What is expected is an integral with an answer.** On a floor, d away from the foot of a wall that is h high and as
+# long as one likes, the light from an even sky comes through all but the wall, and by the cosine to the floor that is
+# (1 + d / √(d² + h²)) / 2 of it: the view factor of a strip. So the scene is a floor and a wall, so low beside the
+# radius that what lies past half of that, where things count for less, is next to nothing; and where each pixel looks
+# is known from the camera (tests/sky_scene.cyr). With many planes and steps the shade has to be that; with the usual
+# few, near it, and far nearer than SSAO is, which is drawn beside it. Open ground is 1.
+
+include "tests/lib.cyr"
+include "src/compute.cyr"
+include "src/texture.cyr"
+include "src/sprite_pipeline.cyr"
+include "src/mesh_pipeline.cyr"
+include "src/shadow.cyr"
+include "src/model_pipeline.cyr"
+include "src/hair.cyr"
+include "src/environment.cyr"
+include "src/hdr.cyr"
+include "src/prefilter.cyr"
+include "src/sky.cyr"
+include "src/taa.cyr"
+include "src/ssao.cyr"
+include "src/normal_pipeline.cyr"
+include "src/gtao.cyr"
+include "src/selah_enc.cyr"
+include "src/screenshot.cyr"
+include "tests/shadow_scene.cyr"
+include "tests/sky_scene.cyr"
+include "tests/walk_scene.cyr"
+
+const GA_W = 640;
+const GA_H = 480;
+var _ga_ctx = 0;
+var _ga_model = 0;
+var _ga_np = 0;                           # the SrNormalPipeline, and what it draws into
+var _ga_normals = 0;
+var _ga_depth = 0;
+var _ga_img = 0;
+var _ga_draws: u8[96];                    # the floor, the wall, and a card that one scene has
+var _ga_count = 2;
+var GA_HIGH: f64 = 0.1;                   # the wall's height, and the radius
+var GA_RADIUS: f64 = 0.8;
+
+# Camera c's view matrix, and its projection, flat or not, into view and proj (SrM4 each), and their product into both.
+fn ga_matrices(c, flat, view, proj, both) {
+    var i = 0;
+    memcpy(view, SR_IDENTITY_MAT4, 64);
+    while (i < 3) {
+        var k = 0;
+        while (k < 3) {
+            # Rows: right, up and the way back from where it looks.
+            var a: f64 = vw_f(c, 3 + 3 * i + k);
+            if (i == 2) { a = 0.0 - a; }
+            store32(view + k * 16 + i * 4, f32_from(a));
+            k = k + 1;
+        }
+        var s: f64 = 0.0;
+        k = 0;
+        while (k < 3) {
+            s = s + f32_to(load32(view + k * 16 + i * 4)) * vw_f(c, k);
+            k = k + 1;
+        }
+        store32(view + 48 + i * 4, f32_from(0.0 - s));
+        i = i + 1;
+    }
+    if (flat == 1) { vw_flat_matrix(c, 0.1, 50.0, both); } else { vw_matrix(c, 0.1, 50.0, both); }
+    # The projection is what sees a camera's own axes: the same camera in the middle, looking along -z.
+    var own: VwCamera;
+    var zero: f64 = 0.0;
+    vw_camera(&own, zero, zero, zero, zero, zero, zero, vw_f(c, 12), vw_f(c, 13));
+    if (flat == 1) { vw_flat_matrix(&own, 0.1, 50.0, proj); } else { vw_matrix(&own, 0.1, 50.0, proj); }
+    return 0;
+}
+
+# Draws the normals and depths as c sees them: the projection into proj. 0, or an error.
+fn ga_scene(c, flat, proj): i64 {
+    var view: u8[64];
+    var cam: u8[192];
+    SrCameraUniforms_default(&cam);
+    ga_matrices(c, flat, &view, proj, &cam);
+    var bad = SrModelPipeline_update_camera_at(_ga_model, _ga_ctx, 0, &cam);
+    return bad + SrNormalPipeline_render(_ga_np, _ga_ctx, &view, _ga_normals, _ga_depth, &_ga_draws, _ga_count);
+}
+
+# A look of the radius, the strength (f32 bits), slices planes and steps steps into out.
+fn ga_look(strength, slices, steps, out) {
+    SrGtaoLook_default(out);
+    store32(out, f32_from(GA_RADIUS));
+    store32(out + 4, strength);
+    store32(out + 8, slices);
+    store32(out + 12, steps);
+    return out;
+}
+
+# The shade in the one-channel picture of 1 byte a pixel at _ga_img against the integral, for the camera c: how many
+# pixels are off by more than off, on the floor before the wall (the root of the mean square in *rms) and in the open.
+fn ga_wrong(c, flat, off: f64, power, rms, counted): i64 {
+    var bad = 0;
+    var n = 0;
+    var sum: f64 = 0.0;
+    var i = 0;
+    while (i < GA_W * GA_H) {
+        var x: f64 = f64_from(i % GA_W) + 0.5;
+        var y: f64 = f64_from(i / GA_W) + 0.5;
+        var r: f64[3];
+        var q: f64[3];
+        var k = 0;
+        vw_ray(c, x, y, GA_W, GA_H, &r);
+        if (flat == 1) {
+            # All rays run the same way, from places beside the camera.
+            var t: f64 = vw_f(c, 12);
+            var sx: f64 = (2.0 * x / f64_from(GA_W) - 1.0) * (t * vw_f(c, 13));
+            var sy: f64 = (1.0 - 2.0 * y / f64_from(GA_H)) * t;
+            while (k < 3) {
+                r[k] = vw_f(c, 9 + k);
+                q[k] = vw_f(c, k) + sx * vw_f(c, 3 + k) + sy * vw_f(c, 6 + k);
+                k = k + 1;
+            }
+        } else {
+            while (k < 3) {
+                q[k] = vw_f(c, k);
+                k = k + 1;
+            }
+        }
+        var far: f64 = (0.0 - q[1]) / r[1];
+        var d: f64 = q[2] + far * r[2];                     # the wall's foot is at z = 0
+        var want: f64 = 0.0 - 1.0;
+        # What lies past the picture's edge no depth says: pixels nearer to it than the radius aren't held to anything.
+        if (r[1] < 0.0 && i % GA_W >= 160 && i % GA_W < GA_W - 160 && i / GA_W < GA_H - 160) {
+            if (d > 0.01 && d < 0.1) { want = (1.0 + d / f64_sqrt(d * d + GA_HIGH * GA_HIGH)) / 2.0; }
+            if (d > GA_RADIUS * 1.06 && d < 2.5) { want = 1.0; }
+        }
+        if (power == 2) { want = want * _sr_gt_abs(want); }
+        if (want > 0.0) {
+            var v: f64 = f64_from(load8(_ga_img + i)) / 255.0;
+            var e: f64 = v - want;
+            sum = sum + e * e;
+            n = n + 1;
+            if (vw_near(v, want, off) == 0) {
+                if (bad < 3) {
+                    print("    pixel ", 10);
+                    print_num(i % GA_W);
+                    print(", ", 2);
+                    print_num(i / GA_W);
+                    print(" is ", 4);
+                    print_num(f64_to(v * 1000.0));
+                    print(" of 1000, and should be ", 24);
+                    print_num(f64_to(want * 1000.0));
+                    println("");
+                }
+                bad = bad + 1;
+            }
+        }
+        i = i + 1;
+    }
+    var root: f64 = f64_sqrt(sum / f64_from(n));
+    store64(rms, load64(&root));
+    store64(counted, n);
+    return bad;
+}
+
+# Makes the shade with g and reads it: 0, or how many steps failed.
+fn ga_shade(g, proj, look, frame): i64 {
+    var bad = SrGtao_update(g, _ga_ctx, proj, look, frame);
+    bad = bad + SrGtao_render(g, _ga_ctx, _ga_depth, _ga_normals);
+    return bad + gpu_render_target_read(_ga_ctx, SrGtao_output(g), _ga_img, GA_W * GA_H);
+}
+
+# Prints an error in parts of 1000.
+fn ga_print(what, e: f64) {
+    print("    ", 4);
+    print(what, strlen(what));
+    print(": ", 2);
+    print_num(f64_to(e * 1000.0 + 0.5));
+    println(" parts of 1000 off on the average");
+    return 0;
+}
+
+# The corner, by many looks and by few, near and far, in perspective and without.
+fn ga_corner(g, half) {
+    var c: VwCamera;
+    var proj: u8[64];
+    var look: u8[16];
+    var aspect: f64 = f64_from(GA_W) / f64_from(GA_H);
+    var rms: f64 = 0.0;
+    var n = 0;
+    vw_camera(&c, 0.0, 1.7, 3.8, 0.1, 0.0 - 0.42, 0.05, 0.15, aspect);
+    test_group("cyrius: the shade at the foot of a wall is its view factor");
+    assert_eq(ga_scene(&c, 0, &proj), 0, "the normals and depths");
+    assert_eq(ga_shade(g, &proj, ga_look(0x3F800000, 16, 64, &look), 0), 0, "16 planes of 64 steps");
+    assert_eq(ga_wrong(&c, 0, 0.05, 1, &rms, &n), 0, "every pixel within 0.05");
+    assert(n > 2000, "and many of them");
+    ga_print("16 planes of 64 steps", rms);
+    assert(rms < 0.02, "a fiftieth on the average");
+    assert_eq(ga_shade(g, &proj, ga_look(0x40000000, 16, 64, &look), 0), 0, "twice as strong");
+    assert_eq(ga_wrong(&c, 0, 0.06, 2, &rms, &n), 0, "its square");
+    assert_eq(ga_shade(g, &proj, ga_look(0x3F800000, 2, 8, &look), 0), 0, "2 planes of 8 steps, as it comes");
+    assert_eq(ga_wrong(&c, 0, 0.12, 1, &rms, &n), 0, "every pixel within 0.12");
+    ga_print("2 planes of 8 steps", rms);
+    var usual: f64 = rms;
+    assert(rms < 0.05, "and 0.05 on the average");
+    assert_eq(ga_shade(half, &proj, &look, 0), 0, "the same from a quarter of the pixels");
+    assert_eq(ga_wrong(&c, 0, 0.12, 1, &rms, &n), 0, "every pixel within 0.12");
+    ga_print("the same from a quarter of the pixels", rms);
+    assert(rms < 0.035, "and 0.035 on the average");
+
+    test_group("cyrius: the same at 64 frames, whose mean is nearer");
+    var sums = fl_alloc(GA_W * GA_H * 8);
+    memset(sums, 0, GA_W * GA_H * 8);
+    var bad = 0;
+    var f = 0;
+    var worst: f64 = 0.0;
+    while (f < 64) {
+        bad = bad + ga_shade(g, &proj, &look, f);
+        ga_wrong(&c, 0, 1.0, 1, &rms, &n);
+        if (rms > worst) { worst = rms; }
+        var i = 0;
+        while (i < GA_W * GA_H) {
+            store64(sums + i * 8, load64(sums + i * 8) + load8(_ga_img + i));
+            i = i + 1;
+        }
+        f = f + 1;
+    }
+    f = 0;
+    while (f < GA_W * GA_H) {
+        store8(_ga_img + f, (load64(sums + f * 8) + 32) / 64);
+        f = f + 1;
+    }
+    fl_free(sums);
+    assert_eq(bad, 0, "drawn");
+    assert_eq(ga_wrong(&c, 0, 0.09, 1, &rms, &n), 0, "every pixel of the mean within 0.09");
+    ga_print("the mean of 64 frames", rms);
+    assert(worst < 0.05 && rms < usual, "no frame is far off, and the mean is nearer than the first");
+
+    test_group("cyrius: from other sides");
+    vw_camera(&c, 2.9, 1.7, 2.5, 0.85, 0.0 - 0.42, 0.5, 0.15, aspect);
+    assert_eq(ga_scene(&c, 0, &proj), 0, "along the wall, the head on one side");
+    assert_eq(ga_shade(g, &proj, ga_look(0x3F800000, 16, 64, &look), 0), 0, "16 planes of 64 steps");
+    assert_eq(ga_wrong(&c, 0, 0.05, 1, &rms, &n), 0, "every pixel within 0.05");
+    ga_print("along the wall", rms);
+    assert(n > 2000 && rms < 0.015, "and many of them");
+    vw_camera(&c, 0.0, 2.0, 5.0, 0.0, 0.0 - 0.75, 0.0, 0.3, aspect);
+    assert_eq(ga_scene(&c, 0, &proj), 0, "the open ground before it");
+    assert_eq(ga_shade(g, &proj, &look, 0), 0, "16 planes of 64 steps");
+    assert_eq(ga_wrong(&c, 0, 0.015, 1, &rms, &n), 0, "it is open: what is further off than the radius shades nothing");
+    assert(n > 4000, "many pixels");
+
+    test_group("cyrius: without perspective");
+    vw_camera(&c, 0.0, 0.6, 1.0, 0.1, 0.0 - 0.52, 0.05, 0.6, aspect);
+    assert_eq(ga_scene(&c, 1, &proj), 0, "the normals and depths");
+    assert_eq(ga_shade(g, &proj, ga_look(0x3F800000, 16, 64, &look), 0), 0, "16 planes of 64 steps");
+    assert_eq(ga_wrong(&c, 1, 0.05, 1, &rms, &n), 0, "every pixel within 0.05");
+    ga_print("without perspective", rms);
+    assert(n > 2000 && rms < 0.015, "and many of them");
+
+    test_group("cyrius: a card before the corner keeps its own light, up to its edges");
+    vw_camera(&c, 0.0, 1.7, 3.8, 0.0, 0.0 - 0.42, 0.0, 0.3, aspect);
+    _ga_count = 3;
+    assert_eq(ga_scene(&c, 0, &proj), 0, "the normals and depths");
+    var k = 0;
+    while (k < 2) {
+        var of = g;
+        if (k == 1) { of = half; }
+        assert_eq(ga_shade(of, &proj, ga_look(0x3F800000, 2, 8, &look), 0), 0, "drawn");
+        bad = 0;
+        n = 0;
+        f = 0;
+        while (f < GA_W * GA_H) {
+            var r: f64[3];
+            vw_ray(&c, f64_from(f % GA_W) + 0.5, f64_from(f / GA_W) + 0.5, GA_W, GA_H, &r);
+            var far: f64 = (1.9 - 3.8) / r[2];
+            var x: f64 = far * r[0];
+            var y: f64 = 1.7 + far * r[1] - 0.84;
+            if (x > 0.0 - 0.15 && x < 0.15 && y > 0.0 - 0.08 && y < 0.08) {
+                n = n + 1;
+                if (load8(_ga_img + f) < 245) { bad = bad + 1; }
+            }
+            f = f + 1;
+        }
+        assert_eq(bad, 0, "none of its pixels has the corner's shade");
+        assert(n > 2000, "many pixels");
+        k = k + 1;
+    }
+    vw_camera(&c, 0.0, 3.0, 3.5, 0.0, 0.0 - 0.933, 0.0, 0.15, aspect);
+    assert_eq(ga_scene(&c, 0, &proj), 0, "the card over open ground, further from it than the radius");
+    assert_eq(ga_shade(g, &proj, ga_look(0x3F800000, 8, 16, &look), 0), 0, "drawn");
+    assert_eq(ga_wrong(&c, 0, 0.015, 1, &rms, &n), 0, "it shades nothing, though it is beside it in the picture");
+    assert(n > 20000, "many pixels");
+    _ga_count = 2;
+    vw_camera(&c, 0.0, 1.7, 3.8, 0.0, 0.6, 0.0, 0.3, aspect);
+    bad = ga_scene(&c, 0, &proj) + ga_shade(g, &proj, &look, 0);
+    f = 0;
+    while (f < GA_W * GA_H) {
+        if (load8(_ga_img + f) != 255) { bad = bad + 1; }
+        f = f + 1;
+    }
+    assert_eq(bad, 0, "nor has the sky any");
+    assert_eq(gs_clean(), 1, "no error");
+    return 0;
+}
+
+# The same corner by SSAO, 16 samples a pixel, beside the quicker kind of g.
+fn ga_ssao(g) {
+    var ctx = _ga_ctx;
+    var c: VwCamera;
+    var proj: u8[64];
+    var look: u8[16];
+    var rms: f64 = 0.0;
+    var n = 0;
+    test_group("cyrius: SSAO beside it");
+    vw_camera(&c, 0.0, 1.7, 3.8, 0.1, 0.0 - 0.38, 0.05, 0.15, f64_from(GA_W) / f64_from(GA_H));
+    ga_scene(&c, 0, &proj);
+    ga_shade(g, &proj, ga_look(0x3F800000, 2, 8, &look), 0);
+    ga_wrong(&c, 0, 1.0, 1, &rms, &n);
+    var mine: f64 = rms;
+    var u: u8[144];
+    SrSsaoUniforms_new(f32_from(GA_RADIUS), 0x3CA3D70A, 0x3F800000, 16, &u);
+    memcpy(&u + 16, &proj, 64);
+    # The inverse of a projection, by what each of its numbers does.
+    var sx: f64 = f32_to(load32(&proj));
+    var sy: f64 = f32_to(load32(&proj + 20));
+    var a: f64 = f32_to(load32(&proj + 40));
+    var b: f64 = f32_to(load32(&proj + 56));
+    memset(&u + 80, 0, 64);
+    store32(&u + 80, f32_from(1.0 / sx));
+    store32(&u + 100, f32_from(1.0 / sy));
+    store32(&u + 80 + 44, f32_from(1.0 / b));
+    store32(&u + 80 + 56, 0xBF800000);
+    store32(&u + 80 + 60, f32_from(a / b));
+    var t, s = SrSsaoPipeline_new(ctx, MABDA_TEXFMT_R8);
+    var near = sr_create_default_sampler(ctx);
+    var out = gpu_render_target_create(ctx, GA_W, GA_H, MABDA_TEXFMT_R8, 1);
+    var gt, bg = SrSsaoPipeline_create_bind_group(s, ctx, load64(_ga_depth), near, load64(_ga_normals), near);
+    var bad = SrSsaoPipeline_update_uniforms(s, ctx, &u) + SrSsaoPipeline_render(s, ctx, out, bg);
+    assert_eq(bad + gpu_render_target_read(ctx, out, _ga_img, GA_W * GA_H), 0, "drawn");
+    ga_wrong(&c, 0, 1.0, 1, &rms, &n);
+    ga_print("SSAO of 16 samples", rms);
+    assert(rms > mine * 3.0, "it is more than three times as far off");
+    gpu_bind_group_release(ctx, bg);
+    gpu_render_target_release(ctx, out);
+    gpu_sampler_object_release(ctx, near);
+    SrSsaoPipeline_drop(ctx, s);
+    return 0;
+}
+
+# What surfaces do with it.
+fn ga_surfaces(g) {
+    var ctx = _ga_ctx;
+    test_group("cyrius: surfaces under it: the light from all sides times the shade, and a lamp's as it was");
+    var c: VwCamera;
+    var proj: u8[64];
+    var look: u8[16];
+    vw_camera(&c, 0.0, 1.7, 3.8, 0.1, 0.0 - 0.38, 0.05, 0.15, f64_from(GA_W) / f64_from(GA_H));
+    ga_scene(&c, 0, &proj);
+    assert_eq(ga_shade(g, &proj, ga_look(0x3F800000, 2, 4, &look), 0), 0, "the shade");
+    var clear: u8[16];
+    memset(&clear, 0, 16);
+    var hdr = SrHdrFramebuffer_new(ctx, GA_W, GA_H);
+    var pp: SrModelPassParams;
+    pp.color_view = load64(hdr);
+    pp.depth = _ga_depth;
+    pp.shadow_bind_group = WK_SHADOW_GROUP;
+    pp.ibl_bind_group = WK_IBL;
+    pp.clear_color = &clear;
+    pp.load_depth = 0;
+    var n = GA_W * GA_H;
+    var img = fl_alloc(6 * n * 8);
+    var la: u8[544];
+    var bad = 0;
+    var k = 0;
+    while (k < 6) {
+        # 0 and 1: the sky's light without and with the shade; 2 and 3: a lamp's; 4: the sky's with it taken away again;
+        # 5: the sky's in a target that is larger than the shade.
+        memset(&la, 0, 544);
+        if (k < 2 || k > 3) { store32(&la + 12, 0x3F800000); }
+        if (k == 2 || k == 3) {
+            var at: u8[12];
+            var white: u8[12];
+            store32(&at, 0x3F800000);
+            store32(&at + 4, 0x40000000);
+            store32(&at + 8, 0x40000000);
+            store32(&white, 0x3F800000);
+            store32(&white + 4, 0x3F800000);
+            store32(&white + 8, 0x3F800000);
+            var lamp: u8[64];
+            SrGpuLight_point(&at, &white, 0x40A00000, 0, &lamp);
+            SrLightArrayUniforms_set_lights(&la, &lamp, 1);
+            store32(&la + 12, 0);
+        }
+        bad = bad + SrModelPipeline_update_lights(_ga_model, ctx, &la);
+        var with = 0;
+        if (k == 1 || k == 3) { with = SrGtao_output(g); }
+        bad = bad + SrModelPipeline_update_occlusion(_ga_model, ctx, with);
+        bad = bad + SrModelPipeline_draw(_ga_model, ctx, &pp, &_ga_draws, _ga_count);
+        bad = bad + gpu_render_target_read(ctx, load64(hdr), img + k * n * 8, n * 8);
+        k = k + 1;
+    }
+    assert_eq(bad, 0, "drawn with and without it");
+    assert_eq(memeq(img, img + 4 * n * 8, n * 8), 1, "taken away again, all is as it was");
+    assert_eq(memeq(img + 2 * n * 8, img + 3 * n * 8, n * 8), 1, "a lamp's light is the same with it");
+    assert_eq(memeq(img, img + 2 * n * 8, n * 8), 0, "and isn't the sky's");
+    var wrong = 0;
+    var darker = 0;
+    var i = 0;
+    while (i < n) {
+        var whole: f64 = vw_texel(img, i, 1);
+        var v: f64 = vw_texel(img + n * 8, i, 1);
+        var s: f64 = f64_from(load8(_ga_img + i)) / 255.0;
+        if (vw_near(v, whole * s, 0.002 + 0.002 * whole) == 0) { wrong = wrong + 1; }
+        if (v < whole * 0.9) { darker = darker + 1; }
+        i = i + 1;
+    }
+    assert_eq(wrong, 0, "each pixel of the sky's light times the shade there");
+    assert(darker > 2000, "which is dark in many");
+    fl_free(img);
+    SrHdrFramebuffer_drop(ctx, hdr);
+    assert_eq(gs_clean(), 1, "no error");
+    return 0;
+}
+
+# The normals in two rounds: the same pictures as in one. And what one sees through takes no shade.
+fn ga_rounds(g) {
+    var ctx = _ga_ctx;
+    test_group("cyrius: more draws than there are slots, in two rounds");
+    var c: VwCamera;
+    var proj: u8[64];
+    var view: u8[64];
+    var look: u8[16];
+    var cam: u8[192];
+    var n = GA_W * GA_H;
+    vw_camera(&c, 0.0, 1.7, 3.8, 0.1, 0.0 - 0.38, 0.05, 0.15, f64_from(GA_W) / f64_from(GA_H));
+    var bad = ga_scene(&c, 0, &proj) + ga_shade(g, &proj, ga_look(0x3F800000, 2, 4, &look), 0);
+    var one = fl_alloc(n * 20);
+    memcpy(one, _ga_img, n);
+    bad = bad + gpu_render_target_read(ctx, load64(_ga_normals), one + n, n * 8);
+    SrCameraUniforms_default(&cam);
+    ga_matrices(&c, 0, &view, &proj, &cam);
+    bad = bad + SrNormalPipeline_render(_ga_np, ctx, &view, _ga_normals, _ga_depth, &_ga_draws, 1);
+    bad = bad + SrNormalPipeline_render_more(_ga_np, ctx, &view, _ga_normals, _ga_depth, &_ga_draws + 32, 1);
+    bad = bad + ga_shade(g, &proj, &look, 0);
+    bad = bad + gpu_render_target_read(ctx, load64(_ga_normals), one + n * 9, n * 8);
+    assert_eq(bad, 0, "the floor, and then the wall");
+    assert_eq(memeq(one + n, one + n * 9, n * 8), 1, "the same normals");
+    assert_eq(memeq(one, _ga_img, n), 1, "and the same shade");
+    fl_free(one);
+
+    test_group("cyrius: a pane takes no shade of what is behind it");
+    var la: u8[544];
+    memset(&la, 0, 544);
+    store32(&la + 12, 0x3F800000);
+    SrModelPipeline_update_lights(_ga_model, ctx, &la);
+    var u: u8[64];
+    SrModelMaterialUniforms_default(&u);
+    store32(&u + offsetof(SrModelMaterialUniforms, alpha_mode), SR_ALPHA_MODE_BLEND);
+    var pics: i64[5];
+    memset(&pics, 0, 40);
+    var mt, glass = SrModelMaterial_new(_ga_model, ctx, &u, &pics, 0);
+    var d: u8[32];
+    memcpy(&d, &_ga_draws, 32);
+    store64(&d + 8, glass);
+    var hdr = SrHdrFramebuffer_new(ctx, GA_W, GA_H);
+    var clear: u8[16];
+    memset(&clear, 0, 16);
+    var pp: SrModelPassParams;
+    pp.color_view = load64(hdr);
+    pp.depth = _ga_depth;
+    pp.shadow_bind_group = WK_SHADOW_GROUP;
+    pp.ibl_bind_group = WK_IBL;
+    pp.clear_color = &clear;
+    pp.load_depth = 0;
+    var img = fl_alloc(n * 16);
+    bad = is_ok(mt) != 1;
+    var k = 0;
+    while (k < 2) {
+        var with = 0;
+        if (k == 1) { with = SrGtao_output(g); }
+        bad = bad + SrModelPipeline_update_occlusion(_ga_model, ctx, with);
+        bad = bad + SrModelPipeline_draw(_ga_model, ctx, &pp, &d, 1);
+        bad = bad + gpu_render_target_read(ctx, load64(hdr), img + k * n * 8, n * 8);
+        k = k + 1;
+    }
+    bad = bad + SrModelPipeline_update_occlusion(_ga_model, ctx, 0);
+    assert_eq(bad, 0, "a floor of glass");
+    assert_eq(memeq(img, img + n * 8, n * 8), 1, "the same with the shade");
+    assert(vw_texel(img, n / 2 + GA_W / 2, 1) > 0.01, "and bright");
+    fl_free(img);
+    SrModelMaterial_drop(ctx, glass);
+    SrHdrFramebuffer_drop(ctx, hdr);
+    assert_eq(gs_clean(), 1, "no error");
+    return 0;
+}
+
+# Without perspective nothing gets smaller with the distance, and the shade is the same however far back the camera
+# stands; and another size, as large as it was, changes nothing.
+fn ga_back(g) {
+    var ctx = _ga_ctx;
+    test_group("cyrius: without perspective, from further and further back");
+    var proj: u8[64];
+    var look: u8[16];
+    var n = GA_W * GA_H;
+    var first = fl_alloc(n);
+    var worst = 0;
+    var at = 0;
+    while (at < 3) {
+        var far: f64 = 6.0;                                # of the 50 metres to the far plane
+        if (at == 1) { far = 20.0; }
+        if (at == 2) { far = 40.0; }
+        var c: VwCamera;
+        # It looks down by 0.42 and steps back along that.
+        var s: f64 = f64_sin(0.42);
+        var w: f64 = f64_cos(0.42);
+        vw_camera(&c, 0.0, 0.2 + far * s, 0.4 + far * w, 0.0, 0.0 - 0.42, 0.0, 0.6, f64_from(GA_W) / f64_from(GA_H));
+        var bad = ga_scene(&c, 1, &proj) + ga_shade(g, &proj, ga_look(0x3F800000, 2, 8, &look), 0);
+        assert_eq(bad, 0, "drawn");
+        if (at == 0) { memcpy(first, _ga_img, n); }
+        var i = 0;
+        while (i < n) {
+            var d = load8(first + i) - load8(_ga_img + i);
+            if (d < 0) { d = 0 - d; }
+            if (d > 2) { worst = worst + 1; }
+            i = i + 1;
+        }
+        at = at + 1;
+    }
+    print("    pixels apart by more than a hundredth: ", 43);
+    print_num(worst);
+    println("");
+    assert(worst < 50, "the same, but for a few at edges");
+    memcpy(first, _ga_img, n);
+    var t, other = SrGtao_new(ctx, 64, 48, load64(g + offsetof(SrGtao, coarse)));
+    assert_eq(SrGtao_render(other, ctx, _ga_depth, _ga_normals), SR_ERR_OTHER, "nothing to draw with yet");
+    var bad2 = SrGtao_update(other, ctx, &proj, &look, 0) + SrGtao_resize(other, ctx, GA_W, GA_H);
+    bad2 = bad2 + SrGtao_render(other, ctx, _ga_depth, _ga_normals);
+    bad2 = bad2 + gpu_render_target_read(ctx, SrGtao_output(other), _ga_img, n);
+    assert_eq(bad2, 0, "told for a small picture, and then made larger");
+    assert_eq(memeq(first, _ga_img, n), 1, "it is right for the larger one");
+    SrGtao_drop(ctx, other);
+    fl_free(first);
+    assert_eq(gs_clean(), 1, "no error");
+    return 0;
+}
+
+# Sizes and refusals.
+fn ga_rest(g) {
+    var ctx = _ga_ctx;
+    test_group("cyrius: sizes and refusals");
+    var out = SrGtao_output(g);
+    assert_eq(SrGtao_resize(g, ctx, 9000, 10), SR_ERR_TEXTURE, "too large");
+    gpu_error_clear();
+    assert(SrGtao_output(g) == out, "as it was then");
+    assert_eq(SrGtao_resize(g, ctx, 31, 17), 0, "another size");
+    assert(load64(g + offsetof(SrGtao, width)) == 31 && load64(g + offsetof(SrGtao, height)) == 17, "it says so");
+    var t, x = SrGtao_new(ctx, 16, 16, 3);
+    assert(is_err_result(t) == 1 && x == SR_ERR_PIPELINE, "a third as fine: Err(Pipeline)");
+    t, x = SrGtao_new(ctx, 9000, 16, 1);
+    assert(is_err_result(t) == 1 && x == SR_ERR_PIPELINE, "too large: Err(Pipeline)");
+    gpu_error_clear();
+    assert_eq(SrGtao_drop(ctx, 0), 0, "nothing to drop");
+    return 0;
+}
+
+# The launcher's entry. Exit code: failed assertions, or 77 without an adapter.
+fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
+    wgpu_ffi_init_table(fn_table_ptr);
+    if (preinit_ptr == 0) {
+        println("gpu_gtao: no adapter");
+        return 77;
+    }
+    var rt, ctx = gpu_context_from_preinit(preinit_ptr);
+    if (ctx == 0) {
+        println("gpu_gtao: no context");
+        return 77;
+    }
+    _ga_ctx = ctx;
+    gpu_error_clear();
+    test_group("cyrius: ambient occlusion");
+    assert_eq(wk_make(ctx, 64, 48), 1, "the pipelines and a sky");
+    _ga_model = WK_MODEL;
+    var nt, np = SrNormalPipeline_new(ctx, _ga_model);
+    _ga_np = np;
+    _ga_normals = SrHdrFramebuffer_new(ctx, GA_W, GA_H);
+    _ga_depth = SrDepthBuffer_new(ctx, GA_W, GA_H);
+    _ga_img = fl_alloc(GA_W * GA_H);
+    var t, g = SrGtao_new(ctx, GA_W, GA_H, 1);
+    var ht, half = SrGtao_new(ctx, GA_W, GA_H, 2);
+    assert(is_ok(nt) == 1 && is_ok(t) == 1 && is_ok(ht) == 1, "Ok(it), also for a quarter of the pixels");
+    assert_eq(gs_clean(), 1, "no error");
+    if (is_ok(t) != 1 || is_ok(nt) != 1) { return assert_summary(); }
+    var gray = wk_material(0.6, 0.6, 0.6, 1.0, 0, 0, 0);
+    store64(&_ga_draws, wk_floor());
+    store64(&_ga_draws + 8, gray);
+    store64(&_ga_draws + 16, 0);
+    store64(&_ga_draws + 24, 0 - 1);
+    wk_begin(48);
+    wk_box(0.0 - 20.0, 0.0, 0.0 - 3.0, 20.0, GA_HIGH, 0.0);
+    memcpy(&_ga_draws + 32, &_ga_draws, 32);
+    store64(&_ga_draws + 32, wk_mesh());
+    wk_begin(48);
+    wk_box(0.0 - 0.15, 0.76, 1.89, 0.15, 0.92, 1.9);
+    memcpy(&_ga_draws + 64, &_ga_draws, 32);
+    store64(&_ga_draws + 64, wk_mesh());
+    ga_corner(g, half);
+    ga_ssao(half);
+    ga_surfaces(g);
+    ga_rounds(g);
+    ga_back(g);
+    ga_back(half);
+    ga_rest(g);
+    SrGtao_drop(ctx, g);
+    SrGtao_drop(ctx, half);
+    SrNormalPipeline_drop(ctx, np);
+    gpu_context_release(ctx);
+    return assert_summary();
+}

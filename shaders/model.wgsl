@@ -67,6 +67,30 @@ struct ShadowTile {
     place: vec4<f32>,              // where it is in the atlas: its corner, its width and its height (0 to 1)
 }
 
+// The clouds, as clouds.wgsl has them (2.6.0; ADR 0002 #109).
+struct CloudUniforms {
+    origin: vec2<f32>,             // where the cover map's first cell is, x and z, in metres
+    spacing: vec2<f32>,            // from one cell to the next
+    drift: vec2<f32>,              // how far the wind has moved the clouds
+    base: f32,
+    top: f32,
+    to_sun: vec3<f32>,             // of length 1, y up
+    extinction: f32,               // how much light a metre of cloud takes, in 1/m; 0: there are no clouds
+    sun: vec3<f32>,                // the sun's light
+    reaches: f32,                  // how far away clouds are drawn, in metres
+    sky: vec3<f32>,                // the light from all sides
+    metres: f32,                   // after how many the noise repeats
+    shape: u32,                    // CLOUD_*
+    steps: u32,
+    light_steps: u32,
+    noise: u32,                    // 1: there is one
+}
+
+const CLOUD_SHEET: u32 = 0u;
+const CLOUD_DOME: u32 = 1u;
+const CLOUD_ROLLS: u32 = 2u;
+const CLOUD_WISP: u32 = 3u;
+
 struct JointUniforms {
     joint_count: vec4<f32>,
     joints: array<mat4x4<f32>, 128>,
@@ -102,6 +126,10 @@ struct MaterialUniforms {
 @group(0) @binding(8) var t_cascade_3: texture_depth_2d;
 @group(0) @binding(9) var<uniform> shadow_tiles: array<ShadowTile, 128>;
 @group(0) @binding(10) var t_shadow_atlas: texture_depth_2d;
+@group(0) @binding(11) var t_open: texture_2d<f32>;    // how much of the light from all sides gets to a pixel (2.6.0)
+@group(0) @binding(12) var<uniform> clouds: CloudUniforms;
+@group(0) @binding(13) var t_cloud_cover: texture_2d<f32>;
+@group(0) @binding(14) var s_cloud_cover: sampler;
 
 // The shadow map's own group 0: what throws the shadow, and the same joints.
 @group(0) @binding(0) var<uniform> caster: CasterUniforms;
@@ -451,6 +479,67 @@ fn own_shadow(light: GpuLight, world_pos: vec3<f32>, normal: vec3<f32>, plane: v
     return shadow / 9.0;
 }
 
+// ── Clouds before the sun (soorat 2.6.0: ADR 0002 #109) ──────────────────────
+
+// The share of the sky that clouds cover over a place, by the cover map (badal's map: past its edges it goes on as its
+// mirror image, and the sampler does that).
+fn cloud_cover(at: vec2<f32>) -> f32 {
+    let size = vec2<f32>(textureDimensions(t_cloud_cover));
+    let uv = ((at - clouds.drift - clouds.origin) / clouds.spacing + 0.5) / size;
+    return clamp(textureSampleLevel(t_cloud_cover, s_cloud_cover, uv, 0.0).r, 0.0, 1.0);
+}
+
+// How much cloud there is above the share h of its height, for each metre of it: the integral of cloud_profile from h to
+// 1.
+fn cloud_above(h: f32) -> f32 {
+    let rest = 1.0 - h;
+    switch clouds.shape {
+        case CLOUD_SHEET: { return rest; }
+        case CLOUD_DOME: { return rest * rest * (2.0 + h) / 3.0; }
+        case CLOUD_ROLLS: { return rest * rest * (4.0 + h * (3.0 + h * (2.0 + h))) / 5.0; }
+        case CLOUD_WISP: { return rest * rest * (2.0 + 4.0 * h) / 3.0; }
+        default: {
+            if h <= 0.6 {
+                return 0.65 - 0.5 * h;
+            }
+            if h >= 0.8 {
+                return rest;
+            }
+            let s = 5.0 * h - 3.0;
+            return (7.0 + s * (-2.0 + s * s * (s - 2.0))) / 20.0;
+        }
+    }
+}
+
+// How much of the sun's direct light comes to a place through the clouds: badal's formula (its architecture/math.md,
+// "Clouds as Bodies"), which a game works out as well (badal_cloud_layer_optical_depth). Of the ground under a cover c
+// the share c lies under cloud; c is read where the ray passes the middle of the cloud above the place.
+fn sun_through_clouds(place: vec3<f32>) -> f32 {
+    if clouds.extinction <= 0.0 {
+        return 1.0;
+    }
+    if clouds.to_sun.y <= 0.0 {
+        return 0.0;
+    }
+    if place.y >= clouds.top {
+        return 1.0;
+    }
+    let bottom = max(place.y, clouds.base);
+    let up = 0.5 * (bottom + clouds.top) - place.y;
+    let aside = clamp(up * clouds.to_sun.xz / clouds.to_sun.y, vec2<f32>(-1e6), vec2<f32>(1e6));
+    let tall = clouds.top - clouds.base;
+    let depth = clouds.extinction * tall * cloud_above((bottom - clouds.base) / tall) / clouds.to_sun.y;
+    return 1.0 - cloud_cover(place.xz + aside) * (1.0 - exp(-depth));
+}
+
+// ── Ambient occlusion (soorat 2.6.0: ADR 0002 #106) ─────────────────────────
+
+// How much of the light from all sides gets to the pixel at `position`: gtao.wgsl's picture, or one white pixel when the
+// pipeline was given none.
+fn open_at(position: vec4<f32>) -> f32 {
+    return textureLoad(t_open, min(vec2<u32>(position.xy), textureDimensions(t_open) - 1u), 0).r;
+}
+
 // ── Lighting ────────────────────────────────────────────────────────────────
 
 fn compute_light_contribution(
@@ -518,6 +607,66 @@ fn compute_light_contribution(
     return (diffuse + specular) * radiance * n_dot_l;
 }
 
+// What a surface is where light meets it: the unit vectors away from it and to the eye, their cosine, and its looks.
+struct Surface {
+    n: vec3<f32>,
+    v: vec3<f32>,
+    n_dot_v: f32,
+    f0: vec3<f32>,
+    albedo: vec3<f32>,
+    metallic: f32,
+    roughness: f32,
+}
+
+// Where a surface is: in the world, as the first light's shadow map has it, how far from the camera (clip space's w),
+// its vertices' normal, and a normal of the plane through this pixel and the next ones.
+struct Place {
+    world_position: vec3<f32>,
+    shadow_coords: vec4<f32>,
+    depth: f32,
+    vertex_normal: vec3<f32>,
+    plane: vec3<f32>,
+}
+
+// The light of all lamps, each less its shadow.
+fn lamp_light(at: Place, s: Surface) -> vec3<f32> {
+    var direct = vec3<f32>(0.0);
+    let light_count = u32(light_array.light_count.x);
+    for (var i = 0u; i < light_count && i < MAX_LIGHTS; i++) {
+        var contribution = compute_light_contribution(
+            light_array.lights[i],
+            at.world_position,
+            s.n, s.v, s.f0, s.albedo,
+            s.metallic, s.roughness, s.n_dot_v,
+        );
+        // A light with a tile of the shadow atlas has its shadow there. Without one the first light, when it is a
+        // directional one, is what the shadow map is for.
+        if light_array.lights[i].spot_params.z > 0.0 {
+            if any(contribution != vec3<f32>(0.0)) {
+                contribution *= own_shadow(light_array.lights[i], at.world_position, at.vertex_normal, at.plane);
+            }
+        } else if i == 0u && light_array.lights[0].position_type.w == LIGHT_DIRECTIONAL {
+            contribution *= first_shadow(at.shadow_coords, at.world_position, at.depth, at.vertex_normal, at.plane);
+        }
+        // The first light, when it is a directional one, is the sun that clouds stand before.
+        if i == 0u && light_array.lights[0].position_type.w == LIGHT_DIRECTIONAL {
+            contribution *= sun_through_clouds(at.world_position);
+        }
+        direct += contribution;
+    }
+    return direct;
+}
+
+// The light from all sides, with the irradiance, the prefiltered light and the split sum's two numbers already read, and
+// how much of it gets there.
+fn sky_light(s: Surface, irradiance: vec3<f32>, prefiltered: vec3<f32>, brdf: vec2<f32>, open: f32) -> vec3<f32> {
+    let k_s_ambient = fresnel_schlick_roughness(s.f0, s.n_dot_v, s.roughness);
+    let k_d_ambient = (vec3<f32>(1.0) - k_s_ambient) * (1.0 - s.metallic);
+    let diffuse_ibl = k_d_ambient * s.albedo * irradiance;
+    let specular_ibl = prefiltered * (k_s_ambient * brdf.x + brdf.y);
+    return (diffuse_ibl + specular_ibl) * light_array.ambient.a * open;
+}
+
 // ── Normal picture ──────────────────────────────────────────────────────────
 
 // The unit normal ng turned as the normal picture says (texel, 0 to 1 a channel; glTF 2.0 §3.9.3: x along u, y the way
@@ -532,8 +681,27 @@ fn turned(
     dux: vec2<f32>,
     duy: vec2<f32>,
 ) -> vec3<f32> {
+    if material.normal_scale == 0.0 {
+        return ng;
+    }
+    var arrow = texel * 2.0 - 1.0;
+    if material.normal_parts == NORMAL_XY {
+        arrow.z = sqrt(max(1.0 - dot(arrow.xy, arrow.xy), 0.0));
+    }
+    return leaning(ng, arrow * vec3<f32>(material.normal_scale, material.normal_scale, 1.0), dpx, dpy, dux, duy);
+}
+
+// The unit normal ng turned by m, which is x along u, y the way v shrinks and z along ng, as turned has it.
+fn leaning(
+    ng: vec3<f32>,
+    m: vec3<f32>,
+    dpx: vec3<f32>,
+    dpy: vec3<f32>,
+    dux: vec2<f32>,
+    duy: vec2<f32>,
+) -> vec3<f32> {
     let det = dux.x * duy.y - duy.x * dux.y;
-    if material.normal_scale == 0.0 || det == 0.0 {
+    if det == 0.0 {
         return ng;
     }
     let along = sign(det) * (dpx * duy.y - dpy * dux.y);
@@ -548,11 +716,6 @@ fn turned(
     if dot(b, up) < 0.0 {
         b = -b;
     }
-    var arrow = texel * 2.0 - 1.0;
-    if material.normal_parts == NORMAL_XY {
-        arrow.z = sqrt(max(1.0 - dot(arrow.xy, arrow.xy), 0.0));
-    }
-    let m = arrow * vec3<f32>(material.normal_scale, material.normal_scale, 1.0);
     return normalize(t * m.x + b * m.y + ng * m.z);
 }
 
@@ -584,49 +747,30 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0)
     let n_dot_v = max(dot(n, v), 0.001);
 
     let f0 = mix(vec3<f32>(0.04), albedo, metallic);
+    let surface = Surface(n, v, n_dot_v, f0, albedo, metallic, roughness);
 
     // Image-based light from all sides, less what the occlusion picture says doesn't get there.
     let irradiance = textureSample(t_irradiance, s_irradiance, n).rgb;
-    let k_s_ambient = fresnel_schlick_roughness(f0, n_dot_v, roughness);
-    let k_d_ambient = (vec3<f32>(1.0) - k_s_ambient) * (1.0 - metallic);
-    let diffuse_ibl = k_d_ambient * albedo * irradiance;
     let r = reflect(-v, n);
     let max_mip = 4.0;
     let prefiltered = textureSampleLevel(t_prefiltered, s_prefiltered, r, roughness * max_mip).rgb;
     let brdf = textureSample(t_brdf_lut, s_brdf_lut, vec2<f32>(n_dot_v, roughness)).rg;
-    let specular_ibl = prefiltered * (k_s_ambient * brdf.x + brdf.y);
-    let open = 1.0 + material.occlusion_strength * (occlusion_texel.r - 1.0);
-    let ambient_ibl = (diffuse_ibl + specular_ibl) * light_array.ambient.a * open;
+    // That picture is of what is solid: what one sees through would get the shade of what is behind it.
+    let solid = material.alpha_mode == ALPHA_OPAQUE || material.alpha_mode == ALPHA_MASK;
+    let open = (1.0 + material.occlusion_strength * (occlusion_texel.r - 1.0))
+        * select(1.0, open_at(in.clip_position), solid);
+    let ambient_ibl = sky_light(surface, irradiance, prefiltered, brdf, open);
 
     var alpha = base_color.a;
     if material.alpha_mode == ALPHA_MASK && alpha < material.alpha_cutoff {
         discard;
     }
-    if material.alpha_mode == ALPHA_OPAQUE || material.alpha_mode == ALPHA_MASK {
+    if solid {
         alpha = 1.0;
     }
 
-    var direct = vec3<f32>(0.0);
-    let light_count = u32(light_array.light_count.x);
-    for (var i = 0u; i < light_count && i < MAX_LIGHTS; i++) {
-        var contribution = compute_light_contribution(
-            light_array.lights[i],
-            in.world_position,
-            n, v, f0, albedo,
-            metallic, roughness, n_dot_v,
-        );
-        // A light with a tile of the shadow atlas has its shadow there. Without one the first light, when it is a
-        // directional one, is what the shadow map is for.
-        if light_array.lights[i].spot_params.z > 0.0 {
-            if any(contribution != vec3<f32>(0.0)) {
-                contribution *= own_shadow(light_array.lights[i], in.world_position, in.world_normal, plane);
-            }
-        } else if i == 0u && light_array.lights[0].position_type.w == LIGHT_DIRECTIONAL {
-            contribution *= first_shadow(in.shadow_coords, in.world_position, 1.0 / in.clip_position.w,
-                in.world_normal, plane);
-        }
-        direct += contribution;
-    }
+    let place = Place(in.world_position, in.shadow_coords, 1.0 / in.clip_position.w, in.world_normal, plane);
+    let direct = lamp_light(place, surface);
 
     let emissive = material.emissive_factor * emissive_texel.rgb;
 

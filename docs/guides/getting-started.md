@@ -24,8 +24,8 @@ optional libraries warn about their static data. The GPU programs need mabda's c
 
 - `src/`: the library, one module per file; `cyrius.cyml`'s `[lib]` lists the core, and each `[lib.<profile>]` a
   profile. A module that needs an optional dependency includes it itself and lives outside `[lib]`.
-- `shaders/`: the WGSL, embedded by `[embed]`: 1.2.0's verbatim but for soorat's own `model.wgsl`, the colour grading in
-  `postprocess.wgsl` and two lines of `pbr.wgsl` and `pbr_skinned.wgsl` (ADR 0002 #90–#92).
+- `shaders/`: the WGSL, embedded by `[embed]`: 1.2.0's, with the changes that ADR 0002 names, and soorat's own, from
+  `model.wgsl` (2.1.2) to `clouds.wgsl` (2.6.0). The [overview](../architecture/overview.md) says which are which.
 - `tests/`: `*.tcyr` (run by `cyrius test`), `*.bcyr` (benchmarks, `cyrius bench`), `*.fcyr` (fuzz harnesses,
   `cyrius fuzz`), `gpu_*.cyr` (device programs),
   `golden/` (the correctness corpus) and the generated class G ranges (`*_cases.cyr`).

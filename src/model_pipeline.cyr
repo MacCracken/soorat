@@ -111,6 +111,80 @@ fn SrMesh_new_skinned(ctx, vertices, vertex_count, indices, index_count): i64 {
     return _sr_mesh_new(ctx, vertices, vertex_count, sizeof(SrSkinnedVertex3D), indices, index_count);
 }
 
+# ── Clouds before the sun (2.6.0; ADR 0002 #109) ─────────────────────────────────────
+#
+# What the model and the hair pipeline take the clouds' shadow from, as SrShadowSources for the others: a buffer that
+# says that there are none, a sampler for the picture that stands for their map then, and the SrClouds (src/clouds.cyr),
+# or 0. An SrClouds begins with its uniform buffer and its cover map, which is all that is read of it here.
+struct SrCloudSource { none_buffer; none_sampler; clouds; }
+
+# Adds the clouds' entries to the bind group layout descriptor l from binding b on: their uniforms, their map and its
+# sampler.
+fn _sr_cl_layout(l, b) {
+    gpu_bgl_uniform(l, b, GPU_STAGE_FRAGMENT, 0, sizeof(SrCloudUniforms));
+    gpu_bgl_texture(l, b + 1, GPU_STAGE_FRAGMENT, GPU_SAMPLE_FLOAT, GPU_VIEW_2D, 0);
+    gpu_bgl_sampler(l, b + 2, GPU_STAGE_FRAGMENT, GPU_SAMPLER_FILTERING);
+    return l;
+}
+
+# Makes what the three words at at hold of their own, with no clouds: 1, or 0.
+fn _sr_cl_new(ctx, at): i64 {
+    var u: u8[96];
+    memset(&u, 0, 96);
+    store64(at, _sr_uniform_buffer(ctx, &u, 96));
+    store64(at + 8, sr_create_default_sampler(ctx));
+    return load64(at) != 0 && load64(at + 8) != 0;
+}
+
+# Releases that.
+fn _sr_cl_drop(ctx, at) {
+    if (load64(at) != 0) { gpu_buffer_release(ctx, load64(at)); }
+    if (load64(at + 8) != 0) { gpu_sampler_object_release(ctx, load64(at + 8)); }
+    return 0;
+}
+
+# Adds the entries of _sr_cl_layout to the bind group descriptor g from binding b on, for the three words at at; white
+# is a picture for where there is no map.
+fn _sr_cl_entries(g, b, at, white) {
+    var c = load64(at + 16);
+    if (c == 0) {
+        gpu_bg_buffer(g, b, load64(at), 0, 0);
+        gpu_bg_texture(g, b + 1, white);
+        gpu_bg_sampler(g, b + 2, load64(at + 8));
+        return g;
+    }
+    var cover = load64(c + 8);
+    gpu_bg_buffer(g, b, load64(c), 0, 0);
+    gpu_bg_texture(g, b + 1, load64(cover));
+    gpu_bg_sampler(g, b + 2, load64(cover + 8));
+    return g;
+}
+
+# Has the pipeline p take the shadow of the clouds c, or of none when it is 0: the three words at at say so, and
+# group_fn(ctx, p) makes its group 0 from them, which takes the place of the one at group. 0, or SR_ERR_OTHER with p as
+# it was.
+fn _sr_cl_use(ctx, p, at, c, group, group_fn): i64 {
+    var was = load64(at + 16);
+    store64(at + 16, c);
+    var bg = fncall2(group_fn, ctx, p);
+    if (bg == 0) {
+        store64(at + 16, was);
+        return SR_ERR_OTHER;
+    }
+    gpu_bind_group_release(ctx, load64(group));
+    store64(group, bg);
+    return 0;
+}
+
+# Has p's surfaces, those of src/ground.cyr and src/decal.cyr among them, lie in the shadow of the clouds c (an
+# SrClouds, src/clouds.cyr), or of none when c is 0, as ever: the first light, when it is a directional one, is the sun
+# that they stand before. What SrClouds_update says counts for every draw after it, without another call of this. 0, or
+# SR_ERR_OTHER with p as it was. Cyrius only (2.6.0; ADR 0002 #109).
+fn SrModelPipeline_update_clouds(p, ctx, c): i64 {
+    var group = p + offsetof(SrModelPipeline, uniform_bind_group);
+    return _sr_cl_use(ctx, p, p + offsetof(SrModelPipeline, clouds), c, group, &_sr_mo_group);
+}
+
 # ── the pipeline ─────────────────────────────────────────────────────────────────────
 
 # One draw: mesh (an SrMesh: SrMesh_new's when figure is −1, SrMesh_new_skinned's otherwise), material (an
@@ -124,17 +198,18 @@ struct SrModelDraw { mesh; material; slot; figure; }
 # the depth buffer to 1 first, 1 keeps it.
 struct SrModelPassParams { color_view; depth; shadow_bind_group; ibl_bind_group; clear_color; load_depth; }
 
-# The pipelines (colour: 8, by bent + 2 · two-sided + 4 · mirrored; shadow: 12, by bent + 2 · side + 6 · cut out, side 0
-# one-sided, 1 two-sided, 2 one-sided and mirrored), the bind group layouts, the uniform buffers, group 0's bind groups
-# for the colour and the shadow passes, the white picture, the pass descriptor, and which slots mirror (a byte each: the
-# cameras', the casters', the figures'); then what it takes shadows from (src/mesh_pipeline.cyr), and the format and
-# the samples of its colour target.
+# The pipelines (colour: 8, by bent + 2 · two-sided + 4 · mirrored; shadow: 12, by bent + 2 · side + 6 · cut out,
+# side 0 one-sided, 1 two-sided, 2 one-sided and mirrored), the bind group layouts, the uniform buffers, group 0's bind
+# groups for the colour and the shadow passes, the white picture, the pass descriptor, and which slots mirror (a byte
+# each: the cameras', the casters', the figures'); then what it takes shadows from (src/mesh_pipeline.cyr), the format
+# and the samples of its colour target, its ambient occlusion (0: none), and the clouds before its sun.
 struct SrModelPipeline {
     color_0; color_1; color_2; color_3; color_4; color_5; color_6; color_7;
     cast_0; cast_1; cast_2; cast_3; cast_4; cast_5; cast_6; cast_7; cast_8; cast_9; cast_10; cast_11;
     uniform_layout; material_layout; shadow_layout; ibl_layout; caster_layout;
     camera_buffer; light_buffer; shadow_buffer; figure_buffer; caster_buffer;
     uniform_bind_group; caster_bind_group; white; pass_desc; mirrors; sources: SrShadowSources; format; samples;
+    occlusion; clouds: SrCloudSource;
 }
 
 # A figure's slot: SrJointUniforms' 8,208 bytes, up to the next multiple of 256.
@@ -167,6 +242,7 @@ fn SrModelPipeline_drop(ctx, p) {
     }
     gpu_pass_desc_free(load64(p + offsetof(SrModelPipeline, pass_desc)));
     _sr_src_drop(ctx, p + offsetof(SrModelPipeline, sources));
+    _sr_cl_drop(ctx, p + offsetof(SrModelPipeline, clouds));
     fl_free(load64(p + offsetof(SrModelPipeline, mirrors)));
     fl_free(p);
     return 0;
@@ -189,6 +265,8 @@ fn _sr_mo_layouts(ctx, p): i64 {
         gpu_bgl_uniform(l[0], 2, vf, 0, 0);                             # shadow pass
         gpu_bgl_uniform(l[0], 3, GPU_STAGE_VERTEX, 1, 8208);            # joints: a figure's slot
         _sr_src_layout(l[0], 4);
+        gpu_bgl_texture(l[0], 11, GPU_STAGE_FRAGMENT, GPU_SAMPLE_FLOAT, GPU_VIEW_2D, 0);    # the ambient occlusion
+        _sr_cl_layout(l[0], 12);
         gpu_bgl_uniform(l[1], 0, GPU_STAGE_FRAGMENT, 0, 64);
         i = 0;
         while (i < 5) {
@@ -308,6 +386,10 @@ fn _sr_mo_uniforms(ctx, p): i64 {
         i = i + 1;
     }
     if (_sr_src_new(ctx, p + offsetof(SrModelPipeline, sources)) == 0) { return 0; }
+    var t, w = SrTexture_white_pixel(ctx);
+    if (is_ok(t) != 1) { return 0; }
+    store64(p + offsetof(SrModelPipeline, white), w);
+    if (_sr_cl_new(ctx, p + offsetof(SrModelPipeline, clouds)) == 0) { return 0; }
     store64(p + offsetof(SrModelPipeline, uniform_bind_group), _sr_mo_group(ctx, p));
     var c = gpu_bind_group_new(load64(p + offsetof(SrModelPipeline, caster_layout)));
     if (c == 0) { return 0; }
@@ -318,8 +400,6 @@ fn _sr_mo_uniforms(ctx, p): i64 {
     var mir = fl_alloc(3 * SR_DRAW_SLOTS);
     if (mir != 0) { memset(mir, 0, 3 * SR_DRAW_SLOTS); }
     store64(p + offsetof(SrModelPipeline, mirrors), mir);
-    var t, w = SrTexture_white_pixel(ctx);
-    if (is_ok(t) == 1) { store64(p + offsetof(SrModelPipeline, white), w); }
     i = offsetof(SrModelPipeline, uniform_bind_group);
     while (i <= offsetof(SrModelPipeline, mirrors)) {
         if (load64(p + i) == 0) { return 0; }
@@ -330,6 +410,8 @@ fn _sr_mo_uniforms(ctx, p): i64 {
 
 # p's group 0 for the colour pass, of its uniform buffers and what it takes shadows from, or 0.
 fn _sr_mo_group(ctx, p): i64 {
+    var white = load64(p + offsetof(SrModelPipeline, white));
+    if (white != 0) { white = load64(white); }                         # without one mabda refuses, and says why
     var at = p + offsetof(SrModelPipeline, camera_buffer);
     var g = gpu_bind_group_new(load64(p + offsetof(SrModelPipeline, uniform_layout)));
     if (g == 0) { return 0; }
@@ -337,6 +419,10 @@ fn _sr_mo_group(ctx, p): i64 {
     gpu_bg_buffer(g, 1, load64(at + 8), 0, 0);
     gpu_bg_buffer(g, 2, load64(at + 16), 0, 0);
     gpu_bg_buffer(g, 3, load64(at + 24), 0, 8208);
+    var open = load64(p + offsetof(SrModelPipeline, occlusion));
+    if (open == 0) { open = white; }
+    gpu_bg_texture(g, 11, open);
+    _sr_cl_entries(g, 12, p + offsetof(SrModelPipeline, clouds), white);
     return _sr_group_create(ctx, _sr_src_entries(g, 4, p + offsetof(SrModelPipeline, sources)));
 }
 
@@ -470,15 +556,22 @@ fn SrModelPipeline_update_caster_at(p, ctx, slot, uniforms): i64 {
     return _sr_mo_note(p, 1, slot, _sr_mo_mirrors(uniforms + 64), rc);
 }
 
+# How many bytes of joints (an SrJointUniforms) its count says are to be written, or -1 for a count out of range.
+#must_use
+fn _sr_mo_joint_bytes(joints): i64 {
+    var c: f64 = f32_to(load32(joints));
+    var top: f64 = 128.0;                                              # SR_MAX_JOINTS
+    var zero: f64 = 0.0;
+    if ((c >= zero) == false || c > top) { return 0 - 1; }
+    return 16 + f64_to(c) * 64;
+}
+
 # Writes figure figure's joints (an SrJointUniforms: SrJointUniforms_set_joints on what
 # SrSkeleton_compute_joint_matrices or its _above gives), as many as its count says, for both passes: 0, or SR_ERR_OTHER
 # for a figure or a count out of range or a refused write. Whether the figure is mirrored is its first joint's to say.
 fn SrModelPipeline_update_figure_at(p, ctx, figure, joints): i64 {
-    var c: f64 = f32_to(load32(joints));
-    var top: f64 = 128.0;                                              # SR_MAX_JOINTS
-    var zero: f64 = 0.0;
-    if ((c >= zero) == false || c > top) { return SR_ERR_OTHER; }
-    var n = 16 + f64_to(c) * 64;
+    var n = _sr_mo_joint_bytes(joints);
+    if (n < 0) { return SR_ERR_OTHER; }
     var rc = _sr_mo_write(p, ctx, offsetof(SrModelPipeline, figure_buffer), figure, SR_FIGURE_SLOT_STRIDE, joints, n);
     var mir = 0;
     if (n > 16) { mir = _sr_mo_mirrors(joints + 16); }
@@ -510,6 +603,25 @@ fn SrModelPipeline_update_cascades(p, ctx, c): i64 {
 fn SrModelPipeline_update_atlas(p, ctx, a): i64 {
     var group = p + offsetof(SrModelPipeline, uniform_bind_group);
     return _sr_src_atlas(ctx, p, p + offsetof(SrModelPipeline, sources), group, &_sr_mo_group, a);
+}
+
+# Has p's surfaces take the ambient occlusion in target (a picture of theirs' size whose red says how much of the light
+# from all sides gets to each pixel: SrGtao_output, src/gtao.cyr), or none when it is 0, as ever: it darkens the
+# image-based light of what isn't blended, as the material's own occlusion does, and no lamp's. It is read by pixel, so
+# it has to be as large as the target drawn into; once given, what is drawn into it counts for every draw after that.
+# Before target is released, as SrGtao_resize does, p takes another one or none before anything else is asked of it: its
+# bind groups name target. 0, or SR_ERR_OTHER with p as it was. Cyrius only (2.6.0; ADR 0002 #106).
+fn SrModelPipeline_update_occlusion(p, ctx, target): i64 {
+    var was = load64(p + offsetof(SrModelPipeline, occlusion));
+    store64(p + offsetof(SrModelPipeline, occlusion), target);
+    var bg = _sr_mo_group(ctx, p);
+    if (bg == 0) {
+        store64(p + offsetof(SrModelPipeline, occlusion), was);
+        return SR_ERR_OTHER;
+    }
+    gpu_bind_group_release(ctx, load64(p + offsetof(SrModelPipeline, uniform_bind_group)));
+    store64(p + offsetof(SrModelPipeline, uniform_bind_group), bg);
+    return 0;
 }
 
 # ── drawing ──────────────────────────────────────────────────────────────────────────

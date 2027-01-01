@@ -18,18 +18,6 @@ Fixes, and no new functions, unless the maintainer decides otherwise (2.4.3 has 
       [threat model](threat-model.md), 2.4.2). It is cyrius' `_f64p_exact` that takes 40 µs for each, so the repair is a
       faster one there.
 
-## 2.6.0 — Skies, and pictures that hold still
-
-*Done when* a kiran level has a sky behind it, and a slow walk past a fence, leaves and hair shows no crawling edges
-with one sample in each pixel.
-
-- [ ] **A sky behind everything**: the environment that surfaces mirror, drawn where nothing else is. Nothing draws it
-      today; kiran's roadmap has "a sky that is more than a colour".
-- [ ] **Temporal anti-aliasing**: a jittered camera, motion vectors (also of meshes that bones bend, and of hair), and
-      a history that is let go where it no longer fits. It takes the grain from thin hair, too.
-- [ ] **GTAO** in place of the SSAO by samples in a half sphere, which is noisy for what it costs. SSAO's hash by a
-      sine, which bands on some cards, goes with it.
-
 ## 2.7.0 — Large levels
 
 *Done when* a level of 10,000 meshes with 100 in view costs little more than 100 do.
@@ -39,12 +27,17 @@ with one sample in each pixel.
 - [ ] **More than 64 slots** of cameras and models in a pass, which indirect draws need anyway.
 - [ ] **Blended surfaces without sorting** (weighted), for smoke, leaves and glass that no order gets right.
 - [ ] **One source for the surface shaders**: `pbr.wgsl`, `model.wgsl` and `hair.wgsl` share their lights and shadows as
-      copies that `gen_layout.py` compares. `pbr_skinned.wgsl`, which no pipeline has, goes then.
+      copies that `gen_layout.py` compares. Since 2.6.0 two texts can be one module (`_sr_module_of_two`), which is the
+      way to it. `pbr_skinned.wgsl`, which no pipeline has, goes then.
+- [ ] **Places from the camera** and not from the world's middle, for the models' corners: a kilometre out, with a near plane
+      at 0.1 metres, a depth is off by 5 centimetres at 40 metres, and decals on walls and shadows feel it.
+- [ ] **Room for more textures**: the model, the ground and the decal shader read 16, all that every card offers. The four cascades
+      in one texture, as the atlas's tiles are, would give three back.
 - [ ] **A lost device**: say so, and make everything anew.
 - [ ] **Animations of several skins**: a clip's channels go to a file's first skin only.
-- [ ] **Ground of several materials**, mixed by a painted picture, and in parts for near and far. kiran asks for it for its
-      2.5.0 ([request](issues/2026-12-31-ground-of-several-materials.md)).
-- [ ] **Decals**: pictures on whatever is there. kiran asks for them for its 2.8.0 ([request](issues/2026-12-31-decals.md)).
+- [ ] **Ground in parts** for near and far, each with its own simpler meshes for far away: one mesh for a large level is too
+      much for near and far alike. It is what 2.6.0 left of kiran's request
+      ([archived](issues/archived/2026-12-31-ground-of-several-materials.md)).
 
 ## 2.8.0 — Data to look at
 
@@ -60,13 +53,15 @@ with one sample in each pixel.
 - [ ] **Volume rendering**: 3D textures, rays through them, and how a value becomes a colour and a density.
 - [ ] **Surfaces of one value** (marching cubes, in a compute shader).
 - [ ] **Fog that light shines through**, with the shadows of lamps in it.
-- [ ] **Clouds with depth**, seen from the ground, with shadows on the land. kiran asks for this part to come first
-      ([request](issues/2026-12-31-clouds-with-depth.md)).
+- [ ] **Clouds to fly through**: finer near by, and more than one layer in one pass. Those seen from the ground are in
+      2.6.0.
 
 ## 3.0.0 — Changed signatures
 
 - [ ] **f32 results as `f32`** (ledger L8): the language returns them since cyrius 6.7.23; soorat's functions return the
       bits in an i64.
+- [ ] **SSAO goes** (`SrSsaoPipeline`, `SrSsaoUniforms`), with its hash by a sine, which bands on some cards: `SrGtao` is
+      nearer to what is right since 2.6.0, and quicker where it looks from one pixel of four.
 - [ ] **selah's public raw-RGBA encoder** (ledger L9; `selah_encode_rgba`, selah 1.1.0) in place of the vendored copies
       in `src/selah_enc.cyr`: every consumer of the `gpu` profile then has to declare selah.
 
@@ -89,6 +84,10 @@ No release has them until a consumer wants one:
   shaders move to it and leave the wgpu-on-AMD route. That is soorat's part of mabda's v5.1 gate (plan §13).
 - **mabda**, smaller levels that can be bound on its native AMD backend ("native sampleable mip chains" on its roadmap):
   a KTX2 file with several levels loads there, and nothing can sample it. It counts once soorat's shaders run there.
+- **mabda**, arrays with smaller copies, copies of compressed blocks, and textures in space: soorat makes do with the six
+  faces of a cube for the first (`src/layers.cyr`), reads the files itself for the second, and takes slices for the third,
+  with two reads for one (`src/clouds.cyr`).
+- **mabda**, a part of a texture written: `SrTexture_write_rect` makes a small texture and copies it.
 - **mabda**, timestamps in a pass (L42): how long each pass takes on the card, into mabda's profiler. The device has
   them, but the public pass descriptor can't be told to write any.
 - **goonj and pravash**, one `logging_init` less (L20): each has a prefixed one and keeps the old name until a major
@@ -115,7 +114,7 @@ every row without it.
 ## Dependency map
 
 ```
-soorat 2.5 (Cyrius)
+soorat 2.6 (Cyrius)
   ├── the Cyrius stdlib          alloc, freelist, ganita, sakshi, …                      [core]
   ├── mabda 4.5.4                GPU layer (wgpu-native; native AMD / NVIDIA)             [gpu]
   ├── chitra 1.4.2               image decode (PNG, JPEG, BMP, GIF)                       [gpu]

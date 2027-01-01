@@ -20,6 +20,9 @@ var PC_SIDE = 8192;                                      # the longest side a te
 var PC_REFUSE_MAKE = 0;                                  # 1: no texture is made
 var PC_REFUSE_WRITE = 0 - 1;                             # the write refused, counted from 0
 var PC_BAD = 0;                                          # what mabda asked that makes no sense
+var PC_REFUSE_VIEW = 0;                                  # 1: no view is made
+var PC_LAYER = 0;                                        # the layer written last
+var PC_COPIES = 0;                                       # copies made since pc_open
 var PC_SEE = 0;                                          # fn(texture, level, bytes, n): sees each level written, or 0
 var PC_UNIFORMS: u8[64];                                 # the first 64 bytes of the buffer written last
 
@@ -50,7 +53,22 @@ fn _pc_texture_one(ctx, w, h, fmt): i64 { return _pc_texture(ctx, w, h, fmt, 1);
 
 # An array or a cube: mabda loads files of both, and only soorat refuses them.
 fn _pc_texture_array(ctx, w, h, fmt, layers): i64 { return _pc_texture(ctx, w, h, fmt, 1); }
-fn _pc_texture_cube(ctx, size, fmt, levels): i64 { return _pc_texture(ctx, size, size, fmt, 1); }
+fn _pc_texture_cube(ctx, size, fmt, levels): i64 { return _pc_texture(ctx, size, size, fmt, levels); }
+
+# A view of a texture, which counts as one.
+fn _pc_view(ctx, t, request): i64 {
+    if (PC_REFUSE_VIEW == 1) { return 0; }
+    return _pc_texture(ctx, load64(t), load64(t + 8), load64(t + 16), load64(t + 24));
+}
+
+# A copy of a part of a texture into another: counted, and checked as the card would.
+fn _pc_copy(ctx, cr): i64 {
+    var to = load64(cr + 24);
+    if (load64(cr + 32) + load64(cr + 48) > load64(to)) { PC_BAD = PC_BAD + 1; }
+    if (load64(cr + 40) + load64(cr + 56) > load64(to + 8)) { PC_BAD = PC_BAD + 1; }
+    PC_COPIES = PC_COPIES + 1;
+    return 0;
+}
 
 # Writes level level of t: refused as the card would, and when its turn comes.
 fn _pc_write(ctx, t, level, src, n): i64 {
@@ -68,7 +86,13 @@ fn _pc_write(ctx, t, level, src, n): i64 {
 fn _pc_write_one(ctx, t, src, n): i64 { return _pc_write(ctx, t, 0, src, n); }
 
 # The same of a layer or a face.
-fn _pc_write_layer(ctx, t, layer, level, src, n): i64 { return _pc_write(ctx, t, level, src, n); }
+fn _pc_write_layer(ctx, t, layer, level, src, n): i64 {
+    PC_LAYER = layer;
+    return _pc_write(ctx, t, level, src, n);
+}
+
+# The smaller copies of all layers.
+fn _pc_mipmaps(ctx, t): i64 { return 0; }
 
 # Gives the texture t back: it has no levels from then on, so a write or a second release shows.
 fn _pc_release(ctx, t): i64 {
@@ -126,6 +150,10 @@ fn pc_open(): i64 {
     backend_set_slot(&_PC_BE, BACKEND_SLOT_TEXTURE_CREATE_2D_ARRAY, &_pc_texture_array);
     backend_set_slot(&_PC_BE, BACKEND_SLOT_TEXTURE_CREATE_CUBE, &_pc_texture_cube);
     backend_set_slot(&_PC_BE, BACKEND_SLOT_TEXTURE_WRITE_LAYER_LEVEL, &_pc_write_layer);
+    backend_set_slot(&_PC_BE, BACKEND_SLOT_TEXTURE_GENERATE_MIPMAPS, &_pc_mipmaps);
+    backend_set_slot(&_PC_BE, BACKEND_SLOT_TEXTURE_VIEW_CREATE, &_pc_view);
+    backend_set_slot(&_PC_BE, BACKEND_SLOT_TEXTURE_VIEW_RELEASE, &_pc_release);
+    backend_set_slot(&_PC_BE, BACKEND_SLOT_TEXTURE_COPY, &_pc_copy);
     backend_set_slot(&_PC_BE, BACKEND_SLOT_TEXTURE_WRITE, &_pc_write_one);
     backend_set_slot(&_PC_BE, BACKEND_SLOT_TEXTURE_WRITE_LEVEL, &_pc_write);
     backend_set_slot(&_PC_BE, BACKEND_SLOT_TEXTURE_RELEASE, &_pc_release);
@@ -145,6 +173,8 @@ fn pc_open(): i64 {
     PC_WRITES = 0;
     PC_SIDE = 8192;
     PC_REFUSE_MAKE = 0;
+    PC_REFUSE_VIEW = 0;
+    PC_COPIES = 0;
     PC_REFUSE_WRITE = 0 - 1;
     PC_BAD = 0;
     PC_SEE = 0;

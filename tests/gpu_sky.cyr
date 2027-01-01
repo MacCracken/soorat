@@ -1,0 +1,288 @@
+# gpu_sky.cyr — the sky (src/sky.cyr, shaders/sky.wgsl; 2.6.0, ADR 0002 #104) on a real device (scripts/gpu_test.sh
+# sky), on mabda's @public API, with mabda's error channel clear after each check.
+#
+# **Class G (ADR 0003 #7).** The environment's colour is the direction itself, so each pixel says which way the sky was
+# looked up. What is expected comes from the camera's place, axes and angle of view in f64 (tests/sky_scene.cyr), not
+# from its matrix: within 2^-9 for an environment of 64 × 64 (a texel's middle is exact, and between two of them the
+# direction bends by less than 1/64² of it, twice that with the rounding to f16). Where something solid is, whatever
+# its depth, the sky isn't.
+
+include "tests/lib.cyr"
+include "src/compute.cyr"
+include "src/texture.cyr"
+include "src/sprite_pipeline.cyr"
+include "src/mesh_pipeline.cyr"
+include "src/shadow.cyr"
+include "src/environment.cyr"
+include "src/hdr.cyr"
+include "src/sky.cyr"
+include "tests/shadow_scene.cyr"
+include "tests/sky_scene.cyr"
+
+const _SK_W = 48;
+const _SK_H = 30;
+var _sk_ctx = 0;
+var _sk_p = 0;
+var _sk_rt = 0;
+var _sk_depth = 0;
+var _sk_img = 0;
+var _sk_near: f64 = 0.001953125;                          # 2^-9
+
+# Draws the sky with the matrix m, the light (r, g, b) (f32 bits) and the level, over the target cleared to (¼, ¼, ¼,
+# 1) and depth 1, and reads it: 0, or an error.
+fn sk_shot(m, r, g, b, level): i64 {
+    var clear: u8[16];
+    store32(&clear, 0x3E800000);
+    store32(&clear + 4, 0x3E800000);
+    store32(&clear + 8, 0x3E800000);
+    store32(&clear + 12, 0x3F800000);
+    var light: u8[12];
+    store32(&light, r);
+    store32(&light + 4, g);
+    store32(&light + 8, b);
+    var rc = SrSkyPipeline_update(_sk_p, _sk_ctx, m, &light, level);
+    if (rc != 0) { return rc; }
+    var pd = gpu_pass_desc_new();
+    var one: f64 = 1.0;
+    var pass = _sr_pass_begin(pd, _sk_ctx, _sk_rt, &clear, load64(_sk_depth), 1, one);
+    rc = gpu_render_pass_end(_sk_ctx, pass);
+    gpu_pass_desc_free(pd);
+    if (rc != 0) { return rc; }
+    rc = SrSkyPipeline_draw(_sk_p, _sk_ctx, _sk_rt, _sk_depth);
+    if (rc != 0) { return rc; }
+    return gpu_render_target_read(_sk_ctx, _sk_rt, _sk_img, _SK_W * _SK_H * 8);
+}
+
+# How many pixels aren't the direction that the camera c has there (flat 1: everywhere the way it looks), times the
+# scale; the first few printed.
+fn sk_off(c, flat, scale: f64): i64 {
+    var bad = 0;
+    var half: f64 = 0.5;
+    var one: f64 = 1.0;
+    var i = 0;
+    while (i < _SK_W * _SK_H) {
+        var d: f64[3];
+        var x: f64 = f64_from(i % _SK_W) + half;
+        var y: f64 = f64_from(i / _SK_W) + half;
+        if (flat == 1) {
+            x = f64_from(_SK_W) * half;
+            y = f64_from(_SK_H) * half;
+        }
+        vw_ray(c, x, y, _SK_W, _SK_H, &d);
+        var k = 0;
+        while (k < 3) {
+            var want: f64 = (d[k] + one) * half * scale;
+            var near: f64 = _sk_near * scale;
+            if (vw_near(vw_texel(_sk_img, i, k), want, near) == 0) {
+                if (bad < 4) {
+                    print("    pixel ", 10);
+                    print_num(i);
+                    print(" channel ", 9);
+                    print_num(k);
+                    print(": f16 ", 6);
+                    fmt_hex(load16(_sk_img + i * 8 + k * 2));
+                    println("");
+                }
+                bad = bad + 1;
+            }
+            k = k + 1;
+        }
+        if (load16(_sk_img + i * 8 + 6) != 0x3C00) { bad = bad + 1; }
+        i = i + 1;
+    }
+    return bad;
+}
+
+# The sky as cameras of several kinds see it.
+fn sk_cameras() {
+    var c: VwCamera;
+    var m: u8[64];
+    var near: f64 = 0.125;
+    var far: f64 = 1000.0;
+    var tan: f64 = 0.6;
+    var aspect: f64 = 1.6;
+    var none: f64 = 0.0;
+    var one = 0x3F800000;
+    test_group("cyrius: class G, the sky is the environment along each pixel's ray");
+    vw_camera(&c, none, none, none, none, none, none, tan, aspect);
+    assert_eq(sk_shot(vw_matrix(&c, near, far, &m), one, one, one, 0), 0, "a camera that looks along -z");
+    assert_eq(sk_off(&c, 0, 1.0), 0, "every pixel");
+    var i = 0;
+    while (i < 12) {
+        var t: f64 = f64_from(i);
+        vw_camera(&c, none, none, none, t * 0.9 + 0.3, t * 0.23 - 1.3, t * 0.7, tan, aspect);
+        assert_eq(sk_shot(vw_matrix(&c, near, far, &m), one, one, one, 0), 0, "one of twelve that look all around");
+        assert_eq(sk_off(&c, 0, 1.0), 0, "every pixel");
+        i = i + 1;
+    }
+    test_group("cyrius: class G, the sky is infinitely far away");
+    vw_camera(&c, 400.0, 0.0 - 90.0, 77.0, 0.8, 0.4, 0.2, tan, aspect);
+    assert_eq(sk_shot(vw_matrix(&c, near, 50.0, &m), one, one, one, 0), 0, "a camera far from the middle");
+    assert_eq(sk_off(&c, 0, 1.0), 0, "every pixel, as if it stood there");
+    test_group("cyrius: class G, a camera without perspective sees one place of the sky");
+    assert_eq(sk_shot(vw_flat_matrix(&c, near, far, &m), one, one, one, 0), 0, "drawn");
+    assert_eq(sk_off(&c, 1, 1.0), 0, "the way it looks, in every pixel");
+    test_group("cyrius: class G, a mirrored camera");
+    vw_matrix(&c, near, far, &m);
+    i = 0;
+    while (i < 4) {
+        store32(&m + i * 16, load32(&m + i * 16) ^ 0x80000000);
+        i = i + 1;
+    }
+    assert_eq(sk_shot(&m, one, one, one, 0), 0, "drawn");
+    i = 0;
+    while (i < 3) {
+        vw_set(&c, 3 + i, 0.0 - vw_f(&c, 3 + i));
+        i = i + 1;
+    }
+    assert_eq(sk_off(&c, 0, 1.0), 0, "left and right change places");
+    assert_eq(gs_clean(), 1, "no error");
+    return 0;
+}
+
+# How bright it is, and how sharp.
+fn sk_light(a) {
+    var c: VwCamera;
+    var m: u8[64];
+    var tan: f64 = 0.6;
+    var aspect: f64 = 1.6;
+    vw_camera(&c, 0.0, 0.0, 0.0, 0.5, 0.2, 0.0, tan, aspect);
+    vw_matrix(&c, 0.125, 100.0, &m);
+    test_group("cyrius: class G, its light");
+    assert_eq(sk_shot(&m, 0x40800000, 0x40800000, 0x40800000, 0), 0, "four times as bright");
+    assert_eq(sk_off(&c, 0, 4.0), 0, "every pixel");
+    assert_eq(sk_shot(&m, 0x3F800000, 0, 0x40000000, 0), 0, "each channel has its own");
+    var bad = 0;
+    var i = 0;
+    while (i < _SK_W * _SK_H) {
+        var d: f64[3];
+        vw_ray(&c, f64_from(i % _SK_W) + 0.5, f64_from(i / _SK_W) + 0.5, _SK_W, _SK_H, &d);
+        if (vw_near(vw_texel(_sk_img, i, 0), (d[0] + 1.0) * 0.5, _sk_near) == 0) { bad = bad + 1; }
+        if (load16(_sk_img + i * 8 + 2) != 0) { bad = bad + 1; }
+        if (vw_near(vw_texel(_sk_img, i, 2), d[2] + 1.0, _sk_near * 2.0) == 0) { bad = bad + 1; }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "red as it is, no green, twice the blue");
+    test_group("cyrius: class G, its last mip level is the mean of each face");
+    vw_camera(&c, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, tan, aspect);
+    vw_matrix(&c, 0.125, 100.0, &m);
+    assert_eq(sk_shot(&m, 0x3F800000, 0x3F800000, 0x3F800000, 0x40C00000), 0, "level 6 of 64 x 64, straight at a face");
+    # Over the face -Z, d is (-u, -v, -1) / length, and the mean of 1 / length there is 0.7934: blue is (1 - 0.7934) /
+    # 2. A pixel beside the middle has a little of the next faces, which are ½ there.
+    var mid = (_SK_H / 2) * _SK_W + _SK_W / 2;
+    assert_eq(vw_near(vw_texel(_sk_img, mid, 2), 0.1033, 0.015), 1, "the mean of the way to its places");
+    assert_eq(sk_shot(&m, 0x3F800000, 0x3F800000, 0x3F800000, 0), 0, "and level 0");
+    assert_eq(vw_near(vw_texel(_sk_img, mid, 2), 0.0, 0.002), 1, "the way to its middle");
+    test_group("cyrius: brighter than an rgba16float picture can hold");
+    var e = vw_directions(_sk_ctx, 4, 15, a);
+    assert_eq(SrSkyPipeline_set_environment(_sk_p, _sk_ctx, e), 0, "an environment up to 32,768");
+    assert_eq(sk_shot(&m, 0x42C80000, 0x42C80000, 0x42C80000, 0), 0, "a hundred times that");
+    bad = 0;
+    i = 0;
+    while (i < _SK_W * _SK_H * 4) {
+        var h = load16(_sk_img + i * 2);
+        if (i % 4 != 3 && (h > 0x7BFF || h < 0x7000)) { bad = bad + 1; }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "the largest number there is, and no infinity");
+    SrEnvironmentMap_drop(_sk_ctx, e);
+    assert_eq(gs_clean(), 1, "no error");
+    return 0;
+}
+
+# Behind what is there, in one pass with it, with one and with four samples.
+fn sk_behind(e) {
+    var ctx = _sk_ctx;
+    test_group("cyrius: class G, only where nothing is");
+    var samples = 1;
+    while (samples <= 4) {
+        var pt, p = SrSkyPipeline_new(ctx, MABDA_TEXFMT_RGBA16F, samples);
+        assert_eq(is_ok(pt), 1, "a pipeline for so many samples");
+        var fb = SrHdrFramebuffer_new_samples(ctx, 16, 16, samples);
+        var db = SrDepthBuffer_new_samples(ctx, 16, 16, samples);
+        var mt, mp = SrMeshPipeline_new(ctx, MABDA_TEXFMT_RGBA16F);
+        var m: u8[64];
+        var c: VwCamera;
+        vw_camera(&c, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 1.0);
+        vw_matrix(&c, 0.5, 10.0, &m);
+        var light: u8[12];
+        store32(&light, 0x3F800000);
+        store32(&light + 4, 0x3F800000);
+        store32(&light + 8, 0x3F800000);
+        SrSkyPipeline_update(p, ctx, &m, &light, 0);
+        # Depths of 0.999 in the lower left quarter: cleared there by a scissored pass's own clear value isn't possible,
+        # so the whole buffer is, once to 0.999 and once to 1.
+        var k = 0;
+        while (k < 2) {
+            var at: f64 = 0.99999;
+            if (k == 1) { at = 1.0; }
+            var clear: u8[16];
+            memset(&clear, 0, 16);
+            var pd = gpu_pass_desc_new();
+            var pass = _sr_pass_begin(pd, ctx, load64(fb), &clear, load64(db), 1, at);
+            assert_eq(SrSkyPipeline_draw_into_pass(p, ctx, pass), 0, "without an environment, nothing");
+            assert_eq(SrSkyPipeline_set_environment(p, ctx, e), 0, "with one");
+            assert_eq(SrSkyPipeline_draw_into_pass(p, ctx, pass), 0, "into the pass");
+            assert_eq(gpu_render_pass_end(ctx, pass), 0, "ended");
+            gpu_pass_desc_free(pd);
+            var got: u8[2048];
+            gpu_render_target_read(ctx, load64(fb), &got, 2048);
+            var there = 0;
+            var i = 0;
+            while (i < 256) {
+                if (load64(&got + i * 8) != 0) { there = there + 1; }
+                i = i + 1;
+            }
+            if (k == 0) { assert_eq(there, 0, "nothing where something is almost as far away"); }
+            if (k == 1) { assert_eq(there, 256, "the sky where nothing is"); }
+            assert_eq(SrSkyPipeline_set_environment(p, ctx, 0), 0, "the environment taken away");
+            k = k + 1;
+        }
+        if (is_ok(mt) == 1) { SrMeshPipeline_drop(ctx, mp); }
+        SrSkyPipeline_drop(ctx, p);
+        SrDepthBuffer_drop(ctx, db);
+        SrHdrFramebuffer_drop(ctx, fb);
+        samples = samples + 3;
+    }
+    var bt, bp = SrSkyPipeline_new(ctx, MABDA_TEXFMT_RGBA16F, 3);
+    assert(is_err_result(bt) == 1 && bp == SR_ERR_PIPELINE, "three samples: Err(Pipeline)");
+    gpu_error_clear();
+    assert_eq(SrSkyPipeline_drop(ctx, 0), 0, "nothing to drop");
+    return 0;
+}
+
+# The launcher's entry. Exit code: failed assertions, or 77 without an adapter.
+fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
+    wgpu_ffi_init_table(fn_table_ptr);
+    if (preinit_ptr == 0) {
+        println("gpu_sky: no adapter");
+        return 77;
+    }
+    var rt, ctx = gpu_context_from_preinit(preinit_ptr);
+    if (ctx == 0) {
+        println("gpu_sky: no context");
+        return 77;
+    }
+    _sk_ctx = ctx;
+    gpu_error_clear();
+    var a = arena_allocator_growable(1 << 20);
+    test_group("cyrius: the sky pipeline");
+    var t, p = SrSkyPipeline_new(ctx, MABDA_TEXFMT_RGBA16F, 1);
+    assert_eq(is_ok(t), 1, "Ok(the pipeline)");
+    assert_eq(gs_clean(), 1, "no error");
+    if (is_ok(t) != 1) { return assert_summary(); }
+    _sk_p = p;
+    _sk_rt = gpu_render_target_create(ctx, _SK_W, _SK_H, MABDA_TEXFMT_RGBA16F, 1);
+    _sk_depth = SrDepthBuffer_new(ctx, _SK_W, _SK_H);
+    _sk_img = fl_alloc(_SK_W * _SK_H * 8);
+    var e = vw_directions(ctx, 64, 0, a);
+    assert(_sk_rt != 0 && _sk_depth != 0 && e != 0, "its targets and an environment");
+    assert_eq(SrSkyPipeline_set_environment(p, ctx, e), 0, "the environment");
+    sk_cameras();
+    sk_light(a);
+    sk_behind(e);
+    SrSkyPipeline_drop(ctx, p);
+    SrEnvironmentMap_drop(ctx, e);
+    gpu_context_release(ctx);
+    return assert_summary();
+}

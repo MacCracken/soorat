@@ -1,0 +1,186 @@
+# layers.cyr — several pictures of one size and kind in one texture, each with its smaller copies (Cyrius only, 2.6.0;
+# ADR 0002 #108). A shader has 16 textures at the most on every card, and the shadow maps and the light from all sides
+# take nine: so the pictures of several materials can't each be one.
+#
+# **OPTIONAL**: the `[lib.gpu]` profile (ADR 0002 #63), after src/texture.cyr, on mabda's @public API. mabda's arrays
+# have no smaller copies yet, but its cubes do, and a cube is six layers: it is made as one and read as the other (a
+# view, `gpu_texture_view_create`). Hence the limits: at most six layers, and as wide as they are high.
+#
+# **From KTX2 files**, whose blocks go to the card as they are (from_ktx2). Such a file is from outside: what it says of
+# itself is checked here before anything is made, each level's place and length among it (docs/development/
+# threat-model.md). Or from RGBA8 texels (from_rgba), whose smaller copies the card makes.
+
+# How many layers there can be.
+const SR_TEXTURE_LAYERS = 6;
+
+# The layers: mabda's texture, the view of it as an array, its sampler (linear, and repeated), the side of a layer in
+# texels, its format (MABDA_TEXFMT_*), how many levels each has, and which of them have a picture, a bit each. A layer
+# without one is black.
+struct SrTextureLayers { texture; view; sampler; size; format; levels; filled; }
+
+# Releases l, its texture and its sampler (l may be 0).
+fn SrTextureLayers_drop(ctx, l) {
+    if (l == 0) { return 0; }
+    if (load64(l + 8) != 0) { gpu_texture_view_release(ctx, load64(l + 8)); }
+    if (load64(l) != 0) { gpu_texture_release(ctx, load64(l)); }
+    if (load64(l + 16) != 0) { gpu_sampler_object_release(ctx, load64(l + 16)); }
+    fl_free(l);
+    return 0;
+}
+
+# Layers of size × size texels of the format fmt with levels levels each, none filled: the SrTextureLayers, or 0.
+fn _sr_tl_new(ctx, size, fmt, levels): i64 {
+    var l = fl_alloc(sizeof(SrTextureLayers));
+    if (l == 0) { return 0; }
+    memset(l, 0, sizeof(SrTextureLayers));
+    store64(l, gpu_texture_create_cube(ctx, size, fmt, levels));
+    if (load64(l) != 0) {
+        store64(l + 8, gpu_texture_view_create(ctx, load64(l), GPU_VIEW_2D_ARRAY, 0, 0, 0, SR_TEXTURE_LAYERS));
+        store64(l + 16, gpu_sampler_object_create(ctx, GPU_FILTER_LINEAR, GPU_ADDRESS_REPEAT, GPU_COMPARE_NONE));
+    }
+    if (load64(l + 8) == 0 || load64(l + 16) == 0) {
+        SrTextureLayers_drop(ctx, l);
+        return 0;
+    }
+    store64(l + 24, size);
+    store64(l + 32, fmt);
+    store64(l + 40, levels);
+    return l;
+}
+
+# 1 when a texel of the side × side ones in the BC1 blocks at p is their fourth colour where they have three: black in
+# files that say that they can't be seen through (VkFormat 131 and 132), and nothing at all on the card, which has only
+# the other kind of BC1. Texels past the picture's edge don't count: nobody sees them.
+#must_use
+fn _sr_tl_holes(p, side): i64 {
+    var blocks = (side + 3) / 4;
+    var i = 0;
+    while (i < blocks * blocks) {
+        # Which of the block's texels are in the picture: two bits each, four to a row, a byte for each row.
+        var cols = side - i % blocks * 4;
+        var rows = side - i / blocks * 4;
+        if (cols > 4) { cols = 4; }
+        if (rows > 4) { rows = 4; }
+        var seen = ((1 << (2 * cols)) - 1) * 0x01010101 & ((1 << (8 * rows)) - 1);
+        var b = load64(p + i * 8);
+        var which = (b >> 32) & 0xFFFFFFFF;
+        if ((b & 0xFFFF) <= ((b >> 16) & 0xFFFF) && (which & (which >> 1) & 0x55555555 & seen) != 0) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# The mabda format of the len bytes of a KTX2 file at bytes, when it is one picture in blocks, as wide as it is high, a
+# multiple of 4, no wider than side, its levels not packed, and each of them lies within the file; or −1. Also −1 for
+# BC1 with the holes of _sr_tl_holes.
+#must_use
+fn _sr_tl_file(bytes, len, side): i64 {
+    if (_sr_ktx2_picture(bytes, len, side) == 0) { return 0 - 1; }
+    if (load32(bytes) != 0x58544BAB || load32(bytes + 4) != 0xBB303220 || load32(bytes + 8) != 0x0A1A0A0D) {
+        return 0 - 1;
+    }
+    var size = load32(bytes + 20);
+    if (size < 4 || (size & 3) != 0 || load32(bytes + 24) != size) { return 0 - 1; }
+    if (load32(bytes + 28) > 1 || load32(bytes + 44) != 0) { return 0 - 1; }    # a volume; supercompression
+    var levels = load32(bytes + 40);
+    if (levels < 1 || levels > sr_mip_level_count(size, size)) { return 0 - 1; }
+    var first = 80 + levels * 24;
+    if (len < first) { return 0 - 1; }
+    var fmt = mabda_texfmt_from_vk_format(load32(bytes + 12));
+    if (fmt < 0) { return 0 - 1; }
+    var i = 0;
+    while (i < levels) {
+        var at = load64(bytes + 80 + i * 24);
+        var n = load64(bytes + 88 + i * 24);
+        var side_i = mip_level_dim(size, i);
+        if (n != mabda_texfmt_data_size(fmt, side_i, side_i)) { return 0 - 1; }
+        if (load64(bytes + 96 + i * 24) != n) { return 0 - 1; }        # how long it is unpacked: it isn't packed
+        if (at < first || n > len || at > len - n) { return 0 - 1; }
+        if (load32(bytes + 12) == 131 || load32(bytes + 12) == 132) {
+            if (_sr_tl_holes(bytes + at, side_i) == 1) { return 0 - 1; }
+        }
+        i = i + 1;
+    }
+    return fmt;
+}
+
+# Layers from the count KTX2 files at files: a pair of (bytes, length) each, where bytes 0 leaves a layer without a
+# picture. All of one size, format and number of levels (hada writes a material's so, and all sizes that are alike); the
+# files can go once this returns. Ok(an SrTextureLayers, freed with SrTextureLayers_drop), or Err(SR_ERR_TEXTURE): for
+# files that differ, a file that SrTexture_from_ktx2 wouldn't take, one that isn't as wide as it is high, one whose
+# levels are packed by Zstandard or ZLIB, a count outside 1 to SR_TEXTURE_LAYERS, no file at all, a card without such
+# blocks, or no memory.
+fn SrTextureLayers_from_ktx2(ctx, files, count): Result {
+    _sr_debug("soorat::layers: loading KTX2 pictures");
+    if (count < 1 || count > SR_TEXTURE_LAYERS) { return Err(SR_ERR_TEXTURE); }
+    var side = _sr_max_texture_side(ctx);
+    var fmt = 0 - 1;
+    var size = 0;
+    var levels = 0;
+    var i = 0;
+    while (i < count) {
+        var b = load64(files + i * 16);
+        if (b != 0) {
+            var f = _sr_tl_file(b, load64(files + i * 16 + 8), side);
+            if (f < 0) { return Err(SR_ERR_TEXTURE); }
+            if (fmt < 0) {
+                fmt = f;
+                size = load32(b + 20);
+                levels = load32(b + 40);
+            }
+            if (f != fmt || load32(b + 20) != size || load32(b + 40) != levels) { return Err(SR_ERR_TEXTURE); }
+        }
+        i = i + 1;
+    }
+    if (fmt < 0) { return Err(SR_ERR_TEXTURE); }
+    if (gpu_ctx_supports_format(ctx, fmt) != 1) { return Err(SR_ERR_TEXTURE); }
+    var l = _sr_tl_new(ctx, size, fmt, levels);
+    if (l == 0) { return Err(SR_ERR_TEXTURE); }
+    i = 0;
+    while (i < count * levels) {
+        var file = load64(files + i / levels * 16);
+        if (file != 0) {
+            var k = file + 80 + i % levels * 24;
+            var from_there = file + load64(k);
+            if (gpu_texture_write_layer_level(ctx, load64(l), i / levels, i % levels, from_there, load64(k + 8)) != 0) {
+                SrTextureLayers_drop(ctx, l);
+                return Err(SR_ERR_TEXTURE);
+            }
+            store64(l + 48, load64(l + 48) | 1 << (i / levels));
+        }
+        i = i + 1;
+    }
+    return Ok(l);
+}
+
+# Layers from the count pictures at pictures: a pointer each to size × size RGBA8 texels, 0 for a layer without one.
+# srgb 1: they hold sRGB-encoded colour; 0: linear numbers. Their smaller copies are made here, each texel the mean of
+# four, as light where they are colours. Ok(an SrTextureLayers), or Err(SR_ERR_TEXTURE) for a size below 1 or past the
+# device's limit, a count outside 1 to SR_TEXTURE_LAYERS, or a refusal.
+fn SrTextureLayers_from_rgba(ctx, pictures, count, size, srgb): Result {
+    _sr_debug("soorat::layers: creating layers");
+    if (count < 1 || count > SR_TEXTURE_LAYERS || size < 1 || size > _sr_max_texture_side(ctx)) {
+        return Err(SR_ERR_TEXTURE);
+    }
+    var fmt = MABDA_TEXFMT_RGBA8;
+    if (srgb == 1) { fmt = MABDA_TEXFMT_RGBA8_SRGB; }
+    var levels = sr_mip_level_count(size, size);
+    var l = _sr_tl_new(ctx, size, fmt, levels);
+    if (l == 0) { return Err(SR_ERR_TEXTURE); }
+    var bad = 0;
+    var i = 0;
+    while (i < count && bad == 0) {
+        var px = load64(pictures + i * 8);
+        if (px != 0) {
+            bad = gpu_texture_write_layer_level(ctx, load64(l), i, 0, px, size * size * 4) != 0;
+            store64(l + 48, load64(l + 48) | 1 << i);
+        }
+        i = i + 1;
+    }
+    if (bad == 0 && levels > 1) { bad = gpu_texture_generate_mipmaps(ctx, load64(l)) != 0; }
+    if (bad == 1) {
+        SrTextureLayers_drop(ctx, l);
+        return Err(SR_ERR_TEXTURE);
+    }
+    return Ok(l);
+}

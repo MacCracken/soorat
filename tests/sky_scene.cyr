@@ -1,0 +1,239 @@
+# sky_scene.cyr — what the GPU programs of 2.6.0 share (tests/gpu_sky.cyr, gpu_taa.cyr, gpu_gtao.cyr and others):
+# cameras, and the way a ray of one takes, worked out in f64 from where the camera is and how it is turned, and never
+# from its matrix; an environment whose colour says the direction; pictures read back. Include it after soorat's
+# modules.
+
+# A camera: where it is, its three axes (right, up and the way it looks, f64 each), the tangent of half its angle of
+# view down the picture, and the picture's width over its height.
+struct VwCamera {
+    px: f64; py: f64; pz: f64; rx: f64; ry: f64; rz: f64; ux: f64; uy: f64; uz: f64; fx: f64; fy: f64; fz: f64;
+    tan: f64; aspect: f64;
+}
+
+# The f64 at word i of p.
+fn vw_f(p, i): f64 {
+    var v: f64 = load64(p + i * 8);
+    return v;
+}
+
+# Sets the f64 at word i of p.
+fn vw_set(p, i, v: f64) {
+    store64(p + i * 8, v);
+    return 0;
+}
+
+# A camera at (x, y, z), turned by yaw about the y axis and then by pitch about its own x axis, rolled by roll about the
+# way it looks (radians; all 0 looks along −z, x to the right), into c.
+fn vw_camera(c, x: f64, y: f64, z: f64, yaw: f64, pitch: f64, roll: f64, tan: f64, aspect: f64) {
+    var cy: f64 = f64_cos(yaw);
+    var sy: f64 = f64_sin(yaw);
+    var cp: f64 = f64_cos(pitch);
+    var sp: f64 = f64_sin(pitch);
+    var cr: f64 = f64_cos(roll);
+    var sr: f64 = f64_sin(roll);
+    var zero: f64 = 0.0;
+    # Without the roll: right (cy, 0, −sy), up (sy·sp, cp, cy·sp), forward (−sy·cp, sp, −cy·cp).
+    var rx: f64 = cy;
+    var rz: f64 = zero - sy;
+    var ux: f64 = sy * sp;
+    var uz: f64 = cy * sp;
+    vw_set(c, 0, x);
+    vw_set(c, 1, y);
+    vw_set(c, 2, z);
+    vw_set(c, 3, rx * cr + ux * sr);
+    vw_set(c, 4, cp * sr);
+    vw_set(c, 5, rz * cr + uz * sr);
+    vw_set(c, 6, ux * cr - rx * sr);
+    vw_set(c, 7, cp * cr);
+    vw_set(c, 8, uz * cr - rz * sr);
+    vw_set(c, 9, zero - sy * cp);
+    vw_set(c, 10, sp);
+    vw_set(c, 11, zero - cy * cp);
+    vw_set(c, 12, tan);
+    vw_set(c, 13, aspect);
+    return c;
+}
+
+# The matrix that puts the world into c's picture (clip space, depth 0 at near and 1 at far), into out (an SrM4): each
+# entry worked out in f64 and rounded once.
+fn vw_matrix(c, near: f64, far: f64, out) {
+    var zero: f64 = 0.0;
+    var sx: f64 = 1.0 / (vw_f(c, 12) * vw_f(c, 13));
+    var sy: f64 = 1.0 / vw_f(c, 12);
+    var sz: f64 = far / (far - near);
+    var row = 0;
+    while (row < 4) {
+        var axis = row * 3 + 3;                            # right, up, forward and forward
+        var scale: f64 = sz;
+        if (row == 0) { scale = sx; }
+        if (row == 1) { scale = sy; }
+        if (row == 3) { scale = 1.0; }
+        if (row == 3) { axis = 9; }
+        var along: f64 = zero;
+        var i = 0;
+        while (i < 3) {
+            var a: f64 = vw_f(c, axis + i);
+            along = along + a * vw_f(c, i);
+            store32(out + i * 16 + row * 4, f32_from(a * scale));
+            i = i + 1;
+        }
+        var last: f64 = zero - along;
+        if (row == 2) { last = last - near; }
+        store32(out + 48 + row * 4, f32_from(last * scale));
+        row = row + 1;
+    }
+    return out;
+}
+
+# The matrix of a camera without perspective that stands and looks as c, half its tangent's metres up and down.
+fn vw_flat_matrix(c, near: f64, far: f64, out) {
+    vw_matrix(c, near, far, out);
+    var zero: f64 = 0.0;
+    var along: f64 = zero;
+    var i = 0;
+    while (i < 3) {
+        var a: f64 = vw_f(c, 9 + i);
+        along = along + a * vw_f(c, i);
+        store32(out + i * 16 + 8, f32_from(a / (far - near)));
+        store32(out + i * 16 + 12, 0);
+        i = i + 1;
+    }
+    store32(out + 56, f32_from((zero - along - near) / (far - near)));
+    store32(out + 60, 0x3F800000);
+    return out;
+}
+
+# The unit vector from c through the place (x, y) of a picture of w × h pixels (from its upper left corner), into out
+# (3 f64).
+fn vw_ray(c, x: f64, y: f64, w, h, out) {
+    var fw: f64 = f64_from(w);
+    var fh: f64 = f64_from(h);
+    var two: f64 = 2.0;
+    var one: f64 = 1.0;
+    var t: f64 = vw_f(c, 12);
+    var sx: f64 = (two * x / fw - one) * (t * vw_f(c, 13));
+    var sy: f64 = (one - two * y / fh) * t;
+    var len2: f64 = 0.0;
+    var i = 0;
+    while (i < 3) {
+        var d: f64 = vw_f(c, 9 + i) + sx * vw_f(c, 3 + i) + sy * vw_f(c, 6 + i);
+        vw_set(out, i, d);
+        len2 = len2 + d * d;
+        i = i + 1;
+    }
+    var len: f64 = f64_sqrt(len2);
+    i = 0;
+    while (i < 3) {
+        vw_set(out, i, vw_f(out, i) / len);
+        i = i + 1;
+    }
+    return out;
+}
+
+# Where a place q (3 f64) of the world is in c's picture of w × h pixels, into out: x and y in pixels from the upper
+# left corner, and how far away along the way c looks (3 f64).
+fn vw_see(c, q, w, h, out) {
+    var s: f64[3];
+    var k = 0;
+    while (k < 3) {
+        var v: f64 = 0.0;
+        var i = 0;
+        while (i < 3) {
+            v = v + (vw_f(q, i) - vw_f(c, i)) * vw_f(c, 3 + 3 * k + i);
+            i = i + 1;
+        }
+        s[k] = v;
+        k = k + 1;
+    }
+    var t: f64 = vw_f(c, 12);
+    var away: f64 = s[2];
+    var fw: f64 = f64_from(w);
+    var fh: f64 = f64_from(h);
+    var one: f64 = 1.0;
+    var two: f64 = 2.0;
+    vw_set(out, 0, (one + s[0] / (away * t * vw_f(c, 13))) * fw / two);
+    vw_set(out, 1, (one - s[1] / (away * t)) * fh / two);
+    vw_set(out, 2, away);
+    return out;
+}
+
+# An HDR environment of side × side texels a face whose colour is the direction: (d + 1)/2 in red, green and blue,
+# times the power of two 2^k. The SrEnvironmentMap, or 0. Between the texels it is off by about 1/side².
+fn vw_directions(ctx, side, k, a): i64 {
+    var n = side * side * 8;
+    var buf = fl_alloc(6 * n);
+    var faces: u8[96];
+    var one: f64 = 1.0;
+    var half: f64 = 0.5;
+    var size: f64 = f64_from(side);
+    var scale: f64 = 0.0;
+    store64(&scale, (k + 1022) << 52);                     # 2^(k − 1)
+    var f = 0;
+    while (f < 6) {
+        var i = 0;
+        while (i < side * side) {
+            var u: f64 = (f64_from(i % side) + half) / size * 2.0 - one;
+            var v: f64 = (f64_from(i / side) + half) / size * 2.0 - one;
+            var d: f64[3];
+            vw_on_cube(f, u, v, &d);
+            var c = 0;
+            while (c < 3) {
+                store16(buf + f * n + i * 8 + c * 2, f16_from(f32_from((d[c] + one) * scale)));
+                c = c + 1;
+            }
+            store16(buf + f * n + i * 8 + 6, 0x3C00);
+            i = i + 1;
+        }
+        store64(&faces + f * 16, buf + f * n);
+        store64(&faces + f * 16 + 8, n);
+        f = f + 1;
+    }
+    var t, e = SrEnvironmentMap_from_faces_hdr(ctx, &faces, side, a);
+    fl_free(buf);
+    if (is_ok(t) != 1) { return 0; }
+    return e;
+}
+
+# The unit vector to the place (u to the right, v down, −1 to 1) of face f of a cube (+X, −X, +Y, −Y, +Z, −Z:
+# the WebGPU specification's table), into out (3 f64).
+fn vw_on_cube(f, u: f64, v: f64, out) {
+    var z: f64 = 0.0;
+    var one: f64 = 1.0;
+    var x: f64 = u;
+    var y: f64 = z - v;
+    var w: f64 = one;
+    if (f == 0) {
+        x = one;
+        w = z - u;
+    }
+    if (f == 1) {
+        x = z - one;
+        w = u;
+    }
+    if (f == 2) {
+        y = one;
+        w = v;
+    }
+    if (f == 3) {
+        y = z - one;
+        w = z - v;
+    }
+    if (f == 5) {
+        x = z - u;
+        w = z - one;
+    }
+    var len: f64 = f64_sqrt(x * x + y * y + w * w);
+    vw_set(out, 0, x / len);
+    vw_set(out, 1, y / len);
+    vw_set(out, 2, w / len);
+    return out;
+}
+
+# Channel c of texel i of the rgba16float picture at img, as an f64.
+fn vw_texel(img, i, c): f64 { return f32_to(f16_to(load16(img + i * 8 + c * 2))); }
+
+# |a − b| ≤ off, which a NaN is not.
+fn vw_near(a: f64, b: f64, off: f64): i64 {
+    var d: f64 = _sr_abs64(a - b);
+    return d <= off;
+}

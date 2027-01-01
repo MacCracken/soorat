@@ -1,0 +1,262 @@
+# ground.cyr — ground of several materials (Cyrius only, 2.6.0; ADR 0002 #108; kiran's request): grass, rock on the
+# slopes, sand at the water, a path that somebody has painted, each going over into the next. Rust 1.2.0 has one
+# material a mesh.
+#
+# **OPTIONAL**: the `[lib.gpu]` profile (ADR 0002 #63), after src/model_pipeline.cyr, src/taa.cyr and src/layers.cyr, on
+# mabda's @public API. The shader is shaders/ground.wgsl (SR_WGSL_GROUND), which goes behind the model's own.
+#
+# **What it takes.** Any mesh that lies as ground does, as sr_create_terrain_mesh makes it: its texture coordinates go
+# from 0 to 1 over the whole ground. Across that lies the picture of weights, an SrTexture of RGBA8 in linear numbers
+# with a linear sampler that stops at the edge (GPU_ADDRESS_CLAMP): red is how much there is of the first material,
+# green of the second, and so on; only what they are to each other counts. The materials' pictures are layers 0 to 3 of
+# an SrTextureLayers for each kind: colours; normals as glTF has them; occlusion, roughness and metalness in red, green
+# and blue; and heights in red. hada's files are these. A kind can be missing for all of them or for some.
+#
+# **A frame.** The ground is drawn with the model pipeline's cameras, lights, shadow maps, ambient occlusion and
+# image-based light: SrGroundPipeline_draw takes SrModelDraw and SrModelPassParams as SrModelPipeline_draw does, before
+# or after it, with an SrGroundMaterial in place of an SrModelMaterial. Its shadows are SrModelPipeline_render_shadows'
+# with the same draws. For its normals and depths alone (src/normal_pipeline.cyr) give its mesh a plain SrModelMaterial:
+# that is its shape, without bumps. It can't come after src/prepass.cyr's depths: it draws only what is nearer than
+# what is there.
+#
+# **Painting**: SrTexture_write_rect changes a part of the weights' picture.
+
+# A ground material on the card. It begins as an SrModelMaterial does, so that a draw can name either: its uniform
+# buffer (an SrGroundUniforms), its bind group, and four words that say that it is solid, seen from one side and cuts
+# nothing out. Then which pictures it has (the kinds' layers that are filled, and whether the normals have x and y
+# alone). It doesn't own its pictures.
+struct SrGroundMaterial {
+    uniform_buffer; bind_group; two_sided; cut_out; has_normal; blended; colors; normals; roughs; heights; normal_parts;
+}
+
+# The render pipelines, by the same number as the model pipeline's (only a rigid mesh seen from one side has one, as it
+# is or mirrored: 0 and 4), the materials' bind group layout, the SrModelPipeline whose cameras and lights it has, and
+# one black layer that stands for a missing kind.
+struct SrGroundPipeline {
+    color_0; color_1; color_2; color_3; color_4; color_5; color_6; color_7; layout; model; none;
+}
+
+# Four materials that are white, repeat every 2 metres, roughness 1, no metal, bumps as high as they are, all of their
+# occlusion, on a ground of 1 × 1 metre, heights going over into each other within 0.2, into out (an SrGroundUniforms).
+# Returns out.
+fn SrGroundUniforms_default(out) {
+    memset(out, 0, sizeof(SrGroundUniforms));
+    var i = 0;
+    while (i < 4) {
+        var l = out + i * sizeof(SrGroundLayer);
+        store64(l, 0x3F8000003F800000);
+        store32(l + 8, 0x3F800000);
+        store32(l + offsetof(SrGroundLayer, metres), 0x40000000);
+        store32(l + offsetof(SrGroundLayer, roughness), 0x3F800000);
+        store32(l + offsetof(SrGroundLayer, normal_scale), 0x3F800000);
+        store32(l + offsetof(SrGroundLayer, occlusion_strength), 0x3F800000);
+        i = i + 1;
+    }
+    store32(out + offsetof(SrGroundUniforms, size), 0x3F800000);
+    store32(out + offsetof(SrGroundUniforms, size) + 4, 0x3F800000);
+    store32(out + offsetof(SrGroundUniforms, height_depth), 0x3E4CCCCD);
+    return out;
+}
+
+# ── materials ────────────────────────────────────────────────────────────────────────
+
+# Releases the ground material m (m may be 0), not its pictures.
+fn SrGroundMaterial_drop(ctx, m) {
+    if (m == 0) { return 0; }
+    if (load64(m + 8) != 0) { gpu_bind_group_release(ctx, load64(m + 8)); }
+    if (load64(m) != 0) { gpu_buffer_release(ctx, load64(m)); }
+    fl_free(m);
+    return 0;
+}
+
+# Copies the 160 bytes at uniforms to out for the material m, with the words that say which pictures it has.
+fn _sr_gm_fill(m, uniforms, out) {
+    memcpy(out, uniforms, sizeof(SrGroundUniforms));
+    store32(out + offsetof(SrGroundUniforms, _normal_parts), load64(m + offsetof(SrGroundMaterial, normal_parts)));
+    store32(out + offsetof(SrGroundUniforms, _colors), load64(m + offsetof(SrGroundMaterial, colors)));
+    store32(out + offsetof(SrGroundUniforms, _normals), load64(m + offsetof(SrGroundMaterial, normals)));
+    store32(out + offsetof(SrGroundUniforms, _roughs), load64(m + offsetof(SrGroundMaterial, roughs)));
+    store32(out + offsetof(SrGroundUniforms, _heights), load64(m + offsetof(SrGroundMaterial, heights)));
+    return out;
+}
+
+# Writes the ground material m's numbers (an SrGroundUniforms): 0, or SR_ERR_OTHER with m as it was.
+fn SrGroundMaterial_update(m, ctx, uniforms): i64 {
+    var u: u8[160];
+    if (gpu_buffer_write(ctx, load64(m), 0, _sr_gm_fill(m, uniforms, &u), 160) != 0) { return SR_ERR_OTHER; }
+    return 0;
+}
+
+# A ground material for the pipeline g of uniforms (an SrGroundUniforms: SrGroundUniforms_default makes one, and the
+# ground's size and each material's metres are what has to be set), the pictures at layers (four SrTextureLayers
+# pointers: colours, normals, roughness, heights, each 0 for none), and weights (an SrTexture), which all have to
+# outlive it. Layer i is material i's; where it has no picture, its numbers alone count. Normals in BC5 have x and y,
+# and z is worked out. With heights, height_depth is over what difference two materials go over into each other: 0 mixes
+# by the weights alone. Ok(an SrGroundMaterial, freed with SrGroundMaterial_drop before its pictures), or
+# Err(SR_ERR_OTHER) when mabda refuses the buffer or the bind group, or memory runs out.
+fn SrGroundMaterial_new(g, ctx, uniforms, layers, weights): Result {
+    var m = fl_alloc(sizeof(SrGroundMaterial));
+    if (m == 0) { return Err(SR_ERR_OTHER); }
+    memset(m, 0, sizeof(SrGroundMaterial));
+    var none = load64(g + offsetof(SrGroundPipeline, none));
+    var sampler = load64(none + 16);
+    var i = 0;
+    while (i < 4) {
+        var l = load64(layers + i * 8);
+        if (l != 0) {
+            store64(m + offsetof(SrGroundMaterial, colors) + i * 8, load64(l + offsetof(SrTextureLayers, filled)) & 15);
+            sampler = load64(l + 16);
+        }
+        i = i + 1;
+    }
+    var bumps = load64(layers + 8);
+    if (bumps != 0) {
+        if (load64(bumps + offsetof(SrTextureLayers, format)) == MABDA_TEXFMT_BC5) {
+            store64(m + offsetof(SrGroundMaterial, normal_parts), 2);
+        }
+    }
+    var u: u8[160];
+    store64(m, _sr_uniform_buffer(ctx, _sr_gm_fill(m, uniforms, &u), 160));
+    var b = 0;
+    if (load64(m) != 0) { b = gpu_bind_group_new(load64(g + offsetof(SrGroundPipeline, layout))); }
+    if (b != 0) {
+        gpu_bg_buffer(b, 0, load64(m), 0, 0);
+        gpu_bg_texture(b, 1, load64(weights));
+        gpu_bg_sampler(b, 2, load64(weights + 8));
+        i = 0;
+        while (i < 4) {
+            var of = load64(layers + i * 8);
+            if (of == 0) { of = none; }
+            gpu_bg_texture(b, 3 + i, load64(of + 8));
+            i = i + 1;
+        }
+        gpu_bg_sampler(b, 7, sampler);
+        store64(m + 8, _sr_group_create(ctx, b));
+    }
+    if (load64(m + 8) == 0) {
+        SrGroundMaterial_drop(ctx, m);
+        return Err(SR_ERR_OTHER);
+    }
+    return Ok(m);
+}
+
+# ── the pipeline ─────────────────────────────────────────────────────────────────────
+
+# Releases what g holds that is not 0, then g (g may be 0). The model pipeline is the caller's.
+fn SrGroundPipeline_drop(ctx, g) {
+    if (g == 0) { return 0; }
+    SrTextureLayers_drop(ctx, load64(g + offsetof(SrGroundPipeline, none)));
+    var k = 0;
+    while (k < offsetof(SrGroundPipeline, layout)) {
+        if (load64(g + k) != 0) { gpu_render_pipeline_release(ctx, load64(g + k)); }
+        k = k + 8;
+    }
+    if (load64(g + k) != 0) { gpu_bind_group_layout_release(ctx, load64(g + k)); }
+    fl_free(g);
+    return 0;
+}
+
+# The layout of a ground material's bind group, or 0.
+fn _sr_gr_layout(ctx): i64 {
+    var l = gpu_bind_group_layout_new();
+    if (l == 0) { return 0; }
+    gpu_bgl_uniform(l, 0, GPU_STAGE_FRAGMENT, 0, 160);
+    gpu_bgl_texture(l, 1, GPU_STAGE_FRAGMENT, GPU_SAMPLE_FLOAT, GPU_VIEW_2D, 0);
+    gpu_bgl_sampler(l, 2, GPU_STAGE_FRAGMENT, GPU_SAMPLER_FILTERING);
+    var i = 3;
+    while (i < 7) {
+        gpu_bgl_texture(l, i, GPU_STAGE_FRAGMENT, GPU_SAMPLE_FLOAT, GPU_VIEW_2D_ARRAY, 0);
+        i = i + 1;
+    }
+    gpu_bgl_sampler(l, 7, GPU_STAGE_FRAGMENT, GPU_SAMPLER_FILTERING);
+    return _sr_layout_create(ctx, l);
+}
+
+# The render pipeline from the shader module m, mirrored or not, or 0.
+fn _sr_gr_build(ctx, g, m, mirrored): i64 {
+    var p = load64(g + offsetof(SrGroundPipeline, model));
+    var d = gpu_pipeline_desc_new(m, "vs_main");
+    if (d == 0) { return 0; }
+    var rc = gpu_pipeline_desc_fragment(d, m, "fs_ground");
+    if (rc == 0) { rc = _sr_mo_state(d, 0, 0, mirrored, GPU_COMPARE_LESS); }
+    if (rc == 0) {
+        var fmt = load64(p + offsetof(SrModelPipeline, format));
+        rc = gpu_pipeline_desc_target(d, fmt, GPU_BLEND_NONE, GPU_WRITE_ALL);
+    }
+    if (rc == 0) { rc = gpu_pipeline_desc_multisample(d, load64(p + offsetof(SrModelPipeline, samples)), 0); }
+    var k = 0;
+    while (k < 4 && rc == 0) {
+        var gl = load64(p + offsetof(SrModelPipeline, uniform_layout) + k * 8);
+        if (k == 1) { gl = load64(g + offsetof(SrGroundPipeline, layout)); }
+        rc = gpu_pipeline_desc_bind_group_layout(d, k, gl);
+        k = k + 1;
+    }
+    return _sr_render_pipeline_create(ctx, d, rc);
+}
+
+# A ground pipeline beside the model pipeline p, which has to outlive it, for targets of p's format and samples: Ok(an
+# SrGroundPipeline, freed with SrGroundPipeline_drop), Err(SR_ERR_SHADER) when the shader module is refused, or
+# Err(SR_ERR_PIPELINE) when anything else is, or memory runs out.
+fn SrGroundPipeline_new(ctx, p): Result {
+    _sr_debug("soorat::ground: creating ground pipeline");
+    var g = fl_alloc(sizeof(SrGroundPipeline));
+    if (g == 0) { return Err(SR_ERR_PIPELINE); }
+    memset(g, 0, sizeof(SrGroundPipeline));
+    store64(g + offsetof(SrGroundPipeline, model), p);
+    var m = _sr_module_of_two(ctx, SR_WGSL_MODEL(), SR_WGSL_MODEL_len(), SR_WGSL_GROUND(), SR_WGSL_GROUND_len());
+    if (m == 0) {
+        SrGroundPipeline_drop(ctx, g);
+        return Err(SR_ERR_SHADER);
+    }
+    store64(g + offsetof(SrGroundPipeline, layout), _sr_gr_layout(ctx));
+    if (load64(g + offsetof(SrGroundPipeline, layout)) != 0) {
+        store64(g, _sr_gr_build(ctx, g, m, 0));
+        store64(g + offsetof(SrGroundPipeline, color_4), _sr_gr_build(ctx, g, m, 1));
+    }
+    gpu_shader_module_release(ctx, m);
+    if (load64(g) != 0 && load64(g + offsetof(SrGroundPipeline, color_4)) != 0) {
+        var black = 0xFF000000;
+        var one = &black;
+        var t, l = SrTextureLayers_from_rgba(ctx, &one, 1, 1, 0);
+        if (is_ok(t) == 1) {
+            store64(g + offsetof(SrGroundPipeline, none), l);
+            return Ok(g);
+        }
+    }
+    SrGroundPipeline_drop(ctx, g);
+    return Err(SR_ERR_PIPELINE);
+}
+
+# Records the draw draw (an SrModelDraw with an SrGroundMaterial, figure −1) in pass, a render pass the caller began, as
+# SrModelPipeline_draw_into_pass: 0, or SR_ERR_OTHER.
+fn SrGroundPipeline_draw_into_pass(g, ctx, pass, draw, shadow_bind_group, ibl_bind_group): i64 {
+    var last: u8[24];
+    memset(&last, 0, 24);
+    if (_sr_mo_light_groups(ctx, pass, shadow_bind_group, ibl_bind_group) != 0) { return SR_ERR_OTHER; }
+    return _sr_gr_one(g, ctx, pass, draw, &last);
+}
+
+# Records the draw d in pass: 0, or SR_ERR_OTHER. last is the pass's SrModelBound.
+fn _sr_gr_one(g, ctx, pass, d, last): i64 {
+    if (load64(d + offsetof(SrModelDraw, figure)) != 0 - 1) { return SR_ERR_OTHER; }    # no bones bend the ground
+    if (_sr_mo_one(load64(g + offsetof(SrGroundPipeline, model)), ctx, pass, d, g, last) != 0) { return SR_ERR_OTHER; }
+    return 0;
+}
+
+# Draws the count SrModelDraw at draws, each with an SrGroundMaterial and figure −1, in one pass on params (an
+# SrModelPassParams), as SrModelPipeline_draw does: 0, or SR_ERR_OTHER.
+fn SrGroundPipeline_draw(g, ctx, params, draws, count): i64 {
+    _sr_debug("soorat::ground: drawing ground");
+    var pass = _sr_mo_begin(load64(g + offsetof(SrGroundPipeline, model)), ctx, params);
+    if (pass == 0) { return SR_ERR_OTHER; }
+    var last: u8[24];
+    memset(&last, 0, 24);
+    var rc = 0;
+    var i = 0;
+    while (i < count && rc == 0) {
+        rc = _sr_gr_one(g, ctx, pass, draws + i * sizeof(SrModelDraw), &last);
+        i = i + 1;
+    }
+    if (gpu_render_pass_end(ctx, pass) != 0) { rc = SR_ERR_OTHER; }
+    return rc;
+}

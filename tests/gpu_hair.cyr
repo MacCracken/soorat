@@ -850,6 +850,51 @@ fn ha_thin_scenes() {
     return 0;
 }
 
+# The pattern of a thin hair, moved on from frame to frame (2.6.0; ADR 0002 #105).
+fn ha_frames() {
+    test_group("cyrius: a thin hair's pattern, moved on with the frames: each row as often as the hair is broad");
+    ha_pixel(0, 20.5, 8.0, 0.25);
+    ha_pixel(1, 20.5, 56.0, 0.25);
+    var h = ha_hair(1, 2);
+    var cam: u8[192];
+    SrCameraUniforms_default(&cam);
+    store32(&cam + 136, 0x40000000);
+    var kept: u8[512];
+    memset(&kept, 0, 512);
+    var was = 0;
+    var same = 0;
+    var bad = 0;
+    var f = 0;
+    while (f < 32) {
+        SrHairPipeline_set_frame(_ha_p, f);
+        bad = bad + SrHairPipeline_update_camera_at(_ha_p, _ha_ctx, 9, &cam, 64, 64) + ha_shot(h, 9);
+        var hash = 0;
+        var y = 8;
+        while (y < 56) {
+            if (ha_red(20, y) != 0) {
+                store64(&kept + y * 8, load64(&kept + y * 8) + 1);
+                hash = hash * 31 + y;
+            }
+            y = y + 1;
+        }
+        if (hash == was) { same = same + 1; }
+        was = hash;
+        f = f + 1;
+    }
+    assert_eq(bad, 0, "32 frames");
+    assert_eq(same, 0, "no two in a row are alike");
+    bad = 0;
+    f = 8;
+    while (f < 56) {
+        if (load64(&kept + f * 8) < 6 || load64(&kept + f * 8) > 10) { bad = bad + 1; }
+        f = f + 1;
+    }
+    assert_eq(bad, 0, "a quarter of a pixel broad: each row in 8 of them, to within two");
+    SrHairPipeline_set_frame(_ha_p, 0);
+    SrHair_drop(_ha_ctx, h);
+    return 0;
+}
+
 # How many pixels of what was drawn aren't black.
 fn ha_count(): i64 {
     var n = 0;
@@ -1807,6 +1852,7 @@ fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
     ha_broad_scenes();
     ha_far_scenes();
     ha_thin_scenes();
+    ha_frames();
     ha_many_scenes();
     ha_lit_scenes();
     ha_sky_scenes();

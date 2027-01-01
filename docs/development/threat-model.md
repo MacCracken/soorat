@@ -62,6 +62,16 @@
 > `_zlib_decoder`) lets a small file ask for as much as the largest picture takes, 8192 × 8192 with all its
 > levels, 86 MiB: soorat sets no decoder, and without one such files are refused. And a card that runs out of memory says
 > so only later (`gpu_error_take`), as for every texture.
+>
+> **2.6.0.** The same files as layers of one texture (`SrTextureLayers_from_ktx2`, up to six). mabda copies no blocks into
+> layers by itself, so soorat reads the header and the level table of these (`_sr_tl_file` in `src/layers.cyr`), and it
+> takes fewer files than above: the same five kinds of blocks, as wide as they are high, nothing packed, one layer and one
+> face, and all files of a texture alike in format, size and number of levels. Every offset and length is held against the
+> file's without overflow, and a level's length has to be the one its size gives, before anything is made. Tried with files cut off at every length at the end of readable memory, with headers that lie, and with 40,000
+> damaged ones (tests/ktx2.fcyr), of which it took none that `SrTexture_from_ktx2` refuses. Nothing else of 2.6.0 reads a file. A decal
+> with a number that isn't finite is left out; the numbers of materials, ground and clouds are the program's to look after,
+> as they were. Temporal anti-aliasing would keep a NaN that a pixel once had for ever: its shader takes none into the
+> history.
 
 Soorat runs inside games, editors and visualization tools that load content
 they did not author. The relevant failure modes are crashes (panics, wgpu

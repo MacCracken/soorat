@@ -26,6 +26,7 @@ python3 -I -B scripts/oracle/gen_lit.py . [--check]       # tests/lit_cases.cyr:
 python3 -I -B scripts/oracle/gen_model.py . [--check]     # tests/model_cases.cyr: class G's model pipeline ranges (2.1.2)
 python3 -I -B scripts/oracle/gen_hair.py . [--check]      # tests/hair_cases.cyr: class G's hair ranges (2.3.0)
 python3 -I -B scripts/oracle/gen_prefilter.py . [--check] # tests/prefilter_cases.cyr: what surfaces make of a sky (2.3.0)
+python3 -I -B scripts/oracle/gen_taa.py . [--check]       # tests/taa_cases.cyr: jitter and the way back to the last frame (2.6.0)
 python3 -I -B scripts/oracle/gen_post.py . [--check]      # tests/post_cases.cyr: class G's post-chain ranges (M8)
 python3 -I -B scripts/oracle/gen_grid.py . [--check]      # tests/grid_cases.cyr: class G's example grid (M9)
 python3 -I -B scripts/oracle/gen_sprites.py . [--check]   # tests/sprite_grid_cases.cyr: the corpus sprite scene (2.2.0)

@@ -2,7 +2,7 @@
 # expected: the correct value (ADR 0003): each GPU type's size and field offsets, WGSL's memory layout of its shader struct or its vertex attributes' formats packed (scripts/oracle/gen_layout.py's model)
 # regenerate: python3 -I -B scripts/oracle/gen_layout.py . (never patch a row)
 # columns: fn<TAB>class<TAB>inputs<TAB>outputs<TAB>note (tokens: scripts/oracle/README.md)
-# rows: 22
+# rows: 25
 layout::GpuParticle	A	-	i:48 v:3 i:0 i:16 i:32	size 48; position velocity color; WGSL storage (gpu_particles.wgsl Particle)
 layout::SimParams	A	-	i:16 v:4 i:0 i:4 i:8 i:12	size 16; delta_time gravity_y damping particle_count; WGSL uniform (gpu_particles.wgsl SimParams)
 layout::PostProcessUniforms	A	-	i:16 v:1 i:0	size 16; params; WGSL uniform (postprocess.wgsl PostProcessUniforms)
@@ -15,6 +15,9 @@ layout::LightArrayUniforms	A	-	i:544 v:3 i:0 i:16 i:32	size 544; ambient light_c
 layout::MaterialUniforms	A	-	i:32 v:5 i:0 i:16 i:20 i:24 i:28	size 32; base_color_factor metallic roughness _pad0 _pad1; WGSL uniform (pbr.wgsl MaterialUniforms)
 layout::ModelMaterialUniforms	A	-	i:64 v:11 i:0 i:16 i:28 i:32 i:36 i:40 i:44 i:48 i:52 i:56 i:60	size 64; base_color_factor emissive_factor alpha_cutoff metallic roughness normal_scale occlusion_strength alpha_mode _normal_parts _pad0 _pad1; WGSL uniform (model.wgsl MaterialUniforms)
 layout::HairLook	A	-	i:64 v:10 i:0 i:12 i:16 i:28 i:32 i:44 i:48 i:52 i:56 i:60	size 64; root_color variation tip_color fade shine_color shine hardness hairs points fiber; WGSL uniform (hair.wgsl HairLook)
+layout::GroundLayer	A	-	i:32 v:6 i:0 i:12 i:16 i:20 i:24 i:28	size 32; color metres roughness metallic normal_scale occlusion_strength; WGSL uniform (ground.wgsl GroundLayer)
+layout::GroundUniforms	A	-	i:160 v:8 i:0 i:128 i:136 i:140 i:144 i:148 i:152 i:156	size 160; layers size height_depth _normal_parts _colors _normals _roughs _heights; WGSL uniform (ground.wgsl GroundUniforms)
+layout::CloudUniforms	A	-	i:96 v:15 i:0 i:8 i:16 i:24 i:28 i:32 i:44 i:48 i:60 i:64 i:76 i:80 i:84 i:88 i:92	size 96; origin spacing drift base top to_sun extinction sun reaches sky metres shape steps light_steps _noise; WGSL uniform (clouds.wgsl CloudUniforms)
 layout::SsaoUniforms	A	-	i:144 v:3 i:0 i:16 i:80	size 144; params projection inv_projection; WGSL uniform (ssao.wgsl SsaoUniforms)
 layout::CameraUniforms	A	-	i:192 v:6 i:0 i:64 i:128 i:144 i:160 i:176	size 192; view_proj model camera_pos normal_matrix_0 normal_matrix_1 normal_matrix_2; WGSL uniform (pbr.wgsl CameraUniforms)
 layout::LightUniforms	A	-	i:112 v:4 i:0 i:16 i:32 i:48	size 112; ambient_color light_direction light_color light_view_proj; WGSL uniform (LightUniforms, no shader)

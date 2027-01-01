@@ -1,0 +1,758 @@
+# gpu_ground.cyr — ground of several materials (src/ground.cyr, src/layers.cyr, shaders/ground.wgsl; 2.6.0, ADR 0002
+# #108) on a real device (scripts/gpu_test.sh ground), on mabda's @public API, with mabda's error channel clear after
+# each check.
+#
+# **What is expected:**
+# - ground of one material is what the model pipeline draws with the same pictures and numbers, whose light is checked
+#   elsewhere (tests/gpu_model_pipeline.cyr): in the sun, its shadow and the sky's light, with bumps, roughness and
+#   occlusion, from files in blocks;
+# - mixed, each pixel is worked out here: where its ray meets the ground (in f64, tests/sky_scene.cyr), what the weights
+#   and the heights are there, and what the formula of the shares makes of them, written out a second time. The light is
+#   an even white sky, under which a matt surface is 0.96 of its colour.
+
+include "tests/lib.cyr"
+include "src/compute.cyr"
+include "src/texture.cyr"
+include "src/layers.cyr"
+include "src/sprite_pipeline.cyr"
+include "src/mesh_pipeline.cyr"
+include "src/shadow.cyr"
+include "src/model_pipeline.cyr"
+include "src/hair.cyr"
+include "src/environment.cyr"
+include "src/hdr.cyr"
+include "src/prefilter.cyr"
+include "src/sky.cyr"
+include "src/taa.cyr"
+include "src/ground.cyr"
+include "src/selah_enc.cyr"
+include "src/screenshot.cyr"
+include "tests/ktx2_files.cyr"
+include "tests/shadow_scene.cyr"
+include "tests/sky_scene.cyr"
+include "tests/walk_scene.cyr"
+
+const GD_W = 320;
+const GD_H = 200;
+const GD_SIDE = 8;                        # the ground's, in metres
+var _gd_ctx = 0;
+var _gd_g = 0;                            # the SrGroundPipeline
+var _gd_hdr = 0;
+var _gd_depth = 0;
+var _gd_img = 0;
+var _gd_mesh = 0;
+var _gd_ibl = 0;
+var _gd_white = 0;
+var _gd_cam: u8[112];                     # a VwCamera
+
+# ── making things ────────────────────────────────────────────────────────────────────
+
+# The ground: 8 × 8 metres around the middle of the world, texture coordinates 0 to 1 along x and along z; its vertices
+# white, or green and half as red when tinted is 1.
+fn gd_square(tinted): i64 {
+    wk_begin(48);
+    var s: f64 = 4.0;
+    var z: f64 = 0.0;
+    var o: f64 = 1.0;
+    wk_corner(z - s, z, s, z, o, z, z, o);
+    wk_corner(s, z, s, z, o, z, o, o);
+    wk_corner(s, z, z - s, z, o, z, o, z);
+    wk_corner(z - s, z, z - s, z, o, z, z, z);
+    wk_face();
+    var i = 0;
+    while (i < 4 && tinted == 1) {
+        store32(_wk_v + i * 48 + 32, 0x3F000000);
+        store32(_wk_v + i * 48 + 40, 0);
+        i = i + 1;
+    }
+    return wk_mesh();
+}
+
+# n × n texels at px as a linear texture, smooth or not.
+fn gd_texture(px, n, filter): i64 {
+    var s = gpu_sampler_object_create(_gd_ctx, filter, GPU_ADDRESS_CLAMP, GPU_COMPARE_NONE);
+    var t, v = SrTexture_from_rgba_linear(_gd_ctx, px, n * n * 4, n, n, s);
+    if (is_ok(t) != 1) { return 0; }
+    return v;
+}
+
+# The image-based light of an even white sky that no mirror shows.
+fn gd_sky(a): i64 {
+    var face: u8[8];
+    var maps: i64[2];
+    var k = 0;
+    while (k < 2) {
+        store64(&face, 0x3C00000000000000);
+        if (k == 0) { store64(&face, 0x3C003C003C003C00); }
+        var faces: u8[96];
+        var f = 0;
+        while (f < 6) {
+            store64(&faces + f * 16, &face);
+            store64(&faces + f * 16 + 8, 8);
+            f = f + 1;
+        }
+        var t, e = SrEnvironmentMap_from_faces_hdr(_gd_ctx, &faces, 1, a);
+        if (is_ok(t) != 1) { return 0; }
+        maps[k] = e;
+        k = k + 1;
+    }
+    var px: u8[4];
+    store32(&px, 0xFF000000);
+    var lut = gd_texture(&px, 1, GPU_FILTER_NEAREST);
+    return load64(SrIblBindGroup_new(_gd_ctx, SrModelPipeline_ibl_bind_group_layout(WK_MODEL), maps[0], maps[1], lut));
+}
+
+# Draws mesh with material (an SrGroundMaterial, or an SrModelMaterial when plain is 1) as the camera sees it, from slot
+# slot, and reads it to out: 0, or how many steps failed.
+fn gd_shot(mesh, material, plain, slot, out): i64 {
+    var ctx = _gd_ctx;
+    var clear: u8[16];
+    memset(&clear, 0, 16);
+    var pp: SrModelPassParams;
+    pp.color_view = load64(_gd_hdr);
+    pp.depth = _gd_depth;
+    pp.shadow_bind_group = WK_SHADOW_GROUP;
+    pp.ibl_bind_group = _gd_ibl;
+    pp.clear_color = &clear;
+    pp.load_depth = 0;
+    var d: SrModelDraw;
+    d.mesh = mesh;
+    d.material = material;
+    d.slot = slot;
+    d.figure = 0 - 1;
+    var bad = 0;
+    if (plain == 1) {
+        bad = SrModelPipeline_draw(WK_MODEL, ctx, &pp, &d, 1);
+    } else {
+        bad = SrGroundPipeline_draw(_gd_g, ctx, &pp, &d, 1);
+    }
+    return bad + gpu_render_target_read(ctx, load64(_gd_hdr), out, GD_W * GD_H * 8);
+}
+
+# Writes the camera c into slot slot, its model moved by dy upwards, mirrored in x when mirror is 1.
+fn gd_camera(c, slot, mirror): i64 {
+    var cam: u8[192];
+    var model: u8[64];
+    SrCameraUniforms_default(&cam);
+    vw_matrix(c, 0.1, 50.0, &cam);
+    memcpy(&model, SR_IDENTITY_MAT4, 64);
+    if (mirror == 1) { store32(&model, 0xBF800000); }
+    SrCameraUniforms_set_model(&cam, &model);
+    var i = 0;
+    while (i < 3) {
+        store32(&cam + 128 + i * 4, f32_from(vw_f(c, i)));
+        i = i + 1;
+    }
+    return SrModelPipeline_update_camera_at(WK_MODEL, _gd_ctx, slot, &cam);
+}
+
+# A ground material: its uniforms u, the layers (4 pointers), the weights.
+fn gd_material(u, layers, weights): i64 {
+    var t, m = SrGroundMaterial_new(_gd_g, _gd_ctx, u, layers, weights);
+    if (is_ok(t) != 1) { return 0; }
+    return m;
+}
+
+# The uniforms of this ground: its size, each material after `metres`.
+fn gd_uniforms(u, metres: f64) {
+    SrGroundUniforms_default(u);
+    store32(u + offsetof(SrGroundUniforms, size), f32_from_i64(GD_SIDE));
+    store32(u + offsetof(SrGroundUniforms, size) + 4, f32_from_i64(GD_SIDE));
+    var i = 0;
+    while (i < 4) {
+        store32(u + i * 32 + offsetof(SrGroundLayer, metres), f32_from(metres));
+        i = i + 1;
+    }
+    return u;
+}
+
+# ── one material ─────────────────────────────────────────────────────────────────────
+
+# How many channels of the pictures a and b differ by more than `off` of themselves and 0.001; the largest channel of a
+# goes to *most.
+fn gd_differ(a, b, off: f64, most): i64 {
+    var bad = 0;
+    var top: f64 = 0.0;
+    var i = 0;
+    while (i < GD_W * GD_H * 4) {
+        var x: f64 = f32_to(f16_to(load16(a + i * 2)));
+        var y: f64 = f32_to(f16_to(load16(b + i * 2)));
+        if (x > top) { top = x; }
+        if (vw_near(x, y, 0.001 + off * x) == 0) {
+            if (bad < 3) {
+                print("    pixel ", 10);
+                print_num(i / 4 % GD_W);
+                print(", ", 2);
+                print_num(i / 4 / GD_W);
+                print(": ", 2);
+                fmt_hex(load16(a + i * 2));
+                print(" and ", 5);
+                fmt_hex(load16(b + i * 2));
+                println("");
+            }
+            bad = bad + 1;
+        }
+        i = i + 1;
+    }
+    store64(most, load64(&top));
+    return bad;
+}
+
+# Ground of one material beside the same as a model.
+fn gd_one() {
+    var ctx = _gd_ctx;
+    test_group("cyrius: ground of one material is what the model pipeline draws with it");
+    var names: i64[3];
+    names[0] = "color-bc7.ktx2";
+    names[1] = "dome-bc5.ktx2";
+    names[2] = "orm-bc7.ktx2";
+    var layers: i64[4];
+    var pics: i64[5];
+    var i = 0;
+    while (i < 5) {
+        pics[i] = 0;
+        i = i + 1;
+    }
+    layers[3] = 0;
+    i = 0;
+    while (i < 3) {
+        var k = 0;
+        while (streq(kx_name(k), names[i]) == 0) { k = k + 1; }
+        var b = kx_file(k);
+        # Material 2 has it, and 0 and 1 have none.
+        var files: u8[48];
+        memset(&files, 0, 48);
+        store64(&files + 32, b);
+        store64(&files + 40, KX_LEN);
+        var lt, l = SrTextureLayers_from_ktx2(ctx, &files, 3);
+        assert_eq(is_ok(lt), 1, names[i]);
+        if (is_ok(lt) != 1) { return 0; }
+        assert(load64(l + offsetof(SrTextureLayers, filled)) == 4 && load64(l + 24) == kx_width(b), "its one layer");
+        layers[i] = l;
+        var s = gpu_sampler_object_create(ctx, GPU_FILTER_LINEAR, GPU_ADDRESS_REPEAT, GPU_COMPARE_NONE);
+        var tt, t = SrTexture_from_ktx2(ctx, b, KX_LEN, s);
+        if (i == 0) { pics[0] = t; }
+        if (i == 1) { pics[2] = t; }
+        if (i == 2) {
+            pics[1] = t;
+            pics[3] = t;
+        }
+        i = i + 1;
+    }
+    var px: u8[4];
+    store32(&px, 0x00FF0000);                             # all of material 2
+    var weights = gd_texture(&px, 1, GPU_FILTER_LINEAR);
+    var u: u8[160];
+    gd_uniforms(&u, 8.0);                                 # the pictures once over all of it, as a model has them
+    var of = &u + 2 * 32;
+    store32(of, 0x3F4CCCCD);
+    store32(of + 4, 0x3F000000);
+    store32(of + offsetof(SrGroundLayer, roughness), 0x3F400000);
+    store32(of + offsetof(SrGroundLayer, metallic), 0x3F000000);
+    store32(of + offsetof(SrGroundLayer, normal_scale), 0x3F19999A);
+    store32(of + offsetof(SrGroundLayer, occlusion_strength), 0x3F4CCCCD);
+    var ground = gd_material(&u, &layers, weights);
+    var m: u8[64];
+    SrModelMaterialUniforms_default(&m);
+    store32(&m, 0x3F4CCCCD);
+    store32(&m + 4, 0x3F000000);
+    store32(&m + 8, 0x3F800000);
+    store32(&m + 32, 0x3F000000);
+    store32(&m + 36, 0x3F400000);
+    store32(&m + 40, 0x3F19999A);
+    store32(&m + 44, 0x3F4CCCCD);
+    var mt, model = SrModelMaterial_new(WK_MODEL, ctx, &m, &pics, 0);
+    assert(ground != 0 && is_ok(mt) == 1, "both");
+    var a = fl_alloc(GD_W * GD_H * 8);
+    var most: f64 = 0.0;
+    _gd_ibl = WK_IBL;
+    wk_lights();
+    # The fence of the walk throws a shadow over it.
+    var cast: u8[128];
+    memcpy(&cast, &WK_SUN, 64);
+    memcpy(&cast + 64, SR_IDENTITY_MAT4, 64);
+    store32(&cast + 64 + 56, 0x40A00000);
+    var bad = SrModelPipeline_update_caster_at(WK_MODEL, ctx, 5, &cast);
+    var fence: SrModelDraw;
+    memcpy(&fence, &WK_DRAWS + 32, 32);
+    fence.slot = 5;
+    bad = bad + SrModelPipeline_render_shadows(WK_MODEL, ctx, WK_SHADOW, &fence, 1, 0);
+    bad = bad + gd_shot(_gd_mesh, model, 1, 0, a);
+    bad = bad + gd_shot(_gd_mesh, ground, 0, 0, _gd_img);
+    assert_eq(bad, 0, "drawn in the sun, with a fence's shadow on them");
+    assert_eq(gd_differ(a, _gd_img, 0.004, &most), 0, "every pixel the same to 1/250");
+    assert(most > 0.5, "and bright");
+    bad = gd_camera(&_gd_cam, 1, 1);
+    bad = bad + gd_shot(_gd_mesh, model, 1, 1, a) + gd_shot(_gd_mesh, ground, 0, 1, _gd_img);
+    assert_eq(bad + gd_differ(a, _gd_img, 0.004, &most), 0, "the same mirrored");
+    assert(most > 0.5, "and bright");
+    # It throws a shadow as any draw does.
+    var lay: SrModelDraw;
+    lay.mesh = _gd_mesh;
+    lay.material = ground;
+    lay.slot = 5;
+    lay.figure = 0 - 1;
+    assert_eq(SrModelPipeline_render_shadows(WK_MODEL, ctx, WK_SHADOW, &lay, 1, 0), 0, "its shadow");
+    SrModelPipeline_render_shadows(WK_MODEL, ctx, WK_SHADOW, &lay, 0, 0);
+    SrGroundMaterial_drop(ctx, ground);
+    SrModelMaterial_drop(ctx, model);
+    i = 0;
+    while (i < 3) {
+        SrTextureLayers_drop(ctx, layers[i]);
+        i = i + 1;
+    }
+    SrTexture_drop(ctx, pics[0]);
+    SrTexture_drop(ctx, pics[1]);
+    SrTexture_drop(ctx, pics[2]);
+    fl_free(a);
+    assert_eq(gs_clean(), 1, "no error");
+    return 0;
+}
+
+# ── mixed ────────────────────────────────────────────────────────────────────────────
+
+var _gd_w: f64[16];                       # the weights of the 2 × 2 texels, 4 each
+var _gd_h: f64[4];                        # the heights, one for each material, or below 0 for none
+var _gd_c: f64[12];                       # the colours
+var _gd_span: f64 = 0.0;                  # height_depth
+var _gd_check = 0;                        # 1: each material's picture is squares, half a metre each
+
+# What the ground is at the texture coordinates (u, v): its colour, 3 f64 at out.
+fn gd_want(u: f64, v: f64, out) {
+    # The weights between the middles of 2 × 2 texels.
+    var x: f64 = u * 2.0 - 0.5;
+    var y: f64 = v * 2.0 - 0.5;
+    if (x < 0.0) { x = 0.0; }
+    if (x > 1.0) { x = 1.0; }
+    if (y < 0.0) { y = 0.0; }
+    if (y > 1.0) { y = 1.0; }
+    var w: f64[4];
+    var sum: f64 = 0.0;
+    var i = 0;
+    while (i < 4) {
+        w[i] = (_gd_w[i] * (1.0 - x) + _gd_w[4 + i] * x) * (1.0 - y);
+        w[i] = w[i] + (_gd_w[8 + i] * (1.0 - x) + _gd_w[12 + i] * x) * y;
+        sum = sum + w[i];
+        i = i + 1;
+    }
+    i = 0;
+    while (i < 4) {
+        w[i] = w[i] / sum;
+        i = i + 1;
+    }
+    if (_gd_span > 0.0) {
+        var highest: f64 = 0.0 - 9.0;
+        i = 0;
+        while (i < 4) {
+            var h: f64 = _gd_h[i];
+            if (h < 0.0) { h = 0.5; }
+            if (w[i] > 0.0 && w[i] + h > highest) { highest = w[i] + h; }
+            i = i + 1;
+        }
+        sum = 0.0;
+        i = 0;
+        while (i < 4) {
+            var k: f64 = _gd_h[i];
+            if (k < 0.0) { k = 0.5; }
+            var over: f64 = w[i] + k - highest + _gd_span;
+            if (over < 0.0) { over = 0.0; }
+            w[i] = w[i] * over;
+            sum = sum + w[i];
+            i = i + 1;
+        }
+        i = 0;
+        while (i < 4) {
+            w[i] = w[i] / sum;
+            i = i + 1;
+        }
+    }
+    var ch = 0;
+    while (ch < 3) {
+        var c: f64 = 0.0;
+        i = 0;
+        while (i < 4) {
+            c = c + w[i] * _gd_c[i * 3 + ch];
+            i = i + 1;
+        }
+        vw_set(out, ch, c);
+        ch = ch + 1;
+    }
+    return out;
+}
+
+# How many pixels of the picture aren't what gd_want says where their rays meet the ground; the first few printed.
+fn gd_wrong(off: f64, said): i64 {
+    var bad = 0;
+    var n = 0;
+    var i = 0;
+    while (i < GD_W * GD_H) {
+        var r: f64[3];
+        vw_ray(&_gd_cam, f64_from(i % GD_W) + 0.5, f64_from(i / GD_W) + 0.5, GD_W, GD_H, &r);
+        var far: f64 = (0.0 - vw_f(&_gd_cam, 1)) / r[1];
+        var x: f64 = vw_f(&_gd_cam, 0) + far * r[0];
+        var z: f64 = vw_f(&_gd_cam, 2) + far * r[2];
+        var ax: f64 = _sr_abs64(x);
+        var az: f64 = _sr_abs64(z);
+        if (far > 0.0 && ax < 3.95 && az < 3.95) {
+            var want: f64[3];
+            gd_want(x / 8.0 + 0.5, z / 8.0 + 0.5, &want);
+            var times: f64 = 0.96;
+            var sure = 1;
+            if (_gd_check == 1) {
+                # A material's picture, a metre wide, is dark in two of its quarters, from the ground's corner on.
+                var px: f64 = (x + 4.0) * 2.0;
+                var pz: f64 = (z + 4.0) * 2.0;
+                var ix = f64_to(px);
+                var iz = f64_to(pz);
+                var fx: f64 = px - f64_from(ix);
+                var fz: f64 = pz - f64_from(iz);
+                if (fx < 0.12 || fx > 0.88 || fz < 0.12 || fz > 0.88) { sure = 0; }
+                if (((ix + iz) & 1) == 1) { times = 0.96 * 0.2; }
+            }
+            if (sure == 1) {
+                n = n + 1;
+                var k = 0;
+                var wrong = 0;
+                while (k < 3) {
+                    if (vw_near(vw_texel(_gd_img, i, k), want[k] * times, off) == 0) { wrong = 1; }
+                    k = k + 1;
+                }
+                if (wrong == 1 && bad < 3) {
+                    print("    pixel ", 10);
+                    print_num(i % GD_W);
+                    print(", ", 2);
+                    print_num(i / GD_W);
+                    print(" is ", 4);
+                    fmt_hex(load64(_gd_img + i * 8));
+                    print(", and should be, in 1/1000, ", 28);
+                    k = 0;
+                    while (k < 3) {
+                        print_num(f64_to(want[k] * times * 1000.0));
+                        print(" ", 1);
+                        k = k + 1;
+                    }
+                    println("");
+                }
+                bad = bad + wrong;
+            }
+        }
+        i = i + 1;
+    }
+    store64(said, n);
+    return bad;
+}
+
+# Sets the weights' texel k to the bytes of rgba, here and at px.
+fn gd_weight(px, k, rgba) {
+    store32(px + k * 4, rgba);
+    var i = 0;
+    while (i < 4) {
+        _gd_w[k * 4 + i] = f64_from((rgba >> (8 * i)) & 0xFF) / 255.0;
+        i = i + 1;
+    }
+    return 0;
+}
+
+# Four materials, by their weights, with heights, painted over, repeated.
+fn gd_mixed() {
+    var ctx = _gd_ctx;
+    var said = 0;
+    _gd_ibl = _gd_white;
+    var la: u8[544];
+    memset(&la, 0, 544);
+    store32(&la + 12, 0x3F800000);
+    SrModelPipeline_update_lights(WK_MODEL, ctx, &la);
+    test_group("cyrius: four colours, mixed by the weights");
+    var px: u8[16];
+    gd_weight(&px, 0, 0x000000FF);
+    gd_weight(&px, 1, 0x00006080);
+    gd_weight(&px, 2, 0x00FF2000);
+    gd_weight(&px, 3, 0x40101010);
+    var weights = gd_texture(&px, 2, GPU_FILTER_LINEAR);
+    var u: u8[160];
+    gd_uniforms(&u, 1.0);
+    var i = 0;
+    while (i < 12) {
+        _gd_c[i] = f64_from((i * 7 + 3) % 11) / 10.0;
+        store32(&u + i / 3 * 32 + i % 3 * 4, f32_from(_gd_c[i]));
+        i = i + 1;
+    }
+    var layers: i64[4];
+    i = 0;
+    while (i < 4) {
+        layers[i] = 0;
+        _gd_h[i] = 0.0 - 1.0;
+        i = i + 1;
+    }
+    _gd_span = 0.0;
+    var m = gd_material(&u, &layers, weights);
+    assert_eq(gd_shot(_gd_mesh, m, 0, 0, _gd_img), 0, "colours without pictures");
+    assert_eq(gd_wrong(0.004, &said), 0, "each pixel, though their sums aren't 1, and no heights are there");
+    assert(said > 25000, "half of the picture");
+    SrGroundMaterial_drop(ctx, m);
+
+    test_group("cyrius: what is higher is seen first");
+    # Materials 0, 1 and 3 have a height, each one gray; 2 has none and counts as half.
+    var gray: u8[16];
+    var one: i64[4];
+    _gd_h[0] = 230.0 / 255.0;
+    _gd_h[1] = 40.0 / 255.0;
+    _gd_h[3] = 128.0 / 255.0;
+    store32(&gray, 0xFF0000E6);
+    store32(&gray + 4, 0xFF000028);
+    store32(&gray + 12, 0xFF000080);
+    one[0] = &gray;
+    one[1] = &gray + 4;
+    one[2] = 0;
+    one[3] = &gray + 12;
+    var ht, heights = SrTextureLayers_from_rgba(ctx, &one, 4, 1, 0);
+    assert(is_ok(ht) == 1 && load64(heights + offsetof(SrTextureLayers, filled)) == 11, "three heights");
+    layers[3] = heights;
+    _gd_span = 0.3;
+    store32(&u + offsetof(SrGroundUniforms, height_depth), f32_from(_gd_span));
+    m = gd_material(&u, &layers, weights);
+    assert_eq(gd_shot(_gd_mesh, m, 0, 0, _gd_img), 0, "over a difference of 0.3");
+    assert_eq(gd_wrong(0.012, &said), 0, "each pixel");
+    _gd_span = 0.0;
+    store32(&u + offsetof(SrGroundUniforms, height_depth), 0);
+    assert_eq(SrGroundMaterial_update(m, ctx, &u), 0, "heights off");
+    assert_eq(gd_shot(_gd_mesh, m, 0, 0, _gd_img), 0, "drawn");
+    assert_eq(gd_wrong(0.004, &said), 0, "by the weights alone");
+
+    # Three in equal parts, all low, and a fourth that has neither a part nor a height: it isn't the highest.
+    i = 0;
+    while (i < 4) {
+        gd_weight(&px, i, 0x00555555);
+        i = i + 1;
+    }
+    _gd_h[0] = 10.0 / 255.0;
+    _gd_h[1] = _gd_h[0];
+    _gd_h[2] = _gd_h[0];
+    _gd_h[3] = 0.0 - 1.0;
+    store32(&gray, 0xFF00000A);
+    one[0] = &gray;
+    one[1] = &gray;
+    one[2] = &gray;
+    one[3] = 0;
+    var lt, low = SrTextureLayers_from_rgba(ctx, &one, 4, 1, 0);
+    assert(is_ok(lt) == 1 && SrTexture_write_rect(weights, ctx, 0, 0, 2, 2, &px, 16) == 0, "three low heights");
+    layers[3] = low;
+    _gd_span = 0.1;
+    store32(&u + offsetof(SrGroundUniforms, height_depth), f32_from(_gd_span));
+    var thirds = gd_material(&u, &layers, weights);
+    assert_eq(gd_shot(_gd_mesh, thirds, 0, 0, _gd_img), 0, "drawn");
+    assert_eq(gd_wrong(0.004, &said), 0, "a third of each");
+    # No weights at all: the first material. And the vertices' colours count.
+    var no: u8[16];
+    memset(&no, 0, 16);
+    assert_eq(SrTexture_write_rect(weights, ctx, 0, 0, 2, 2, &no, 16), 0, "no weights");
+    i = 0;
+    while (i < 16) {
+        _gd_w[i] = 0.0;
+        if (i % 4 == 0) { _gd_w[i] = 1.0; }
+        i = i + 1;
+    }
+    var green = gd_square(1);
+    var was: f64 = _gd_c[0];
+    var was2: f64 = _gd_c[2];
+    _gd_c[0] = was * 0.5;
+    _gd_c[2] = 0.0;
+    assert_eq(gd_shot(green, thirds, 0, 0, _gd_img), 0, "drawn with vertices that have a colour");
+    assert_eq(gd_wrong(0.004, &said), 0, "the first material alone, times that");
+    _gd_c[0] = was;
+    _gd_c[2] = was2;
+    SrMesh_drop(ctx, green);
+    SrGroundMaterial_drop(ctx, thirds);
+    SrTextureLayers_drop(ctx, low);
+    layers[3] = heights;
+    _gd_span = 0.0;
+    gd_weight(&px, 0, 0x000000FF);
+    gd_weight(&px, 1, 0x00006080);
+    gd_weight(&px, 2, 0x00FF2000);
+    gd_weight(&px, 3, 0x40101010);
+    assert_eq(SrTexture_write_rect(weights, ctx, 0, 0, 2, 2, &px, 16), 0, "the weights as they were");
+
+    test_group("cyrius: painting a part of the weights");
+    var dot_: u8[4];
+    gd_weight(&px, 1, 0xFF000000);
+    store32(&dot_, 0xFF000000);
+    assert_eq(SrTexture_write_rect(weights, ctx, 1, 0, 1, 1, &dot_, 4), 0, "one texel of four");
+    assert_eq(gd_shot(_gd_mesh, m, 0, 0, _gd_img), 0, "drawn");
+    assert_eq(gd_wrong(0.004, &said), 0, "that one changed, and the others didn't");
+    assert_eq(SrTexture_write_rect(weights, ctx, 2, 0, 1, 1, &dot_, 4), SR_ERR_TEXTURE, "outside");
+    assert_eq(SrTexture_write_rect(weights, ctx, 1, 1, 2, 1, &px, 8), SR_ERR_TEXTURE, "half outside");
+    assert_eq(SrTexture_write_rect(weights, ctx, 0 - 1, 0, 1, 1, &dot_, 4), SR_ERR_TEXTURE, "before it");
+    assert_eq(SrTexture_write_rect(weights, ctx, 0, 0, 1, 1, &dot_, 8), SR_ERR_TEXTURE, "too many bytes");
+    assert_eq(SrTexture_write_rect(weights, ctx, 0, 0, 0, 1, &dot_, 0), SR_ERR_TEXTURE, "nothing");
+    assert_eq(SrTexture_write_rect(weights, ctx, 0x7FFFFFFFFFFFFFFF, 0, 1, 1, &dot_, 4), SR_ERR_TEXTURE, "far outside");
+    SrGroundMaterial_drop(ctx, m);
+
+    test_group("cyrius: their pictures repeat by the metre");
+    var squares = fl_alloc(64 * 64 * 4);
+    i = 0;
+    while (i < 4096) {
+        var c = 0xFFFFFFFF;
+        if ((i % 64 < 32) != (i / 64 < 32)) { c = 0xFF333333; }
+        store32(squares + i * 4, c);
+        i = i + 1;
+    }
+    i = 0;
+    while (i < 4) {
+        one[i] = squares;
+        i = i + 1;
+    }
+    var st, colors = SrTextureLayers_from_rgba(ctx, &one, 4, 64, 0);
+    assert_eq(is_ok(st), 1, "squares for all four");
+    layers[0] = colors;
+    layers[3] = 0;
+    m = gd_material(&u, &layers, weights);
+    var c: VwCamera;
+    memcpy(&c, &_gd_cam, 112);
+    vw_camera(&_gd_cam, 0.3, 1.6, 2.2, 0.3, 0.0 - 0.9, 0.1, 0.5, f64_from(GD_W) / f64_from(GD_H));
+    gd_camera(&_gd_cam, 0, 0);
+    _gd_check = 1;
+    assert_eq(gd_shot(_gd_mesh, m, 0, 0, _gd_img), 0, "drawn from near by");
+    assert_eq(gd_wrong(0.01, &said), 0, "each square where it belongs, in the mixed colour");
+    assert(said > 20000, "many pixels");
+    _gd_check = 0;
+    memcpy(&_gd_cam, &c, 112);
+    gd_camera(&_gd_cam, 0, 0);
+    SrGroundMaterial_drop(ctx, m);
+    SrTextureLayers_drop(ctx, colors);
+    SrTextureLayers_drop(ctx, heights);
+    SrTexture_drop(ctx, weights);
+    fl_free(squares);
+    assert_eq(gs_clean(), 1, "no error");
+    return 0;
+}
+
+# ── the rest ─────────────────────────────────────────────────────────────────────────
+
+# A mesh from heights, four samples, refusals.
+fn gd_rest() {
+    var ctx = _gd_ctx;
+    test_group("cyrius: a mesh from heights, with four samples in each pixel");
+    var cfg: SrTerrainConfig;
+    SrTerrainConfig_default(&cfg);
+    store64(&cfg, 16);
+    store64(&cfg + 8, 16);
+    store32(&cfg + 16, 0x41000000);
+    store32(&cfg + 20, 0x41000000);
+    store32(&cfg + 24, 0x3F800000);
+    var hs = fl_alloc(17 * 17 * 4);
+    var i = 0;
+    while (i < 289) {
+        store32(hs + i * 4, f32_from(f64_sin(f64_from(i % 17) * 0.6) * 0.3 + f64_cos(f64_from(i / 17) * 0.5) * 0.2));
+        i = i + 1;
+    }
+    var a = arena_allocator_growable(1 << 16);
+    var hills = sr_create_terrain_mesh(ctx, &cfg, hs, 289, a);
+    fl_free(hs);
+    var mt, four = SrModelPipeline_new_samples(ctx, MABDA_TEXFMT_RGBA16F, 4);
+    var gt, g = SrGroundPipeline_new(ctx, four);
+    assert(hills != 0 && is_ok(mt) == 1 && is_ok(gt) == 1, "the mesh and the pipeline");
+    var fb = SrHdrFramebuffer_new_samples(ctx, 64, 40, 4);
+    var db = SrDepthBuffer_new_samples(ctx, 64, 40, 4);
+    var cam: u8[192];
+    SrCameraUniforms_default(&cam);
+    vw_matrix(&_gd_cam, 0.1, 50.0, &cam);
+    SrModelPipeline_update_camera_at(four, ctx, 0, &cam);
+    var px: u8[4];
+    store32(&px, 0x40FF8020);
+    var weights = gd_texture(&px, 1, GPU_FILTER_LINEAR);
+    var u: u8[160];
+    gd_uniforms(&u, 2.0);
+    var layers: i64[4];
+    i = 0;
+    while (i < 4) {
+        layers[i] = 0;
+        i = i + 1;
+    }
+    var ut, m = SrGroundMaterial_new(g, ctx, &u, &layers, weights);
+    assert_eq(is_ok(ut), 1, "its material");
+    var la: u8[544];
+    memset(&la, 0, 544);
+    store32(&la + 12, 0x3F800000);
+    SrModelPipeline_update_lights(four, ctx, &la);
+    var clear: u8[16];
+    memset(&clear, 0, 16);
+    var pp: SrModelPassParams;
+    pp.color_view = load64(fb);
+    pp.depth = db;
+    pp.shadow_bind_group = WK_SHADOW_GROUP;
+    pp.ibl_bind_group = _gd_white;
+    pp.clear_color = &clear;
+    pp.load_depth = 0;
+    var d: SrModelDraw;
+    d.mesh = hills;
+    d.material = m;
+    d.slot = 0;
+    d.figure = 0 - 1;
+    assert_eq(SrGroundPipeline_draw(g, ctx, &pp, &d, 1), 0, "drawn");
+    var got = fl_alloc(64 * 40 * 8);
+    gpu_render_target_read(ctx, load64(fb), got, 64 * 40 * 8);
+    # Under a sky as bright on every side its hills are all one white.
+    assert_eq(vw_near(vw_texel(got, 20 * 64 + 32, 1), 0.96, 0.002), 1, "0.96 of white in the middle");
+    fl_free(got);
+
+    test_group("cyrius: refusals");
+    d.figure = 0;
+    assert_eq(SrGroundPipeline_draw(g, ctx, &pp, &d, 1), SR_ERR_OTHER, "a figure: nothing bends the ground");
+    d.figure = 0 - 1;
+    d.slot = 64;
+    assert_eq(SrGroundPipeline_draw(g, ctx, &pp, &d, 1), SR_ERR_OTHER, "slot 64");
+    d.slot = 0;
+    d.material = 0;
+    assert_eq(SrGroundPipeline_draw(g, ctx, &pp, &d, 1), SR_ERR_OTHER, "no material");
+    gpu_error_clear();
+    SrGroundMaterial_drop(ctx, m);
+    SrGroundPipeline_drop(ctx, g);
+    SrModelPipeline_drop(ctx, four);
+    SrHdrFramebuffer_drop(ctx, fb);
+    SrDepthBuffer_drop(ctx, db);
+    SrMesh_drop(ctx, hills);
+    var nothing = SrGroundPipeline_drop(ctx, 0) + SrGroundMaterial_drop(ctx, 0) + SrTextureLayers_drop(ctx, 0);
+    assert_eq(nothing, 0, "nothing to drop");
+    var t, l = SrTextureLayers_from_rgba(ctx, &px, 7, 1, 0);
+    assert(is_err_result(t) == 1 && l == SR_ERR_TEXTURE, "seven layers: Err(Texture)");
+    t, l = SrTextureLayers_from_rgba(ctx, &px, 1, 9000, 0);
+    assert(is_err_result(t) == 1 && l == SR_ERR_TEXTURE, "too large: Err(Texture)");
+    assert_eq(gs_clean(), 1, "no error");
+    return 0;
+}
+
+# The launcher's entry. Exit code: failed assertions, or 77 without an adapter.
+fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
+    wgpu_ffi_init_table(fn_table_ptr);
+    if (preinit_ptr == 0) {
+        println("gpu_ground: no adapter");
+        return 77;
+    }
+    var rt, ctx = gpu_context_from_preinit(preinit_ptr);
+    if (ctx == 0) {
+        println("gpu_ground: no context");
+        return 77;
+    }
+    _gd_ctx = ctx;
+    gpu_error_clear();
+    test_group("cyrius: the ground pipeline");
+    assert_eq(wk_make(ctx, 64, 48), 1, "the model pipeline");
+    var t, g = SrGroundPipeline_new(ctx, WK_MODEL);
+    assert_eq(is_ok(t), 1, "Ok(it)");
+    assert_eq(gs_clean(), 1, "no error");
+    if (is_ok(t) != 1) { return assert_summary(); }
+    _gd_g = g;
+    _gd_hdr = SrHdrFramebuffer_new(ctx, GD_W, GD_H);
+    _gd_depth = SrDepthBuffer_new(ctx, GD_W, GD_H);
+    _gd_img = fl_alloc(GD_W * GD_H * 8);
+    _gd_mesh = gd_square(0);
+    _gd_white = gd_sky(arena_allocator_growable(1 << 16));
+    vw_camera(&_gd_cam, 1.0, 4.2, 5.6, 0.15, 0.0 - 0.72, 0.05, 0.55, f64_from(GD_W) / f64_from(GD_H));
+    assert_eq(gd_camera(&_gd_cam, 0, 0), 0, "the camera");
+    gd_one();
+    gd_mixed();
+    gd_rest();
+    SrGroundPipeline_drop(ctx, g);
+    gpu_context_release(ctx);
+    return assert_summary();
+}

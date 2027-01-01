@@ -236,6 +236,91 @@ fn _lp_HairLook(out): i64 {
     return 10;
 }
 
+# Measures `SrGroundLayer`.
+fn _lp_GroundLayer(out): i64 {
+    var t: SrGroundLayer;
+    var base = &t;
+    memset(base, 0, sizeof(SrGroundLayer));
+    t.color.x = _lp_mk(1);
+    t.metres = _lp_mk(2);
+    t.roughness = _lp_mk(3);
+    t.metallic = _lp_mk(4);
+    t.normal_scale = _lp_mk(5);
+    t.occlusion_strength = _lp_mk(6);
+    store64(out, sizeof(SrGroundLayer));
+    store64(out + 8, _lp_find(base, sizeof(SrGroundLayer), _lp_mk(1)));
+    store64(out + 16, _lp_find(base, sizeof(SrGroundLayer), _lp_mk(2)));
+    store64(out + 24, _lp_find(base, sizeof(SrGroundLayer), _lp_mk(3)));
+    store64(out + 32, _lp_find(base, sizeof(SrGroundLayer), _lp_mk(4)));
+    store64(out + 40, _lp_find(base, sizeof(SrGroundLayer), _lp_mk(5)));
+    store64(out + 48, _lp_find(base, sizeof(SrGroundLayer), _lp_mk(6)));
+    return 6;
+}
+
+# Measures `SrGroundUniforms`.
+fn _lp_GroundUniforms(out): i64 {
+    var t: SrGroundUniforms;
+    var base = &t;
+    memset(base, 0, sizeof(SrGroundUniforms));
+    t.layers_0.color.x = _lp_mk(1);
+    t.size.x = _lp_mk(2);
+    t.height_depth = _lp_mk(3);
+    t._normal_parts = 1003;
+    t._colors = 1004;
+    t._normals = 1005;
+    t._roughs = 1006;
+    t._heights = 1007;
+    store64(out, sizeof(SrGroundUniforms));
+    store64(out + 8, _lp_find(base, sizeof(SrGroundUniforms), _lp_mk(1)));
+    store64(out + 16, _lp_find(base, sizeof(SrGroundUniforms), _lp_mk(2)));
+    store64(out + 24, _lp_find(base, sizeof(SrGroundUniforms), _lp_mk(3)));
+    store64(out + 32, _lp_find(base, sizeof(SrGroundUniforms), 1003));
+    store64(out + 40, _lp_find(base, sizeof(SrGroundUniforms), 1004));
+    store64(out + 48, _lp_find(base, sizeof(SrGroundUniforms), 1005));
+    store64(out + 56, _lp_find(base, sizeof(SrGroundUniforms), 1006));
+    store64(out + 64, _lp_find(base, sizeof(SrGroundUniforms), 1007));
+    return 8;
+}
+
+# Measures `SrCloudUniforms`.
+fn _lp_CloudUniforms(out): i64 {
+    var t: SrCloudUniforms;
+    var base = &t;
+    memset(base, 0, sizeof(SrCloudUniforms));
+    t.origin.x = _lp_mk(1);
+    t.spacing.x = _lp_mk(2);
+    t.drift.x = _lp_mk(3);
+    t.base = _lp_mk(4);
+    t.top = _lp_mk(5);
+    t.to_sun.x = _lp_mk(6);
+    t.extinction = _lp_mk(7);
+    t.sun.x = _lp_mk(8);
+    t.reaches = _lp_mk(9);
+    t.sky.x = _lp_mk(10);
+    t.metres = _lp_mk(11);
+    t.shape = 1011;
+    t.steps = 1012;
+    t.light_steps = 1013;
+    t._noise = 1014;
+    store64(out, sizeof(SrCloudUniforms));
+    store64(out + 8, _lp_find(base, sizeof(SrCloudUniforms), _lp_mk(1)));
+    store64(out + 16, _lp_find(base, sizeof(SrCloudUniforms), _lp_mk(2)));
+    store64(out + 24, _lp_find(base, sizeof(SrCloudUniforms), _lp_mk(3)));
+    store64(out + 32, _lp_find(base, sizeof(SrCloudUniforms), _lp_mk(4)));
+    store64(out + 40, _lp_find(base, sizeof(SrCloudUniforms), _lp_mk(5)));
+    store64(out + 48, _lp_find(base, sizeof(SrCloudUniforms), _lp_mk(6)));
+    store64(out + 56, _lp_find(base, sizeof(SrCloudUniforms), _lp_mk(7)));
+    store64(out + 64, _lp_find(base, sizeof(SrCloudUniforms), _lp_mk(8)));
+    store64(out + 72, _lp_find(base, sizeof(SrCloudUniforms), _lp_mk(9)));
+    store64(out + 80, _lp_find(base, sizeof(SrCloudUniforms), _lp_mk(10)));
+    store64(out + 88, _lp_find(base, sizeof(SrCloudUniforms), _lp_mk(11)));
+    store64(out + 96, _lp_find(base, sizeof(SrCloudUniforms), 1011));
+    store64(out + 104, _lp_find(base, sizeof(SrCloudUniforms), 1012));
+    store64(out + 112, _lp_find(base, sizeof(SrCloudUniforms), 1013));
+    store64(out + 120, _lp_find(base, sizeof(SrCloudUniforms), 1014));
+    return 15;
+}
+
 # Measures `SrSsaoUniforms`.
 fn _lp_SsaoUniforms(out): i64 {
     var t: SrSsaoUniforms;
@@ -411,6 +496,9 @@ fn _lp_measure(fp, fl, out): i64 {
     if (_lp_name_is(fp, fl, "layout::MaterialUniforms") == 1) { return _lp_MaterialUniforms(out); }
     if (_lp_name_is(fp, fl, "layout::ModelMaterialUniforms") == 1) { return _lp_ModelMaterialUniforms(out); }
     if (_lp_name_is(fp, fl, "layout::HairLook") == 1) { return _lp_HairLook(out); }
+    if (_lp_name_is(fp, fl, "layout::GroundLayer") == 1) { return _lp_GroundLayer(out); }
+    if (_lp_name_is(fp, fl, "layout::GroundUniforms") == 1) { return _lp_GroundUniforms(out); }
+    if (_lp_name_is(fp, fl, "layout::CloudUniforms") == 1) { return _lp_CloudUniforms(out); }
     if (_lp_name_is(fp, fl, "layout::SsaoUniforms") == 1) { return _lp_SsaoUniforms(out); }
     if (_lp_name_is(fp, fl, "layout::CameraUniforms") == 1) { return _lp_CameraUniforms(out); }
     if (_lp_name_is(fp, fl, "layout::LightUniforms") == 1) { return _lp_LightUniforms(out); }

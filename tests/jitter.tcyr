@@ -1,0 +1,208 @@
+# jitter.tcyr — src/jitter.cyr (Cyrius only, 2.6.0; ADR 0002 #105): the places within a pixel, a camera's matrix moved
+# by one, and the way back to the frame before, against exact fractions (tests/taa_cases.cyr, by
+# scripts/oracle/gen_taa.py); and what a card isn't needed for in src/sky.cyr and src/taa.cyr. tests/gpu_taa.cyr draws.
+
+include "tests/lib.cyr"
+include "src/compute.cyr"
+include "src/texture.cyr"
+include "src/sprite_pipeline.cyr"
+include "src/mesh_pipeline.cyr"
+include "src/shadow.cyr"
+include "src/model_pipeline.cyr"
+include "src/hair.cyr"
+include "src/environment.cyr"
+include "src/hdr.cyr"
+include "src/sky.cyr"
+include "src/taa.cyr"
+include "tests/support.cyr"
+include "tests/taa_cases.cyr"
+
+# How many of the n f32 at a and b differ.
+fn jt_differ(a, b, n): i64 {
+    var bad = 0;
+    var i = 0;
+    while (i < n) {
+        if (load32(a + i * 4) != load32(b + i * 4)) { bad = bad + 1; }
+        i = i + 1;
+    }
+    return bad;
+}
+
+# The jitter's places.
+fn jt_places() {
+    test_group("sr_jitter: Halton's sequence, each place rounded once");
+    var bad = 0;
+    var k = 0;
+    while (k < 16) {
+        var want: u8[8];
+        var got: u8[8];
+        tac_place(k, &want);
+        sr_jitter(k, &got);
+        bad = bad + jt_differ(&want, &got, 2);
+        sr_jitter(k + 16 * 1000003, &got);
+        bad = bad + jt_differ(&want, &got, 2);
+        sr_jitter(k - 16, &got);
+        bad = bad + jt_differ(&want, &got, 2);
+        k = k + 1;
+    }
+    assert_eq(bad, 0, "16 places, and the same again every 16 frames, before 0 too");
+    var sx: f64 = 0.0;
+    var sy: f64 = 0.0;
+    k = 0;
+    while (k < 16) {
+        var p: u8[8];
+        sr_jitter(k, &p);
+        var x: f64 = f32_to(load32(&p));
+        var y: f64 = f32_to(load32(&p + 4));
+        if (x <= 0.0 - 0.5 || x >= 0.5 || y <= 0.0 - 0.5 || y >= 0.5) { bad = bad + 1; }
+        sx = sx + x;
+        sy = sy + y;
+        k = k + 1;
+    }
+    assert_eq(bad, 0, "all within the pixel");
+    var mx: f64 = _sr_abs64(sx / 16.0);
+    var my: f64 = _sr_abs64(sy / 16.0);
+    assert(mx < 0.04 && my < 0.04, "around its middle");
+    return 0;
+}
+
+# Matrices moved, and the ways back.
+fn jt_matrices() {
+    test_group("sr_jittered: each entry its exact value rounded once");
+    var bad = 0;
+    var same = 0;
+    var k = 0;
+    while (k < TAC_CASES) {
+        var c: u8[144];
+        var got: u8[64];
+        tac_moved(k, &c);
+        sr_jittered(&c, load32(&c + 64), load32(&c + 68), load32(&c + 72), load32(&c + 76), &got);
+        bad = bad + jt_differ(&got, &c + 80, 16);
+        memcpy(&got, &c, 64);
+        sr_jittered(&got, load32(&c + 64), load32(&c + 68), load32(&c + 72), load32(&c + 76), &got);
+        bad = bad + jt_differ(&got, &c + 80, 16);
+        sr_jittered(&c, 0, 0, 1920, 1080, &got);
+        same = same + jt_differ(&got, &c, 16);
+        k = k + 1;
+    }
+    assert_eq(bad, 0, "8 cameras, also in place");
+    assert_eq(same, 0, "moved by nothing they are what they were");
+    var m: u8[64];
+    _sr_mat4_set_identity(&m);
+    store32(&m + 4, 0x80000000);
+    sr_jittered(&m, 0x3E800000, 0x3E800000, 8, 8, &m);
+    assert(load32(&m + 4) == 0x80000000, "-0 stays");
+    assert(load32(&m + 48) == 0x3D800000 && load32(&m + 52) == 0xBD800000, "a quarter of a pixel of 8: 1/16, and down");
+
+    test_group("sr_reprojection: before times the inverse of now");
+    bad = 0;
+    var near: f64 = 0.00000011920928955078125;            # 2^-23
+    k = 0;
+    while (k < TAC_CASES) {
+        var b: u8[192];
+        var r: u8[64];
+        tac_back(k, &b);
+        assert_eq(sr_reprojection(&b, &b + 64, &r), 1, "there is one");
+        # Each entry within one step of f32 of the largest of its row: rows are what a place is multiplied by.
+        var row = 0;
+        while (row < 4) {
+            var largest: f64 = 0.0;
+            var i = 0;
+            while (i < 4) {
+                var v: f64 = _sr_abs64(f32_to(load32(&b + 128 + i * 16 + row * 4)));
+                if (v > largest) { largest = v; }
+                i = i + 1;
+            }
+            i = 0;
+            while (i < 4) {
+                var w: f64 = f32_to(load32(&b + 128 + i * 16 + row * 4));
+                var g: f64 = f32_to(load32(&r + i * 16 + row * 4));
+                var d: f64 = _sr_abs64(w - g);
+                if ((d <= near * largest) == false) { bad = bad + 1; }
+                i = i + 1;
+            }
+            row = row + 1;
+        }
+        k = k + 1;
+    }
+    assert_eq(bad, 0, "8 cameras up to 10 km from the middle of the world: a step of f32 at the most");
+    var z: u8[64];
+    var out: u8[64];
+    memset(&z, 0, 64);
+    assert_eq(sr_reprojection(SR_IDENTITY_MAT4, &z, &out), 0, "a matrix without an inverse");
+    assert_eq(memeq(&out, SR_IDENTITY_MAT4, 64), 1, "the identity then");
+    memcpy(&z, SR_IDENTITY_MAT4, 64);
+    store32(&z, 0x7FC00000);
+    assert_eq(sr_reprojection(&z, SR_IDENTITY_MAT4, &out), 0, "a NaN before");
+    assert_eq(sr_reprojection(SR_IDENTITY_MAT4, &z, &out), 0, "a NaN now");
+    assert_eq(memeq(&out, SR_IDENTITY_MAT4, 64), 1, "the identity then");
+    return 0;
+}
+
+# What depths mean.
+fn jt_depths() {
+    test_group("sr_depth_scale: how far away a depth is");
+    var bad = 0;
+    var k = 0;
+    while (k < TAC_CASES) {
+        var c: u8[72];
+        var hg: u8[8];
+        tac_depth(k, &c);
+        sr_depth_scale(&c, &hg);
+        var n: f64 = f32_to(load32(&c + 64));
+        var f: f64 = f32_to(load32(&c + 68));
+        var h: f64 = f32_to(load32(&hg));
+        var g: f64 = f32_to(load32(&hg + 4));
+        var i = 0;
+        while (i < 5) {
+            # Where the near plane is 0 and the far one 1, by the definition of both.
+            var away: f64 = n * (1.0 + f64_from(i) * 0.7);
+            var z: f64 = f / (f - n) * (1.0 - n / away);
+            var back: f64 = g / (z - h);
+            # The last numbers of the matrix' rows are off by a step of f32 of some 10 km.
+            var off: f64 = _sr_abs64(back - away);
+            if ((off <= 0.02 * away) == false) { bad = bad + 1; }
+            i = i + 1;
+        }
+        k = k + 1;
+    }
+    assert_eq(bad, 0, "8 cameras");
+    var flat: u8[64];
+    _sr_mat4_set_identity(&flat);
+    var two: u8[8];
+    memset(&two, 0x55, 8);
+    sr_depth_scale(&flat, &two);
+    assert_eq(load64(&two), 0, "without perspective: 0 and 0");
+    return 0;
+}
+
+# The pipelines without a card.
+fn jt_no_card() {
+    test_group("without a device nothing is made and nothing stays behind");
+    fl_poison_enable();
+    var live = fl_live_count();
+    var t, p = SrSkyPipeline_new(0, MABDA_TEXFMT_RGBA16F, 1);
+    assert(is_err_result(t) == 1 && p == SR_ERR_SHADER, "no sky: Err(Shader)");
+    var t2, q = SrTaa_new(0, 0, 0, 64, 64);
+    assert(is_err_result(t2) == 1, "no anti-aliasing");
+    assert_eq(SrTaa_drop(0, 0), 0, "nothing to drop");
+    assert_eq(SrSkyPipeline_drop(0, 0), 0, "nothing to drop");
+    assert_eq(fl_live_count(), live, "nothing left behind");
+    fl_poison_disable();
+    gpu_error_clear();
+    return 0;
+}
+
+# Runs the checks.
+fn main(): i64 {
+    alloc_init();
+    jt_places();
+    jt_matrices();
+    jt_depths();
+    jt_no_card();
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

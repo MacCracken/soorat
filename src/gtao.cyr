@@ -1,0 +1,266 @@
+# gtao.cyr — ambient occlusion from the horizons around each pixel (Cyrius only, 2.6.0; ADR 0002 #106): the soft shade
+# in corners and where things touch. It takes the place of SSAO's samples in a half sphere (src/ssao.cyr, which stays as
+# it is for who uses it): the same look with less noise, and right where the geometry says what is right.
+#
+# **OPTIONAL**: the `[lib.gpu]` profile (ADR 0002 #63), after src/hdr.cyr and src/model_pipeline.cyr, on mabda's @public
+# API. The shader is shaders/gtao.wgsl (SR_WGSL_GTAO).
+#
+# **A frame.** SrNormalPipeline_render draws the normals and depths of all that is solid, as for SSAO (the draws that
+# don't fit into SR_DRAW_SLOTS slots with SrNormalPipeline_render_more); SrGtao_render makes the shade from them; and
+# SrModelPipeline_update_occlusion, once for as long as SrGtao_output is the same, has the surfaces take it: it darkens
+# the light from all sides, and leaves that of the lamps alone, whose shadows they have already. What is blended takes
+# none.
+#
+# **With src/taa.cyr** the frame's number goes into SrGtao_update: then each frame looks elsewhere, and what is left of
+# the noise goes in the mean. Without it the number stays 0, and the shade stands as still as the picture does.
+
+# How it looks: radius, how far things shade each other, in metres, whole up to half of that; strength, 1 for as dark as
+# it is, 2 for the square of that; slices, in how many planes it looks, and steps, at how many places in each to either
+# side. Few planes leave noise; with few steps the top of something is missed between two of them, and the shade comes
+# out too light: at the foot of a wall by 0.05 with 8 steps, and by half of that where one pixel of four is looked at.
+struct SrGtaoLook { radius: f32; strength: f32; slices: u32; steps: u32; }
+
+# The shade of one picture: the pipelines for the occlusion and for its mean, their layout, the uniforms, the two
+# targets, a picture of one white pixel that stands for the first target while it is drawn, the pass descriptor, the
+# picture's size and how much coarser the first target is; and what SrGtao_update said last, with 1 when it did.
+struct SrGtao {
+    look; smooth; layout; uniform_buffer; rough; output; white; pass_desc; width; height; coarse; projection: SrM4;
+    asked: SrGtaoLook; frame; told;
+}
+
+# The bytes of gtao.wgsl's Gtao.
+const _SR_GT_UNIFORMS = 96;
+
+# The look that fits most places into out: half a metre, as dark as it is, 2 planes of 8 steps. Returns out.
+fn SrGtaoLook_default(out) {
+    store32(out, 0x3F000000);
+    store32(out + 4, 0x3F800000);
+    store32(out + 8, 2);
+    store32(out + 12, 8);
+    return out;
+}
+
+# Releases what g holds that is not 0, then g (g may be 0). A pipeline that has its output takes none first:
+# SrModelPipeline_update_occlusion(p, ctx, 0).
+fn SrGtao_drop(ctx, g) {
+    if (g == 0) { return 0; }
+    if (load64(g + offsetof(SrGtao, white)) != 0) { SrTexture_drop(ctx, load64(g + offsetof(SrGtao, white))); }
+    if (load64(g + offsetof(SrGtao, output)) != 0) {
+        gpu_render_target_release(ctx, load64(g + offsetof(SrGtao, output)));
+    }
+    if (load64(g + offsetof(SrGtao, rough)) != 0) {
+        gpu_render_target_release(ctx, load64(g + offsetof(SrGtao, rough)));
+    }
+    if (load64(g + offsetof(SrGtao, uniform_buffer)) != 0) {
+        gpu_buffer_release(ctx, load64(g + offsetof(SrGtao, uniform_buffer)));
+    }
+    if (load64(g) != 0) { gpu_render_pipeline_release(ctx, load64(g)); }
+    if (load64(g + 8) != 0) { gpu_render_pipeline_release(ctx, load64(g + 8)); }
+    if (load64(g + 16) != 0) { gpu_bind_group_layout_release(ctx, load64(g + 16)); }
+    gpu_pass_desc_free(load64(g + offsetof(SrGtao, pass_desc)));
+    fl_free(g);
+    return 0;
+}
+
+# The bind group layout: the uniforms, the depths, the normals and the occlusion. The layout, or 0.
+fn _sr_gt_layout(ctx): i64 {
+    var l = gpu_bind_group_layout_new();
+    if (l == 0) { return 0; }
+    gpu_bgl_uniform(l, 0, GPU_STAGE_FRAGMENT, 0, _SR_GT_UNIFORMS);
+    gpu_bgl_texture(l, 1, GPU_STAGE_FRAGMENT, GPU_SAMPLE_DEPTH, GPU_VIEW_2D, 0);
+    gpu_bgl_texture(l, 2, GPU_STAGE_FRAGMENT, GPU_SAMPLE_FLOAT, GPU_VIEW_2D, 0);
+    gpu_bgl_texture(l, 3, GPU_STAGE_FRAGMENT, GPU_SAMPLE_FLOAT, GPU_VIEW_2D, 0);
+    return _sr_layout_create(ctx, l);
+}
+
+# Gives g targets for a picture of width × height pixels in place of those it has: 1, or 0 with g as it was.
+fn _sr_gt_targets(ctx, g, width, height): i64 {
+    var w = _sr_depth_side(width);
+    var h = _sr_depth_side(height);
+    var k = load64(g + offsetof(SrGtao, coarse));
+    var rough = gpu_render_target_create(ctx, (w + k - 1) / k, (h + k - 1) / k, MABDA_TEXFMT_R8, 1);
+    var out = gpu_render_target_create(ctx, w, h, MABDA_TEXFMT_R8, 1);
+    if (rough == 0 || out == 0) {
+        if (rough != 0) { gpu_render_target_release(ctx, rough); }
+        if (out != 0) { gpu_render_target_release(ctx, out); }
+        return 0;
+    }
+    var i = 0;
+    while (i < 2) {
+        var at = g + offsetof(SrGtao, rough) + i * 8;
+        if (load64(at) != 0) { gpu_render_target_release(ctx, load64(at)); }
+        i = i + 1;
+    }
+    store64(g + offsetof(SrGtao, rough), rough);
+    store64(g + offsetof(SrGtao, output), out);
+    store64(g + offsetof(SrGtao, width), w);
+    store64(g + offsetof(SrGtao, height), h);
+    return 1;
+}
+
+# Ambient occlusion for pictures of width × height pixels (each side at least 1). coarse 1 looks at every pixel, 2 at
+# one of four, and what comes out has every pixel all the same: for most pictures the better choice, since it takes less
+# than half the time, and the noise is as little, for the mean goes over a wider piece of the surface. Ok(an SrGtao,
+# freed with SrGtao_drop), Err(SR_ERR_SHADER) when the shader module is refused, or Err(SR_ERR_PIPELINE) for any other
+# coarse, when anything else is refused, or when memory runs out.
+fn SrGtao_new(ctx, width, height, coarse): Result {
+    _sr_debug("soorat::gtao: creating ambient occlusion");
+    if (coarse != 1 && coarse != 2) { return Err(SR_ERR_PIPELINE); }
+    var g = fl_alloc(sizeof(SrGtao));
+    if (g == 0) { return Err(SR_ERR_PIPELINE); }
+    memset(g, 0, sizeof(SrGtao));
+    store64(g + offsetof(SrGtao, coarse), coarse);
+    var m = gpu_shader_module_create(ctx, SR_WGSL_GTAO(), SR_WGSL_GTAO_len());
+    if (m == 0) {
+        SrGtao_drop(ctx, g);
+        return Err(SR_ERR_SHADER);
+    }
+    var l = _sr_gt_layout(ctx);
+    store64(g + 16, l);
+    if (l != 0) {
+        store64(g, _sr_fullscreen_pipeline(ctx, m, "fs_occlusion", MABDA_TEXFMT_R8, l, 0));
+        store64(g + 8, _sr_fullscreen_pipeline(ctx, m, "fs_smooth", MABDA_TEXFMT_R8, l, 0));
+    }
+    gpu_shader_module_release(ctx, m);
+    var ok = load64(g) != 0 && load64(g + 8) != 0;
+    if (ok == 1) { ok = _sr_gt_targets(ctx, g, width, height); }
+    if (ok == 1) {
+        var usage = GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST;
+        store64(g + offsetof(SrGtao, uniform_buffer), gpu_buffer_create(ctx, _SR_GT_UNIFORMS, usage));
+        store64(g + offsetof(SrGtao, pass_desc), gpu_pass_desc_new());
+        var t, w = SrTexture_white_pixel(ctx);
+        if (is_ok(t) == 1) { store64(g + offsetof(SrGtao, white), w); }
+        ok = load64(g + offsetof(SrGtao, uniform_buffer)) != 0 && load64(g + offsetof(SrGtao, pass_desc)) != 0
+        && load64(g + offsetof(SrGtao, white)) != 0;
+    }
+    if (ok == 0) {
+        SrGtao_drop(ctx, g);
+        return Err(SR_ERR_PIPELINE);
+    }
+    return Ok(g);
+}
+
+# Has g work for pictures of width × height pixels. Its output is another one then: give it to
+# SrModelPipeline_update_occlusion before anything else is asked of that pipeline, whose bind groups name the old one.
+# The projection and the look stay as they are until the next SrGtao_update. 0, or SR_ERR_TEXTURE with g as it was.
+fn SrGtao_resize(g, ctx, width, height): i64 {
+    if (_sr_gt_targets(ctx, g, width, height) == 0) { return SR_ERR_TEXTURE; }
+    if (load64(g + offsetof(SrGtao, told)) == 1) { _sr_gt_tell(g, ctx); }
+    return 0;
+}
+
+# What g makes: a mabda target of one channel (MABDA_TEXFMT_R8), 1 where all the light from all sides comes to a pixel
+# and 0 where none does. The same one until SrGtao_resize.
+#must_use
+fn SrGtao_output(g): i64 { return load64(g + offsetof(SrGtao, output)); }
+
+# What gtao.wgsl reads of the camera's projection (an SrM4: x right, y up, z to the eye, with perspective or without),
+# the look (an SrGtaoLook), the picture's size, how much coarser it looks and the frame's number, into out (96 bytes).
+fn _sr_gt_fill(projection, look, width, height, coarse, frame, out) {
+    memset(out, 0, _SR_GT_UNIFORMS);
+    var sx: f64 = f32_to(load32(projection));
+    var sy: f64 = f32_to(load32(projection + 20));
+    var one: f64 = 1.0;
+    var zero: f64 = 0.0;
+    var flat = (load32(projection + 44) & 0x7FFFFFFF) == 0;    # no part of z in w
+    var minus: f64 = zero - one;
+    store32(out, f32_from(one / sx));
+    store32(out + 4, f32_from(one / sy));
+    # x · sx + z · p(0, 2) + p(0, 3) is what the picture's x is times w, and z the distance below 0.
+    store32(out + 8, f32_from(f32_to(load32(projection + 32)) / sx));
+    store32(out + 12, f32_from(f32_to(load32(projection + 36)) / sy));
+    store32(out + 16, f32_from(minus * f32_to(load32(projection + 48)) / sx));
+    store32(out + 20, f32_from(minus * f32_to(load32(projection + 52)) / sy));
+    if (flat == 1) {
+        # The depth is z · p(2, 2) + p(2, 3).
+        store32(out + 24, load32(projection + 56));
+        store32(out + 28, f32_from(minus / f32_to(load32(projection + 40))));
+    } else {
+        sr_depth_scale(projection, out + 24);
+    }
+    store32(out + 32, f32_from_i64(width));
+    store32(out + 36, f32_from_i64(height));
+    store32(out + 40, load32(look));
+    store32(out + 44, load32(look + 4));
+    var tall: f64 = f64_from(height) / 2.0;
+    store32(out + 48, f32_from(_sr_gt_abs(sy) * tall));
+    store32(out + 52, flat);
+    store32(out + 56, _sr_gt_count(load32(look + 8), 16));
+    store32(out + 60, _sr_gt_count(load32(look + 12), 64));
+    store32(out + 64, coarse);
+    store32(out + 68, frame);
+    return out;
+}
+
+# |x| as an f64.
+fn _sr_gt_abs(x: f64): f64 {
+    var a: f64 = _sr_abs64(x);
+    return a;
+}
+
+# n, but at least 1 and at most `most`.
+#must_use
+fn _sr_gt_count(n, most): i64 {
+    if (n < 1) { return 1; }
+    if (n > most) { return most; }
+    return n;
+}
+
+# Says how g looks: projection (an SrM4) is the camera's, as in SrNormalPipeline_render's comment (its picture moved by
+# src/taa.cyr or not: a part of a pixel makes no difference here), look an SrGtaoLook (at most 16 planes and 64 steps),
+# frame the number of the frame, or 0 for the same noise in each. 0, or SR_ERR_OTHER.
+fn SrGtao_update(g, ctx, projection, look, frame): i64 {
+    memcpy(g + offsetof(SrGtao, projection), projection, 64);
+    memcpy(g + offsetof(SrGtao, asked), look, 16);
+    store64(g + offsetof(SrGtao, frame), frame);
+    return _sr_gt_tell(g, ctx);
+}
+
+# Writes what was said last, for the size that g has now: 0, or SR_ERR_OTHER, and then there is nothing to draw with.
+fn _sr_gt_tell(g, ctx): i64 {
+    store64(g + offsetof(SrGtao, told), 0);
+    var u: u8[96];
+    var w = load64(g + offsetof(SrGtao, width));
+    var h = load64(g + offsetof(SrGtao, height));
+    _sr_gt_fill(g + offsetof(SrGtao, projection), g + offsetof(SrGtao, asked), w, h,
+      load64(g + offsetof(SrGtao, coarse)), load64(g + offsetof(SrGtao, frame)), &u);
+    if (gpu_buffer_write(ctx, load64(g + offsetof(SrGtao, uniform_buffer)), 0, &u, _SR_GT_UNIFORMS) != 0) {
+        return SR_ERR_OTHER;
+    }
+    store64(g + offsetof(SrGtao, told), 1);
+    return 0;
+}
+
+# The bind group of a pass that reads the occlusion occlusion (or what stands for it), or 0.
+fn _sr_gt_group(g, ctx, depth, normals, occlusion): i64 {
+    var b = gpu_bind_group_new(load64(g + 16));
+    if (b == 0) { return 0; }
+    gpu_bg_buffer(b, 0, load64(g + offsetof(SrGtao, uniform_buffer)), 0, 0);
+    gpu_bg_texture(b, 1, depth);
+    gpu_bg_texture(b, 2, normals);
+    gpu_bg_texture(b, 3, occlusion);
+    return _sr_group_create(ctx, b);
+}
+
+# Makes the shade into SrGtao_output from the depths depth (an SrDepthBuffer) and the normals normals (an
+# SrHdrFramebuffer) that SrNormalPipeline_render drew, both of g's size. 0, or SR_ERR_OTHER, before the first
+# SrGtao_update too.
+fn SrGtao_render(g, ctx, depth, normals): i64 {
+    _sr_debug("soorat::gtao: rendering ambient occlusion");
+    if (load64(g + offsetof(SrGtao, told)) != 1) { return SR_ERR_OTHER; }
+    var bad = 0;
+    var i = 0;
+    while (i < 2 && bad == 0) {
+        # Nothing reads what it is drawn into: the first pass has a white pixel in its place.
+        var of = load64(load64(g + offsetof(SrGtao, white)));
+        if (i == 1) { of = load64(g + offsetof(SrGtao, rough)); }
+        var b = _sr_gt_group(g, ctx, load64(depth), load64(normals), of);
+        if (b == 0) { return SR_ERR_OTHER; }
+        var to = load64(g + offsetof(SrGtao, rough) + i * 8);
+        bad = _sr_fullscreen_pass(load64(g + offsetof(SrGtao, pass_desc)), ctx, to, 2, load64(g + i * 8), b, 0);
+        gpu_bind_group_release(ctx, b);
+        i = i + 1;
+    }
+    if (bad != 0) { return SR_ERR_OTHER; }
+    return 0;
+}

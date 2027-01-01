@@ -44,11 +44,15 @@ fn main() {
     test_group("records");
     assert(sizeof(SrHairLook) == 64 && offsetof(SrHairLook, hairs) == _SR_HA_LOOK,
       "a look, and where its counts begin");
-    assert(sizeof(SrHair) == 48 && sizeof(SrHairDraw) == 16, "hair, a draw");
+    assert(offsetof(SrHair, rows_before) == 48 && sizeof(SrHair) == 104 && sizeof(SrHairDraw) == 16,
+      "hair, its movement after what there was; a draw");
+    assert(offsetof(SrHair, as_before) == offsetof(SrHair, other_bind_group) + 8 &&
+      offsetof(SrHair, other_as_before) == offsetof(SrHair, as_before) + 8, "the order of its release");
     assert(offsetof(SrHairPipeline, depth) == 0 && offsetof(SrHairPipeline, color) == 8 &&
       offsetof(SrHairPipeline, cast) == 16, "the pipelines, in the order the draws take them");
-    assert_eq(offsetof(SrHairPipeline, sources), sizeof(SrHairPipeline) - sizeof(SrShadowSources),
-      "what gives shadows comes last");
+    assert(offsetof(SrHairPipeline, turn) == offsetof(SrHairPipeline, sources) + sizeof(SrShadowSources) &&
+      offsetof(SrHairPipeline, clouds) + sizeof(SrCloudSource) == sizeof(SrHairPipeline),
+      "2.6.0's come after what there was");
     assert(_SR_HA_CAMERA <= SR_DRAW_SLOT_STRIDE && _SR_HA_CASTER <= SR_DRAW_SLOT_STRIDE, "a slot has room for each");
     assert(memeq(SR_WGSL_HAIR(), "// Hair shader", 14) == 1, "the shader");
     assert(sizeof(SrDepthBuffer) == 16, "a depth buffer knows its samples");
@@ -112,8 +116,8 @@ fn main() {
     f.room = 30;
     f.hairs = 10;
     f.points = 3;
-    var was: u8[48];
-    memcpy(&was, &f, 48);
+    var was: u8[104];
+    memcpy(&was, &f, 104);
     assert_eq(SrHair_update(&f, 0, &u, 11, 3), SR_ERR_OTHER, "a hair too many");
     assert_eq(SrHair_update(&f, 0, &u, 6, 5), SR_ERR_OTHER, "no device: refused");
     assert_eq(SrHair_update(&f, 0, &u, 0, 0), SR_ERR_OTHER, "even for none");
@@ -121,7 +125,7 @@ fn main() {
     assert_eq(SrHair_update(&f, 0, &u, 0x7FFFFFFFFFFFFFFF, 0x7FFFFFFFFFFFFFFF), SR_ERR_OTHER,
       "more than there are numbers");
     assert_eq(SrHair_update_look(&f, 0, &u), SR_ERR_OTHER, "no device: refused");
-    assert_eq(memeq(&was, &f, 48), 1, "after each, the hair as it was");
+    assert_eq(memeq(&was, &f, 104), 1, "after each, the hair as it was");
     var cam: u8[192];
     SrCameraUniforms_default(&cam);
     assert_eq(SrHairPipeline_update_camera_at(&z, 0, 0, &cam, 8, 8), SR_ERR_OTHER, "a camera");
@@ -130,6 +134,7 @@ fn main() {
     assert_eq(SrHairPipeline_update_shadow_pass(&z, 0, &cam), SR_ERR_OTHER, "a shadow pass");
     assert_eq(SrHairPipeline_update_cascades(&z, 0, 0), SR_ERR_OTHER, "cascades");
     assert_eq(SrHairPipeline_update_atlas(&z, 0, 0), SR_ERR_OTHER, "an atlas");
+    assert_eq(SrHairPipeline_update_clouds(&z, 0, 0), SR_ERR_OTHER, "clouds");
     assert_eq(SrHair_drop(0, 0) + SrHairPipeline_drop(0, 0), 0, "dropping none");
     assert_eq(fl_live_count(), live, "nothing left behind");
     fl_poison_disable();

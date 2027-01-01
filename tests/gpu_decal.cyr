@@ -1,0 +1,1102 @@
+# gpu_decal.cyr — decals (src/decal.cyr, shaders/decal.wgsl; 2.6.0, ADR 0002 #107) on a real device (scripts/gpu_test.sh
+# decal), on mabda's @public API, with mabda's error channel clear after each check.
+#
+# **What is expected is geometry.** A floor and a crate on it are seen by a camera; for each pixel the test follows the
+# ray itself (in f64, tests/sky_scene.cyr), finds what it meets and where, and whether that is inside of a decal's box
+# and in which quarter of its picture. Pixels where that changes within one pixel's breadth aren't held to anything; all
+# others are. The light is an even white sky, under which a matt surface is 0.96 of its colour (all but the 0.04 that a
+# dielectric throws back), or a sky whose light is the direction it comes from, for bumps.
+
+include "tests/lib.cyr"
+include "src/compute.cyr"
+include "src/texture.cyr"
+include "src/sprite_pipeline.cyr"
+include "src/mesh_pipeline.cyr"
+include "src/shadow.cyr"
+include "src/model_pipeline.cyr"
+include "src/hair.cyr"
+include "src/environment.cyr"
+include "src/hdr.cyr"
+include "src/prefilter.cyr"
+include "src/sky.cyr"
+include "src/taa.cyr"
+include "src/decal.cyr"
+include "src/ssao.cyr"
+include "src/normal_pipeline.cyr"
+include "src/selah_enc.cyr"
+include "src/screenshot.cyr"
+include "tests/shadow_scene.cyr"
+include "tests/sky_scene.cyr"
+include "tests/walk_scene.cyr"
+
+const DC_W = 320;
+const DC_H = 240;
+var _dc_ctx = 0;
+var _dc_q = 0;
+var _dc_hdr = 0;
+var _dc_depth = 0;
+var _dc_normals = 0;
+var _dc_np = 0;
+var _dc_img = 0;
+var _dc_ibl = 0;                          # the image-based light, and the three there are
+var _dc_white = 0;
+var _dc_ways = 0;
+var _dc_mirror = 0;
+var _dc_things: u8[64];                   # the floor and the crate
+var _dc_flat = 0;                         # 1: the camera has no perspective
+var _dc_list: u8[1024];                   # the decals, as SrDecalPipeline_update takes them
+# And for the test, 8 numbers each: the middle, a turn about y, the three sizes, and whether the picture is mirrored
+# (−1) or not (1).
+var _dc_boxes: f64[64];
+var _dc_n = 0;
+var _dc_scratch = 0;
+var _dc_out: f64 = 0.0;                   # by how many metres all of it is moved along x and z
+var _dc_end: f64 = 50.0;                  # how far away what is drawn ends
+
+# ── making things ────────────────────────────────────────────────────────────────────
+
+# A texture of the n × n RGBA8 texels at px, nearest, in linear numbers.
+fn dc_texture(px, n): i64 {
+    var t, v = SrTexture_from_rgba_linear(_dc_ctx, px, n * n * 4, n, n, sr_create_default_sampler(_dc_ctx));
+    if (is_ok(t) != 1) { return 0; }
+    return v;
+}
+
+# A 1 × 1 cube of the gray v (f16 bits).
+fn dc_even(v, a): i64 {
+    var face: u8[8];
+    store16(&face, v);
+    store16(&face + 2, v);
+    store16(&face + 4, v);
+    store16(&face + 6, 0x3C00);
+    var faces: u8[96];
+    var f = 0;
+    while (f < 6) {
+        store64(&faces + f * 16, &face);
+        store64(&faces + f * 16 + 8, 8);
+        f = f + 1;
+    }
+    var t, e = SrEnvironmentMap_from_faces_hdr(_dc_ctx, &faces, 1, a);
+    if (is_ok(t) != 1) { return 0; }
+    return e;
+}
+
+# The image-based light of the irradiance irr, the prefiltered light pre and the split sum's bytes x and y.
+fn dc_light(irr, pre, x, y): i64 {
+    var px: u8[4];
+    store32(&px, x | y << 8 | 0xFF000000);
+    var lut = dc_texture(&px, 1);
+    return load64(SrIblBindGroup_new(_dc_ctx, SrModelPipeline_ibl_bind_group_layout(WK_MODEL), irr, pre, lut));
+}
+
+# Adds a decal: a box around (x, y, z), turned by `turn` about y, sx × sy × sz large, with all of the pictures. Returns
+# it, to be changed.
+fn dc_decal(x: f64, y: f64, z: f64, turn: f64, sx: f64, sy: f64, sz: f64): i64 {
+    var d = &_dc_list + _dc_n * sizeof(SrDecal);
+    SrDecal_default(d);
+    var c: f64 = f64_cos(turn);
+    var s: f64 = f64_sin(turn);
+    store32(d, f32_from(c * sx));
+    store32(d + 8, f32_from(0.0 - s * sx));
+    store32(d + 20, f32_from(sy));
+    store32(d + 32, f32_from(s * sz));
+    store32(d + 40, f32_from(c * sz));
+    store32(d + 48, f32_from(x));
+    store32(d + 52, f32_from(y));
+    store32(d + 56, f32_from(z));
+    var k = _dc_n * 8;
+    _dc_boxes[k] = x;
+    _dc_boxes[k + 1] = y;
+    _dc_boxes[k + 2] = z;
+    _dc_boxes[k + 3] = turn;
+    _dc_boxes[k + 4] = sx;
+    _dc_boxes[k + 5] = sy;
+    _dc_boxes[k + 6] = sz;
+    _dc_boxes[k + 7] = 1.0;
+    _dc_n = _dc_n + 1;
+    return d;
+}
+
+# Draws the floor and the crate as c sees them, and then the decals; reads the picture. 0, or how many steps failed.
+fn dc_frame(c): i64 {
+    var ctx = _dc_ctx;
+    var cam: u8[192];
+    SrCameraUniforms_default(&cam);
+    var far: VwCamera;
+    memcpy(&far, c, sizeof(VwCamera));
+    vw_set(&far, 0, vw_f(c, 0) + _dc_out);
+    vw_set(&far, 2, vw_f(c, 2) + _dc_out);
+    if (_dc_flat == 1) { vw_flat_matrix(&far, 0.1, _dc_end, &cam); } else { vw_matrix(&far, 0.1, _dc_end, &cam); }
+    var i = 0;
+    while (i < 3) {
+        store32(&cam + 128 + i * 4, f32_from(vw_f(&far, i)));
+        i = i + 1;
+    }
+    var moved: u8[64];
+    memcpy(&moved, SR_IDENTITY_MAT4, 64);
+    store32(&moved + 48, f32_from(_dc_out));
+    store32(&moved + 56, f32_from(_dc_out));
+    SrCameraUniforms_set_model(&cam, &moved);
+    var list: u8[1024];
+    memcpy(&list, &_dc_list, 1024);
+    i = 0;
+    while (i < _dc_n && _dc_out != 0.0) {
+        var at = &list + i * sizeof(SrDecal);
+        store32(at + 48, f32_from(f32_to(load32(at + 48)) + _dc_out));
+        store32(at + 56, f32_from(f32_to(load32(at + 56)) + _dc_out));
+        i = i + 1;
+    }
+    var bad = SrModelPipeline_update_camera_at(WK_MODEL, ctx, 0, &cam);
+    var clear: u8[16];
+    memset(&clear, 0, 16);
+    store32(&clear + 12, 0x3E800000);
+    var pp: SrModelPassParams;
+    pp.color_view = load64(_dc_hdr);
+    pp.depth = _dc_depth;
+    pp.shadow_bind_group = WK_SHADOW_GROUP;
+    pp.ibl_bind_group = _dc_ibl;
+    pp.clear_color = &clear;
+    pp.load_depth = 0;
+    bad = bad + SrModelPipeline_draw(WK_MODEL, ctx, &pp, &_dc_things, 2);
+    bad = bad + SrDecalPipeline_update(_dc_q, ctx, &list, _dc_n, _dc_scratch);
+    bad = bad + SrDecalPipeline_draw(_dc_q, ctx, &pp, &cam);
+    return bad + gpu_render_target_read(ctx, load64(_dc_hdr), _dc_img, DC_W * DC_H * 8);
+}
+
+# ── what is to be seen ───────────────────────────────────────────────────────────────
+
+# What the ray of c through the place (x, y) of the picture meets: 0 nothing, 1 the floor, 2 the crate's top, 3 and 4
+# its sides to +x and to +z (c looks at it from there); and where, into q (3 f64).
+fn dc_hit(c, x: f64, y: f64, q): i64 {
+    var o: f64[3];
+    var r: f64[3];
+    var i = 0;
+    if (_dc_flat == 1) {
+        var t: f64 = vw_f(c, 12);
+        var sx: f64 = (2.0 * x / f64_from(DC_W) - 1.0) * (t * vw_f(c, 13));
+        var sy: f64 = (1.0 - 2.0 * y / f64_from(DC_H)) * t;
+        while (i < 3) {
+            r[i] = vw_f(c, 9 + i);
+            o[i] = vw_f(c, i) + sx * vw_f(c, 3 + i) + sy * vw_f(c, 6 + i);
+            i = i + 1;
+        }
+    } else {
+        vw_ray(c, x, y, DC_W, DC_H, &r);
+        while (i < 3) {
+            o[i] = vw_f(c, i);
+            i = i + 1;
+        }
+    }
+    # The crate: 1 × 0.6 × 1 metres, its three sides that c sees.
+    var f = 0;
+    while (f < 3) {
+        var axis = f;
+        var at: f64 = 0.5;
+        if (f == 1) { at = 0.6; }
+        var far: f64 = (at - o[axis]) / r[axis];
+        i = 0;
+        while (i < 3) {
+            vw_set(q, i, o[i] + far * r[i]);
+            i = i + 1;
+        }
+        var on = far > 0.0;
+        if (f != 0) { on = on & (_sr_gta(vw_f(q, 0)) <= 0.5); }
+        if (f != 2) { on = on & (_sr_gta(vw_f(q, 2)) <= 0.5); }
+        if (f != 1) { on = on & (vw_f(q, 1) >= 0.0 && vw_f(q, 1) <= 0.6); }
+        if (on == 1) {
+            if (f == 0) { return 3; }
+            if (f == 1) { return 2; }
+            return 4;
+        }
+        f = f + 1;
+    }
+    var down: f64 = (0.0 - o[1]) / r[1];
+    i = 0;
+    while (i < 3) {
+        vw_set(q, i, o[i] + down * r[i]);
+        i = i + 1;
+    }
+    if (down > 0.0 && _sr_gta(vw_f(q, 0)) < 30.0 && _sr_gta(vw_f(q, 2)) < 30.0) { return 1; }
+    return 0;
+}
+
+# |x|, typed.
+fn _sr_gta(x: f64): f64 {
+    var a: f64 = _sr_abs64(x);
+    return a;
+}
+
+# Where the place q is in the box k: 0 outside, or 1 to 4 for the quarter of its picture (upper left, upper right, lower
+# left, lower right).
+fn dc_in(k, q): i64 {
+    var b = k * 8;
+    var x: f64 = vw_f(q, 0) - _dc_boxes[b];
+    var y: f64 = vw_f(q, 1) - _dc_boxes[b + 1];
+    var z: f64 = vw_f(q, 2) - _dc_boxes[b + 2];
+    var c: f64 = f64_cos(_dc_boxes[b + 3]);
+    var s: f64 = f64_sin(_dc_boxes[b + 3]);
+    var u: f64 = (x * c - z * s) / _dc_boxes[b + 4] * _dc_boxes[b + 7];
+    var v: f64 = (x * s + z * c) / _dc_boxes[b + 6];
+    var w: f64 = y / _dc_boxes[b + 5];
+    if (_sr_gta(u) > 0.5 || _sr_gta(v) > 0.5 || _sr_gta(w) > 0.5) { return 0; }
+    var n = 1;
+    if (u > 0.0) { n = n + 1; }
+    if (v > 0.0) { n = n + 2; }
+    return n;
+}
+
+# What is at the place (x, y) of c's picture, as one number: what the ray meets, and for each box where in it.
+fn dc_what(c, x: f64, y: f64, q): i64 {
+    var id = dc_hit(c, x, y, q);
+    var k = 0;
+    while (k < _dc_n) {
+        id = id * 5 + dc_in(k, q);
+        k = k + 1;
+    }
+    return id;
+}
+
+# How many pixels aren't what wants(id, q, out) says (3 f64 from what a pixel shows and where that is; 0: it says
+# nothing), to within off; the first few printed. *said: how many it says something about.
+fn dc_wrong(c, wants, off: f64, said): i64 {
+    var bad = 0;
+    var n = 0;
+    var i = 0;
+    while (i < DC_W * DC_H) {
+        var q: f64[3];
+        var p: f64[3];
+        var x: f64 = f64_from(i % DC_W) + 0.5;
+        var y: f64 = f64_from(i / DC_W) + 0.5;
+        var id = dc_what(c, x, y, &q);
+        var sure = 1;
+        var k = 0;
+        while (k < 4) {
+            var dx: f64 = 1.0;
+            var dy: f64 = 1.0;
+            if ((k & 1) == 0) { dx = 0.0 - 1.0; }
+            if (k < 2) { dy = 0.0 - 1.0; }
+            if (dc_what(c, x + dx, y + dy, &p) != id) { sure = 0; }
+            k = k + 1;
+        }
+        var want: f64[3];
+        if (sure == 1) { sure = fncall3(wants, id, &q, &want); }
+        if (sure == 1) {
+            n = n + 1;
+            k = 0;
+            var wrong = 0;
+            while (k < 3) {
+                if (vw_near(vw_texel(_dc_img, i, k), want[k], off) == 0) { wrong = 1; }
+                k = k + 1;
+            }
+            if (load16(_dc_img + i * 8 + 6) != 0x3C00 && id != 0) { wrong = 1; }
+            if (wrong == 1 && bad < 3) {
+                print("    pixel ", 10);
+                print_num(i % DC_W);
+                print(", ", 2);
+                print_num(i / DC_W);
+                print(" (", 2);
+                print_num(id);
+                print(") is ", 5);
+                fmt_hex(load64(_dc_img + i * 8));
+                print(", and should be, in 1/1000, ", 28);
+                k = 0;
+                while (k < 3) {
+                    print_num(f64_to(want[k] * 1000.0));
+                    print(" ", 1);
+                    k = k + 1;
+                }
+                println("");
+            }
+            bad = bad + wrong;
+        }
+        i = i + 1;
+    }
+    store64(said, n);
+    return bad;
+}
+
+# The colour of quarter n of the picture (1 to 4) into out: red, green, blue, and white that covers half.
+fn dc_quarter(n, out) {
+    var z: f64 = 0.0;
+    var o: f64 = 1.0;
+    vw_set(out, 0, z);
+    vw_set(out, 1, z);
+    vw_set(out, 2, z);
+    if (n == 1 || n == 4) { vw_set(out, 0, o); }
+    if (n == 2 || n == 4) { vw_set(out, 1, o); }
+    if (n >= 3) { vw_set(out, 2, o); }
+    return 0;
+}
+
+var _dc_strength: f64 = 1.0;                              # of the last decal
+var _dc_part = 0;                                         # 1: the first decal has one quarter of the picture alone
+
+# Under the white sky: the floor and the crate are 0.48 gray, and one after the other the decals cover what faces up.
+fn dc_covered(id, q, out): i64 {
+    var k = 0;
+    while (k < 3) {
+        vw_set(out, k, 0.48);
+        k = k + 1;
+    }
+    var of: i64[4];
+    k = _dc_n - 1;
+    while (k >= 0) {
+        of[k] = id % 5;
+        id = id / 5;
+        k = k - 1;
+    }
+    if (id == 0) { return 0; }
+    k = 0;
+    while (k < _dc_n && id < 3) {
+        if (of[k] != 0) {
+            var c: f64[3];
+            var n = of[k];
+            if (_dc_part == 1 && k == 0) { n = 2; }
+            dc_quarter(n, &c);
+            var a: f64 = 1.0;
+            if (n == 4) { a = 0.5019607843137255; }       # 128 of 255
+            if (k == _dc_n - 1) { a = a * _dc_strength; }
+            var i = 0;
+            while (i < 3) {
+                vw_set(out, i, vw_f(out, i) * (1.0 - a) + 0.96 * c[i] * a);
+                i = i + 1;
+            }
+        }
+        k = k + 1;
+    }
+    return 1;
+}
+
+# ── the scenes ───────────────────────────────────────────────────────────────────────
+
+# The camera that sees all of it.
+fn dc_camera(c) {
+    return vw_camera(c, 1.6, 2.0, 2.4, 0.588, 0.0 - 0.533, 0.1, 0.45, f64_from(DC_W) / f64_from(DC_H));
+}
+
+# Pictures on the floor, over the crate's edge, one over another.
+fn dc_colors() {
+    var c: VwCamera;
+    var said = 0;
+    dc_camera(&c);
+    test_group("cyrius: a picture lies on what is in its box");
+    _dc_n = 0;
+    assert_eq(dc_frame(&c), 0, "none");
+    assert_eq(dc_wrong(&c, &dc_covered, 0.002, &said), 0, "the floor and the crate alone");
+    dc_decal(1.1, 0.0, 0.9, 0.4, 0.8, 0.3, 0.5);
+    assert_eq(dc_frame(&c), 0, "one on the floor");
+    assert_eq(dc_wrong(&c, &dc_covered, 0.002, &said), 0, "each pixel");
+    assert(said > 60000, "nearly all of them");
+    dc_decal(0.45, 0.3, 0.5, 0.0 - 0.9, 0.9, 1.0, 0.7);
+    assert_eq(dc_frame(&c), 0, "another over the crate's corner, its sides and the floor before it");
+    assert_eq(dc_wrong(&c, &dc_covered, 0.002, &said), 0, "each pixel: on top and on the floor, and not on the sides");
+    var d = dc_decal(0.9, 0.0, 0.8, 0.0, 0.5, 0.2, 0.5);
+    store32(d + offsetof(SrDecal, strength), 0x3F000000);
+    _dc_strength = 0.5;
+    assert_eq(dc_frame(&c), 0, "a third over the first two, half as strong");
+    assert_eq(dc_wrong(&c, &dc_covered, 0.002, &said), 0, "each pixel");
+    _dc_strength = 1.0;
+    store32(d + offsetof(SrDecal, strength), 0x40000000);
+    store32(&_dc_list + offsetof(SrDecal, place), 0x3F000000);
+    store32(&_dc_list + offsetof(SrDecal, place) + 12, 0x3F000000);
+    _dc_part = 1;
+    assert_eq(dc_frame(&c), 0, "the first with a part of the picture, its upper right quarter; the third too strong");
+    assert_eq(dc_wrong(&c, &dc_covered, 0.002, &said), 0, "each pixel, no stronger than whole");
+    _dc_part = 0;
+    store32(&_dc_list + offsetof(SrDecal, place), 0);
+    store32(&_dc_list + offsetof(SrDecal, place) + 12, 0x3F800000);
+
+    test_group("cyrius: with the surfaces' normals given");
+    var view: u8[64];
+    var i = 0;
+    memcpy(&view, SR_IDENTITY_MAT4, 64);
+    while (i < 9) {
+        var a: f64 = vw_f(&c, 3 + i);
+        if (i > 5) { a = 0.0 - a; }
+        store32(&view + i % 3 * 16 + i / 3 * 4, f32_from(a));
+        i = i + 1;
+    }
+    var pics: i64[3];
+    memcpy(&pics, _dc_q + offsetof(SrDecalPipeline, color), 24);
+    assert_eq(SrDecalPipeline_set_surface(_dc_q, _dc_ctx, _dc_depth, _dc_normals, &pics), 0, "the picture of them");
+    var other = SrDepthBuffer_new(_dc_ctx, DC_W, DC_H);
+    var bad = SrNormalPipeline_render(_dc_np, _dc_ctx, &view, _dc_normals, other, &_dc_things, 2);
+    assert_eq(bad + dc_frame(&c), 0, "drawn");
+    assert_eq(dc_wrong(&c, &dc_covered, 0.002, &said), 0, "each pixel");
+    # Normals that say that everything faces the camera's right: a white sky doesn't show it, but one does whose light
+    # is its direction.
+    var side: u8[16];
+    store32(&side, 0x3F800000);
+    store32(&side + 4, 0x3F000000);
+    store32(&side + 8, 0x3F000000);
+    store32(&side + 12, 0x3F800000);
+    var pd = gpu_pass_desc_new();
+    var zero: f64 = 0.0;
+    gpu_render_pass_end(_dc_ctx, _sr_pass_begin(pd, _dc_ctx, load64(_dc_normals), &side, 0, 0, zero));
+    gpu_pass_desc_free(pd);
+    _dc_ibl = _dc_ways;
+    _dc_cam = &c;
+    _dc_n = 0;
+    dc_decal(0.3, 0.3, 0.6, 0.3, 6.0, 6.0, 6.0);
+    assert_eq(dc_frame(&c), 0, "normals that say other than the depths do");
+    assert_eq(dc_wrong(&c, &dc_sideways, 0.004, &said), 0, "each pixel lit by what they say");
+    _dc_ibl = _dc_white;
+    assert_eq(SrDecalPipeline_set_surface(_dc_q, _dc_ctx, _dc_depth, 0, &pics), 0, "and without them again");
+    SrDepthBuffer_drop(_dc_ctx, other);
+
+    test_group("cyrius: a camera inside of a box, one without perspective, and one far from the middle of the world");
+    _dc_n = 0;
+    dc_decal(0.3, 0.3, 0.6, 0.3, 6.0, 6.0, 6.0);
+    assert_eq(dc_frame(&c), 0, "a box of 6 metres around it all");
+    assert_eq(dc_wrong(&c, &dc_covered, 0.002, &said), 0, "each pixel");
+    _dc_n = 0;
+    dc_decal(1.1, 0.0, 0.9, 0.4, 0.8, 0.3, 0.5);
+    dc_decal(0.45, 0.3, 0.5, 0.0 - 0.9, 0.9, 1.0, 0.7);
+    _dc_flat = 1;
+    vw_camera(&c, 1.6, 2.0, 2.4, 0.588, 0.0 - 0.533, 0.1, 1.2, f64_from(DC_W) / f64_from(DC_H));
+    assert_eq(dc_frame(&c), 0, "without perspective");
+    assert_eq(dc_wrong(&c, &dc_covered, 0.002, &said), 0, "each pixel");
+    _dc_flat = 0;
+    dc_camera(&c);
+    var out = 0;
+    while (out < 4) {
+        # Half a kilometre, and 1, 2 and 4, where 32 bits have half a millimetre.
+        _dc_out = f64_from(512 << out);
+        bad = dc_frame(&c);
+        var apart = dc_wrong(&c, &dc_covered, 0.01, &said);
+        assert(bad == 0 && apart < 20, "half a kilometre out, 1, 2 and 4: each pixel, but for a few");
+        out = out + 1;
+    }
+    _dc_out = 0.0;
+
+    test_group("cyrius: straight along an axis, and a box past the end of what is drawn");
+    # A box that touches the crate's side, which faces the camera just so: nothing of it is drawn there.
+    _dc_n = 0;
+    dc_decal(0.0, 0.0, 0.5, 0.0, 0.9, 1.0, 0.9);
+    d = &_dc_list;
+    store32(d + offsetof(SrDecal, parts), SR_DECAL_COLOR | SR_DECAL_NORMAL);
+    var flat_picture: u8[4];
+    store32(&flat_picture, 0xFFFF8080);
+    pics[1] = dc_texture(&flat_picture, 1);
+    SrDecalPipeline_set_surface(_dc_q, _dc_ctx, _dc_depth, 0, &pics);
+    vw_camera(&c, 0.0, 0.3, 4.0, 0.0, 0.0, 0.0, 0.2, f64_from(DC_W) / f64_from(DC_H));
+    assert_eq(dc_frame(&c), 0, "the crate's side straight ahead");
+    assert_eq(dc_wrong(&c, &dc_covered, 0.004, &said), 0, "each pixel");
+    _dc_flat = 1;
+    vw_camera(&c, 0.0, 0.3, 4.0, 0.0, 0.0, 0.0, 0.8, f64_from(DC_W) / f64_from(DC_H));
+    assert_eq(dc_frame(&c), 0, "and without perspective");
+    assert_eq(dc_wrong(&c, &dc_covered, 0.004, &said), 0, "each pixel");
+    _dc_flat = 0;
+    SrTexture_drop(_dc_ctx, pics[1]);
+    pics[1] = 0;
+    SrDecalPipeline_set_surface(_dc_q, _dc_ctx, _dc_depth, 0, &pics);
+    dc_camera(&c);
+    _dc_n = 0;
+    dc_decal(0.3, 0.3, 0.6, 0.3, 6.0, 6.0, 6.0);
+    _dc_end = 5.5;
+    assert_eq(dc_frame(&c), 0, "all that is drawn ends within the box");
+    _dc_end = 50.0;
+    assert_eq(dc_wrong(&c, &dc_near, 0.002, &said), 0, "what is there has the decal all the same");
+    assert(said > 40000, "most of the picture");
+    _dc_n = 0;
+    dc_decal(1.1, 0.0, 0.9, 0.4, 0.8, 0.3, 0.5);
+    store32(&_dc_list + offsetof(SrDecal, steepest), f32_from(0.97));
+    assert_eq(dc_frame(&c), 0, "one for nothing but level ground");
+    assert_eq(dc_wrong(&c, &dc_covered, 0.002, &said), 0, "is whole there");
+
+    test_group("cyrius: another size of the depths, and a picture through another's hole");
+    _dc_n = 0;
+    dc_decal(1.1, 0.0, 0.9, 0.4, 0.8, 0.3, 0.5);
+    bad = SrDepthBuffer_resize(_dc_depth, _dc_ctx, 64, 64) + SrDepthBuffer_resize(_dc_depth, _dc_ctx, DC_W, DC_H);
+    assert_eq(bad + dc_frame(&c), 0, "the same record, and another texture");
+    assert_eq(dc_wrong(&c, &dc_covered, 0.002, &said), 0, "each pixel lies on what is there now");
+    d = &_dc_list;
+    store32(d + offsetof(SrDecal, color) + 12, 0x40000000);
+    assert_eq(dc_frame(&c), 0, "alpha 2");
+    i = 0;
+    var below = 0;
+    while (i < DC_W * DC_H * 4) {
+        if (load16(_dc_img + i * 2) > 0x3C00) { below = below + 1; }
+        i = i + 1;
+    }
+    assert_eq(below, 0, "covers no more than all: nothing is below 0 or brighter than the picture");
+
+    test_group("cyrius: a box below a crate");
+    _dc_n = 0;
+    dc_decal(0.5, 0.0, 0.5, 0.0, 0.9, 0.3, 0.9);
+    assert_eq(dc_frame(&c), 0, "under the crate's corner, lower than its top");
+    assert_eq(dc_wrong(&c, &dc_covered, 0.002, &said), 0, "each pixel: on the floor, and not on top");
+
+    test_group("cyrius: a mirrored box");
+    _dc_n = 0;
+    d = dc_decal(1.1, 0.0, 0.9, 0.4, 0.8, 0.3, 0.5);
+    i = 0;
+    while (i < 3) {
+        store32(d + i * 4, load32(d + i * 4) ^ 0x80000000);
+        i = i + 1;
+    }
+    _dc_boxes[7] = 0.0 - 1.0;
+    assert_eq(dc_frame(&c), 0, "its x the other way");
+    assert_eq(dc_wrong(&c, &dc_covered, 0.002, &said), 0, "each pixel, left and right changed");
+
+    test_group("cyrius: on a wall");
+    # Out of the crate's side to +z: y is the world's z, and the box' z runs down.
+    _dc_n = 0;
+    d = dc_decal(0.1, 0.3, 0.5, 0.0, 0.4, 0.2, 0.4);
+    memcpy(d, SR_IDENTITY_MAT4, 64);
+    store32(d, f32_from(0.4));
+    store32(d + 20, 0);
+    store32(d + 24, f32_from(0.2));
+    store32(d + 36, f32_from(0.0 - 0.4));
+    store32(d + 40, 0);
+    store32(d + 48, f32_from(0.1));
+    store32(d + 52, f32_from(0.3));
+    store32(d + 56, f32_from(0.5));
+    assert_eq(dc_frame(&c), 0, "a poster");
+    _dc_n = 0;
+    assert_eq(dc_wrong(&c, &dc_poster, 0.002, &said), 0, "each pixel");
+    assert_eq(gs_clean(), 1, "no error");
+    return 0;
+}
+
+# As dc_covered, for what lies before _dc_end, to within a little.
+fn dc_near(id, q, out): i64 {
+    var c: VwCamera;
+    dc_camera(&c);
+    var far: f64 = 0.0;
+    var k = 0;
+    while (k < 3) {
+        far = far + (vw_f(q, k) - vw_f(&c, k)) * vw_f(&c, 9 + k);
+        k = k + 1;
+    }
+    if (far > 5.45) { return 0; }
+    return dc_covered(id, q, out);
+}
+
+# Under the sky whose light is its direction, all that faces up covered by the picture, as if it faced the camera's
+# right.
+fn dc_sideways(id, q, out): i64 {
+    var n = id % 5;
+    id = id / 5;
+    if (n == 0 || n == 4 || id == 0 || id > 2) { return 0; }
+    var c: f64[3];
+    dc_quarter(n, &c);
+    var k = 0;
+    while (k < 3) {
+        vw_set(out, k, 0.96 * c[k] * (vw_f(_dc_cam, 3 + k) + 1.0) / 2.0);
+        k = k + 1;
+    }
+    return 1;
+}
+
+# The poster on the crate's side.
+fn dc_poster(id, q, out): i64 {
+    var k = 0;
+    while (k < 3) {
+        vw_set(out, k, 0.48);
+        k = k + 1;
+    }
+    if (id == 0) { return 0; }
+    var u: f64 = (vw_f(q, 0) - 0.1) / 0.4;
+    var v: f64 = (0.3 - vw_f(q, 1)) / 0.4;
+    var px: f64 = 0.02;                                   # about one pixel's breadth
+    var gu: f64 = _sr_gta(u);
+    var gv: f64 = _sr_gta(v);
+    if (_sr_gta(gu - 0.5) < px || _sr_gta(gv - 0.5) < px || gu < px || gv < px) { return 0; }
+    if (id == 4 && gu < 0.5 && gv < 0.5) {
+        var n = 1;
+        if (u > 0.0) { n = n + 1; }
+        if (v > 0.0) { n = n + 2; }
+        var c: f64[3];
+        dc_quarter(n, &c);
+        var a: f64 = 1.0;
+        if (n == 4) { a = 0.5019607843137255; }
+        k = 0;
+        while (k < 3) {
+            vw_set(out, k, 0.48 * (1.0 - a) + 0.96 * c[k] * a);
+            k = k + 1;
+        }
+    }
+    return 1;
+}
+
+# The bumps' picture is one slope, which leans by 0.6 to the right and 0.36 up of the way out of the surface. Under a
+# sky whose light is its direction, (n + 1)/2, what faces up gets (½, 1, ½).
+var _dc_scale: f64 = 1.0;
+var _dc_side: f64 = 1.0;                                  # −1: what leans to the right leans to the left
+
+# How bright white is that faces n, 3 f64.
+fn dc_bright(n): f64 {
+    return 0.2126 * (vw_f(n, 0) + 1.0) / 2.0 + 0.7152 * (vw_f(n, 1) + 1.0) / 2.0 + 0.0722 * (vw_f(n, 2) + 1.0) / 2.0;
+}
+
+# The floor and the crate under that sky, and on what faces up the first decal's slope, without a colour.
+fn dc_bumped(id, q, out): i64 {
+    var in_it = id % 5;
+    id = id / 5;
+    if (id == 0) { return 0; }
+    var n: f64[3];
+    n[0] = 0.0;
+    n[1] = 0.0;
+    n[2] = 0.0;
+    var z = 1;
+    if (id == 3) { z = 0; }
+    if (id == 4) { z = 2; }
+    n[z] = 1.0;
+    var k = 0;
+    while (k < 3) {
+        vw_set(out, k, 0.48 * (n[k] + 1.0) / 2.0);
+        k = k + 1;
+    }
+    if (in_it != 0 && id < 3) {
+        # Right is the box' x, up against its z.
+        var c: f64 = f64_cos(_dc_boxes[3]);
+        var s: f64 = f64_sin(_dc_boxes[3]);
+        var right: f64 = 0.6 * _dc_scale * _dc_side;
+        var up: f64 = 0.36 * _dc_scale;
+        var m: f64[3];
+        m[0] = right * c - up * s;
+        m[1] = 0.7144228439796701;                        # √(1 − 0.6² − 0.36²)
+        m[2] = 0.0 - right * s - up * c;
+        var len: f64 = f64_sqrt(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]);
+        k = 0;
+        while (k < 3) {
+            m[k] = m[k] / len;
+            k = k + 1;
+        }
+        var times: f64 = dc_bright(&m) / dc_bright(&n);
+        k = 0;
+        while (k < 3) {
+            vw_set(out, k, vw_f(out, k) * times);
+            k = k + 1;
+        }
+    }
+    return 1;
+}
+
+# The floor and the crate under that sky, and nothing on them.
+fn dc_level(id, q, out): i64 { return dc_bumped(id / 5 * 5, q, out); }
+
+# All that glows half as bright as white.
+fn dc_glowing(id, q, out): i64 {
+    vw_set(out, 0, 0.5);
+    vw_set(out, 1, 0.5);
+    vw_set(out, 2, 0.5);
+    return id / 5 != 0;
+}
+
+var _dc_split: f64 = 3.4;
+
+# White on the floor in the light of a sun whose one cascade is dark all over, and ends _dc_split before the camera:
+# what is nearer is dark, and what is further away as bright as the sun makes it.
+fn dc_lit_far(id, q, out): i64 {
+    if (id != 6 && id != 7 && id != 8 && id != 9) { return 0; }
+    var far: f64 = 0.0;
+    var k = 0;
+    while (k < 3) {
+        far = far + (vw_f(q, k) - vw_f(_dc_cam, k)) * vw_f(_dc_cam, 9 + k);
+        k = k + 1;
+    }
+    if (vw_near(far, _dc_split, 0.02) == 1) { return 0; }
+    # π for the sun, straight down on white that throws 0.96 of it back, and 1/π of that each way.
+    var v: f64 = 0.96;
+    if (far < _dc_split) { v = 0.0; }
+    vw_set(out, 0, v);
+    vw_set(out, 1, v);
+    vw_set(out, 2, v);
+    return 1;
+}
+
+# A decal takes the cascade of the place it lies on, and not of its box' far side, which lies deeper.
+fn dc_cascade(c, white) {
+    var ctx = _dc_ctx;
+    test_group("cyrius: a decal in the cascade of what it lies on");
+    var la: u8[544];
+    memset(&la, 0, 544);
+    var down: u8[12];
+    var one: u8[12];
+    store32(&down, 0);
+    store32(&down + 4, 0xBF800000);
+    store32(&down + 8, 0);
+    store32(&one, 0x3F800000);
+    store32(&one + 4, 0x3F800000);
+    store32(&one + 8, 0x3F800000);
+    var sun: u8[64];
+    SrGpuLight_directional(&down, &one, 0x40490FDB, &sun);
+    SrLightArrayUniforms_set_lights(&la, &sun, 1);
+    SrModelPipeline_update_lights(WK_MODEL, ctx, &la);
+    var m = SrCascadedShadowMap_new(ctx, 1, 16);
+    store32(load64(m + 8) + 4, f32_from(_dc_split));
+    var all: u8[64];
+    memset(&all, 0, 64);
+    store32(&all, 0x3A800000);
+    store32(&all + 36, 0x3A800000);
+    store32(&all + 56, 0x3F000000);
+    store32(&all + 60, 0x3F800000);
+    SrCascadedShadowMap_set_cascade_matrix(m, 0, &all);
+    var pd = gpu_pass_desc_new();
+    var zero: f64 = 0.0;
+    gpu_pass_desc_depth(pd, load64(load64(load64(m))), GPU_LOAD_CLEAR, zero);
+    var dark = gpu_render_pass_begin_desc(ctx, pd);
+    assert_eq(gpu_render_pass_end(ctx, dark) + SrModelPipeline_update_cascades(WK_MODEL, ctx, m), 0, "one, all dark");
+    gpu_pass_desc_free(pd);
+    var pics: i64[3];
+    pics[0] = white;
+    pics[1] = 0;
+    pics[2] = 0;
+    SrDecalPipeline_set_surface(_dc_q, ctx, _dc_depth, 0, &pics);
+    var ibl = _dc_ibl;
+    _dc_ibl = _dc_white;
+    _dc_n = 0;
+    var said = 0;
+    dc_decal(0.9, 0.0, 0.9, 0.0, 4.0, 3.0, 4.0);
+    assert_eq(dc_frame(c), 0, "a box 3 metres high");
+    assert_eq(dc_wrong(c, &dc_lit_far, 0.02, &said), 0, "each pixel dark as far as the cascade goes, and no further");
+    assert(said > 20000, "of the floor");
+    SrModelPipeline_update_cascades(WK_MODEL, ctx, 0);
+    SrCascadedShadowMap_drop(ctx, m);
+    _dc_ibl = ibl;
+    _dc_n = 0;
+    return dc_decal(0.6, 0.3, 0.7, 0.5, 0.9, 1.0, 0.8);
+}
+
+# Water on what faces up: a film as smooth as there is, under a white sky that it mirrors.
+var _dc_cam = 0;
+
+# What the eye sees of the film at q: by Schlick's formula from 0.04 to 0.96 at the edge of sight.
+fn dc_film(id, q, out): i64 {
+    var in_it = id % 5;
+    id = id / 5;
+    if (id == 0) { return 0; }
+    # The mirrored light counts here too: the floor, as rough as there is, throws 0.04 of it back.
+    var below: f64 = 0.48 + 0.04;
+    if (in_it != 0 && id < 3) {
+        var d: f64[3];
+        var len2: f64 = 0.0;
+        var k = 0;
+        while (k < 3) {
+            d[k] = vw_f(_dc_cam, k) - vw_f(q, k);
+            if (_dc_flat == 1) { d[k] = 0.0 - vw_f(_dc_cam, 9 + k); }
+            len2 = len2 + d[k] * d[k];
+            k = k + 1;
+        }
+        var flat: f64 = 1.0 - d[1] / f64_sqrt(len2);
+        var f5: f64 = flat * flat * flat * flat * flat;
+        var f: f64 = 0.04 + (0.96 - 0.04) * f5;
+        below = below * (1.0 - _dc_strength * f) + _dc_strength * f;
+    }
+    vw_set(out, 0, below);
+    vw_set(out, 1, below);
+    vw_set(out, 2, below);
+    return 1;
+}
+
+# Bumps, roughness and metal.
+fn dc_surfaces(color, bumps, rough) {
+    var ctx = _dc_ctx;
+    var c: VwCamera;
+    var said = 0;
+    dc_camera(&c);
+    _dc_cam = &c;
+    var pics: i64[3];
+    pics[0] = color;
+    pics[1] = bumps;
+    pics[2] = rough;
+    SrDecalPipeline_set_surface(_dc_q, ctx, _dc_depth, 0, &pics);
+    test_group("cyrius: bumps without a colour: what is below gets as much brighter as white would");
+    _dc_ibl = _dc_ways;
+    _dc_n = 0;
+    var d = dc_decal(0.6, 0.3, 0.7, 0.5, 0.9, 1.0, 0.8);
+    store32(d + offsetof(SrDecal, parts), SR_DECAL_NORMAL);
+    assert_eq(dc_frame(&c), 0, "a slope");
+    assert_eq(dc_wrong(&c, &dc_bumped, 0.006, &said), 0, "each pixel");
+    store32(d + offsetof(SrDecal, normal_scale), 0x3F000000);
+    _dc_scale = 0.5;
+    assert_eq(dc_frame(&c), 0, "half as high");
+    assert_eq(dc_wrong(&c, &dc_bumped, 0.006, &said), 0, "each pixel");
+    store32(d + offsetof(SrDecal, normal_scale), 0x3F800000);
+    store32(d + offsetof(SrDecal, strength), 0x3F000000);
+    assert_eq(dc_frame(&c), 0, "half as strong");
+    assert_eq(dc_wrong(&c, &dc_bumped, 0.006, &said), 0, "the same");
+    store32(d + offsetof(SrDecal, strength), 0x3F800000);
+    # The picture from right to left and from below, in a box whose x and z run the other way: the same.
+    store32(d + offsetof(SrDecal, place), 0x3F800000);
+    store32(d + offsetof(SrDecal, place) + 4, 0x3F800000);
+    store64(d + offsetof(SrDecal, place) + 8, 0);
+    _dc_scale = 0.0 - 1.0;
+    assert_eq(dc_frame(&c), 0, "a picture turned over in its atlas");
+    assert_eq(dc_wrong(&c, &dc_bumped, 0.006, &said), 0, "and its slope with it");
+    _dc_scale = 1.0;
+    store32(d + offsetof(SrDecal, place) + 4, 0);
+    store32(d + offsetof(SrDecal, place) + 12, 0x3F800000);
+    _dc_side = 0.0 - 1.0;
+    assert_eq(dc_frame(&c), 0, "from right to left alone: a left foot's print from a right one's");
+    assert_eq(dc_wrong(&c, &dc_bumped, 0.006, &said), 0, "its slope to the other side");
+    _dc_side = 1.0;
+    store64(d + offsetof(SrDecal, place), 0);
+    store64(d + offsetof(SrDecal, place) + 8, 0x3F8000003F800000);
+    pics[1] = 0;
+    SrDecalPipeline_set_surface(_dc_q, ctx, _dc_depth, 0, &pics);
+    _dc_scale = 0.0;
+    assert_eq(dc_frame(&c), 0, "bumps, and no picture of any");
+    assert_eq(dc_wrong(&c, &dc_level, 0.002, &said), 0, "nothing is changed");
+    _dc_scale = 1.0;
+    pics[1] = bumps;
+    SrDecalPipeline_set_surface(_dc_q, ctx, _dc_depth, 0, &pics);
+    # In the dark, on a floor that glows.
+    var la: u8[544];
+    memset(&la, 0, 544);
+    SrModelPipeline_update_lights(WK_MODEL, ctx, &la);
+    var glow: u8[64];
+    SrModelMaterialUniforms_default(&glow);
+    store32(&glow + offsetof(SrModelMaterialUniforms, emissive_factor), 0x3F000000);
+    store32(&glow + offsetof(SrModelMaterialUniforms, emissive_factor) + 4, 0x3F000000);
+    store32(&glow + offsetof(SrModelMaterialUniforms, emissive_factor) + 8, 0x3F000000);
+    var none: i64[5];
+    memset(&none, 0, 40);
+    var mt, lava = SrModelMaterial_new(WK_MODEL, ctx, &glow, &none, 0);
+    var gray = load64(&_dc_things + 8);
+    store64(&_dc_things + 8, lava);
+    store64(&_dc_things + 40, lava);
+    assert_eq(dc_frame(&c), 0, "a slope on what glows in the dark");
+    assert_eq(dc_wrong(&c, &dc_glowing, 0.002, &said), 0, "it glows on");
+    store64(&_dc_things + 8, gray);
+    store64(&_dc_things + 40, gray);
+    SrModelMaterial_drop(ctx, lava);
+    dc_cascade(&c, rough);
+    SrDecalPipeline_set_surface(_dc_q, ctx, _dc_depth, 0, &pics);
+    store32(&la + 12, 0x3F800000);
+    SrModelPipeline_update_lights(WK_MODEL, ctx, &la);
+
+    test_group("cyrius: roughness without a colour: a film of water");
+    _dc_ibl = _dc_mirror;
+    store32(d + offsetof(SrDecal, parts), SR_DECAL_ROUGHNESS);
+    store32(d + offsetof(SrDecal, roughness), 0);
+    assert_eq(dc_frame(&c), 0, "as smooth as there is");
+    assert_eq(dc_wrong(&c, &dc_film, 0.004, &said), 0, "each pixel");
+    store32(d + offsetof(SrDecal, strength), 0x3F000000);
+    _dc_strength = 0.5;
+    assert_eq(dc_frame(&c), 0, "half as strong");
+    assert_eq(dc_wrong(&c, &dc_film, 0.004, &said), 0, "each pixel");
+    _dc_flat = 1;
+    vw_camera(&c, 1.6, 2.0, 2.4, 0.588, 0.0 - 0.2, 0.1, 1.2, f64_from(DC_W) / f64_from(DC_H));
+    store32(d + 20, f32_from(4.0));
+    _dc_boxes[5] = 4.0;
+    assert_eq(dc_frame(&c), 0, "without perspective, nearly along the ground");
+    assert_eq(dc_wrong(&c, &dc_film, 0.006, &said), 0, "each pixel");
+    _dc_flat = 0;
+    dc_camera(&c);
+    _dc_strength = 1.0;
+
+    test_group("cyrius: a colour with metalness");
+    _dc_ibl = _dc_white;
+    _dc_n = 0;
+    d = dc_decal(1.1, 0.0, 0.9, 0.4, 0.8, 0.3, 0.5);
+    store32(d + offsetof(SrDecal, parts), SR_DECAL_COLOR | SR_DECAL_ROUGHNESS);
+    store32(d + offsetof(SrDecal, metallic), 0x3F800000);
+    assert_eq(dc_frame(&c), 0, "the picture's blue is 1: all metal, under a sky that no mirror shows");
+    assert_eq(dc_wrong(&c, &dc_metal, 0.002, &said), 0, "black, where it covers");
+    assert_eq(gs_clean(), 1, "no error");
+    pics[1] = 0;
+    pics[2] = 0;
+    SrDecalPipeline_set_surface(_dc_q, ctx, _dc_depth, 0, &pics);
+    return 0;
+}
+
+# A decal all of metal, which throws nothing of the matt light back.
+fn dc_metal(id, q, out): i64 {
+    var n = id % 5;
+    id = id / 5;
+    if (id == 0) { return 0; }
+    var v: f64 = 0.48;
+    if (n != 0 && id == 1) {
+        v = 0.0;
+        if (n == 4) { v = 0.48 * 0.4980392156862745; }
+    }
+    vw_set(out, 0, v);
+    vw_set(out, 1, v);
+    vw_set(out, 2, v);
+    return 1;
+}
+
+# Its smaller copies: 64 × 64, each level one gray.
+fn dc_levels() {
+    var ctx = _dc_ctx;
+    test_group("cyrius: far away the picture's smaller copies");
+    var tex = gpu_texture_create_2d_fmt_mipped(ctx, 64, 64, MABDA_TEXFMT_RGBA8, 0);
+    var px = fl_alloc(64 * 64 * 4);
+    var l = 0;
+    while (l < 7) {
+        var i = 0;
+        while (i < 4096) {
+            store32(px + i * 4, 0xFF000000 | (20 + 30 * l) * 0x010101);
+            i = i + 1;
+        }
+        gpu_texture_write_level(ctx, tex, l, px, (64 >> l) * (64 >> l) * 4);
+        l = l + 1;
+    }
+    fl_free(px);
+    var t = fl_alloc(sizeof(SrTexture));
+    store64(t, tex);
+    store64(t + 8, gpu_sampler_object_create(ctx, GPU_FILTER_NEAREST, GPU_ADDRESS_CLAMP, GPU_COMPARE_NONE));
+    store64(t + 16, 64);
+    store64(t + 24, 64);
+    var pics: i64[3];
+    pics[0] = t;
+    pics[1] = 0;
+    pics[2] = 0;
+    assert_eq(SrDecalPipeline_set_surface(_dc_q, ctx, _dc_depth, 0, &pics), 0, "a picture with seven levels");
+    # Straight down from above, without perspective: a box of 1 metre is as many pixels wide as the picture's height is
+    # over twice the tangent.
+    var c: VwCamera;
+    var want: i64[3];
+    want[0] = 64;
+    want[1] = 16;
+    want[2] = 4;
+    _dc_flat = 1;
+    var k = 0;
+    while (k < 3) {
+        var tan: f64 = f64_from(DC_H) / (2.0 * f64_from(want[k]));
+        vw_camera(&c, 5.0, 9.0, 5.0, 0.0, 0.0 - 1.5707963267948966, 0.0, tan, f64_from(DC_W) / f64_from(DC_H));
+        _dc_n = 0;
+        dc_decal(5.0, 0.0, 5.0, 0.0, 1.0, 0.4, 1.0);
+        var bad = dc_frame(&c);
+        var v: f64 = vw_texel(_dc_img, (DC_H / 2) * DC_W + DC_W / 2, 0);
+        var level: f64 = f64_from(20 + 30 * k * 2) / 255.0 * 0.96;
+        assert(bad == 0 && vw_near(v, level, 0.002) == 1, "64, 16 and 4 pixels: levels 0, 2 and 4");
+        k = k + 1;
+    }
+    _dc_flat = 0;
+    SrTexture_drop(ctx, t);
+    return 0;
+}
+
+# How many there can be, and what is refused.
+fn dc_rest(color) {
+    var ctx = _dc_ctx;
+    var c: VwCamera;
+    var said = 0;
+    dc_camera(&c);
+    test_group("cyrius: refusals");
+    var pics: i64[3];
+    pics[0] = color;
+    pics[1] = 0;
+    pics[2] = 0;
+    SrDecalPipeline_set_surface(_dc_q, ctx, _dc_depth, 0, &pics);
+    assert_eq(SrDecalPipeline_update(_dc_q, ctx, &_dc_list, 401, _dc_scratch), SR_ERR_OTHER, "more than there is room");
+    _dc_n = 0;
+    dc_decal(1.1, 0.0, 0.9, 0.4, 0.8, 0.0, 0.5);
+    var d = dc_decal(0.3, 0.0, 0.9, 0.4, 0.8, 0.0, 0.5);
+    store32(d + 20, 0x7FC00000);
+    dc_decal(1.1, 0.0, 0.9, 0.4, 0.8, 0.3, 0.5);
+    assert_eq(dc_frame(&c), 0, "one without a depth, one that is no box, and a third");
+    assert_eq(load64(_dc_q + offsetof(SrDecalPipeline, count)), 1, "the third alone is drawn");
+    _dc_n = 0;
+    var k = offsetof(SrDecal, place);
+    while (k < offsetof(SrDecal, parts)) {
+        d = dc_decal(1.1, 0.0, 0.9, 0.4, 0.8, 0.3, 0.5);
+        var bad = 0x7FC00000;
+        if (k % 8 == 0) { bad = 0xFF800000; }
+        store32(d + k, bad);
+        SrDecalPipeline_update(_dc_q, ctx, &_dc_list, 1, _dc_scratch);
+        assert_eq(load64(_dc_q + offsetof(SrDecalPipeline, count)), 0, "a NaN or an infinity in any number: left out");
+        _dc_n = 0;
+        k = k + 4;
+    }
+    dc_decal(1.1, 0.0, 0.9, 0.4, 0.8, 0.3, 0.5);
+    SrDecalPipeline_update(_dc_q, ctx, &_dc_list, 1, _dc_scratch);
+    var pp: SrModelPassParams;
+    memset(&pp, 0, sizeof(SrModelPassParams));
+    pp.color_view = load64(_dc_hdr);
+    pp.depth = WK_DEPTH;
+    var cam: u8[192];
+    SrCameraUniforms_default(&cam);
+    assert_eq(SrDecalPipeline_draw(_dc_q, ctx, &pp, &cam), SR_ERR_OTHER, "another depth buffer");
+    var t, x = SrDecalPipeline_new(ctx, WK_MODEL, 0);
+    assert(is_err_result(t) == 1 && x == SR_ERR_PIPELINE, "no room: Err(Pipeline)");
+    t, x = SrDecalPipeline_new(ctx, WK_MODEL, 838861);
+    assert(is_err_result(t) == 1 && x == SR_ERR_PIPELINE, "too much room: Err(Pipeline)");
+    var mt, four = SrModelPipeline_new_samples(ctx, MABDA_TEXFMT_RGBA16F, 4);
+    t, x = SrDecalPipeline_new(ctx, four, 4);
+    assert(is_err_result(t) == 1 && x == SR_ERR_PIPELINE, "four samples: Err(Pipeline)");
+    SrModelPipeline_drop(ctx, four);
+    assert_eq(SrDecalPipeline_drop(ctx, 0), 0, "nothing to drop");
+    assert_eq(gs_clean(), 1, "no error");
+    return 0;
+}
+
+# The launcher's entry. Exit code: failed assertions, or 77 without an adapter.
+fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
+    wgpu_ffi_init_table(fn_table_ptr);
+    if (preinit_ptr == 0) {
+        println("gpu_decal: no adapter");
+        return 77;
+    }
+    var rt, ctx = gpu_context_from_preinit(preinit_ptr);
+    if (ctx == 0) {
+        println("gpu_decal: no context");
+        return 77;
+    }
+    _dc_ctx = ctx;
+    gpu_error_clear();
+    test_group("cyrius: the decal pipeline");
+    assert_eq(wk_make(ctx, 64, 48), 1, "the model pipeline");
+    var t, q = SrDecalPipeline_new(ctx, WK_MODEL, 400);
+    assert_eq(is_ok(t), 1, "Ok(it)");
+    assert_eq(gs_clean(), 1, "no error");
+    if (is_ok(t) != 1) { return assert_summary(); }
+    _dc_q = q;
+    var nt, np = SrNormalPipeline_new(ctx, WK_MODEL);
+    _dc_np = np;
+    _dc_hdr = SrHdrFramebuffer_new(ctx, DC_W, DC_H);
+    _dc_normals = SrHdrFramebuffer_new(ctx, DC_W, DC_H);
+    _dc_depth = SrDepthBuffer_new(ctx, DC_W, DC_H);
+    _dc_img = fl_alloc(DC_W * DC_H * 8);
+    _dc_scratch = fl_alloc(400 * 160);
+    var a = arena_allocator_growable(1 << 20);
+    var white = dc_even(0x3C00, a);
+    var black = dc_even(0, a);
+    _dc_white = dc_light(white, black, 0, 0);
+    _dc_ways = dc_light(vw_directions(ctx, 64, 0, a), black, 0, 0);
+    _dc_mirror = dc_light(white, white, 255, 0);
+    _dc_ibl = _dc_white;
+    var la: u8[544];
+    memset(&la, 0, 544);
+    store32(&la + 12, 0x3F800000);
+    assert_eq(SrModelPipeline_update_lights(WK_MODEL, ctx, &la), 0, "the sky's light alone");
+    var gray = wk_material(0.5, 0.5, 0.5, 1.0, 0, 0, 0);
+    store64(&_dc_things, wk_floor());
+    store64(&_dc_things + 8, gray);
+    store64(&_dc_things + 16, 0);
+    store64(&_dc_things + 24, 0 - 1);
+    memcpy(&_dc_things + 32, &_dc_things, 32);
+    wk_begin(48);
+    wk_box(0.0 - 0.5, 0.0, 0.0 - 0.5, 0.5, 0.6, 0.5);
+    store64(&_dc_things + 32, wk_mesh());
+    var px: u8[16];
+    store32(&px, 0xFF0000FF);
+    store32(&px + 4, 0xFF00FF00);
+    store32(&px + 8, 0xFFFF0000);
+    store32(&px + 12, 0x80FFFFFF);
+    var color = dc_texture(&px, 2);
+    store32(&px, 0xFFDBADCC);                             # (0.6, 0.36, 0.714), from −1 … 1 to 0 … 255
+    var bumps = dc_texture(&px, 1);
+    store32(&px, 0xFFFFFFFF);
+    var rough = dc_texture(&px, 1);
+    var pics: i64[3];
+    pics[0] = color;
+    pics[1] = 0;
+    pics[2] = 0;
+    var cam: u8[192];
+    SrCameraUniforms_default(&cam);
+    assert_eq(SrDecalPipeline_draw(q, ctx, &cam, &cam), 0, "without decals, nothing");
+    assert_eq(SrDecalPipeline_set_surface(q, ctx, _dc_depth, 0, &pics), 0, "what they lie on, and their picture");
+    dc_colors();
+    dc_surfaces(color, bumps, rough);
+    dc_levels();
+    dc_rest(color);
+    SrDecalPipeline_drop(ctx, q);
+    SrNormalPipeline_drop(ctx, np);
+    gpu_context_release(ctx);
+    return assert_summary();
+}

@@ -131,7 +131,10 @@ fn main() {
     assert(SR_FIGURE_SLOT_STRIDE - sizeof(SrJointUniforms) < 256, "and no more than it must");
     assert(offsetof(SrModelPipeline, sources) == offsetof(SrModelPipeline, mirrors) + 8 &&
       offsetof(SrModelPipeline, format) == offsetof(SrModelPipeline, sources) + sizeof(SrShadowSources) &&
-      offsetof(SrModelPipeline, samples) == sizeof(SrModelPipeline) - 8, "the drop loops' order");
+      offsetof(SrModelPipeline, samples) == offsetof(SrModelPipeline, format) + 8, "the drop loops' order");
+    assert(offsetof(SrModelPipeline, occlusion) == offsetof(SrModelPipeline, samples) + 8 &&
+      offsetof(SrModelPipeline, clouds) + sizeof(SrCloudSource) == sizeof(SrModelPipeline),
+      "2.6.0's come after what there was");
 
     test_group("what_a_material_uploads");
     var m: SrModelMaterial;
@@ -208,6 +211,11 @@ fn main() {
     assert(is_err_result(qt) == 1 && qv == SR_ERR_SHADER, "depths first: Err(Shader)");
     assert_eq(SrPrepass_drop(0, 0), 0, "dropping none of these either");
     assert_eq(SrModelPipeline_update_atlas(&p, 0, 0), SR_ERR_OTHER, "an atlas: refused");
+    p.occlusion = 7;
+    assert_eq(SrModelPipeline_update_occlusion(&p, 0, 0), SR_ERR_OTHER, "an ambient occlusion: refused");
+    assert_eq(p.occlusion, 7, "and the one before is kept");
+    p.occlusion = 0;
+    assert_eq(SrModelPipeline_update_clouds(&p, 0, 0), SR_ERR_OTHER, "clouds: refused");
     var cams: u8[384];
     assert_eq(SrModelPipeline_update_cameras(&p, 0, 0, &cams, 2), SR_ERR_OTHER, "two cameras: refused");
     assert_eq(SrModelPipeline_update_cameras(&p, 0, 0, &cams, 0), 0, "none is none");

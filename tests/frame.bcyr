@@ -1,0 +1,123 @@
+# frame.bcyr — what 2.6.0 does on the processor in each frame, and once for each picture (Cyrius only). The card is one
+# of paper (tests/paper_card.cyr) that copies what it is given, as a driver does; what the passes take on a real card is
+# tests/gpu_times.cyr's.
+#
+# - taa/begin_and_way_back: where a frame looks within its pixels, its camera's matrix moved by that, and the matrix
+#   that finds what it shows in the frame before.
+# - decal/update_300: 300 decals' boxes turned round and written, as many as a level may have in view.
+# - layers/load_ktx2_4x512: four pictures of 512 × 512 in blocks of BC7, each with its ten levels, into one texture.
+
+include "tests/lib.cyr"
+include "src/compute.cyr"
+include "src/texture.cyr"
+include "src/layers.cyr"
+include "src/sprite_pipeline.cyr"
+include "src/mesh_pipeline.cyr"
+include "src/shadow.cyr"
+include "src/model_pipeline.cyr"
+include "src/hair.cyr"
+include "src/hdr.cyr"
+include "src/taa.cyr"
+include "src/decal.cyr"
+include "tests/ktx2_files.cyr"
+include "tests/paper_card.cyr"
+include "tests/taa_cases.cyr"
+
+var _sink = 0;
+var _staging = 0;                                        # where the paper card copies what it is given
+
+# The paper card's copy of a level.
+fn take(t, level, src, n): i64 {
+    memcpy(_staging, src, n);
+    return 0;
+}
+
+# A camera's frame.
+fn frames() {
+    var b = bench_new("taa/begin_and_way_back");
+    var c: u8[192];
+    tac_back(3, &c);
+    bench_batch_start(b);
+    var i = 0;
+    while (i < 100000) {
+        var j: u8[8];
+        var m: u8[64];
+        var r: u8[64];
+        sr_jitter(i, &j);
+        sr_jittered(&c + 64, load32(&j), load32(&j + 4), 1920, 1080, &m);
+        _sink = _sink + sr_reprojection(&c, &m, &r) + load32(&r);
+        i = i + 1;
+    }
+    bench_batch_stop(b, 100000);
+    return bench_report(b);
+}
+
+# Decals written: the pipeline is a record with a buffer of the paper card's and room for them.
+fn decals(): i64 {
+    pc_open();
+    var q: SrDecalPipeline;
+    memset(&q, 0, sizeof(SrDecalPipeline));
+    q.room = 300;
+    q.decal_buffer = gpu_buffer_create(&PC_CTX, 48000, GPU_BUFFER_USAGE_STORAGE | GPU_BUFFER_USAGE_COPY_DST);
+    var list = alloc(300 * sizeof(SrDecal));
+    var scratch = alloc(300 * 160);
+    var i = 0;
+    while (i < 300) {
+        var d = list + i * sizeof(SrDecal);
+        SrDecal_default(d);
+        store32(d, f32_from(0.2 + f64_from(i % 7) * 0.1));
+        store32(d + 8, f32_from(f64_from(i % 5) * 0.05));
+        store32(d + 48, f32_from(f64_from(i)));
+        i = i + 1;
+    }
+    var b = bench_new("decal/update_300");
+    var bad = 0;
+    bench_batch_start(b);
+    i = 0;
+    while (i < 2000) {
+        bad = bad + SrDecalPipeline_update(&q, &PC_CTX, list, 300, scratch);
+        i = i + 1;
+    }
+    bench_batch_stop(b, 2000);
+    bench_report(b);
+    if (bad != 0 || q.count != 300) { return 1; }
+    return 0;
+}
+
+# Pictures in layers.
+fn layers(): i64 {
+    pc_open();
+    PC_SEE = &take;
+    _staging = alloc(512 * 512);
+    var file = kx_make(146, 512, 512, 10, 0);
+    var files: u8[64];
+    var i = 0;
+    while (i < 4) {
+        store64(&files + i * 16, file);
+        store64(&files + i * 16 + 8, KX_LEN);
+        i = i + 1;
+    }
+    var b = bench_new("layers/load_ktx2_4x512");
+    var bad = 0;
+    bench_batch_start(b);
+    i = 0;
+    while (i < 2000) {
+        var t, l = SrTextureLayers_from_ktx2(&PC_CTX, &files, 4);
+        if (is_ok(t) == 1) { SrTextureLayers_drop(&PC_CTX, l); } else { bad = bad + 1; }
+        i = i + 1;
+    }
+    bench_batch_stop(b, 2000);
+    bench_report(b);
+    if (bad != 0 || pc_empty() != 1) { return 1; }
+    return 0;
+}
+
+# Runs the benches.
+fn main(): i64 {
+    alloc_init();
+    frames();
+    return decals() + layers();
+}
+
+var exit_code = main();
+sys_exit_group(exit_code);

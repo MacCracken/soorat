@@ -104,7 +104,24 @@ We are porting **away from Rust to Cyrius**.
   doesn't**, which a shader broken on purpose found, and a reviewer once more elsewhere. mabda's loaders take more than a
   material's picture can be, floats with NaNs among them, which the first review found: take what was asked for and
   refuse the rest. mabda keeps 16 bytes for each file it refuses (`gpu_err_new`). **Owed:** a recorded bench run
-  (`bench-history.csv`) with the two new `texture/load_*`: the machine was 2 to 3 times slower than at the last one.
+  (`bench-history.csv`) with the two new `texture/load_*`: the machine was 2 to 3 times slower than at the last one. (Paid
+  with 2.6.0's.)
+- **2.6.0 (2027-01-01):** CHANGELOG `[2.6.0]`, ADR 0002 #104–#109. New: `src/sky.cyr`, `jitter.cyr` (core), `taa.cyr`,
+  `gtao.cyr`, `decal.cyr`, `layers.cyr`, `ground.cyr`, `clouds.cyr` with their shaders; `scripts/oracle/gen_taa.py`; nine
+  GPU programs, `tests/sky_scene.cyr` and `walk_scene.cyr` shared by some. `tests/gpu_show.cyr` draws a land with all of it
+  into `build/show/`, and its `sh_frame` is the order of a frame in code. `tests/gpu_times.cyr` prints rows for the bench
+  record (`gpu/…`): put its log behind the one of `cyrius bench` and record both as one run.
+  Patterns worth keeping: a shader that needs another's functions goes behind it in one module (`_sr_module_of_two`), so
+  nothing is copied; a mark for "takes decals" needed no buffer, only an order; two things that mabda lacks were there
+  under other names, arrays with smaller copies as the faces of a cube, and a part of a texture written as a small
+  texture copied. The card cuts f32 to f16 when it stores, and does not round: a mean over many frames gets darker by
+  it, unless the shader rounds by a threshold that changes. A mean over time has to be held against the truth *while
+  things move*, in the trail behind them too. 16 textures of 16 are used in the model, the ground and the decal shader.
+  Five reviewers, in two rounds, found some 45 faults after every test had passed (six of them opened by the repairs of
+  the first round), and most of them in the same few places that the tests had not been: **look at a picture that keeps anything after 40 frames, with jitter and wind, and not only after one; a
+  kilometre from the world's middle; at 161 × 121 pixels; after a resize and after a frame that was dropped; and with the
+  camera straight along an axis; and a shadow that comes twice, not only once.** And when two functions read the same kind of file, have the fuzzer hold one verdict
+  against the other: it found a check that both the author and the reviewer had missed.
 - **Rust 1.2.0** (tag `1.2.0`) is frozen in `rust-old/` as the functionality reference.
 - **The Cyrius port (2.0.0) has M0–M8 ported: the CPU track, the GPU core, shadows with image-based lighting, and
   post-processing, particles and screenshots. Part 0 is complete** (2026-12-03). M9 is complete too. The

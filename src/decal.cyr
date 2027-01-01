@@ -1,0 +1,454 @@
+# decal.cyr — decals: pictures on whatever is there (Cyrius only, 2.6.0; ADR 0002 #107; kiran's request): a bullet
+# hole, a footprint, a puddle, a crack, a poster. Each is a box in the world with a part of a picture, and what lies
+# inside of the box gets the picture, around edges and over whatever shape there is. Rust 1.2.0 has none of it.
+#
+# **OPTIONAL**: the `[lib.gpu]` profile (ADR 0002 #63), after src/model_pipeline.cyr and src/taa.cyr, on mabda's @public
+# API. The shader is shaders/decal.wgsl (SR_WGSL_DECAL), which goes behind the model's own.
+#
+# **A frame.** The depths decide what a decal lies on. So first all that takes decals is drawn: the ground, walls,
+# crates. Then SrDecalPipeline_draw, one draw for all of them; and then what takes none: whoever walks past, hair, the
+# sky, and last what is blended. That is the mark which says what takes decals, and it needs no room in any record: with
+# SrModelPassParams.clear_color 0 and load_depth 1 the second SrModelPipeline_draw goes on where the first ended. One
+# sample in each pixel: the depths of four can't be read.
+#
+# **The box** is the cube from −½ to ½ put into the world by a matrix (`model`): its x and z are as large as the
+# picture is to be, its y how deep it reaches, half of that to either side. The picture is seen from above, from +y: u
+# runs along x, and v along z. To put one on a wall, turn y out of the wall, and z down.
+#
+# **What it does to what is below** is said by `parts`:
+# - SR_DECAL_COLOR: the colour picture's colour, lit like a surface of its own, as far as its alpha covers;
+# - SR_DECAL_NORMAL: bumps, of the colour; and what is below, where the colour covers it only in part or there is none,
+#   is made as much brighter and darker by them as something white would be: a footprint, a dent;
+# - SR_DECAL_ROUGHNESS: roughness in green and metalness in blue, for the colour. Without a colour a film that only
+#   shines, as water does.
+#
+# **Its limits.** Without the surfaces' normals (SrDecalPipeline_set_surface) the way a surface faces comes from the
+# depths of neighbouring pixels, and on a wall far away, or through a telescope, those are too alike: light on the decal
+# gets grainy. So give them wherever they are drawn, as for src/gtao.cyr. And far from the world's middle the depths
+# themselves are rough: a model's corners are placed in 32 bits, and that puts what is d metres away, x metres from the
+# middle, wrong by about d · x / 2^23 divided by the distance of the near plane: with that at 0.1 metres, 1 kilometre
+# out, by 5 centimetres at 40 metres. A box has to be deeper than twice that, or a decal on a wall flickers and is gone:
+# so a near plane as far away as it may be, and the world's middle near the camera.
+#
+# All decals of a pipeline share the three pictures, each one a part of them (`place`): hada's atlases are made for
+# that.
+
+const SR_DECAL_COLOR = 1;
+const SR_DECAL_NORMAL = 2;
+const SR_DECAL_ROUGHNESS = 4;
+
+# The box is mirrored: the pipeline's to find out.
+const _SR_DECAL_MIRRORED = 8;
+
+# One decal: the box' matrix; its part of the pictures, u and v of the upper left corner and of the lower right; a
+# colour that the picture's is multiplied by, and alpha; how strong it is, from 0 to 1, for one that fades; the
+# roughness and the metalness that the picture's are multiplied by, or that stand for it; how high its bumps are; and
+# the cosine of the angle between a surface and the box at which the decal has gone, so that it isn't drawn out along
+# the sides of what it lies on; then what it has (SR_DECAL_*).
+struct SrDecal {
+    model: SrM4; place: SrV4; color: SrV4; strength: f32; roughness: f32; metallic: f32; normal_scale: f32;
+    steepest: f32; parts: u32;
+}
+
+# A decal on the card (decal.wgsl's Decal), and its DecalView, in bytes.
+const _SR_DE_SIZE = 160;
+const _SR_DE_VIEW = 224;
+
+# The render pipeline, the layout of the decals' bind group, their buffer and the view's, the pass descriptor, the
+# SrModelPipeline whose lights they take, how many there is room for and how many there are, the pictures (three
+# SrTexture, each 0 for none), the depths (0 until there is a surface to lie on) and the normals they lie on, and the
+# sampler for when there is no picture.
+struct SrDecalPipeline {
+    pipeline; layout; decal_buffer; view_buffer; pass_desc; model; room; count; color; normal; rough; depth; normals;
+    sampler;
+}
+
+# A decal with all of the pictures on the unit cube into out: white, whole, roughness 1, no metal, bumps as high as they
+# are, gone at 75 degrees, and a colour alone. Returns out.
+fn SrDecal_default(out) {
+    memset(out, 0, sizeof(SrDecal));
+    _sr_mat4_set_identity(out);
+    store32(out + offsetof(SrDecal, place) + 8, _SR_F1);
+    store32(out + offsetof(SrDecal, place) + 12, _SR_F1);
+    store64(out + offsetof(SrDecal, color), 0x3F8000003F800000);
+    store64(out + offsetof(SrDecal, color) + 8, 0x3F8000003F800000);
+    store32(out + offsetof(SrDecal, strength), _SR_F1);
+    store32(out + offsetof(SrDecal, roughness), _SR_F1);
+    store32(out + offsetof(SrDecal, normal_scale), _SR_F1);
+    store32(out + offsetof(SrDecal, steepest), 0x3E800000);
+    store32(out + offsetof(SrDecal, parts), SR_DECAL_COLOR);
+    return out;
+}
+
+# Releases what q holds that is not 0, then q (q may be 0). The model pipeline, the pictures and the targets are the
+# caller's.
+fn SrDecalPipeline_drop(ctx, q) {
+    if (q == 0) { return 0; }
+    if (load64(q + offsetof(SrDecalPipeline, decal_buffer)) != 0) {
+        gpu_buffer_release(ctx, load64(q + offsetof(SrDecalPipeline, decal_buffer)));
+    }
+    if (load64(q + offsetof(SrDecalPipeline, view_buffer)) != 0) {
+        gpu_buffer_release(ctx, load64(q + offsetof(SrDecalPipeline, view_buffer)));
+    }
+    if (load64(q + offsetof(SrDecalPipeline, sampler)) != 0) {
+        gpu_sampler_object_release(ctx, load64(q + offsetof(SrDecalPipeline, sampler)));
+    }
+    if (load64(q) != 0) { gpu_render_pipeline_release(ctx, load64(q)); }
+    if (load64(q + 8) != 0) { gpu_bind_group_layout_release(ctx, load64(q + 8)); }
+    gpu_pass_desc_free(load64(q + offsetof(SrDecalPipeline, pass_desc)));
+    fl_free(q);
+    return 0;
+}
+
+# The layout of the decals' bind group, or 0.
+fn _sr_de_layout(ctx): i64 {
+    var l = gpu_bind_group_layout_new();
+    if (l == 0) { return 0; }
+    gpu_bgl_storage(l, 0, GPU_STAGE_VERTEX | GPU_STAGE_FRAGMENT, 1, 0, 0);
+    gpu_bgl_uniform(l, 1, GPU_STAGE_VERTEX | GPU_STAGE_FRAGMENT, 0, _SR_DE_VIEW);
+    var i = 2;
+    while (i < 5) {
+        gpu_bgl_texture(l, i, GPU_STAGE_FRAGMENT, GPU_SAMPLE_FLOAT, GPU_VIEW_2D, 0);
+        i = i + 1;
+    }
+    gpu_bgl_sampler(l, 5, GPU_STAGE_FRAGMENT, GPU_SAMPLER_FILTERING);
+    gpu_bgl_texture(l, 6, GPU_STAGE_FRAGMENT, GPU_SAMPLE_DEPTH, GPU_VIEW_2D, 0);
+    gpu_bgl_texture(l, 7, GPU_STAGE_FRAGMENT, GPU_SAMPLE_FLOAT, GPU_VIEW_2D, 0);
+    return _sr_layout_create(ctx, l);
+}
+
+# The render pipeline from the shader module m: the far sides of the boxes, where something lies before them, added to
+# what is there times what is left of it; alpha stays. Or 0.
+fn _sr_de_build(ctx, q, m): i64 {
+    var p = load64(q + offsetof(SrDecalPipeline, model));
+    var d = gpu_pipeline_desc_new(m, "vs_decal");
+    if (d == 0) { return 0; }
+    var rc = gpu_pipeline_desc_fragment(d, m, "fs_decal");
+    if (rc == 0) { rc = gpu_pipeline_desc_primitive(d, GPU_TOPOLOGY_TRIANGLE_LIST, GPU_CULL_FRONT, GPU_FRONT_CCW); }
+    if (rc == 0) { rc = gpu_pipeline_desc_depth(d, SR_DEPTH_BUFFER_FORMAT, 0, GPU_COMPARE_GREATER_EQUAL); }
+    if (rc == 0) {
+        rc = gpu_pipeline_desc_target(d, load64(p + offsetof(SrModelPipeline, format)), GPU_BLEND_ALPHA, GPU_WRITE_ALL);
+    }
+    if (rc == 0) {
+        rc = gpu_pipeline_desc_target_blend(d, 0, GPU_BLEND_OP_ADD, GPU_BLEND_FACTOR_ONE, GPU_BLEND_FACTOR_SRC_ALPHA,
+          GPU_BLEND_OP_ADD, GPU_BLEND_FACTOR_ZERO, GPU_BLEND_FACTOR_ONE);
+    }
+    var g = 0;
+    while (g < 4 && rc == 0) {
+        var gl = load64(p + offsetof(SrModelPipeline, uniform_layout) + g * 8);
+        if (g == 1) { gl = load64(q + offsetof(SrDecalPipeline, layout)); }
+        rc = gpu_pipeline_desc_bind_group_layout(d, g, gl);
+        g = g + 1;
+    }
+    return _sr_render_pipeline_create(ctx, d, rc);
+}
+
+# Decals in the light of the model pipeline p, which has to outlive them, for targets of p's format (in one that isn't
+# of floats bumps make nothing brighter that is below); most is how many there is room for (160 bytes each on the card,
+# at most 838,860). Ok(an SrDecalPipeline, freed with
+# SrDecalPipeline_drop), Err(SR_ERR_SHADER) when the shader module is refused, or Err(SR_ERR_PIPELINE) for no room or
+# too much, a pipeline of four samples, when anything else is refused, or when memory runs out.
+fn SrDecalPipeline_new(ctx, p, most): Result {
+    _sr_debug("soorat::decal: creating decal pipeline");
+    if (most < 1 || most > WEBGPU_MAX_STORAGE_BUFFER / _SR_DE_SIZE) { return Err(SR_ERR_PIPELINE); }
+    if (load64(p + offsetof(SrModelPipeline, samples)) != 1) { return Err(SR_ERR_PIPELINE); }
+    var q = fl_alloc(sizeof(SrDecalPipeline));
+    if (q == 0) { return Err(SR_ERR_PIPELINE); }
+    memset(q, 0, sizeof(SrDecalPipeline));
+    store64(q + offsetof(SrDecalPipeline, model), p);
+    store64(q + offsetof(SrDecalPipeline, room), most);
+    var m = _sr_module_of_two(ctx, SR_WGSL_MODEL(), SR_WGSL_MODEL_len(), SR_WGSL_DECAL(), SR_WGSL_DECAL_len());
+    if (m == 0) {
+        SrDecalPipeline_drop(ctx, q);
+        return Err(SR_ERR_SHADER);
+    }
+    store64(q + 8, _sr_de_layout(ctx));
+    if (load64(q + 8) != 0) { store64(q, _sr_de_build(ctx, q, m)); }
+    gpu_shader_module_release(ctx, m);
+    if (load64(q) != 0) {
+        var usage = GPU_BUFFER_USAGE_STORAGE | GPU_BUFFER_USAGE_COPY_DST;
+        store64(q + offsetof(SrDecalPipeline, decal_buffer), gpu_buffer_create(ctx, most * _SR_DE_SIZE, usage));
+        usage = GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST;
+        store64(q + offsetof(SrDecalPipeline, view_buffer), gpu_buffer_create(ctx, _SR_DE_VIEW, usage));
+        store64(q + offsetof(SrDecalPipeline, pass_desc), gpu_pass_desc_new());
+        store64(q + offsetof(SrDecalPipeline, sampler), _sr_hdr_sampler(ctx));
+    }
+    if (load64(q + offsetof(SrDecalPipeline, decal_buffer)) == 0
+      || load64(q + offsetof(SrDecalPipeline, view_buffer)) == 0
+      || load64(q + offsetof(SrDecalPipeline, pass_desc)) == 0
+      || load64(q + offsetof(SrDecalPipeline, sampler)) == 0) {
+        SrDecalPipeline_drop(ctx, q);
+        return Err(SR_ERR_PIPELINE);
+    }
+    return Ok(q);
+}
+
+# The decals' bind group for those pictures, or 0.
+fn _sr_de_group(q, ctx, depth, normals, pictures): i64 {
+    var p = load64(q + offsetof(SrDecalPipeline, model));
+    var white = load64(load64(p + offsetof(SrModelPipeline, white)));
+    var g = gpu_bind_group_new(load64(q + offsetof(SrDecalPipeline, layout)));
+    if (g == 0) { return 0; }
+    gpu_bg_buffer(g, 0, load64(q + offsetof(SrDecalPipeline, decal_buffer)), 0, 0);
+    gpu_bg_buffer(g, 1, load64(q + offsetof(SrDecalPipeline, view_buffer)), 0, 0);
+    var sampler = 0;
+    var i = 0;
+    while (i < 3) {
+        var t = load64(pictures + i * 8);
+        var of = white;
+        if (t != 0) {
+            of = load64(t);
+            if (sampler == 0) { sampler = load64(t + 8); }
+        }
+        gpu_bg_texture(g, 2 + i, of);
+        i = i + 1;
+    }
+    if (sampler == 0) { sampler = load64(q + offsetof(SrDecalPipeline, sampler)); }
+    gpu_bg_sampler(g, 5, sampler);
+    gpu_bg_texture(g, 6, load64(depth));
+    if (normals != 0) { white = load64(normals); }
+    gpu_bg_texture(g, 7, white);
+    return _sr_group_create(ctx, g);
+}
+
+# Says what the decals lie on and what their pictures are. depth (an SrDepthBuffer of one sample) is the one that is
+# drawn with. normals is 0, or the SrHdrFramebuffer that SrNormalPipeline_render draws: with it a decal on something
+# round is lit as round as that is, where without it each flat piece shows. pictures are three SrTexture pointers, for
+# the colour, the normal and the roughness with metalness, each 0 for none, with their smaller copies if they are to be
+# still in the distance; all three are read by the first one's sampler. All of them have to outlive this, and depth and
+# normals can be resized. Once, and again whenever one of them is another: 0, or SR_ERR_OTHER with q as it was.
+fn SrDecalPipeline_set_surface(q, ctx, depth, normals, pictures): i64 {
+    var bg = _sr_de_group(q, ctx, depth, normals, pictures);
+    if (bg == 0) { return SR_ERR_OTHER; }
+    gpu_bind_group_release(ctx, bg);                       # each draw makes its own, for what depth is then
+    store64(q + offsetof(SrDecalPipeline, depth), depth);
+    store64(q + offsetof(SrDecalPipeline, normals), normals);
+    memcpy(q + offsetof(SrDecalPipeline, color), pictures, 24);
+    return 0;
+}
+
+# The box' matrix at m (an SrM4 without perspective) as decal.wgsl has it, by rows with its inverse behind it, into out
+# (96 bytes): 1, −1 for one that mirrors, or 0 for one that has no inverse or isn't finite.
+fn _sr_de_box(m, out): i64 {
+    var a: f64[12];
+    var i = 0;
+    while (i < 12) {
+        a[i] = f32_to(load32(m + (i % 4 * 4 + i / 4) * 4));    # by rows
+        store32(out + i * 4, load32(m + (i % 4 * 4 + i / 4) * 4));
+        i = i + 1;
+    }
+    var c: f64[9];
+    i = 0;
+    while (i < 9) {
+        # Entry (row i / 3, column i % 3) of the inverse, times the determinant: the cofactor of (i % 3, i / 3).
+        var r1 = (i % 3 + 1) % 3 * 4;
+        var r2 = (i % 3 + 2) % 3 * 4;
+        var c1 = (i / 3 + 1) % 3;
+        var c2 = (i / 3 + 2) % 3;
+        c[i] = a[r1 + c1] * a[r2 + c2] - a[r1 + c2] * a[r2 + c1];
+        i = i + 1;
+    }
+    var det: f64 = a[0] * c[0] + a[1] * c[3] + a[2] * c[6];
+    var ok = 1;
+    i = 0;
+    while (i < 3) {
+        var last: f64 = 0.0;
+        var k = 0;
+        while (k < 3) {
+            var v: f64 = c[i * 3 + k] / det;
+            last = last - v * a[k * 4 + 3];
+            store32(out + 48 + i * 16 + k * 4, f32_from(v));
+            if (_sr_f32_finite(load32(out + 48 + i * 16 + k * 4)) == 0) { ok = 0; }
+            k = k + 1;
+        }
+        store32(out + 48 + i * 16 + 12, f32_from(last));
+        if (_sr_f32_finite(load32(out + 48 + i * 16 + 12)) == 0) { ok = 0; }
+        i = i + 1;
+    }
+    if (ok == 0) { return 0; }
+    var zero: f64 = 0.0;
+    if (det < zero) { return 0 - 1; }
+    return 1;
+}
+
+# 1 when the f32 bits x are a finite number.
+#must_use
+fn _sr_f32_finite(x): i64 { return (x & 0x7F800000) != 0x7F800000; }
+
+# Gives q the count SrDecal at decals in place of all it had, in the order they are drawn in, a later one over an
+# earlier one. scratch is count × 160 bytes of the caller's (its frame arena). One whose matrix has no inverse, or that
+# has a number which isn't finite, is left out. 0, or SR_ERR_OTHER with q as it was for more than there is room for, or
+# a refused write. Once in a frame, or only when something has changed.
+fn SrDecalPipeline_update(q, ctx, decals, count, scratch): i64 {
+    if (count < 0 || count > load64(q + offsetof(SrDecalPipeline, room))) { return SR_ERR_OTHER; }
+    var n = 0;
+    var i = 0;
+    while (i < count) {
+        var d = decals + i * sizeof(SrDecal);
+        var to = scratch + n * _SR_DE_SIZE;
+        var side = _sr_de_box(d, to);
+        var k = offsetof(SrDecal, place);
+        while (k < offsetof(SrDecal, parts)) {
+            if (_sr_f32_finite(load32(d + k)) == 0) { side = 0; }
+            k = k + 4;
+        }
+        if (side != 0) {
+            memcpy(to + 96, d + offsetof(SrDecal, place), 52);         # place, color and the five numbers
+            var parts = load32(d + offsetof(SrDecal, parts)) & 7;
+            if (side < 0) { parts = parts | _SR_DECAL_MIRRORED; }
+            store32(to + 148, parts);
+            store64(to + 152, 0);
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    if (n > 0) {
+        var b = load64(q + offsetof(SrDecalPipeline, decal_buffer));
+        if (gpu_buffer_write(ctx, b, 0, scratch, n * _SR_DE_SIZE) != 0) { return SR_ERR_OTHER; }
+    }
+    store64(q + offsetof(SrDecalPipeline, count), n);
+    return 0;
+}
+
+# The unit vector of the first three numbers of row r of the matrix m (an SrM4), less their part along the unit vector
+# at `less` (3 f64, or 0), into out (3 f64).
+fn _sr_de_axis(m, r, less, out) {
+    var v: f64[3];
+    var i = 0;
+    var along: f64 = 0.0;
+    while (i < 3) {
+        v[i] = f32_to(load32(m + i * 16 + r * 4));
+        if (less != 0) {
+            var l: f64 = load64(less + i * 8);
+            along = along + v[i] * l;
+        }
+        i = i + 1;
+    }
+    var len2: f64 = 0.0;
+    i = 0;
+    while (i < 3) {
+        if (less != 0) {
+            var k: f64 = load64(less + i * 8);
+            v[i] = v[i] - along * k;
+        }
+        len2 = len2 + v[i] * v[i];
+        i = i + 1;
+    }
+    var len: f64 = f64_sqrt(len2);
+    i = 0;
+    while (i < 3) {
+        var u: f64 = v[i] / len;
+        store64(out + i * 8, u);
+        i = i + 1;
+    }
+    return out;
+}
+
+# What decal.wgsl reads of the camera (an SrCameraUniforms) for a picture of width × height pixels, into out (224
+# bytes): its matrix, the way back to places as seen from a point before the camera, that point, its axes and its place.
+# 1, or 0 when the matrix has no inverse.
+fn _sr_de_view(camera, width, height, out): i64 {
+    memset(out, 0, _SR_DE_VIEW);
+    memcpy(out, camera, 64);
+    if (sr_reprojection(SR_IDENTITY_MAT4, camera, out + 64) == 0) { return 0; }
+    # The point is the middle of the near plane, or as near to it as 32 bits come: what counts is that the matrix from
+    # there is right, and its move is a small number left of large ones.
+    var near: u8[64];
+    memcpy(&near, camera, 64);
+    var back_w: f64 = f32_to(load32(out + 64 + 60));
+    var i = 0;
+    while (i < 3) {
+        store32(out + 192 + i * 4, f32_from(f32_to(load32(out + 64 + 48 + i * 4)) / back_w));
+        i = i + 1;
+    }
+    i = 0;
+    while (i < 4) {
+        var sum: f64 = f32_to(load32(camera + 48 + i * 4));
+        var k = 0;
+        while (k < 3) {
+            sum = sum + f32_to(load32(camera + k * 16 + i * 4)) * f32_to(load32(out + 192 + k * 4));
+            k = k + 1;
+        }
+        store32(&near + 48 + i * 4, f32_from(sum));
+        i = i + 1;
+    }
+    if (sr_reprojection(SR_IDENTITY_MAT4, &near, out + 64) == 0) { return 0; }
+    # Which way it looks: where w grows, or, without perspective, where the depth does.
+    var scale: u8[8];
+    sr_depth_scale(camera, &scale);
+    var perspective = (load32(&scale + 4) & 0x7FFFFFFF) != 0;
+    var row = 2;
+    if (perspective == 1) { row = 3; }
+    var f: f64[3];
+    var r: f64[3];
+    var u: f64[3];
+    _sr_de_axis(camera, row, 0, &f);
+    _sr_de_axis(camera, 0, &f, &r);
+    _sr_de_axis(camera, 1, &f, &u);
+    var zero: f64 = 0.0;
+    i = 0;
+    while (i < 3) {
+        store32(out + 128 + i * 4, f32_from(r[i]));
+        store32(out + 144 + i * 4, f32_from(u[i]));
+        store32(out + 160 + i * 4, f32_from(zero - f[i]));
+        var eye: f64 = f32_to(load32(camera + 128 + i * 4));
+        store32(out + 176 + i * 4, f32_from(eye - f32_to(load32(out + 192 + i * 4))));
+        i = i + 1;
+    }
+    if (perspective == 1) { store32(out + 188, _SR_F1); }
+    store32(out + 208, f32_from_i64(width));
+    store32(out + 212, f32_from_i64(height));
+    return 1;
+}
+
+# Draws q's decals onto what is in params' targets (an SrModelPassParams: the colours that are there, and the depth
+# buffer of SrDecalPipeline_set_surface; what they have is kept, whatever clear_color and load_depth say), seen by
+# camera (an SrCameraUniforms, as the surfaces were drawn with), in the light of the model pipeline and params' shadow
+# map and image-based lighting. 0, or SR_ERR_OTHER. Without decals it draws nothing.
+fn SrDecalPipeline_draw(q, ctx, params, camera): i64 {
+    _sr_debug("soorat::decal: drawing decals");
+    var count = load64(q + offsetof(SrDecalPipeline, count));
+    if (count == 0) { return 0; }
+    var depth = load64(q + offsetof(SrDecalPipeline, depth));
+    if (depth == 0 || depth != load64(params + 8)) { return SR_ERR_OTHER; }
+    var v: u8[224];
+    var of = load64(depth);
+    if (_sr_de_view(camera, gpu_texture_width(ctx, of), gpu_texture_height(ctx, of), &v) == 0) { return SR_ERR_OTHER; }
+    if (load64(q + offsetof(SrDecalPipeline, normals)) != 0) { store32(&v + 216, _SR_F1); }
+    var bumps = load64(q + offsetof(SrDecalPipeline, normal));
+    if (bumps != 0) {
+        store32(&v + 220, 0x40400000);
+        if (gpu_texture_format(ctx, load64(bumps)) == MABDA_TEXFMT_BC5) { store32(&v + 220, 0x40000000); }
+    }
+    if (gpu_buffer_write(ctx, load64(q + offsetof(SrDecalPipeline, view_buffer)), 0, &v, _SR_DE_VIEW) != 0) {
+        return SR_ERR_OTHER;
+    }
+    var pd = load64(q + offsetof(SrDecalPipeline, pass_desc));
+    gpu_pass_desc_reset(pd);
+    var one: f64 = 1.0;
+    var rc = gpu_pass_desc_color(pd, load64(params), GPU_LOAD_LOAD, 0);
+    if (rc == 0) { rc = gpu_pass_desc_depth(pd, load64(depth), GPU_LOAD_LOAD, one); }
+    if (rc == 0) { rc = gpu_pass_desc_depth_read_only(pd, 1); }
+    if (rc != 0) { return SR_ERR_OTHER; }
+    var normals = load64(q + offsetof(SrDecalPipeline, normals));
+    var group = _sr_de_group(q, ctx, depth, normals, q + offsetof(SrDecalPipeline, color));
+    if (group == 0) { return SR_ERR_OTHER; }
+    var pass = gpu_render_pass_begin_desc(ctx, pd);
+    if (pass == 0) {
+        gpu_bind_group_release(ctx, group);
+        return SR_ERR_OTHER;
+    }
+    var p = load64(q + offsetof(SrDecalPipeline, model));
+    var off: u8[8];
+    store64(&off, 0);
+    var bad = gpu_render_pass_set_pipeline(ctx, pass, load64(q)) != 0;
+    var lights = load64(p + offsetof(SrModelPipeline, uniform_bind_group));
+    if (gpu_render_pass_set_bind_group(ctx, pass, 0, lights, 2, &off) != 0) { bad = 1; }
+    if (gpu_render_pass_set_bind_group(ctx, pass, 1, group, 0, 0) != 0) { bad = 1; }
+    if (_sr_mo_light_groups(ctx, pass, load64(params + 16), load64(params + 24)) != 0) { bad = 1; }
+    if (gpu_render_pass_draw_vertices(ctx, pass, 36, count, 0, 0) != 0) { bad = 1; }
+    if (gpu_render_pass_end(ctx, pass) != 0) { bad = 1; }
+    gpu_bind_group_release(ctx, group);
+    if (bad != 0) { return SR_ERR_OTHER; }
+    return 0;
+}

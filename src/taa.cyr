@@ -1,0 +1,579 @@
+# taa.cyr — temporal anti-aliasing (Cyrius only, 2.6.0; ADR 0002 #105): smooth edges and hair without grain from one
+# sample in each pixel. Each frame looks at the world from a little beside the last one, within a pixel, and the mean of
+# the last 16 is shown; what moves is followed, and what was hidden until now begins anew. Rust 1.2.0 has none of it.
+#
+# **OPTIONAL**: the `[lib.gpu]` profile (ADR 0002 #63), after src/model_pipeline.cyr, src/hair.cyr and src/hdr.cyr, on
+# mabda's @public API. The shaders are shaders/taa.wgsl (SR_WGSL_TAA), and shaders/motion.wgsl and hair_motion.wgsl
+# (SR_WGSL_MOTION, SR_WGSL_HAIR_MOTION), which go behind the model's and the hair's own.
+#
+# **A frame**, all of it with one sample in each pixel:
+# 1. SrTaa_begin takes the camera's matrix and gives the one to draw with: into every SrCameraUniforms' view_proj, the
+#    hair's among them, and SrSkyPipeline_update. Shadows keep the lights' own matrices.
+# 2. The colours and the depths as ever, into an SrHdrFramebuffer and an SrDepthBuffer.
+# 3. What has moved or bent by itself since the last frame, and only that: SrTaa_update_before, SrTaa_update_hair_before
+#    and SrTaa_update_figure_before say where it was, into the slots and figures that its draws have, and
+#    SrTaa_render_motion draws it. What stands still is followed by its depth alone, and so is what wasn't there in the
+#    last frame. More than SR_DRAW_SLOTS at a time go in several rounds.
+# 4. SrTaa_resolve makes the finished picture, SrTaa_output: an SrHdrFramebuffer, the same one in every frame, for bloom
+#    and SrPostProcessPipeline_set_input. What is to stay as it is (writing, lines) goes into it, or on top later.
+#
+# SrTaa_forget after a cut, or when the camera jumps: the next frame then begins anew. A frame that is begun and not
+# finished, for want of a window to show it in, needs nothing: the next one follows from the last that SrTaa_resolve
+# made, and so what has moved says where it was in that one. Only hair can't: it keeps the rows of its last
+# SrHair_update, so after one in a frame that wasn't finished its movement is wrong for a frame.
+#
+# **What it can't follow** is what has no depth of its own: blended surfaces and particles take the movement of what
+# lies behind them. The colours around a pixel then keep what is old from trailing behind. Only what comes and goes
+# again and again, each time for a single frame, is taken for something thinner than a pixel, and part of it lasts on.
+# And a wire keeps its light while the camera stands still, about half of it while it turns, and little while it walks
+# sideways past it.
+
+# Temporal anti-aliasing of one picture: the SrModelPipeline and the SrHairPipeline (or 0) whose draws it follows; the
+# pipelines for their movement (by bent + 2 · two-sided + 4 · mirrored, and hair's); the layouts, buffers and the bind
+# group of what was before; the pipeline of the finished picture, its layout, uniforms and sampler; the targets: how
+# things moved, how far away they are (and how much each pixel varies), and the same with the finished picture as the
+# frame before had them; the finished picture (an SrHdrFramebuffer); the pass descriptor; and the frame: its number,
+# whether there is one before, whether its movement has been begun, and the camera's matrices, this frame's as it was
+# given, the same moved, and the last finished one's.
+struct SrTaa {
+    model; hair; motion_0; motion_1; motion_2; motion_3; motion_4; motion_5; motion_6; motion_7; motion_hair; resolve;
+    motion_layout; rows_layout; resolve_layout; motion_buffer; models_buffer; figures_buffer; resolve_buffer;
+    hair_models_buffer; motion_bind_group; hair_bind_group; sampler; motion_target; away; away_before; history; output;
+    pass_desc; frame; known; begun;
+    seen: SrM4; moved: SrM4; before: SrM4; jitter: SrV2;
+}
+
+# The bytes of taa.wgsl's Resolve and of motion.wgsl's Motion.
+const _SR_TAA_RESOLVE = 112;
+const _SR_TAA_MOTION = 96;
+
+# Releases t's targets.
+fn _sr_taa_targets_drop(ctx, t) {
+    var k = offsetof(SrTaa, motion_target);
+    while (k <= offsetof(SrTaa, history)) {
+        if (load64(t + k) != 0) { gpu_render_target_release(ctx, load64(t + k)); }
+        store64(t + k, 0);
+        k = k + 8;
+    }
+    return 0;
+}
+
+# Releases what t holds, then t (t may be 0). The pipelines it follows are the caller's, and so is hair: what
+# SrTaa_follow_hair gave it goes with SrHair_drop.
+fn SrTaa_drop(ctx, t) {
+    if (t == 0) { return 0; }
+    var k = offsetof(SrTaa, motion_bind_group);
+    while (k <= offsetof(SrTaa, hair_bind_group)) {
+        if (load64(t + k) != 0) { gpu_bind_group_release(ctx, load64(t + k)); }
+        k = k + 8;
+    }
+    _sr_taa_targets_drop(ctx, t);
+    SrHdrFramebuffer_drop(ctx, load64(t + offsetof(SrTaa, output)));
+    if (load64(t + offsetof(SrTaa, sampler)) != 0) {
+        gpu_sampler_object_release(ctx, load64(t + offsetof(SrTaa, sampler)));
+    }
+    k = offsetof(SrTaa, motion_buffer);
+    while (k <= offsetof(SrTaa, hair_models_buffer)) {
+        if (load64(t + k) != 0) { gpu_buffer_release(ctx, load64(t + k)); }
+        k = k + 8;
+    }
+    k = offsetof(SrTaa, motion_0);
+    while (k <= offsetof(SrTaa, resolve)) {
+        if (load64(t + k) != 0) { gpu_render_pipeline_release(ctx, load64(t + k)); }
+        k = k + 8;
+    }
+    while (k <= offsetof(SrTaa, resolve_layout)) {
+        if (load64(t + k) != 0) { gpu_bind_group_layout_release(ctx, load64(t + k)); }
+        k = k + 8;
+    }
+    gpu_pass_desc_free(load64(t + offsetof(SrTaa, pass_desc)));
+    fl_free(t);
+    return 0;
+}
+
+# The shader module of the text a (an bytes) with the text b (bn bytes) behind it, or 0.
+fn _sr_module_of_two(ctx, a, an, b, bn): i64 {
+    var text = fl_alloc(an + bn + 1);
+    if (text == 0) { return 0; }
+    memcpy(text, a, an);
+    memcpy(text + an, b, bn);
+    store8(text + an + bn, 0);
+    var m = gpu_shader_module_create(ctx, text, an + bn);
+    fl_free(text);
+    return m;
+}
+
+# Creates t's three bind group layouts: 1, or 0.
+fn _sr_taa_layouts(ctx, t): i64 {
+    var l = gpu_bind_group_layout_new();
+    if (l != 0) {
+        gpu_bgl_uniform(l, 0, GPU_STAGE_VERTEX | GPU_STAGE_FRAGMENT, 0, _SR_TAA_MOTION);
+        gpu_bgl_uniform(l, 1, GPU_STAGE_VERTEX, 1, 64);                 # the model before: a slot
+        gpu_bgl_uniform(l, 2, GPU_STAGE_VERTEX, 1, 8208);               # the joints before: a figure's slot
+    }
+    store64(t + offsetof(SrTaa, motion_layout), _sr_layout_create(ctx, l));
+    l = gpu_bind_group_layout_new();
+    if (l != 0) { gpu_bgl_storage(l, 0, GPU_STAGE_VERTEX, 1, 0, 0); }
+    store64(t + offsetof(SrTaa, rows_layout), _sr_layout_create(ctx, l));
+    l = gpu_bind_group_layout_new();
+    if (l != 0) {
+        gpu_bgl_uniform(l, 0, GPU_STAGE_FRAGMENT, 0, _SR_TAA_RESOLVE);
+        gpu_bgl_texture(l, 1, GPU_STAGE_FRAGMENT, GPU_SAMPLE_FLOAT, GPU_VIEW_2D, 0);
+        gpu_bgl_texture(l, 2, GPU_STAGE_FRAGMENT, GPU_SAMPLE_DEPTH, GPU_VIEW_2D, 0);
+        gpu_bgl_texture(l, 3, GPU_STAGE_FRAGMENT, GPU_SAMPLE_FLOAT, GPU_VIEW_2D, 0);
+        gpu_bgl_texture(l, 4, GPU_STAGE_FRAGMENT, GPU_SAMPLE_FLOAT, GPU_VIEW_2D, 0);
+        gpu_bgl_sampler(l, 5, GPU_STAGE_FRAGMENT, GPU_SAMPLER_FILTERING);
+        gpu_bgl_texture(l, 6, GPU_STAGE_FRAGMENT, GPU_SAMPLE_FLOAT, GPU_VIEW_2D, 0);
+    }
+    store64(t + offsetof(SrTaa, resolve_layout), _sr_layout_create(ctx, l));
+    var k = offsetof(SrTaa, motion_layout);
+    while (k <= offsetof(SrTaa, resolve_layout)) {
+        if (load64(t + k) == 0) { return 0; }
+        k = k + 8;
+    }
+    return 1;
+}
+
+# The render pipeline of the movement from the shader module m: the meshes' by k (bent + 2 · two-sided + 4 ·
+# mirrored), or the hair's for k = 8. It draws where the depths are just those that are there, and writes none. Or 0.
+fn _sr_taa_motion(ctx, t, m, k): i64 {
+    var p = load64(t + offsetof(SrTaa, model)) + offsetof(SrModelPipeline, uniform_layout);
+    var vs = "vs_motion";
+    var fs = "fs_motion";
+    if ((k & 1) != 0) { vs = "vs_motion_skinned"; }
+    if (k == 8) {
+        vs = "vs_hair_motion";
+        fs = "fs_hair_motion";
+        p = load64(t + offsetof(SrTaa, hair)) + offsetof(SrHairPipeline, uniform_layout);
+    }
+    var d = gpu_pipeline_desc_new(m, vs);
+    if (d == 0) { return 0; }
+    var rc = gpu_pipeline_desc_fragment(d, m, fs);
+    if (rc == 0 && k < 8) { rc = _sr_mo_state(d, k & 1, (k >> 1) & 1, k >> 2, GPU_COMPARE_EQUAL); }
+    if (rc == 0 && k == 8) {
+        rc = gpu_pipeline_desc_primitive(d, GPU_TOPOLOGY_TRIANGLE_STRIP, GPU_CULL_NONE, GPU_FRONT_CCW);
+        if (rc == 0) { rc = gpu_pipeline_desc_depth(d, SR_DEPTH_BUFFER_FORMAT, 0, GPU_COMPARE_EQUAL); }
+    }
+    if (rc == 0) { rc = gpu_pipeline_desc_target(d, SR_HDR_FRAMEBUFFER_FORMAT, GPU_BLEND_NONE, GPU_WRITE_ALL); }
+    if (rc == 0) { rc = gpu_pipeline_desc_bind_group_layout(d, 0, load64(p)); }
+    if (rc == 0) { rc = gpu_pipeline_desc_bind_group_layout(d, 1, load64(p + 8)); }
+    if (rc == 0) { rc = gpu_pipeline_desc_bind_group_layout(d, 2, load64(t + offsetof(SrTaa, motion_layout))); }
+    if (rc == 0 && k == 8) {
+        rc = gpu_pipeline_desc_bind_group_layout(d, 3, load64(t + offsetof(SrTaa, rows_layout)));
+    }
+    return _sr_render_pipeline_create(ctx, d, rc);
+}
+
+# The render pipeline of the finished picture from the shader module m, into it and into how far away things are, or 0.
+fn _sr_taa_resolve(ctx, t, m): i64 {
+    var d = gpu_pipeline_desc_new(m, "vs_main");
+    if (d == 0) { return 0; }
+    var rc = gpu_pipeline_desc_fragment(d, m, "fs_resolve");
+    if (rc == 0) { rc = gpu_pipeline_desc_primitive(d, GPU_TOPOLOGY_TRIANGLE_LIST, GPU_CULL_NONE, GPU_FRONT_CCW); }
+    if (rc == 0) { rc = gpu_pipeline_desc_target(d, SR_HDR_FRAMEBUFFER_FORMAT, GPU_BLEND_NONE, GPU_WRITE_ALL); }
+    if (rc == 0) { rc = gpu_pipeline_desc_target(d, SR_HDR_FRAMEBUFFER_FORMAT, GPU_BLEND_NONE, GPU_WRITE_ALL); }
+    if (rc == 0) { rc = gpu_pipeline_desc_bind_group_layout(d, 0, load64(t + offsetof(SrTaa, resolve_layout))); }
+    return _sr_render_pipeline_create(ctx, d, rc);
+}
+
+# Creates t's render pipelines: 0, or the error.
+fn _sr_taa_build(ctx, t): i64 {
+    var n = 9;
+    if (load64(t + offsetof(SrTaa, hair)) == 0) { n = 8; }
+    var k = 0;
+    while (k <= n) {
+        var m = 0;
+        if (k == 0) {
+            m = _sr_module_of_two(ctx, SR_WGSL_MODEL(), SR_WGSL_MODEL_len(), SR_WGSL_MOTION(), SR_WGSL_MOTION_len());
+        } elif (k < n) {
+            m = _sr_module_of_two(ctx, SR_WGSL_HAIR(), SR_WGSL_HAIR_len(), SR_WGSL_HAIR_MOTION(),
+              SR_WGSL_HAIR_MOTION_len());
+        } else {
+            m = gpu_shader_module_create(ctx, SR_WGSL_TAA(), SR_WGSL_TAA_len());
+        }
+        if (m == 0) { return SR_ERR_SHADER; }
+        var ok = 1;
+        if (k == 0) {
+            while (k < 8 && ok == 1) {
+                store64(t + offsetof(SrTaa, motion_0) + k * 8, _sr_taa_motion(ctx, t, m, k));
+                ok = load64(t + offsetof(SrTaa, motion_0) + k * 8) != 0;
+                k = k + 1;
+            }
+        } elif (k < n) {
+            store64(t + offsetof(SrTaa, motion_hair), _sr_taa_motion(ctx, t, m, 8));
+            ok = load64(t + offsetof(SrTaa, motion_hair)) != 0;
+            k = k + 1;
+        } else {
+            store64(t + offsetof(SrTaa, resolve), _sr_taa_resolve(ctx, t, m));
+            ok = load64(t + offsetof(SrTaa, resolve)) != 0;
+            k = k + 1;
+        }
+        gpu_shader_module_release(ctx, m);
+        if (ok == 0) { return SR_ERR_PIPELINE; }
+    }
+    return 0;
+}
+
+# Creates t's buffers, its sampler, the bind group of what was before and the pass descriptor: 1, or 0.
+fn _sr_taa_objects(ctx, t): i64 {
+    var usage = GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST;
+    var at = t + offsetof(SrTaa, motion_buffer);
+    store64(at, gpu_buffer_create(ctx, _SR_TAA_MOTION, usage));
+    store64(at + 8, _sr_slot_buffer(ctx, SR_IDENTITY_MAT4, 64));
+    # A new buffer is zeros: figures of no joints.
+    store64(at + 16, gpu_buffer_create(ctx, SR_DRAW_SLOTS * SR_FIGURE_SLOT_STRIDE, usage));
+    store64(at + 24, gpu_buffer_create(ctx, _SR_TAA_RESOLVE, usage));
+    store64(at + 32, _sr_slot_buffer(ctx, SR_IDENTITY_MAT4, 64));
+    var i = 0;
+    while (i < 5) {
+        if (load64(at + i * 8) == 0) { return 0; }
+        i = i + 1;
+    }
+    store64(t + offsetof(SrTaa, sampler), _sr_hdr_sampler(ctx));
+    store64(t + offsetof(SrTaa, pass_desc), gpu_pass_desc_new());
+    i = 0;
+    while (i < 2) {
+        var g = gpu_bind_group_new(load64(t + offsetof(SrTaa, motion_layout)));
+        if (g != 0) {
+            gpu_bg_buffer(g, 0, load64(at), 0, 0);
+            gpu_bg_buffer(g, 1, load64(at + 8 + i * 24), 0, 64);         # the meshes' models, and the hair's
+            gpu_bg_buffer(g, 2, load64(at + 16), 0, 8208);
+        }
+        store64(t + offsetof(SrTaa, motion_bind_group) + i * 8, _sr_group_create(ctx, g));
+        i = i + 1;
+    }
+    return load64(t + offsetof(SrTaa, sampler)) != 0 && load64(t + offsetof(SrTaa, pass_desc)) != 0
+    && load64(t + offsetof(SrTaa, motion_bind_group)) != 0 && load64(t + offsetof(SrTaa, hair_bind_group)) != 0;
+}
+
+# Creates t's targets for a picture of width × height pixels, in place of none: 1, or 0 with none.
+fn _sr_taa_targets(ctx, t, width, height): i64 {
+    var at = t + offsetof(SrTaa, motion_target);
+    store64(at, gpu_render_target_create(ctx, width, height, SR_HDR_FRAMEBUFFER_FORMAT, 1));
+    store64(at + 8, gpu_render_target_create(ctx, width, height, SR_HDR_FRAMEBUFFER_FORMAT, 1));
+    store64(at + 16, gpu_render_target_create(ctx, width, height, SR_HDR_FRAMEBUFFER_FORMAT, 1));
+    store64(at + 24, gpu_render_target_create(ctx, width, height, SR_HDR_FRAMEBUFFER_FORMAT, 1));
+    if (load64(at) != 0 && load64(at + 8) != 0 && load64(at + 16) != 0 && load64(at + 24) != 0) { return 1; }
+    _sr_taa_targets_drop(ctx, t);
+    return 0;
+}
+
+# Temporal anti-aliasing for a picture of width × height pixels (each side at least 1), drawn by the SrModelPipeline p
+# and, where there is hair, the SrHairPipeline hair (or 0): both made for one sample in each pixel, and both outlive it.
+# Ok(an SrTaa, freed with SrTaa_drop), Err(SR_ERR_SHADER) when a shader module is refused, or Err(SR_ERR_PIPELINE) when
+# anything else is, a side past the device's limit among it, or memory runs out.
+fn SrTaa_new(ctx, p, hair, width, height): Result {
+    _sr_debug("soorat::taa: creating temporal anti-aliasing");
+    var t = fl_alloc(sizeof(SrTaa));
+    if (t == 0) { return Err(SR_ERR_PIPELINE); }
+    memset(t, 0, sizeof(SrTaa));
+    store64(t + offsetof(SrTaa, model), p);
+    store64(t + offsetof(SrTaa, hair), hair);
+    var rc = SR_ERR_PIPELINE;
+    if (_sr_taa_layouts(ctx, t) == 1) { rc = _sr_taa_build(ctx, t); }
+    if (rc == 0 && _sr_taa_objects(ctx, t) == 0) { rc = SR_ERR_PIPELINE; }
+    if (rc == 0) {
+        store64(t + offsetof(SrTaa, output), SrHdrFramebuffer_new(ctx, width, height));
+        if (load64(t + offsetof(SrTaa, output)) == 0) { rc = SR_ERR_PIPELINE; }
+    }
+    if (rc == 0) {
+        if (_sr_taa_targets(ctx, t, _sr_depth_side(width), _sr_depth_side(height)) == 0) { rc = SR_ERR_PIPELINE; }
+    }
+    if (rc != 0) {
+        SrTaa_drop(ctx, t);
+        return Err(rc);
+    }
+    memcpy(t + offsetof(SrTaa, seen), SR_IDENTITY_MAT4, 64);
+    memcpy(t + offsetof(SrTaa, moved), SR_IDENTITY_MAT4, 64);
+    memcpy(t + offsetof(SrTaa, before), SR_IDENTITY_MAT4, 64);
+    return Ok(t);
+}
+
+# Has t work for a picture of width × height pixels from the next frame on, which begins anew. Its output's texture is
+# another one then: give it to SrPostProcessPipeline_set_input again. 0, or SR_ERR_TEXTURE with t as it was.
+fn SrTaa_resize(t, ctx, width, height): i64 {
+    var old: i64[4];
+    var at = t + offsetof(SrTaa, motion_target);
+    var i = 0;
+    while (i < 4) {
+        old[i] = load64(at + i * 8);
+        store64(at + i * 8, 0);
+        i = i + 1;
+    }
+    var ok = _sr_taa_targets(ctx, t, _sr_depth_side(width), _sr_depth_side(height));
+    if (ok == 1 && SrHdrFramebuffer_resize(load64(t + offsetof(SrTaa, output)), ctx, width, height) != 0) {
+        _sr_taa_targets_drop(ctx, t);
+        ok = 0;
+    }
+    i = 0;
+    while (i < 4) {
+        if (ok == 1) { gpu_render_target_release(ctx, old[i]); } else { store64(at + i * 8, old[i]); }
+        i = i + 1;
+    }
+    if (ok == 0) { return SR_ERR_TEXTURE; }
+    store64(t + offsetof(SrTaa, known), 0);
+    return 0;
+}
+
+# Has the next SrTaa_resolve begin anew, from its own frame alone: after a cut, or when the camera jumps.
+fn SrTaa_forget(t) {
+    store64(t + offsetof(SrTaa, known), 0);
+    return 0;
+}
+
+# The finished picture of t, an SrHdrFramebuffer of its own: the same one in every frame, until SrTaa_resize. Its alpha
+# is how many frames are in each pixel, 1 to 16, and no opacity.
+#must_use
+fn SrTaa_output(t): i64 { return load64(t + offsetof(SrTaa, output)); }
+
+# Begins a frame: view_proj (an SrM4) is what the camera sees, and out (an SrM4) gets the matrix to draw the frame with,
+# the same but for a part of a pixel. The hair pipeline's pattern of thin hairs is moved on with it, so the cameras are
+# written after this. Returns out.
+fn SrTaa_begin(t, view_proj, out) {
+    var fb = load64(t + offsetof(SrTaa, output));
+    if (load64(t + offsetof(SrTaa, known)) == 0) { memcpy(t + offsetof(SrTaa, before), view_proj, 64); }
+    memcpy(t + offsetof(SrTaa, seen), view_proj, 64);
+    var frame = load64(t + offsetof(SrTaa, frame)) + 1;
+    store64(t + offsetof(SrTaa, frame), frame);
+    store64(t + offsetof(SrTaa, begun), 0);
+    var j = t + offsetof(SrTaa, jitter);
+    sr_jitter(frame, j);
+    var to = t + offsetof(SrTaa, moved);
+    sr_jittered(view_proj, load32(j), load32(j + 4), load64(fb + 16), load64(fb + 24), to);
+    if (load64(t + offsetof(SrTaa, hair)) != 0) { SrHairPipeline_set_frame(load64(t + offsetof(SrTaa, hair)), frame); }
+    memcpy(out, to, 64);
+    return out;
+}
+
+# Says where the draws of count slots from first on stood in the frame before: a model (an SrM4) each at models, as the
+# slots' SrCameraUniforms had it then. It is for the meshes among SrTaa_render_motion's draws, and counts as the cameras
+# do: a slot can be written again between two of those. A slot holds what was written last, so what wasn't there in the
+# frame before gets the model that it has now, or is left out of the draws. 0, or SR_ERR_OTHER for a slot out of range
+# or a refused write.
+fn SrTaa_update_before(t, ctx, first, models, count): i64 {
+    return _sr_slots_write(ctx, load64(t + offsetof(SrTaa, models_buffer)), first, models, 64, count);
+}
+
+# The same for the hair among them, whose slots are the hair pipeline's and have a number of their own.
+fn SrTaa_update_hair_before(t, ctx, first, models, count): i64 {
+    return _sr_slots_write(ctx, load64(t + offsetof(SrTaa, hair_models_buffer)), first, models, 64, count);
+}
+
+# Says how figure figure was bent in the frame before (an SrJointUniforms, as SrModelPipeline_update_figure_at takes
+# it): 0, or SR_ERR_OTHER for a figure or a count of joints out of range, or a refused write.
+fn SrTaa_update_figure_before(t, ctx, figure, joints): i64 {
+    var n = _sr_mo_joint_bytes(joints);
+    if (n < 0 || figure < 0 || figure >= SR_DRAW_SLOTS) { return SR_ERR_OTHER; }
+    var ub = load64(t + offsetof(SrTaa, figures_buffer));
+    if (gpu_buffer_write(ctx, ub, figure * SR_FIGURE_SLOT_STRIDE, joints, n) != 0) { return SR_ERR_OTHER; }
+    return 0;
+}
+
+# Has the hair h (an SrHair of t's hair pipeline) keep the rows it had before, so that its draws can be followed: once,
+# before its first SrHair_update that matters. It takes as much memory on the card again as its rows do. From then on
+# SrHair_update counts as what has moved since the frame before, so it is called once in a frame at the most. In the
+# frame that draws its movement first it can be drawn in as many rounds as one likes, and for two pictures (two SrTaa)
+# as long as both are drawn in every frame, in the same order. 0, or SR_ERR_OTHER with h as it was.
+fn SrTaa_follow_hair(t, ctx, h): i64 {
+    if (load64(h + offsetof(SrHair, rows_before)) != 0) { return 0; }
+    store64(h + offsetof(SrHair, moved), 0);                           # nobody has kept what it was until now
+    var hp = load64(t + offsetof(SrTaa, hair));
+    if (hp == 0) { return SR_ERR_OTHER; }
+    var size = load64(h + offsetof(SrHair, room)) * 16;
+    var b = gpu_buffer_create(ctx, size, GPU_BUFFER_USAGE_STORAGE | GPU_BUFFER_USAGE_COPY_DST);
+    if (b == 0) { return SR_ERR_OTHER; }
+    store64(h + offsetof(SrHair, rows_before), b);
+    var g = gpu_bind_group_new(load64(hp + offsetof(SrHairPipeline, hair_layout)));
+    if (g != 0) {
+        gpu_bg_buffer(g, 0, b, 0, 0);
+        gpu_bg_buffer(g, 1, load64(h + 8), 0, 0);
+        store64(h + offsetof(SrHair, other_bind_group), _sr_group_create(ctx, g));
+    }
+    var i = 0;
+    while (i < 2) {
+        g = gpu_bind_group_new(load64(t + offsetof(SrTaa, rows_layout)));
+        if (g != 0) {
+            if (i == 0) { b = load64(h); } else { b = load64(h + offsetof(SrHair, rows_before)); }
+            gpu_bg_buffer(g, 0, b, 0, 0);
+            store64(h + offsetof(SrHair, as_before) + i * 8, _sr_group_create(ctx, g));
+        }
+        i = i + 1;
+    }
+    if (load64(h + offsetof(SrHair, other_bind_group)) != 0 && load64(h + offsetof(SrHair, as_before)) != 0) {
+        if (load64(h + offsetof(SrHair, other_as_before)) != 0) { return 0; }
+    }
+    _sr_hair_unfollow(ctx, h);
+    return SR_ERR_OTHER;
+}
+
+# Whether the rows that h had before are those of the frame before for t. They are from its SrHair_update until the
+# first picture that drew its movement draws another frame.
+fn _sr_taa_has_moved(t, h): i64 {
+    if (load64(h + offsetof(SrHair, moved)) != 1) { return 0; }
+    var by = load64(h + offsetof(SrHair, moved_by));
+    return by != t || load64(h + offsetof(SrHair, moved_in)) == load64(t + offsetof(SrTaa, frame));
+}
+
+# Records the movement of the hair draw d (an SrHairDraw) in pass: 0, or 1 for a slot out of range, hair that isn't
+# followed, or a refused call.
+fn _sr_taa_hair(t, ctx, pass, d): i64 {
+    var h = load64(d);
+    var slot = load64(d + 8);
+    var hp = load64(t + offsetof(SrTaa, hair));
+    if (h == 0 || hp == 0 || slot < 0 || slot >= SR_DRAW_SLOTS) { return 1; }
+    if (load64(h + offsetof(SrHair, rows_before)) == 0) { return 1; }
+    var points = load64(h + offsetof(SrHair, points));
+    if (load64(h + offsetof(SrHair, hairs)) == 0 || points < 2) { return 0; }
+    # Hair that hasn't been written since has its own rows for what was before.
+    var was = load64(h + offsetof(SrHair, as_before));
+    if (_sr_taa_has_moved(t, h) == 1) { was = load64(h + offsetof(SrHair, other_as_before)); }
+    var off: u8[8];
+    store32(&off, slot * SR_DRAW_SLOT_STRIDE);
+    store32(&off + 4, 0);
+    var cameras = load64(hp + offsetof(SrHairPipeline, uniform_bind_group));
+    if (gpu_render_pass_set_pipeline(ctx, pass, load64(t + offsetof(SrTaa, motion_hair))) != 0) { return 1; }
+    if (gpu_render_pass_set_bind_group(ctx, pass, 0, cameras, 1, &off) != 0) { return 1; }
+    if (gpu_render_pass_set_bind_group(ctx, pass, 1, load64(h + 16), 0, 0) != 0) { return 1; }
+    if (gpu_render_pass_set_bind_group(ctx, pass, 2, load64(t + offsetof(SrTaa, hair_bind_group)), 2, &off) != 0) {
+        return 1;
+    }
+    if (gpu_render_pass_set_bind_group(ctx, pass, 3, was, 0, 0) != 0) { return 1; }
+    return gpu_render_pass_draw_vertices(ctx, pass, 4 * (points - 1), load64(h + 32), 0, 0) != 0;
+}
+
+# Draws how the count SrModelDraw at draws and the hair_count SrHairDraw at hair_draws (their hair followed by
+# SrTaa_follow_hair) have moved since the frame before, after all of the frame's depths are in depth (the SrDepthBuffer
+# of its colours, one sample): with the same slots and figures as for the colours, those of the model pipeline and the
+# hair pipeline still holding what they held then. What is hidden or blended leaves nothing. The first call of a frame
+# clears what the last one's left. 0, or SR_ERR_OTHER.
+fn SrTaa_render_motion(t, ctx, depth, draws, count, hair_draws, hair_count): i64 {
+    _sr_debug("soorat::taa: drawing what has moved");
+    var fb = load64(t + offsetof(SrTaa, output));
+    var u: u8[96];
+    memset(&u, 0, 96);
+    memcpy(&u, t + offsetof(SrTaa, before), 64);
+    memcpy(&u + 64, t + offsetof(SrTaa, jitter), 8);
+    store32(&u + 72, f32_from_i64(load64(fb + 16)));
+    store32(&u + 76, f32_from_i64(load64(fb + 24)));
+    var scale: u8[8];
+    sr_depth_scale(t + offsetof(SrTaa, before), &scale);
+    if ((load32(&scale + 4) & 0x7FFFFFFF) == 0) { store32(&u + 80, 0x3F800000); }
+    if (gpu_buffer_write(ctx, load64(t + offsetof(SrTaa, motion_buffer)), 0, &u, _SR_TAA_MOTION) != 0) {
+        return SR_ERR_OTHER;
+    }
+    var nothing: u8[16];
+    memset(&nothing, 0, 16);
+    var clear = &nothing;
+    if (load64(t + offsetof(SrTaa, begun)) == 1) { clear = 0; }
+    var one: f64 = 1.0;
+    var pd = load64(t + offsetof(SrTaa, pass_desc));
+    var pass = _sr_pass_begin(pd, ctx, load64(t + offsetof(SrTaa, motion_target)), clear, load64(depth), 0, one);
+    if (pass == 0) { return SR_ERR_OTHER; }
+    store64(t + offsetof(SrTaa, begun), 1);
+    var last: u8[24];
+    memset(&last, 0, 24);
+    var bad = 0;
+    var i = 0;
+    while (i < count && bad == 0) {
+        var d = draws + i * sizeof(SrModelDraw);
+        var fig = load64(d + 24);
+        if (fig < 0) { fig = 0; }
+        var off: u8[8];
+        store32(&off, load64(d + 16) * SR_DRAW_SLOT_STRIDE);
+        store32(&off + 4, fig * SR_FIGURE_SLOT_STRIDE);
+        # Checks the slot and the figure first.
+        bad = _sr_mo_bind(load64(t + offsetof(SrTaa, model)), ctx, pass, d, 0, t + offsetof(SrTaa, motion_0), &last);
+        if (bad == 0) {
+            var g = load64(t + offsetof(SrTaa, motion_bind_group));
+            bad = gpu_render_pass_set_bind_group(ctx, pass, 2, g, 2, &off) != 0;
+        }
+        if (bad == 0) { bad = _sr_mo_paint(ctx, pass, d, &last); }
+        if (bad == 0) { bad = _sr_mo_mesh(ctx, pass, load64(d), &last); }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < hair_count && bad == 0) {
+        bad = _sr_taa_hair(t, ctx, pass, hair_draws + i * sizeof(SrHairDraw));
+        i = i + 1;
+    }
+    if (gpu_render_pass_end(ctx, pass) != 0) { bad = 1; }
+    if (bad != 0) { return SR_ERR_OTHER; }
+    # From the next frame on those rows are what was before.
+    i = 0;
+    while (i < hair_count) {
+        var h = load64(hair_draws + i * sizeof(SrHairDraw));
+        store64(h + offsetof(SrHair, moved), _sr_taa_has_moved(t, h));
+        if (load64(h + offsetof(SrHair, moved_by)) == 0) {
+            store64(h + offsetof(SrHair, moved_by), t);
+            store64(h + offsetof(SrHair, moved_in), load64(t + offsetof(SrTaa, frame)));
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# The bind group of the finished picture from the colours now and the depths depth, or 0.
+fn _sr_taa_group(t, ctx, now, depth): i64 {
+    var g = gpu_bind_group_new(load64(t + offsetof(SrTaa, resolve_layout)));
+    if (g == 0) { return 0; }
+    gpu_bg_buffer(g, 0, load64(t + offsetof(SrTaa, resolve_buffer)), 0, 0);
+    gpu_bg_texture(g, 1, now);
+    gpu_bg_texture(g, 2, depth);
+    gpu_bg_texture(g, 3, load64(t + offsetof(SrTaa, motion_target)));
+    gpu_bg_texture(g, 4, load64(t + offsetof(SrTaa, history)));
+    gpu_bg_sampler(g, 5, load64(t + offsetof(SrTaa, sampler)));
+    gpu_bg_texture(g, 6, load64(t + offsetof(SrTaa, away_before)));
+    return _sr_group_create(ctx, g);
+}
+
+# Makes the finished picture of the frame, SrTaa_output, from its colours hdr (an SrHdrFramebuffer) and its depths depth
+# (an SrDepthBuffer), both of t's size and one sample; neither is changed. What it leaves is what the next frame goes on
+# from. 0, or SR_ERR_OTHER, after which the next frame begins anew.
+fn SrTaa_resolve(t, ctx, hdr, depth): i64 {
+    _sr_debug("soorat::taa: making the finished picture");
+    var fb = load64(t + offsetof(SrTaa, output));
+    var known = load64(t + offsetof(SrTaa, known));
+    store64(t + offsetof(SrTaa, known), 0);
+    if (load64(t + offsetof(SrTaa, begun)) == 0) {
+        if (SrTaa_render_motion(t, ctx, depth, 0, 0, 0, 0) != 0) { return SR_ERR_OTHER; }
+    }
+    var u: u8[112];
+    memset(&u, 0, 112);
+    if (sr_reprojection(t + offsetof(SrTaa, before), t + offsetof(SrTaa, moved), &u) == 0) { known = 0; }
+    memcpy(&u + 64, t + offsetof(SrTaa, jitter), 8);
+    store32(&u + 72, f32_from_i64(load64(fb + 16)));
+    store32(&u + 76, f32_from_i64(load64(fb + 24)));
+    sr_depth_scale(t + offsetof(SrTaa, moved), &u + 80);
+    store32(&u + 88, f32_from_i64(SR_JITTER_FRAMES));
+    store32(&u + 92, f32_from_i64(known));
+    store32(&u + 96, load64(t + offsetof(SrTaa, frame)));
+    if (gpu_buffer_write(ctx, load64(t + offsetof(SrTaa, resolve_buffer)), 0, &u, _SR_TAA_RESOLVE) != 0) {
+        return SR_ERR_OTHER;
+    }
+    var g = _sr_taa_group(t, ctx, load64(hdr), load64(depth));
+    if (g == 0) { return SR_ERR_OTHER; }
+    var pd = load64(t + offsetof(SrTaa, pass_desc));
+    gpu_pass_desc_reset(pd);
+    var black: u8[32];
+    memset(&black, 0, 32);
+    var rc = gpu_pass_desc_color(pd, load64(fb), GPU_LOAD_CLEAR, &black);
+    if (rc == 0) { rc = gpu_pass_desc_color(pd, load64(t + offsetof(SrTaa, away)), GPU_LOAD_CLEAR, &black); }
+    var pass = 0;
+    if (rc == 0) { pass = gpu_render_pass_begin_desc(ctx, pd); }
+    if (pass == 0) { rc = 1; }
+    if (pass != 0) {
+        if (gpu_render_pass_set_pipeline(ctx, pass, load64(t + offsetof(SrTaa, resolve))) != 0) { rc = 1; }
+        if (gpu_render_pass_set_bind_group(ctx, pass, 0, g, 0, 0) != 0) { rc = 1; }
+        if (gpu_render_pass_draw_vertices(ctx, pass, 3, 1, 0, 0) != 0) { rc = 1; }
+        if (gpu_render_pass_end(ctx, pass) != 0) { rc = 1; }
+    }
+    gpu_bind_group_release(ctx, g);
+    if (rc == 0) { rc = gpu_texture_copy(ctx, load64(fb), load64(t + offsetof(SrTaa, history))); }
+    if (rc != 0) { return SR_ERR_OTHER; }
+    var was = load64(t + offsetof(SrTaa, away));
+    store64(t + offsetof(SrTaa, away), load64(t + offsetof(SrTaa, away_before)));
+    store64(t + offsetof(SrTaa, away_before), was);
+    memcpy(t + offsetof(SrTaa, before), t + offsetof(SrTaa, seen), 64);
+    store64(t + offsetof(SrTaa, known), 1);
+    return 0;
+}

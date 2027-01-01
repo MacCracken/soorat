@@ -21,17 +21,18 @@ the application ──── owns the window (Wayland) and the mabda GPU context
 The core computes everything the GPU consumes, as bytes in WGSL's layouts: vertices, indices, uniform blocks, mip
 chains, the render graph's order. The GPU half uploads those bytes through mabda's public API (`gpu_*`, never its
 internal wgpu layer) and records the passes. The WGSL shaders in `shaders/`, embedded at build time (`[embed]`), are
-1.2.0's, but for soorat's own `model.wgsl`, `hair.wgsl`, `prefilter.wgsl` and `clear_depth.wgsl`, the colour grading
-that ends `postprocess.wgsl`, the GGX term of the two PBR shaders and what `pbr.wgsl` takes shadows from (ADR 0002
-#90–#103).
+1.2.0's, but for soorat's own `model.wgsl`, `hair.wgsl`, `prefilter.wgsl`, `clear_depth.wgsl` and those of 2.6 (`sky`,
+`taa`, `motion`, `hair_motion`, `gtao`, `decal`, `ground`, `clouds`), the colour grading that ends `postprocess.wgsl`,
+the GGX term of the two PBR shaders and what `pbr.wgsl` takes shadows from (ADR 0002 #90–#109). `motion`, `decal` and
+`ground` go behind `model.wgsl` in one module each, and `hair_motion` behind `hair.wgsl`: they call its functions.
 
-## The core (`dist/soorat.cyr`, 35 modules)
+## The core (`dist/soorat.cyr`, 36 modules)
 
 | Area | Modules |
 |---|---|
 | Foundations | `error` (SR_ERR_* codes), `log` (sakshi events), `arena` (a freelist arena), `mathx`, `crsum`, `math` (matrices, vectors), `tables` and `tables_data` (sRGB and f16 tables), `layout` (WGSL struct layouts, generated) |
 | Colour and 2D | `color`, `sprite`, `batch` (sprites to vertices), `text` (glyph atlas, UTF-8), `ui`, `debug_geom` (lines, boxes, spheres, grids), `viz` (heatmaps and height fields) |
-| 3D | `lights`, `lod`, `primitives`, `terrain`, `animation` (skeletons, glTF samplers, slerp), `shadow_math` (cascades, atlas, light matrices), `shadow_tiles` (which tiles are whose, a spot light's matrix), `env_cpu` (cube mip chains), `pbr_material`, `mesh_uniforms`, `post_uniforms`, `particle_params` |
+| 3D | `lights`, `lod`, `primitives`, `terrain`, `animation` (skeletons, glTF samplers, slerp), `shadow_math` (cascades, atlas, light matrices), `shadow_tiles` (which tiles are whose, a spot light's matrix), `env_cpu` (cube mip chains), `pbr_material`, `mesh_uniforms`, `post_uniforms`, `jitter` (where a frame looks within its pixels, and the way back to the one before), `particle_params` |
 | Frames | `window_config`, `render_graph`, `draw_order` (nearest first, blended last) |
 | Science data | `acoustic`, `thermo`, `fluid`, `em` (the producers' inputs in soorat's types) |
 
@@ -47,7 +48,7 @@ that ends `postprocess.wgsl`, the GGX term of the two PBR shaders and what `pbr.
 | `serde` | `json` | bayan |
 | `gltf` | `gltf`, `gltf_check` (the glTF 2.0 validity rules), `gltf_scene` (a file as a whole model) | bayan |
 | `physics-debug` | `debug_collider` | impetus |
-| `gpu` | `compute`, `gpu_error`, `capabilities`, `texture`, `material`, `sprite_pipeline`, `mesh_pipeline` (PBR, per-draw slots), `line_pipeline`, `shadow`, `model_pipeline` (glTF materials, bones and their shadows), `prepass` (the same, depths first), `hair` (rows of points as hair), `environment` (IBL), `hdr`, `prefilter` (reflections and irradiance from an environment), `postprocess`, `ssao`, `normal_pipeline` (the normals SSAO reads), `gpu_particles`, `selah_enc` and `screenshot` (encoders), `surface` (SrWindow) | mabda, chitra |
+| `gpu` | `compute`, `gpu_error`, `capabilities`, `texture`, `layers` (several pictures in one texture), `material`, `sprite_pipeline`, `mesh_pipeline` (PBR, per-draw slots), `line_pipeline`, `shadow`, `model_pipeline` (glTF materials, bones and their shadows), `prepass` (the same, depths first), `hair` (rows of points as hair), `environment` (IBL), `hdr`, `prefilter` (reflections and irradiance from an environment), `sky`, `taa` (temporal anti-aliasing), `decal`, `ground` (four materials), `postprocess`, `ssao`, `normal_pipeline` (the normals that occlusion reads), `gtao` (ambient occlusion), `clouds`, `gpu_particles`, `selah_enc` and `screenshot` (encoders), `surface` (SrWindow) | mabda, chitra |
 | `ranga` | the GPU half plus `texture_ranga` | ranga |
 | `gpu-optics` | the GPU half with `optics` plus `pbr_optics_gpu` (the BRDF LUT texture) | prakash |
 | `gpu-gltf` | the GPU half with `gltf` plus `gltf_model` (`load_model`) | bayan |
@@ -94,6 +95,28 @@ tiles from frame to frame. The head of `SrShadowAtlas` in `src/shadow.cyr` says 
 
 **What a frame needn't do** (2.4): `SrModelPipeline_sort` puts the draws nearest first, so that what is hidden isn't
 shaded, and what is blended last. Where no order is right, `SrPrepass_draw` draws depths first.
+
+**A frame with all of 2.6**, one sample in each pixel. The head of each module says more, and `sh_frame` in
+`tests/gpu_show.cyr` and `wk_motion` in `tests/walk_scene.cyr` (for what moves) are it in code that runs:
+
+```cyrius ignore
+SrTaa_begin(taa, &view_proj, &seen);                         # `seen` into every camera of the frame
+SrModelPipeline_render_shadows(p, ctx, map, draws, n, 0);    # as ever; ground casts as any draw does
+SrNormalPipeline_render(np, ctx, &view, normals, depth, plain_draws, n);
+SrGtao_update(ao, ctx, &projection, &look, frame);
+SrGtao_render(ao, ctx, depth, normals);                      # SrModelPipeline_update_occlusion(p, ctx, its output): once
+SrClouds_update(clouds, ctx, &weather);                      # SrModelPipeline_update_clouds(p, ctx, clouds): once
+SrGroundPipeline_draw(ground, ctx, &params, &land, 1);       # clears; from here on params.clear_color 0, load_depth 1
+SrModelPipeline_draw(p, ctx, &params, standing, m);          # what takes decals
+SrDecalPipeline_draw(decals, ctx, &params, &camera);
+SrModelPipeline_draw(p, ctx, &params, moving, k);            # what takes none
+SrSkyPipeline_update(sky, ctx, &seen, &light, 0);
+SrSkyPipeline_draw(sky, ctx, color, depth);
+SrClouds_draw(clouds, ctx, color, depth, &camera);           # then what is blended
+SrTaa_update_before(taa, ctx, slot, models_before, k);       # where `moving`, in slots from `slot` on, stood before
+SrTaa_render_motion(taa, ctx, depth, moving, k, 0, 0);
+SrTaa_resolve(taa, ctx, hdr, depth);                         # SrTaa_output(taa) is the post-processing's input: once
+```
 
 **What a surface mirrors:** `SrEnvironmentMap_prefiltered` and `SrEnvironmentMap_irradiance`, made once from an
 environment, are the two maps of `SrIblBindGroup_new`.

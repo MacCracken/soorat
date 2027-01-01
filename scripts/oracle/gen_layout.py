@@ -66,6 +66,16 @@ TABLE = [
      [("root_color", "SrV3", 0), ("variation", "f32", 0), ("tip_color", "SrV3", 0), ("fade", "f32", 0),
       ("shine_color", "SrV3", 0), ("shine", "f32", 0), ("hardness", "f32", 0), ("hairs", "u32", 0),
       ("points", "u32", 0), ("fiber", "f32", 0)]),
+    ("GroundLayer", None,
+     [("color", "SrV3", 0), ("metres", "f32", 0), ("roughness", "f32", 0), ("metallic", "f32", 0),
+      ("normal_scale", "f32", 0), ("occlusion_strength", "f32", 0)]),
+    ("GroundUniforms", None,
+     [("layers", "SrGroundLayer", 4), ("size", "SrV2", 0), ("height_depth", "f32", 0), ("_normal_parts", "u32", 0),
+      ("_colors", "u32", 0), ("_normals", "u32", 0), ("_roughs", "u32", 0), ("_heights", "u32", 0)]),
+    ("CloudUniforms", None,
+     [("origin", "SrV2", 0), ("spacing", "SrV2", 0), ("drift", "SrV2", 0), ("base", "f32", 0), ("top", "f32", 0),
+      ("to_sun", "SrV3", 0), ("extinction", "f32", 0), ("sun", "SrV3", 0), ("reaches", "f32", 0), ("sky", "SrV3", 0),
+      ("metres", "f32", 0), ("shape", "u32", 0), ("steps", "u32", 0), ("light_steps", "u32", 0), ("_noise", "u32", 0)]),
     ("SsaoUniforms", "ssao", [("params", "SrV4", 0), ("projection", "SrM4", 0), ("inv_projection", "SrM4", 0)]),
     ("CameraUniforms", "mesh_pipeline",
      [("view_proj", "SrM4", 0), ("model", "SrM4", 0), ("camera_pos", "SrV4", 0), ("normal_matrix_0", "SrV4", 0),
@@ -88,7 +98,8 @@ TABLE = [
 SIZES = {"f32": 4, "u32": 4}
 
 # The types soorat added to Rust's: their ADR 0002 rows.
-CYRIUS_ONLY = {"ModelMaterialUniforms": 90, "ColorGrading": 91, "HairLook": 95}
+CYRIUS_ONLY = {"ModelMaterialUniforms": 90, "ColorGrading": 91, "HairLook": 95, "GroundLayer": 108,
+               "GroundUniforms": 108, "CloudUniforms": 109}
 
 # ── The correct layout (ADR 0003): WGSL's memory layout, and the vertex formats ─────────────────────────────────────
 
@@ -119,6 +130,15 @@ SHADER_STRUCTS = {
     ("hair.wgsl", "HairLook"): [("root_color", "vec3<f32>"), ("variation", "f32"), ("tip_color", "vec3<f32>"),
                                 ("fade", "f32"), ("shine_color", "vec3<f32>"), ("shine", "f32"), ("hardness", "f32"),
                                 ("hairs", "u32"), ("points", "u32"), ("fiber", "f32")],
+    ("ground.wgsl", "GroundLayer"): [("color", "vec3<f32>"), ("metres", "f32"), ("roughness", "f32"), ("metallic", "f32"),
+                                     ("normal_scale", "f32"), ("occlusion_strength", "f32")],
+    ("ground.wgsl", "GroundUniforms"): [("layers", "array<GroundLayer, 4>"), ("size", "vec2<f32>"),
+                                        ("height_depth", "f32"), ("normal_parts", "u32"), ("colors", "u32"),
+                                        ("normals", "u32"), ("roughs", "u32"), ("heights", "u32")],
+    ("clouds.wgsl", "CloudUniforms"): [("origin", "vec2<f32>"), ("spacing", "vec2<f32>"), ("drift", "vec2<f32>"),
+                                       ("base", "f32"), ("top", "f32"), ("to_sun", "vec3<f32>"), ("extinction", "f32"),
+                                       ("sun", "vec3<f32>"), ("reaches", "f32"), ("sky", "vec3<f32>"), ("metres", "f32"),
+                                       ("shape", "u32"), ("steps", "u32"), ("light_steps", "u32"), ("noise", "u32")],
     ("model.wgsl", "JointUniforms"): [("joint_count", "vec4<f32>"), ("joints", "array<mat4x4<f32>, 128>")],
     ("ssao.wgsl", "SsaoUniforms"): [("params", "vec4<f32>"), ("projection", "mat4x4<f32>"),
                                     ("inv_projection", "mat4x4<f32>")],
@@ -163,6 +183,9 @@ MODEL = {
     "MaterialUniforms": ("uniform", ("pbr.wgsl", "MaterialUniforms")),
     "ModelMaterialUniforms": ("uniform", ("model.wgsl", "MaterialUniforms")),
     "HairLook": ("uniform", ("hair.wgsl", "HairLook")),
+    "CloudUniforms": ("uniform", ("clouds.wgsl", "CloudUniforms")),
+    "GroundLayer": ("uniform", ("ground.wgsl", "GroundLayer")),
+    "GroundUniforms": ("uniform", ("ground.wgsl", "GroundUniforms")),
     "SsaoUniforms": ("uniform", ("ssao.wgsl", "SsaoUniforms")),
     "CameraUniforms": ("uniform", ("pbr.wgsl", "CameraUniforms")),
     "LightUniforms": ("uniform", (None, "LightUniforms")),
@@ -262,6 +285,9 @@ SHARED = [
       "struct Slant", "fn slant",
       "fn own_shadow")),
     (("pbr.wgsl", "model.wgsl", "hair.wgsl"), ("struct ShadowTile", "struct InTile", "fn side_of", "fn in_tile")),
+    (("model.wgsl", "hair.wgsl", "clouds.wgsl"),
+     ("struct CloudUniforms", "fn cloud_cover", "fn cloud_above", "fn sun_through_clouds")),
+    (("motion.wgsl", "hair_motion.wgsl"), ("struct Motion", "fn away_before")),
     (("pbr.wgsl", "hair.wgsl"), ("struct CascadeUniforms", "struct GpuLight", "struct LightArrayUniforms",
                                  "struct ShadowUniforms")),
 ]

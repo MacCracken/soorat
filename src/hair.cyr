@@ -33,18 +33,56 @@
 # ── a head of hair ───────────────────────────────────────────────────────────────────
 
 # Hair on the card: the buffer of its rows, that of its look (an SrHairLook), their bind group, how many points there
-# is room for, and how many hairs and points each it has now.
-struct SrHair { rows; look; bind_group; room; hairs; points; }
+# is room for, and how many hairs and points each it has now. Then, for hair that src/taa.cyr follows (0 otherwise): the
+# buffer of the rows it had before, their bind group in place of the first one, those two as what was before, and
+# whether they are those of the last frame, with the SrTaa that drew its movement first since it was written, and the
+# frame of that (0: none yet). SrHair_update has the two change places.
+struct SrHair {
+    rows; look; bind_group; room; hairs; points; rows_before; other_bind_group; as_before; other_as_before; moved;
+    moved_by; moved_in;
+}
 
 # The bytes of an SrHairLook that say how the hair looks, before those that say how much there is of it; and where the
 # last word of the look is, behind those.
 const _SR_HA_LOOK = 52;
 const _SR_HA_FIBER = 60;
 
+# Releases what h has for its movement.
+fn _sr_hair_unfollow(ctx, h) {
+    var k = offsetof(SrHair, other_bind_group);
+    while (k <= offsetof(SrHair, other_as_before)) {
+        if (load64(h + k) != 0) { gpu_bind_group_release(ctx, load64(h + k)); }
+        store64(h + k, 0);
+        k = k + 8;
+    }
+    if (load64(h + offsetof(SrHair, rows_before)) != 0) {
+        gpu_buffer_release(ctx, load64(h + offsetof(SrHair, rows_before)));
+    }
+    store64(h + offsetof(SrHair, rows_before), 0);
+    return 0;
+}
+
+# Has the words at a and b of h change places.
+fn _sr_hair_swap(h, a, b) {
+    var was = load64(h + a);
+    store64(h + a, load64(h + b));
+    store64(h + b, was);
+    return 0;
+}
+
+# Has the rows that h has and had before change places, if it keeps the latter.
+fn _sr_hair_turn(h) {
+    if (load64(h + offsetof(SrHair, rows_before)) == 0) { return 0; }
+    _sr_hair_swap(h, offsetof(SrHair, rows), offsetof(SrHair, rows_before));
+    _sr_hair_swap(h, offsetof(SrHair, bind_group), offsetof(SrHair, other_bind_group));
+    return _sr_hair_swap(h, offsetof(SrHair, as_before), offsetof(SrHair, other_as_before));
+}
+
 # Releases the hair h (h may be 0).
 fn SrHair_drop(ctx, h) {
     if (h == 0) { return 0; }
     if (load64(h + 16) != 0) { gpu_bind_group_release(ctx, load64(h + 16)); }
+    _sr_hair_unfollow(ctx, h);
     if (load64(h + 8) != 0) { gpu_buffer_release(ctx, load64(h + 8)); }
     if (load64(h) != 0) { gpu_buffer_release(ctx, load64(h)); }
     fl_free(h);
@@ -108,13 +146,19 @@ fn SrHair_update(h, ctx, rows, hairs, points): i64 {
     var room = load64(h + 24);
     if (points > 0 && hairs > room / points) { return SR_ERR_OTHER; }
     var n = hairs * points;
-    if (n > 0) {
-        if (gpu_buffer_write(ctx, load64(h), 0, rows, n * 16) != 0) { return SR_ERR_OTHER; }
-    }
+    _sr_hair_turn(h);
+    var bad = 0;
+    if (n > 0) { bad = gpu_buffer_write(ctx, load64(h), 0, rows, n * 16) != 0; }
     var c: u8[8];
     store32(&c, hairs);
     store32(&c + 4, points);
-    if (gpu_buffer_write(ctx, load64(h + 8), _SR_HA_LOOK, &c, 8) != 0) { return SR_ERR_OTHER; }
+    if (bad == 0) { bad = gpu_buffer_write(ctx, load64(h + 8), _SR_HA_LOOK, &c, 8) != 0; }
+    if (bad == 1) {
+        _sr_hair_turn(h);
+        return SR_ERR_OTHER;
+    }
+    store64(h + offsetof(SrHair, moved), load64(h + 32) == hairs && load64(h + 40) == points);
+    store64(h + offsetof(SrHair, moved_by), 0);
     store64(h + 32, hairs);
     store64(h + 40, points);
     return 0;
@@ -139,15 +183,16 @@ struct SrHairDraw { hair; slot; }
 
 # The render pipelines for how far away the hair is, for its colours and for shadows, the bind group layouts, the
 # uniform buffers, group 0's bind groups for the two passes, the pass descriptor, how many samples a pixel has, and what
-# it takes shadows from (src/mesh_pipeline.cyr).
+# it takes shadows from (src/mesh_pipeline.cyr); by how much the pattern of thin hairs is moved; a white picture, and
+# the clouds before its sun (src/model_pipeline.cyr).
 struct SrHairPipeline {
     depth; color; cast; uniform_layout; hair_layout; shadow_layout; ibl_layout; caster_layout;
     camera_buffer; light_buffer; shadow_buffer; caster_buffer; uniform_bind_group; caster_bind_group; pass_desc;
-    samples; sources: SrShadowSources;
+    samples; sources: SrShadowSources; turn; white; clouds: SrCloudSource;
 }
 
 # A slot of the cameras' (hair.wgsl's HairCameraUniforms) and one of the casters' (HairCasterUniforms), in bytes.
-const _SR_HA_CAMERA = 208;
+const _SR_HA_CAMERA = 224;
 const _SR_HA_CASTER = 144;
 
 # Releases what p holds that is not 0, then p (p may be 0). Its hair and bind groups are the caller's.
@@ -174,6 +219,10 @@ fn SrHairPipeline_drop(ctx, p) {
     }
     gpu_pass_desc_free(load64(p + offsetof(SrHairPipeline, pass_desc)));
     _sr_src_drop(ctx, p + offsetof(SrHairPipeline, sources));
+    _sr_cl_drop(ctx, p + offsetof(SrHairPipeline, clouds));
+    if (load64(p + offsetof(SrHairPipeline, white)) != 0) {
+        SrTexture_drop(ctx, load64(p + offsetof(SrHairPipeline, white)));
+    }
     fl_free(p);
     return 0;
 }
@@ -194,6 +243,7 @@ fn _sr_ha_layouts(ctx, p): i64 {
         gpu_bgl_uniform(l[0], 1, GPU_STAGE_FRAGMENT, 0, 0);             # lights
         gpu_bgl_uniform(l[0], 2, GPU_STAGE_FRAGMENT, 0, 0);             # shadow pass
         _sr_src_layout(l[0], 4);
+        _sr_cl_layout(l[0], 12);
         gpu_bgl_storage(l[1], 0, GPU_STAGE_VERTEX, 1, 0, 0);            # the rows
         gpu_bgl_uniform(l[1], 1, vf, 0, 64);                            # the look
         gpu_bgl_texture(l[2], 0, GPU_STAGE_FRAGMENT, GPU_SAMPLE_DEPTH, GPU_VIEW_2D, 0);
@@ -264,12 +314,15 @@ fn _sr_ha_build(ctx, p, m, fmt): i64 {
 
 # p's group 0 for the colour pass, of its uniform buffers and what it takes shadows from, or 0.
 fn _sr_ha_group(ctx, p): i64 {
+    var white = load64(p + offsetof(SrHairPipeline, white));
+    if (white != 0) { white = load64(white); }                         # without one mabda refuses, and says why
     var at = p + offsetof(SrHairPipeline, camera_buffer);
     var g = gpu_bind_group_new(load64(p + offsetof(SrHairPipeline, uniform_layout)));
     if (g == 0) { return 0; }
     gpu_bg_buffer(g, 0, load64(at), 0, _SR_HA_CAMERA);
     gpu_bg_buffer(g, 1, load64(at + 8), 0, 0);
     gpu_bg_buffer(g, 2, load64(at + 16), 0, 0);
+    _sr_cl_entries(g, 12, p + offsetof(SrHairPipeline, clouds), white);
     return _sr_group_create(ctx, _sr_src_entries(g, 4, p + offsetof(SrHairPipeline, sources)));
 }
 
@@ -285,6 +338,9 @@ fn _sr_ha_uniforms(ctx, p): i64 {
     memset(&b, 0, 544);
     store64(at + 24, _sr_slot_buffer(ctx, &b, _SR_HA_CASTER));
     var ok = _sr_src_new(ctx, p + offsetof(SrHairPipeline, sources));
+    if (_sr_cl_new(ctx, p + offsetof(SrHairPipeline, clouds)) == 0) { ok = 0; }
+    var t, w = SrTexture_white_pixel(ctx);
+    if (is_ok(t) == 1) { store64(p + offsetof(SrHairPipeline, white), w); } else { ok = 0; }
     var i = 0;
     while (i < 4) {
         if (load64(at + i * 8) == 0) { ok = 0; }
@@ -379,14 +435,25 @@ fn _sr_ha_scale(m): i64 {
 # them; between passes it can be used again.
 fn SrHairPipeline_update_camera_at(p, ctx, slot, camera, width, height): i64 {
     if (slot < 0 || slot >= SR_DRAW_SLOTS || width < 1 || height < 1) { return SR_ERR_OTHER; }
-    var b: u8[208];
+    var b: u8[224];
     memcpy(&b, camera, 192);
     store32(&b + 192, f32_from_i64(width));
     store32(&b + 196, f32_from_i64(height));
     store32(&b + 200, _sr_ha_scale(camera + 64));
     store32(&b + 204, f32_from_i64(load64(p + offsetof(SrHairPipeline, samples))));
+    store64(&b + 208, load64(p + offsetof(SrHairPipeline, turn)));
+    store64(&b + 216, 0);
     var ub = load64(p + offsetof(SrHairPipeline, camera_buffer));
     if (gpu_buffer_write(ctx, ub, slot * SR_DRAW_SLOT_STRIDE, &b, _SR_HA_CAMERA) != 0) { return SR_ERR_OTHER; }
+    return 0;
+}
+
+# Has the pattern by which a hair narrower than a pixel is kept in as many rows as it is broad begin elsewhere, for the
+# cameras written after this: with the number of the frame, 0 and up, where pictures are averaged over frames
+# (src/taa.cyr), so that the average has every row as much as the hair covers it; 0, as it is from the beginning, keeps
+# it still. Shadows keep theirs. Cyrius only (2.6.0; ADR 0002 #105).
+fn SrHairPipeline_set_frame(p, frame) {
+    store64(p + offsetof(SrHairPipeline, turn), frame & 0xFFFFFFFF);
     return 0;
 }
 
@@ -432,6 +499,13 @@ fn SrHairPipeline_update_cascades(p, ctx, c): i64 {
 fn SrHairPipeline_update_atlas(p, ctx, a): i64 {
     var group = p + offsetof(SrHairPipeline, uniform_bind_group);
     return _sr_src_atlas(ctx, p, p + offsetof(SrHairPipeline, sources), group, &_sr_ha_group, a);
+}
+
+# Has p's hair lie in the shadow of the clouds c (an SrClouds), or of none when c is 0: as
+# SrModelPipeline_update_clouds. 0, or SR_ERR_OTHER with p as it was. Cyrius only (2.6.0; ADR 0002 #109).
+fn SrHairPipeline_update_clouds(p, ctx, c): i64 {
+    var group = p + offsetof(SrHairPipeline, uniform_bind_group);
+    return _sr_cl_use(ctx, p, p + offsetof(SrHairPipeline, clouds), c, group, &_sr_ha_group);
 }
 
 # ── drawing ──────────────────────────────────────────────────────────────────────────

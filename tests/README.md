@@ -25,7 +25,9 @@ several files at a time. Tests that the port carries over from the frozen Rust 1
 
 - What needs a card but not its pictures runs on a card of paper in any test: `paper_card.cyr` is a mabda context that
   counts what is made and given back, looks at what is written, and can refuse (`ktx2.tcyr`, `ktx2.fcyr`,
-  `texture.bcyr`).
+  `layers.tcyr`, `texture.bcyr`, `frame.bcyr`).
+- Two GPU programs aren't tests in the first place: `gpu_times.cyr` prints how long passes take, as rows for
+  `scripts/bench_record.py`, and `gpu_show.cyr` writes pictures to look at into `build/show/`.
 
 `python3 -I -B scripts/rust_test_ledger.py .` prints the ledger, and `--write` writes
 `docs/development/rust-test-ledger.md`.

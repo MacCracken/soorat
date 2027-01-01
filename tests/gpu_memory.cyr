@@ -1,0 +1,142 @@
+# gpu_memory.cyr — 2.6.0's pipelines without memory, on a real device (scripts/gpu_test.sh memory): each constructor
+# with the first block refused, then the second, and so on until it has all it asks for. Each time it has to say so,
+# leave nothing behind and break nothing: made afterwards, it works. The blocks are soorat's and mabda's, which come
+# from the same place.
+
+include "tests/lib.cyr"
+include "src/compute.cyr"
+include "src/texture.cyr"
+include "src/layers.cyr"
+include "src/sprite_pipeline.cyr"
+include "src/mesh_pipeline.cyr"
+include "src/shadow.cyr"
+include "src/model_pipeline.cyr"
+include "src/hair.cyr"
+include "src/environment.cyr"
+include "src/hdr.cyr"
+include "src/sky.cyr"
+include "src/taa.cyr"
+include "src/decal.cyr"
+include "src/ground.cyr"
+include "src/gtao.cyr"
+include "src/clouds.cyr"
+include "tests/shadow_scene.cyr"
+
+var _me_ctx = 0;
+var _me_p = 0;
+var _me_hair = 0;
+var _me_cover = 0;
+var _me_g = 0;
+var _me_taa = 0;
+
+# Makes thing k: its result's tag and value.
+fn me_make(k): Result {
+    var ctx = _me_ctx;
+    if (k == 0) { return SrSkyPipeline_new(ctx, MABDA_TEXFMT_RGBA16F, 1); }
+    if (k == 1) { return SrTaa_new(ctx, _me_p, _me_hair, 32, 32); }
+    if (k == 2) { return SrGtao_new(ctx, 32, 32, 2); }
+    if (k == 3) { return SrDecalPipeline_new(ctx, _me_p, 8); }
+    if (k == 4) { return SrGroundPipeline_new(ctx, _me_p); }
+    if (k == 5) { return SrClouds_new(ctx, _me_cover, 0, 32, 32, 2, MABDA_TEXFMT_RGBA16F); }
+    if (k == 6) {
+        var u: u8[160];
+        var none: i64[4];
+        memset(&none, 0, 32);
+        return SrGroundMaterial_new(_me_g, ctx, SrGroundUniforms_default(&u), &none, _me_cover);
+    }
+    return SrHairPipeline_new(ctx, MABDA_TEXFMT_RGBA16F, 1);
+}
+
+# Gives thing k back.
+fn me_drop(k, x) {
+    var ctx = _me_ctx;
+    if (k == 0) { return SrSkyPipeline_drop(ctx, x); }
+    if (k == 1) { return SrTaa_drop(ctx, x); }
+    if (k == 2) { return SrGtao_drop(ctx, x); }
+    if (k == 3) { return SrDecalPipeline_drop(ctx, x); }
+    if (k == 4) { return SrGroundPipeline_drop(ctx, x); }
+    if (k == 5) { return SrClouds_drop(ctx, x); }
+    if (k == 6) { return SrGroundMaterial_drop(ctx, x); }
+    return SrHairPipeline_drop(ctx, x);
+}
+
+# Thing k's name.
+fn me_name(k): cstring {
+    match k {
+        0 => { return "the sky"; }
+        1 => { return "temporal anti-aliasing"; }
+        2 => { return "ambient occlusion"; }
+        3 => { return "decals"; }
+        4 => { return "the ground"; }
+        5 => { return "clouds"; }
+        6 => { return "a ground material"; }
+        _ => { return "hair"; }
+    }
+    return "";
+}
+
+# The launcher's entry. Exit code: failed assertions, or 77 without an adapter.
+fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
+    wgpu_ffi_init_table(fn_table_ptr);
+    if (preinit_ptr == 0) {
+        println("gpu_memory: no adapter");
+        return 77;
+    }
+    var rt, ctx = gpu_context_from_preinit(preinit_ptr);
+    if (ctx == 0) {
+        println("gpu_memory: no context");
+        return 77;
+    }
+    _me_ctx = ctx;
+    gpu_error_clear();
+    var pt, p = SrModelPipeline_new(ctx, MABDA_TEXFMT_RGBA16F);
+    var ht, h = SrHairPipeline_new(ctx, MABDA_TEXFMT_RGBA16F, 1);
+    var ct, cover = SrTexture_white_pixel(ctx);
+    _me_p = p;
+    _me_hair = h;
+    _me_cover = cover;
+    var gt, g = SrGroundPipeline_new(ctx, p);
+    _me_g = g;
+    test_group("cyrius: without memory, block by block");
+    assert(is_ok(pt) == 1 && is_ok(ht) == 1 && is_ok(ct) == 1 && is_ok(gt) == 1, "what they are made with");
+    fl_poison_enable();
+    var k = 0;
+    while (k < 8) {
+        # Once with all of it: what mabda keeps for good is there from then on.
+        var t, x = me_make(k);
+        assert_eq(is_ok(t), 1, me_name(k));
+        me_drop(k, x);
+        gpu_error_clear();
+        var live = fl_live_count();
+        var n = 0;
+        var bad = 0;
+        var made = 0;
+        while (made == 0 && n < 4000) {
+            fl_fail_after(n);
+            t, x = me_make(k);
+            fl_fail_after(0 - 1);
+            if (is_ok(t) == 1) {
+                made = 1;
+                me_drop(k, x);
+            } elif (x != SR_ERR_PIPELINE && x != SR_ERR_SHADER && x != SR_ERR_OTHER) {
+                bad = bad + 1;
+            }
+            gpu_error_clear();
+            if (fl_live_count() != live) {
+                bad = bad + 1;
+                live = fl_live_count();
+            }
+            n = n + 1;
+        }
+        print("    blocks: ", 12);
+        print_num(n - 1);
+        println("");
+        assert(made == 1 && n > 1, "with enough it is made");
+        assert_eq(bad, 0, "without, an error, and nothing left");
+        k = k + 1;
+    }
+    fl_poison_disable();
+    assert_eq(gs_clean(), 1, "no error");
+    gpu_context_release(ctx);
+    return assert_summary();
+}

@@ -115,6 +115,18 @@ fn SrNormalPipeline_new(ctx, p): Result {
 # SSAO reads them, in 16 bits each. 0, or SR_ERR_OTHER for a slot or figure out of range, a draw without a material or
 # a refused call.
 fn SrNormalPipeline_render(n, ctx, view, target, depth, draws, count): i64 {
+    return _sr_np_render(n, ctx, view, target, depth, draws, count, 0);
+}
+
+# SrNormalPipeline_render onto what is there, for the draws of a frame that don't fit into SR_DRAW_SLOTS slots: the
+# first of them with that, and the others, each time with their cameras in the slots, with this. Cyrius only (2.6.0;
+# ADR 0002 #106).
+fn SrNormalPipeline_render_more(n, ctx, view, target, depth, draws, count): i64 {
+    return _sr_np_render(n, ctx, view, target, depth, draws, count, 1);
+}
+
+# Both: more is 1 to keep what is in target and depth.
+fn _sr_np_render(n, ctx, view, target, depth, draws, count, more): i64 {
     _sr_debug("soorat::normal_pipeline: rendering normals");
     if (gpu_buffer_write(ctx, load64(n + offsetof(SrNormalPipeline, view_buffer)), 0, view, 64) != 0) {
         return SR_ERR_OTHER;
@@ -126,7 +138,9 @@ fn SrNormalPipeline_render(n, ctx, view, target, depth, draws, count): i64 {
     store32(&clear + 12, 0x3F800000);
     var one: f64 = 1.0;
     var pd = load64(n + offsetof(SrNormalPipeline, pass_desc));
-    var pass = _sr_pass_begin(pd, ctx, load64(target), &clear, load64(depth), 1, one);
+    var with = &clear;
+    if (more == 1) { with = 0; }
+    var pass = _sr_pass_begin(pd, ctx, load64(target), with, load64(depth), 1 - more, one);
     if (pass == 0) { return SR_ERR_OTHER; }
     var last: u8[24];
     memset(&last, 0, 24);

@@ -22,7 +22,9 @@
   (CHANGELOG `[2.4.1]`). **2.4.2** (2026-12-31) limits what a glTF file may ask for by its size, and refuses one that
   asks for more (CHANGELOG `[2.4.2]`). **2.4.3** (2026-12-31) hands out a model's nodes: their names, what they hang on
   and where they stand there, and the node of each bone (CHANGELOG `[2.4.3]`). **2.5.0** (2026-12-31) takes KTX2 files as
-  a material's pictures, and normals in BC5 (CHANGELOG `[2.5.0]`). `VERSION` is the single source;
+  a material's pictures, and normals in BC5 (CHANGELOG `[2.5.0]`). **2.6.0** (2027-01-01) has a sky, temporal
+  anti-aliasing, ambient occlusion by horizons, decals, ground of four materials, and clouds with depth and shadows
+  (CHANGELOG `[2.6.0]`). `VERSION` is the single source;
   `cyrius.cyml` reads it through `${file:VERSION}`. Open work: [roadmap.md](roadmap.md).
 
 ## Port progress
@@ -70,6 +72,7 @@ Decisions: [ADR 0001](../adr/0001-cyrius-port-with-rust-oracle.md),
 | 2.4.2: a limit on what a glTF file may ask for | ✅ 2026-12-31, the maintainer's decision. 2^20 units of work and 64 for each byte, for the check and the loaders together (ADR 0002 #62, #90): about a second a megabyte at the worst. Of 480 models found and 259 packed again, none needs more than a quarter of what it may |
 | 2.4.3: a model's nodes by name | ✅ 2026-12-31, katachi's and ayatsuri's requests ([archived](issues/archived/)); the maintainer's decision to have new functions in a patch release once more. `SrGltfModel.nodes` and `joint_nodes` (ADR 0002 #90) |
 | 2.5.0: KTX2 pictures | ✅ 2026-12-31, hada's request for kiran ([archived](issues/archived/); ADR 0002 #103). `SrTexture_from_ktx2` with every level, normals of two channels in BC5, a card of paper for tests without one; the roadmap's releases from "skies" on are one later |
+| 2.6.0: skies, pictures that hold still, decals, ground, clouds | ✅ 2027-01-01, the roadmap's section and kiran's three requests ([archived](issues/archived/); ADR 0002 #104–#109). `SrSkyPipeline`, `SrTaa`, `SrGtao`, `SrDecalPipeline`, `SrGroundPipeline` with `SrTextureLayers`, `SrClouds`. Two rounds of independent review. Ground in parts for near and far is left for 2.7.0 |
 | 2.1.0: cyrius 6.7.24 and the upstream fixes | ✅ 2026-12-26. ganita's correctly rounded functions, prakash's allocation-free colours, mabda's R8 and R16F targets, limits and size queries, agnodrm's connector and render-node queries, bayan's options: each in place of its stand-in; the 25 pending golden rows replay; `sr_list_render_nodes` and `sr_list_connectors` are new; module state moved off the bump heap |
 
 The milestone notes below are as they were written: a version, a count or a "waits on" is of that date.
@@ -216,7 +219,7 @@ so the cross-target builds use `--locked`.
 ## Source
 
 - **Rust reference:** `rust-old/`. 7,649 code lines in 44 modules, plus 9 WGSL shaders, 15,767 lines in all.
-- **Cyrius:** the library is `[lib]` in `cyrius.cyml` (35 modules), bundled as `dist/soorat.cyr`
+- **Cyrius:** the library is `[lib]` in `cyrius.cyml` (36 modules), bundled as `dist/soorat.cyr`
   (`cyrius distlib --all`). Each `[lib.<profile>]` adds the files that need its dependency:
   [the overview](../architecture/overview.md) lists both. `src/layout.cyr` and `src/tables_data.cyr` are generated
   (`scripts/oracle/gen_layout.py`, `gen_tables.py`), and `src/selah_enc.cyr` is vendored
@@ -245,19 +248,19 @@ so the cross-target builds use `--locked`.
 
 - **Rust 1.2.0:** not built or run (ADR 0003). Its 502 tests are the functionality the Rust-test ledger tracks.
 - **Cyrius:**
-  - `CYRIUS_DCE=1 cyrius test`, with `--bounds` and without, passes with zero warnings: 68 test files, holding the 470
+  - `CYRIUS_DCE=1 cyrius test`, with `--bounds` and without, passes with zero warnings: 70 test files, holding the 470
     ported Rust tests, the port's own unit tests, the smoke test, and the six parity replays (core, features,
     acoustics, thermo, fluids, em). All 29,490 rows are class A against the correct value and pass bit for bit; none is
     pending (2026-12-30). `scripts/test_all.sh` runs them several at a time;
   - `cyrius fuzz --poison=ab`: five harnesses (glTF, KTX2, JSON, images, text) find nothing; 4.5 million inputs over three
     more seeds neither (2026-12-30), nor 2.1 million KTX2 files (2026-12-31);
-  - `sh scripts/gpu_test.sh` (the dev box): twenty-one GPU programs pass on the Radeon, on mabda's public API, with
-    2,400 assertions (2026-12-31; without a Wayland session `gpu_window` skips its end-to-end frame). Every upload is
+  - `sh scripts/gpu_test.sh` (the dev box): thirty GPU programs pass on the Radeon, on mabda's public API, with
+    3,077 assertions (2027-01-01; without a Wayland session `gpu_window` skips its end-to-end frame). Every upload is
     read back, class G's analytic scenes are compared bit for bit, its lit, shadowed, IBL and post scenes lie within
     derived ranges, and the shadow pass's depths within WebGPU's biased depth;
   - `cyrius audit` exits 0; `cyrius distlib --check` is current (15 bundles: the core and 14 profiles, `em` the newest); `cyrius vet` is clean;
-  - all 68 test files pass on x86_64 Linux, aarch64 Linux (qemu) and x86_64 Windows (wine), the golden rows bit for bit
-    on each (2026-12-31; `drm`'s kernel queries run on Linux only), here and, since 2.2.0, in CI, a job per platform.
+  - all 70 test files pass on x86_64 Linux, aarch64 Linux (qemu) and x86_64 Windows (wine), the golden rows bit for bit
+    on each (2027-01-01; `drm`'s kernel queries run on Linux only), here and, since 2.2.0, in CI, a job per platform.
 - **Ledgers:**
   - surface: 912 public items, 793 ported, 119 n/a, none deferred (`scripts/surface_parity.py`);
   - Rust tests: 502, 470 ported, 32 n/a, none deferred or pending (`docs/development/rust-test-ledger.md`);

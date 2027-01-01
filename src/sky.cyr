@@ -1,0 +1,138 @@
+# sky.cyr — a sky behind everything (Cyrius only, 2.6.0; ADR 0002 #104): the environment that surfaces mirror, drawn
+# where nothing else is. Rust 1.2.0 has nothing that draws it.
+#
+# **OPTIONAL**: the `[lib.gpu]` profile (ADR 0002 #63), after src/environment.cyr and src/hdr.cyr, on mabda's @public
+# API. The shader is shaders/sky.wgsl (SR_WGSL_SKY).
+#
+# **A frame.** SrSkyPipeline_update says where the camera looks; then the sky goes after all that is solid, so that only
+# what is still empty is worked out, and before what is blended, which it has to be seen through: into the same pass
+# (SrSkyPipeline_draw_into_pass) or one of its own (SrSkyPipeline_draw). It is drawn where the depth buffer is at 1, and
+# writes no depth.
+#
+# **Which environment.** The one that SrEnvironmentMap_prefiltered and _irradiance were made from, as it is: of the
+# prefiltered map, which is small, the sky would be blurred. With `light` at the ambient light's strength for all three
+# channels it is as bright as in a mirror.
+
+# The pipeline, its bind group layout, its uniform buffer, the bind group of the environment (0 until there is one) and
+# the pass descriptor.
+struct SrSkyPipeline { pipeline; layout; uniform_buffer; bind_group; pass_desc; }
+
+# Releases what p holds that is not 0, then p (p may be 0). The environment is the caller's.
+fn SrSkyPipeline_drop(ctx, p) {
+    if (p == 0) { return 0; }
+    if (load64(p + 24) != 0) { gpu_bind_group_release(ctx, load64(p + 24)); }
+    if (load64(p + 16) != 0) { gpu_buffer_release(ctx, load64(p + 16)); }
+    if (load64(p) != 0) { gpu_render_pipeline_release(ctx, load64(p)); }
+    if (load64(p + 8) != 0) { gpu_bind_group_layout_release(ctx, load64(p + 8)); }
+    gpu_pass_desc_free(load64(p + 32));
+    fl_free(p);
+    return 0;
+}
+
+# The sky's bind group layout: the uniforms, the environment and its sampler. The layout, or 0.
+fn _sr_sky_layout(ctx): i64 {
+    var l = gpu_bind_group_layout_new();
+    if (l == 0) { return 0; }
+    gpu_bgl_uniform(l, 0, GPU_STAGE_VERTEX | GPU_STAGE_FRAGMENT, 0, 80);
+    gpu_bgl_texture(l, 1, GPU_STAGE_FRAGMENT, GPU_SAMPLE_FLOAT, GPU_VIEW_CUBE, 0);
+    gpu_bgl_sampler(l, 2, GPU_STAGE_FRAGMENT, GPU_SAMPLER_FILTERING);
+    return _sr_layout_create(ctx, l);
+}
+
+# The render pipeline from the shader module m, for the colour format fmt, the samples samples and the bind group layout
+# l: drawn where the depth is at least 1, writing none. The pipeline, or 0.
+fn _sr_sky_build(ctx, m, fmt, samples, l): i64 {
+    var d = gpu_pipeline_desc_new(m, "vs_sky");
+    if (d == 0) { return 0; }
+    var rc = gpu_pipeline_desc_fragment(d, m, "fs_sky");
+    if (rc == 0) { rc = gpu_pipeline_desc_primitive(d, GPU_TOPOLOGY_TRIANGLE_LIST, GPU_CULL_NONE, GPU_FRONT_CCW); }
+    if (rc == 0) { rc = gpu_pipeline_desc_depth(d, SR_DEPTH_BUFFER_FORMAT, 0, GPU_COMPARE_LESS_EQUAL); }
+    if (rc == 0) { rc = gpu_pipeline_desc_target(d, fmt, GPU_BLEND_NONE, GPU_WRITE_ALL); }
+    if (rc == 0) { rc = gpu_pipeline_desc_multisample(d, samples, 0); }
+    if (rc == 0) { rc = gpu_pipeline_desc_bind_group_layout(d, 0, l); }
+    return _sr_render_pipeline_create(ctx, d, rc);
+}
+
+# A sky pipeline drawing into the colour format surface_format (MABDA_TEXFMT_*) with an SrDepthBuffer, both of samples
+# samples in each pixel, 1 or 4: Ok(an SrSkyPipeline, freed with SrSkyPipeline_drop), Err(SR_ERR_SHADER) when the
+# shader module is refused, or Err(SR_ERR_PIPELINE) for any other count, when anything else is refused, or when memory
+# runs out.
+fn SrSkyPipeline_new(ctx, surface_format, samples): Result {
+    _sr_debug("soorat::sky: creating sky pipeline");
+    var p = fl_alloc(sizeof(SrSkyPipeline));
+    if (p == 0) { return Err(SR_ERR_PIPELINE); }
+    memset(p, 0, sizeof(SrSkyPipeline));
+    var m = gpu_shader_module_create(ctx, SR_WGSL_SKY(), SR_WGSL_SKY_len());
+    if (m == 0) {
+        SrSkyPipeline_drop(ctx, p);
+        return Err(SR_ERR_SHADER);
+    }
+    store64(p + 8, _sr_sky_layout(ctx));
+    if (load64(p + 8) != 0) { store64(p, _sr_sky_build(ctx, m, surface_format, samples, load64(p + 8))); }
+    gpu_shader_module_release(ctx, m);
+    if (load64(p) != 0) {
+        var u: u8[80];
+        memset(&u, 0, 80);
+        memcpy(&u, SR_IDENTITY_MAT4, 64);
+        store64(p + 16, _sr_uniform_buffer(ctx, &u, 80));
+        store64(p + 32, gpu_pass_desc_new());
+    }
+    if (load64(p + 16) == 0 || load64(p + 32) == 0) {
+        SrSkyPipeline_drop(ctx, p);
+        return Err(SR_ERR_PIPELINE);
+    }
+    return Ok(p);
+}
+
+# Has p draw the environment e (an SrEnvironmentMap, which has to outlive this), or nothing when e is 0: 0, or
+# SR_ERR_OTHER with p as it was.
+fn SrSkyPipeline_set_environment(p, ctx, e): i64 {
+    var bg = 0;
+    if (e != 0) {
+        var g = gpu_bind_group_new(load64(p + 8));
+        if (g == 0) { return SR_ERR_OTHER; }
+        gpu_bg_buffer(g, 0, load64(p + 16), 0, 0);
+        gpu_bg_texture(g, 1, load64(e));
+        gpu_bg_sampler(g, 2, load64(e + 8));
+        bg = _sr_group_create(ctx, g);
+        if (bg == 0) { return SR_ERR_OTHER; }
+    }
+    if (load64(p + 24) != 0) { gpu_bind_group_release(ctx, load64(p + 24)); }
+    store64(p + 24, bg);
+    return 0;
+}
+
+# Says how the sky is seen: view_proj (an SrM4) is the matrix that the meshes of the frame have in their
+# SrCameraUniforms, with its jitter where there is one; light the three f32 that the environment's red, green and blue
+# are multiplied by; level (f32 bits) the environment's mip level, 0 for a sharp sky and more for a blurred one. 0, or
+# SR_ERR_OTHER.
+fn SrSkyPipeline_update(p, ctx, view_proj, light, level): i64 {
+    var u: u8[80];
+    memcpy(&u, view_proj, 64);
+    memcpy(&u + 64, light, 12);
+    store32(&u + 76, level);
+    if (gpu_buffer_write(ctx, load64(p + 16), 0, &u, 80) != 0) { return SR_ERR_OTHER; }
+    return 0;
+}
+
+# Records the sky in pass, a render pass the caller began, with a Depth32Float depth attachment, and ends. 0, or
+# SR_ERR_OTHER when mabda refuses a call. Without an environment it records nothing.
+fn SrSkyPipeline_draw_into_pass(p, ctx, pass): i64 {
+    if (load64(p + 24) == 0) { return 0; }
+    if (gpu_render_pass_set_pipeline(ctx, pass, load64(p)) != 0) { return SR_ERR_OTHER; }
+    if (gpu_render_pass_set_bind_group(ctx, pass, 0, load64(p + 24), 0, 0) != 0) { return SR_ERR_OTHER; }
+    if (gpu_render_pass_draw_vertices(ctx, pass, 3, 1, 0, 0) != 0) { return SR_ERR_OTHER; }
+    return 0;
+}
+
+# Draws the sky in a pass of its own on color_view, where depth (an SrDepthBuffer) has nothing, and keeps what is in
+# both: 0, or SR_ERR_OTHER.
+fn SrSkyPipeline_draw(p, ctx, color_view, depth): i64 {
+    _sr_debug("soorat::sky: drawing the sky");
+    var one: f64 = 1.0;
+    var pass = _sr_pass_begin(load64(p + 32), ctx, color_view, 0, load64(depth), 0, one);
+    if (pass == 0) { return SR_ERR_OTHER; }
+    var rc = SrSkyPipeline_draw_into_pass(p, ctx, pass);
+    if (gpu_render_pass_end(ctx, pass) != 0) { return SR_ERR_OTHER; }
+    return rc;
+}

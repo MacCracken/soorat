@@ -1,0 +1,1479 @@
+# gpu_clouds.cyr — clouds (src/clouds.cyr, shaders/clouds.wgsl, and their shadow in model.wgsl and hair.wgsl; 2.6.0, ADR
+# 0002 #109) on a real device (scripts/gpu_test.sh clouds), on mabda's @public API, with mabda's error channel clear
+# after each check.
+#
+# **What is expected comes from badal's formula** (its architecture/math.md, "Clouds as Bodies") and from integrals with
+# an answer, worked out here in f64:
+# - the shadow on the land: the share of the sun's light that the formula lets through, at the place of each pixel. What
+#   the formula has as closed integrals of the profiles is summed up here from the profiles themselves;
+# - how much of what is behind them is seen: Beer's law along each pixel's ray, for an even layer exactly, for the
+#   others by their mean thickness; with a noise, by what the noise is at the one place that a thin layer has on a ray;
+# - their light: scattered once in an even layer, towards the eye and with the sun's way through it, which is an
+#   integral of two exponentials; and the same for the two weaker turns;
+# - over several frames, while the wind blows and the camera turns, nearer to the mean of many than one frame is.
+
+include "tests/lib.cyr"
+include "src/compute.cyr"
+include "src/texture.cyr"
+include "src/sprite_pipeline.cyr"
+include "src/mesh_pipeline.cyr"
+include "src/shadow.cyr"
+include "src/model_pipeline.cyr"
+include "src/hair.cyr"
+include "src/environment.cyr"
+include "src/hdr.cyr"
+include "src/prefilter.cyr"
+include "src/sky.cyr"
+include "src/taa.cyr"
+include "src/decal.cyr"
+include "src/gtao.cyr"
+include "src/clouds.cyr"
+include "src/selah_enc.cyr"
+include "src/screenshot.cyr"
+include "tests/shadow_scene.cyr"
+include "tests/sky_scene.cyr"
+include "tests/walk_scene.cyr"
+
+var CL_W = 160;                           # the picture's size, which cl_odd changes for a while
+var CL_H = 120;
+const CL_MAP = 5;                         # the cover map's cells, each way
+var _cl_ctx = 0;
+var _cl_hdr = 0;
+var _cl_depth = 0;
+var _cl_img = 0;
+var _cl_map: u8[100];                     # its texels, RGBA8
+var _cl_cover = 0;                        # and it on the card
+var _cl_even = 0;                         # one of a single cell, whose cover cl_set_even says
+var _cl_u: u8[96];                        # an SrCloudUniforms
+var _cl_ambient = 0;                      # image-based light from nowhere
+var PI_: f64 = 3.141592653589793;
+
+# The number at field off of _cl_u.
+fn cl_u(off): f64 { return f32_to(load32(&_cl_u + off)); }
+
+# Sets it.
+fn cl_set(off, v: f64) {
+    store32(&_cl_u + off, f32_from(v));
+    return 0;
+}
+
+# Sets where the sun is: (x, y, z), of any length.
+fn cl_sun(x: f64, y: f64, z: f64) {
+    var len: f64 = f64_sqrt(x * x + y * y + z * z);
+    cl_set(offsetof(SrCloudUniforms, to_sun), x / len);
+    cl_set(offsetof(SrCloudUniforms, to_sun) + 4, y / len);
+    return cl_set(offsetof(SrCloudUniforms, to_sun) + 8, z / len);
+}
+
+# ── badal's formula ──────────────────────────────────────────────────────────────────
+
+# How much of its greatest width a cloud of the shape k fills at the share h of its height.
+fn cl_profile(k, h: f64): f64 {
+    if (k == SR_CLOUD_SHEET) { return 1.0; }
+    if (k == SR_CLOUD_DOME) { return 1.0 - h * h; }
+    if (k == SR_CLOUD_ROLLS) { return 1.0 - h * h * h * h; }
+    if (k == SR_CLOUD_WISP) { return 4.0 * h * (1.0 - h); }
+    if (h <= 0.6) { return 0.5; }
+    if (h >= 0.8) { return 1.0; }
+    var s: f64 = 5.0 * h - 3.0;
+    return 0.5 + s * s * (3.0 - 2.0 * s) / 2.0;
+}
+
+# Its sum from h to 1, in 2,000 steps.
+fn cl_above(k, h: f64): f64 {
+    var sum: f64 = 0.0;
+    var step: f64 = (1.0 - h) / 2000.0;
+    var i = 0;
+    while (i < 2000) {
+        sum = sum + cl_profile(k, h + (f64_from(i) + 0.5) * step) * step;
+        i = i + 1;
+    }
+    return sum;
+}
+
+# Cell i of a row of CL_MAP that goes on as its mirror image.
+fn cl_mirror(i): i64 {
+    var r = i % (2 * CL_MAP);
+    if (r < 0) { r = r + 2 * CL_MAP; }
+    if (r >= CL_MAP) { return 2 * CL_MAP - 1 - r; }
+    return r;
+}
+
+# The cover over the place (x, z), by the map and the drift in _cl_u.
+fn cl_cover(x: f64, z: f64): f64 {
+    var fx: f64 = (x - cl_u(offsetof(SrCloudUniforms, drift)) - cl_u(0)) / cl_u(8);
+    var fz: f64 = (z - cl_u(offsetof(SrCloudUniforms, drift) + 4) - cl_u(4)) / cl_u(12);
+    var ix = f64_to(f64_floor(fx));
+    var iz = f64_to(f64_floor(fz));
+    var ax: f64 = fx - f64_from(ix);
+    var az: f64 = fz - f64_from(iz);
+    var c: f64 = 0.0;
+    var k = 0;
+    while (k < 4) {
+        var i = cl_mirror(ix + (k & 1));
+        var j = cl_mirror(iz + (k >> 1));
+        var w: f64 = 1.0 - ax;
+        if ((k & 1) == 1) { w = ax; }
+        if (k >= 2) { w = w * az; } else { w = w * (1.0 - az); }
+        c = c + w * f64_from(load8(&_cl_map + (j * CL_MAP + i) * 4)) / 255.0;
+        k = k + 1;
+    }
+    return c;
+}
+
+# The share of the sun's direct light that comes to the place (x, y, z).
+fn cl_share(x: f64, y: f64, z: f64): f64 {
+    var base: f64 = cl_u(offsetof(SrCloudUniforms, base));
+    var top: f64 = cl_u(offsetof(SrCloudUniforms, top));
+    if (y >= top) { return 1.0; }
+    var from_there: f64 = base;
+    if (y > base) { from_there = y; }
+    var sx: f64 = cl_u(offsetof(SrCloudUniforms, to_sun));
+    var sy: f64 = cl_u(offsetof(SrCloudUniforms, to_sun) + 4);
+    var sz: f64 = cl_u(offsetof(SrCloudUniforms, to_sun) + 8);
+    var up: f64 = (from_there + top) / 2.0 - y;
+    var c: f64 = cl_cover(x + up * sx / sy, z + up * sz / sy);
+    var k = load32(&_cl_u + offsetof(SrCloudUniforms, shape));
+    var above: f64 = cl_above(k, (from_there - base) / (top - base));
+    var t: f64 = cl_u(offsetof(SrCloudUniforms, extinction)) * (top - base) * above / sy;
+    return 1.0 - c + c * ganita_f64_exp_cr(0.0 - t);
+}
+
+# ── the shadow on the land ───────────────────────────────────────────────────────────
+
+# Writes the camera of slot 0 for c, its model raised by y.
+fn cl_camera(c, y: f64): i64 {
+    var cam: u8[192];
+    var model: u8[64];
+    SrCameraUniforms_default(&cam);
+    cl_matrix(c, &cam);
+    memcpy(&model, SR_IDENTITY_MAT4, 64);
+    store32(&model + 52, f32_from(y));
+    SrCameraUniforms_set_model(&cam, &model);
+    var i = 0;
+    while (i < 3) {
+        store32(&cam + 128 + i * 4, f32_from(vw_f(c, i)));
+        i = i + 1;
+    }
+    var bad = SrModelPipeline_update_camera_at(WK_MODEL, _cl_ctx, 0, &cam);
+    return bad + SrHairPipeline_update_camera_at(WK_HAIR, _cl_ctx, 0, &cam, CL_W, CL_H);
+}
+
+# Draws the floor in the sun into out: 0, or how many steps failed.
+fn cl_floor(out): i64 {
+    var clear: u8[16];
+    memset(&clear, 0, 16);
+    var pp: SrModelPassParams;
+    pp.color_view = load64(_cl_hdr);
+    pp.depth = _cl_depth;
+    pp.shadow_bind_group = WK_SHADOW_GROUP;
+    pp.ibl_bind_group = _cl_ambient;
+    pp.clear_color = &clear;
+    pp.load_depth = 0;
+    var bad = SrModelPipeline_draw(WK_MODEL, _cl_ctx, &pp, &WK_DRAWS, 1);
+    return bad + gpu_render_target_read(_cl_ctx, load64(_cl_hdr), out, CL_W * CL_H * 8);
+}
+
+# How many pixels of the floor, raised by y and seen by c, have another share of the picture bare than the formula says.
+fn cl_shade_wrong(c, y: f64, bare, said): i64 {
+    var bad = 0;
+    var n = 0;
+    var i = 0;
+    while (i < CL_W * CL_H) {
+        var r: f64[3];
+        vw_ray(c, f64_from(i % CL_W) + 0.5, f64_from(i / CL_W) + 0.5, CL_W, CL_H, &r);
+        var far: f64 = (y - vw_f(c, 1)) / r[1];
+        var x: f64 = vw_f(c, 0) + far * r[0];
+        var z: f64 = vw_f(c, 2) + far * r[2];
+        var ax: f64 = _sr_abs64(x);
+        var az: f64 = _sr_abs64(z);
+        if (far > 0.0 && ax < 29.0 && az < 29.0 && i % 7 == 0) {
+            n = n + 1;
+            var was: f64 = vw_texel(bare, i, 1);
+            var is_now: f64 = vw_texel(_cl_img, i, 1);
+            var want: f64 = cl_share(x, y, z);
+            # A card mixes texels in steps of 1/256.
+            if (vw_near(is_now / was, want, 0.006) == 0) {
+                if (bad < 3) {
+                    print("    pixel ", 10);
+                    print_num(i % CL_W);
+                    print(", ", 2);
+                    print_num(i / CL_W);
+                    print(" has of 1000 ", 13);
+                    print_num(f64_to(is_now / was * 1000.0));
+                    print(", and should have ", 18);
+                    print_num(f64_to(want * 1000.0));
+                    println("");
+                }
+                bad = bad + 1;
+            }
+        }
+        i = i + 1;
+    }
+    store64(said, n);
+    return bad;
+}
+
+# The sun's light on the land under clouds of each kind, below, within and above them.
+fn cl_land(c) {
+    var ctx = _cl_ctx;
+    var la: u8[544];
+    memset(&la, 0, 544);
+    var dir: u8[12];
+    var white: u8[12];
+    store32(&dir, 0xBE99999A);
+    store32(&dir + 4, 0xBF4CCCCD);
+    store32(&dir + 8, 0x3ECCCCCD);
+    store32(&white, 0x3F800000);
+    store32(&white + 4, 0x3F800000);
+    store32(&white + 8, 0x3F800000);
+    var g: u8[64];
+    SrGpuLight_directional(&dir, &white, 0x40400000, &g);
+    SrLightArrayUniforms_set_lights(&la, &g, 1);
+    SrModelPipeline_update_lights(WK_MODEL, ctx, &la);
+    SrHairPipeline_update_lights(WK_HAIR, ctx, &la);
+    var bare = fl_alloc(CL_W * CL_H * 8);
+    var cam: VwCamera;
+    vw_camera(&cam, 2.0, 24.0, 22.0, 0.1, 0.0 - 0.8, 0.0, 0.7, f64_from(CL_W) / f64_from(CL_H));
+    SrCloudUniforms_default(&_cl_u);
+    cl_sun(0.3, 0.8, 0.0 - 0.4);
+    # Cells of 11 and 9 metres, so that the floor of 60 goes past the map's edges; a low and thin layer.
+    cl_set(0, 0.0 - 17.0);
+    cl_set(4, 0.0 - 21.0);
+    cl_set(8, 11.0);
+    cl_set(12, 9.0);
+    cl_set(offsetof(SrCloudUniforms, base), 30.0);
+    cl_set(offsetof(SrCloudUniforms, top), 70.0);
+    cl_set(offsetof(SrCloudUniforms, extinction), 0.04);
+    test_group("cyrius: the clouds' shadow on the land is badal's share of the sun");
+    var said = 0;
+    var bad = cl_camera(&cam, 0.0) + cl_floor(bare);
+    assert_eq(SrClouds_update(c, ctx, &_cl_u), 0, "clouds");
+    bad = bad + cl_floor(_cl_img) + (memeq(bare, _cl_img, CL_W * CL_H * 8) != 1);
+    assert_eq(bad, 0, "a pipeline that isn't told of them");
+    assert_eq(SrModelPipeline_update_clouds(WK_MODEL, ctx, c), 0, "one that is");
+    var k = 0;
+    while (k <= SR_CLOUD_ANVIL) {
+        store32(&_cl_u + offsetof(SrCloudUniforms, shape), k);
+        cl_set(offsetof(SrCloudUniforms, drift), f64_from(k) * 7.3);
+        cl_set(offsetof(SrCloudUniforms, drift) + 4, 0.0 - f64_from(k) * 4.1);
+        bad = SrClouds_update(c, ctx, &_cl_u) + cl_floor(_cl_img);
+        assert_eq(bad, 0, "a sheet, a dome, rolls, a wisp and an anvil, each moved on by the wind");
+        assert_eq(cl_shade_wrong(&cam, 0.0, bare, &said), 0, "each pixel looked at");
+        assert(said > 1500, "one of seven");
+        k = k + 1;
+    }
+    # The same from within, at three heights, and from above.
+    var at = 0;
+    while (at < 4) {
+        var y: f64 = 36.0 + f64_from(at) * 12.0;
+        vw_camera(&cam, 2.0, y + 24.0, 22.0, 0.1, 0.0 - 0.8, 0.0, 0.7, f64_from(CL_W) / f64_from(CL_H));
+        k = 0;
+        bad = cl_camera(&cam, y) + SrModelPipeline_update_clouds(WK_MODEL, ctx, 0) + cl_floor(bare);
+        bad = bad + SrModelPipeline_update_clouds(WK_MODEL, ctx, c);
+        while (k <= SR_CLOUD_ANVIL) {
+            store32(&_cl_u + offsetof(SrCloudUniforms, shape), k);
+            bad = bad + SrClouds_update(c, ctx, &_cl_u) + cl_floor(_cl_img);
+            bad = bad + cl_shade_wrong(&cam, y, bare, &said);
+            k = k + 1;
+        }
+        assert_eq(bad, 0, "land as high as the clouds: only what is above it counts");
+        at = at + 1;
+    }
+    test_group("cyrius: a layer without a height, and a sun below the land");
+    var none = 0;
+    while (none < 4) {
+        var was: u8[96];
+        memcpy(&was, &_cl_u, 96);
+        if (none == 0) { cl_set(offsetof(SrCloudUniforms, top), 30.0); }
+        if (none == 1) { cl_set(offsetof(SrCloudUniforms, top), 27.0); }
+        if (none == 2) { store32(&_cl_u + offsetof(SrCloudUniforms, extinction), 0x7FC00000); }
+        if (none == 3) { store32(&_cl_u + offsetof(SrCloudUniforms, top), 0x7FC00000); }
+        bad = SrClouds_update(c, ctx, &_cl_u) + cl_floor(_cl_img);
+        assert_eq(bad + (memeq(bare, _cl_img, CL_W * CL_H * 8) != 1), 0, "as high as its base, lower, or no number");
+        assert_eq(load64(c + offsetof(SrClouds, there)), 0, "there is none");
+        memcpy(&_cl_u, &was, 96);
+        none = none + 1;
+    }
+    cl_sun(1.0, 0.0 - 0.1, 0.0);
+    bad = SrClouds_update(c, ctx, &_cl_u) + cl_floor(_cl_img);
+    assert_eq(bad + (vw_texel(_cl_img, CL_W * 60 + 80, 1) != 0.0), 0, "no light from below, above the clouds either");
+    assert(vw_texel(bare, CL_W * 60 + 80, 1) > 0.01, "which would else be bright");
+    test_group("cyrius: a sun on the horizon, and a lamp");
+    cl_sun(1.0, 0.0, 0.0);
+    bad = SrClouds_update(c, ctx, &_cl_u);
+    vw_camera(&cam, 2.0, 24.0, 22.0, 0.1, 0.0 - 0.8, 0.0, 0.7, f64_from(CL_W) / f64_from(CL_H));
+    bad = bad + cl_camera(&cam, 0.0) + cl_floor(_cl_img);
+    assert_eq(bad + (vw_texel(_cl_img, CL_W * 60 + 80, 1) != 0.0), 0, "no light comes from there");
+    var lamp: u8[64];
+    var place: u8[12];
+    store32(&place, 0);
+    store32(&place + 4, 0x40A00000);
+    store32(&place + 8, 0);
+    SrGpuLight_point(&place, &white, 0x42480000, 0, &lamp);
+    SrLightArrayUniforms_set_lights(&la, &lamp, 1);
+    bad = SrModelPipeline_update_lights(WK_MODEL, ctx, &la) + cl_floor(_cl_img);
+    bad = bad + SrModelPipeline_update_clouds(WK_MODEL, ctx, 0) + cl_floor(bare);
+    assert_eq(memeq(bare, _cl_img, CL_W * CL_H * 8), 1, "a lamp is below them");
+    assert(vw_texel(bare, CL_W * 60 + 80, 1) > 0.01, "and bright");
+    SrLightArrayUniforms_set_lights(&la, &g, 1);
+    SrModelPipeline_update_lights(WK_MODEL, ctx, &la);
+    cl_hair(c, bare);
+    fl_free(bare);
+    assert_eq(gs_clean(), 1, "no error");
+    return 0;
+}
+
+# Hair in the same shadow: one broad hair that lies in the middle of the picture.
+fn cl_hair(c, bare) {
+    var ctx = _cl_ctx;
+    test_group("cyrius: hair lies in it as well");
+    var look: u8[64];
+    SrHairLook_default(&look);
+    var t, h = SrHair_new(WK_HAIR, ctx, &look, 1, 2);
+    var q: u8[32];
+    store32(&q, 0xC0400000);
+    store32(&q + 4, 0x3F800000);
+    store32(&q + 8, 0);
+    store32(&q + 12, 0x3E99999A);
+    memcpy(&q + 16, &q, 16);
+    store32(&q + 16, 0x40400000);
+    SrHair_update(h, ctx, &q, 1, 2);
+    var d: SrHairDraw;
+    d.hair = h;
+    d.slot = 0;
+    var clear: u8[16];
+    memset(&clear, 0, 16);
+    var pp: SrModelPassParams;
+    pp.color_view = load64(_cl_hdr);
+    pp.depth = _cl_depth;
+    pp.shadow_bind_group = WK_SHADOW_GROUP;
+    pp.ibl_bind_group = _cl_ambient;
+    pp.clear_color = &clear;
+    pp.load_depth = 0;
+    cl_sun(0.3, 0.8, 0.0 - 0.4);
+    store32(&_cl_u + offsetof(SrCloudUniforms, shape), SR_CLOUD_DOME);
+    var bad = SrClouds_update(c, ctx, &_cl_u) + SrHairPipeline_draw(WK_HAIR, ctx, &pp, &d, 1);
+    bad = bad + gpu_render_target_read(ctx, load64(_cl_hdr), bare, CL_W * CL_H * 8);
+    bad = bad + SrHairPipeline_update_clouds(WK_HAIR, ctx, c) + SrHairPipeline_draw(WK_HAIR, ctx, &pp, &d, 1);
+    bad = bad + gpu_render_target_read(ctx, load64(_cl_hdr), _cl_img, CL_W * CL_H * 8);
+    bad = bad + SrHairPipeline_update_clouds(WK_HAIR, ctx, 0);
+    assert_eq(bad, 0, "drawn without clouds and with them");
+    var cam: VwCamera;
+    vw_camera(&cam, 2.0, 24.0, 22.0, 0.1, 0.0 - 0.8, 0.0, 0.7, f64_from(CL_W) / f64_from(CL_H));
+    var n = 0;
+    bad = 0;
+    var i = 0;
+    while (i < CL_W * CL_H) {
+        var was: f64 = vw_texel(bare, i, 0);
+        if (was > 0.0) {
+            n = n + 1;
+            # The ribbon faces the eye: the pixel's place is where its ray comes nearest to the hair, to within a metre.
+            var r: f64[3];
+            vw_ray(&cam, f64_from(i % CL_W) + 0.5, f64_from(i / CL_W) + 0.5, CL_W, CL_H, &r);
+            var far: f64 = (1.0 - 24.0) / r[1];
+            var want: f64 = cl_share(2.0 + far * r[0], 1.0, 22.0 + far * r[2]);
+            if (vw_near(vw_texel(_cl_img, i, 0) / was, want, 0.03) == 0) { bad = bad + 1; }
+        }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "each pixel of it");
+    assert(n > 10, "and some of them");
+    SrHair_drop(ctx, h);
+    return 0;
+}
+
+var _cl_look = 0 - 1;                                     # the frame whose jitter the camera has; −1: none
+
+# What cam sees, as the frame _cl_look does, into out.
+fn cl_matrix(cam, out) {
+    vw_matrix(cam, 0.1, 500.0, out);
+    if (_cl_look < 0) { return out; }
+    var at: u8[8];
+    sr_jitter(_cl_look, &at);
+    return sr_jittered(out, load32(&at), load32(&at + 4), CL_W, CL_H, out);
+}
+
+# ── what is seen of them ─────────────────────────────────────────────────────────────
+
+# Draws the clouds c over white, with the depth buffer as it is, seen by cam: 0, or how many steps failed.
+fn cl_shot(c, cam): i64 {
+    var ctx = _cl_ctx;
+    var u: u8[192];
+    SrCameraUniforms_default(&u);
+    cl_matrix(cam, &u);
+    var i = 0;
+    while (i < 3) {
+        store32(&u + 128 + i * 4, f32_from(vw_f(cam, i)));
+        i = i + 1;
+    }
+    var white: u8[16];
+    store64(&white, 0x3F8000003F800000);
+    store64(&white + 8, 0x3E8000003F800000);
+    var pd = gpu_pass_desc_new();
+    var zero: f64 = 0.0;
+    gpu_render_pass_end(ctx, _sr_pass_begin(pd, ctx, load64(_cl_hdr), &white, 0, 0, zero));
+    gpu_pass_desc_free(pd);
+    sr_jitter(load64(c + offsetof(SrClouds, frame)), &_cl_jitter);
+    var bad = SrClouds_draw(c, ctx, load64(_cl_hdr), _cl_depth, &u);
+    return bad + gpu_render_target_read(ctx, load64(_cl_hdr), _cl_img, CL_W * CL_H * 8);
+}
+
+# Clears the depth buffer to d.
+fn cl_clear_depth(d: f64) {
+    var pd = gpu_pass_desc_new();
+    var clear: u8[16];
+    memset(&clear, 0, 16);
+    var pass = _sr_pass_begin(pd, _cl_ctx, load64(_cl_hdr), &clear, load64(_cl_depth), 1, d);
+    gpu_render_pass_end(_cl_ctx, pass);
+    gpu_pass_desc_free(pd);
+    return 0;
+}
+
+var _cl_jitter: u8[8];                                    # where in its pixels the last frame looked
+
+# The ray of cam through pixel i as the last frame looked into it, into out (3 f64).
+fn cl_ray(cam, i, out) {
+    var x: f64 = f64_from(i % CL_W) + 0.5 + f32_to(load32(&_cl_jitter));
+    var y: f64 = f64_from(i / CL_W) + 0.5 + f32_to(load32(&_cl_jitter + 4));
+    return vw_ray(cam, x, y, CL_W, CL_H, out);
+}
+
+# How many pixels aren't want(ray's upward part) in all three channels, to within off of it; the first few printed.
+fn cl_wrong(cam, want, off: f64): i64 {
+    var bad = 0;
+    var i = 0;
+    while (i < CL_W * CL_H) {
+        var r: f64[3];
+        cl_ray(cam, i, &r);
+        var w: f64 = 0.0;
+        store64(&w, fncall1(want, &r));
+        var k = 0;
+        var wrong = 0;
+        while (k < 3) {
+            if (vw_near(vw_texel(_cl_img, i, k), w, off * w + 0.0005) == 0) { wrong = 1; }
+            k = k + 1;
+        }
+        if (load16(_cl_img + i * 8 + 6) != 0x3400) { wrong = 1; }
+        if (wrong == 1 && bad < 3) {
+            print("    pixel ", 10);
+            print_num(i % CL_W);
+            print(", ", 2);
+            print_num(i / CL_W);
+            print(" is ", 4);
+            fmt_hex(load64(_cl_img + i * 8));
+            print(", and should be, in 1/10000, ", 29);
+            print_num(f64_to(w * 10000.0));
+            println("");
+        }
+        bad = bad + wrong;
+        i = i + 1;
+    }
+    return bad;
+}
+
+var _cl_mean: f64 = 1.0;                                  # the mean of how much of the layer is cloud
+var _cl_tall: f64 = 0.0;                                  # how much of it lies before the thing behind; 0: all
+
+# The optical depth of a ray r (3 f64).
+fn cl_depth(r): f64 {
+    var tall: f64 = cl_u(offsetof(SrCloudUniforms, top)) - cl_u(offsetof(SrCloudUniforms, base));
+    if (_cl_tall > 0.0) { tall = _cl_tall; }
+    var up: f64 = vw_f(r, 1);
+    return cl_u(offsetof(SrCloudUniforms, extinction)) * tall * _cl_mean / up;
+}
+
+# What is seen of white behind a layer: Beer's law. The bits of an f64.
+fn cl_beer(r): i64 {
+    var t: f64 = ganita_f64_exp_cr(0.0 - cl_depth(r));
+    return load64(&t);
+}
+
+# Their light in an even layer, whose sun and sky are in _cl_u, and white behind it times what is seen of that.
+fn cl_lit(r): i64 {
+    var sx: f64 = cl_u(offsetof(SrCloudUniforms, to_sun));
+    var sy: f64 = cl_u(offsetof(SrCloudUniforms, to_sun) + 4);
+    var sz: f64 = cl_u(offsetof(SrCloudUniforms, to_sun) + 8);
+    var c: f64 = vw_f(r, 0) * sx + vw_f(r, 1) * sy + vw_f(r, 2) * sz;
+    var t: f64 = cl_depth(r);
+    var up: f64 = vw_f(r, 1);
+    var sun: f64 = cl_u(offsetof(SrCloudUniforms, sun));
+    var sky: f64 = cl_u(offsetof(SrCloudUniforms, sky));
+    var all: f64 = t * up / sy;                           # the whole layer's depth on the sun's way
+    var sum: f64 = ganita_f64_exp_cr(0.0 - t);
+    # Of light scattered i times more: half as much of it, half as thick, the lobes half as narrow.
+    var less: f64 = 1.0;
+    var i = 0;
+    while (i < 3) {
+        var p: f64 = 0.7 * cl_lobe(c, 0.8 * less) + 0.3 * cl_lobe(c, 0.0 - 0.3 * less);
+        # Over s from 0 to t: e^(−s) for the way to the eye, and e^(−less (all − s up / sy)) for that from the sun.
+        var k: f64 = 1.0 - less * up / sy;
+        var part: f64 = (1.0 - ganita_f64_exp_cr(0.0 - k * t)) / k;
+        sum = sum + sun * less * p * ganita_f64_exp_cr(0.0 - less * all) * part;
+        less = less * 0.5;
+        i = i + 1;
+    }
+    # The sky: ½ at the base, 1 at the top, s / t of the way up.
+    var gone: f64 = 1.0 - ganita_f64_exp_cr(0.0 - t);
+    sum = sum + sky * (0.5 * gone + 0.5 * (gone - t * (1.0 - gone)) / t);
+    return load64(&sum);
+}
+
+# Henyey and Greenstein's lobe.
+fn cl_lobe(c: f64, g: f64): f64 {
+    var d: f64 = 1.0 + g * g - 2.0 * g * c;
+    return (1.0 - g * g) / (4.0 * PI_ * d * f64_sqrt(d));
+}
+
+# The cover everywhere.
+fn cl_set_even(v): i64 {
+    var px: u8[4];
+    store32(&px, v | 0xFF000000);
+    return SrTexture_write_rect(_cl_even, _cl_ctx, 0, 0, 1, 1, &px, 4);
+}
+
+# Layers without a noise.
+fn cl_layers(c) {
+    var ctx = _cl_ctx;
+    var cam: VwCamera;
+    vw_camera(&cam, 30.0, 2.0, 0.0 - 50.0, 0.7, 0.75, 0.1, 0.5, f64_from(CL_W) / f64_from(CL_H));
+    SrCloudUniforms_default(&_cl_u);
+    cl_set(offsetof(SrCloudUniforms, base), 102.0);
+    cl_set(offsetof(SrCloudUniforms, top), 142.0);
+    cl_set(offsetof(SrCloudUniforms, extinction), 0.02);
+    store32(&_cl_u + offsetof(SrCloudUniforms, shape), SR_CLOUD_SHEET);
+    memset(&_cl_u + offsetof(SrCloudUniforms, sun), 0, 12);
+    memset(&_cl_u + offsetof(SrCloudUniforms, sky), 0, 12);
+    cl_clear_depth(1.0);
+    test_group("cyrius: an even layer takes what Beer's law says");
+    assert_eq(cl_shot(c, &cam), 0, "none yet");
+    _cl_mean = 0.0;
+    assert_eq(cl_wrong(&cam, &cl_beer, 0.0), 0, "nothing is changed");
+    cl_set_even(255);
+    _cl_mean = 1.0;
+    SrClouds_forget(c);
+    assert_eq(SrClouds_update(c, ctx, &_cl_u) + cl_shot(c, &cam), 0, "a sheet over all of the sky");
+    assert_eq(cl_wrong(&cam, &cl_beer, 0.002), 0, "each pixel");
+    cl_set_even(102);
+    _cl_mean = 0.4;
+    SrClouds_forget(c);
+    assert_eq(cl_shot(c, &cam), 0, "over two fifths of it, without a noise");
+    assert_eq(cl_wrong(&cam, &cl_beer, 0.003), 0, "two fifths as thick");
+    store32(&_cl_u + offsetof(SrCloudUniforms, steps), 256);
+    var k = 1;
+    while (k <= SR_CLOUD_ANVIL) {
+        store32(&_cl_u + offsetof(SrCloudUniforms, shape), k);
+        _cl_mean = 0.4 * cl_above(k, 0.0);
+        SrClouds_forget(c);
+        assert_eq(SrClouds_update(c, ctx, &_cl_u) + cl_shot(c, &cam), 0, "a dome, rolls, a wisp and an anvil");
+        assert_eq(cl_wrong(&cam, &cl_beer, 0.003), 0, "by the mean of its profile");
+        k = k + 1;
+    }
+
+    test_group("cyrius: the light of an even layer");
+    store32(&_cl_u + offsetof(SrCloudUniforms, shape), SR_CLOUD_SHEET);
+    cl_set_even(255);
+    _cl_mean = 1.0;
+    cl_sun(0.2, 0.9, 0.5);
+    k = 0;
+    while (k < 3) {
+        cl_set(offsetof(SrCloudUniforms, sky) + k * 4, 0.7);
+        k = k + 1;
+    }
+    SrClouds_forget(c);
+    assert_eq(SrClouds_update(c, ctx, &_cl_u) + cl_shot(c, &cam), 0, "the sky's");
+    assert_eq(cl_wrong(&cam, &cl_lit, 0.004), 0, "each pixel");
+    k = 0;
+    while (k < 3) {
+        cl_set(offsetof(SrCloudUniforms, sun) + k * 4, 20.0);
+        k = k + 1;
+    }
+    SrClouds_forget(c);
+    assert_eq(SrClouds_update(c, ctx, &_cl_u) + cl_shot(c, &cam), 0, "and the sun's");
+    assert_eq(cl_wrong(&cam, &cl_lit, 0.006), 0, "each pixel, scattered once, twice and three times");
+    vw_camera(&cam, 30.0, 2.0, 0.0 - 50.0, 3.4, 0.8, 0.1, 0.5, f64_from(CL_W) / f64_from(CL_H));
+    SrClouds_forget(c);
+    assert_eq(cl_shot(c, &cam), 0, "towards the sun");
+    assert_eq(cl_wrong(&cam, &cl_lit, 0.006), 0, "each pixel");
+
+    test_group("cyrius: clouds end at what stands before them or in them");
+    memset(&_cl_u + offsetof(SrCloudUniforms, sun), 0, 12);
+    memset(&_cl_u + offsetof(SrCloudUniforms, sky), 0, 12);
+    vw_camera(&cam, 0.0, 2.0, 0.0, 0.3, 1.5707963267948966, 0.0, 0.1, f64_from(CL_W) / f64_from(CL_H));
+    SrClouds_update(c, ctx, &_cl_u);
+    k = 0;
+    while (k < 3) {
+        # Straight up: something at 90, 120 and 300 metres, whose depth is far/(far − near) · (1 − near/away).
+        var away: f64 = 90.0;
+        if (k == 1) { away = 120.0; }
+        if (k == 2) { away = 300.0; }
+        cl_clear_depth(500.0 / 499.9 * (1.0 - 0.1 / away));
+        SrClouds_forget(c);
+        var bad = cl_shot(c, &cam);
+        _cl_mean = 1.0;
+        _cl_tall = 0.0;
+        if (k == 0) { _cl_mean = 0.0; }
+        if (k == 1) { _cl_tall = 20.0; }
+        assert_eq(bad + cl_wrong(&cam, &cl_beer, 0.004), 0, "before them, in the middle of them, and behind them");
+        k = k + 1;
+    }
+    _cl_tall = 0.0;
+    cl_clear_depth(1.0);
+    cl_set(offsetof(SrCloudUniforms, reaches), 99.0);
+    SrClouds_forget(c);
+    _cl_mean = 0.0;
+    var none = SrClouds_update(c, ctx, &_cl_u) + cl_shot(c, &cam);
+    assert_eq(none + cl_wrong(&cam, &cl_beer, 0.0), 0, "further away than they are drawn there are none");
+    _cl_mean = 1.0;
+    assert_eq(gs_clean(), 1, "no error");
+    return 0;
+}
+
+# ── the noise ────────────────────────────────────────────────────────────────────────
+
+var _cl_grains: u8[192];                                  # 8 × 8 × 3
+
+# Its value at the place (x, y, z), in periods, 0 to 1: between the middles of its eight neighbours.
+fn cl_grain(x: f64, y: f64, z: f64): f64 {
+    var gx: f64 = x * 8.0 - 0.5;
+    var gz: f64 = z * 8.0 - 0.5;
+    var gy: f64 = y * 3.0 - 0.5;
+    var ix = f64_to(f64_floor(gx));
+    var iz = f64_to(f64_floor(gz));
+    var iy = f64_to(f64_floor(gy));
+    var ax: f64 = gx - f64_from(ix);
+    var az: f64 = gz - f64_from(iz);
+    var ay: f64 = gy - f64_from(iy);
+    var v: f64 = 0.0;
+    var k = 0;
+    while (k < 8) {
+        var w: f64 = 1.0 - ax;
+        if ((k & 1) == 1) { w = ax; }
+        if ((k & 2) == 2) { w = w * az; } else { w = w * (1.0 - az); }
+        if ((k & 4) == 4) { w = w * ay; } else { w = w * (1.0 - ay); }
+        var i = ((ix + (k & 1)) % 8 + 8) % 8;
+        var j = ((iz + ((k >> 1) & 1)) % 8 + 8) % 8;
+        var l = ((iy + (k >> 2)) % 3 + 3) % 3;
+        v = v + w * f64_from(load8(&_cl_grains + l * 64 + j * 8 + i)) / 255.0;
+        k = k + 1;
+    }
+    return v;
+}
+
+# A soft noise of side × side × side bytes that repeats: three times as fine and half as strong on top of itself, its
+# values spread evenly by their rank. From the freelist.
+fn cl_soft(side): i64 {
+    var n = side * side * side;
+    var v = fl_alloc(n * 8);
+    var i = 0;
+    while (i < n) {
+        var sum: f64 = 0.0;
+        var k = 0;
+        while (k < 2) {
+            var cells = 4 + 8 * k;
+            var at: i64[3];
+            var f: f64[3];
+            var a = 0;
+            var rest = i;
+            while (a < 3) {
+                var x: f64 = f64_from(rest % side) * f64_from(cells) / f64_from(side);
+                at[a] = f64_to(x);
+                var s: f64 = x - f64_from(at[a]);
+                f[a] = s * s * (3.0 - 2.0 * s);
+                rest = rest / side;
+                a = a + 1;
+            }
+            var c = 0;
+            while (c < 8) {
+                var w: f64 = 1.0 / f64_from(1 + k);
+                var h = k * 7919;
+                a = 0;
+                while (a < 3) {
+                    var bit = (c >> a) & 1;
+                    if (bit == 1) { w = w * f[a]; } else { w = w * (1.0 - f[a]); }
+                    h = h * 31 + (at[a] + bit) % cells;
+                    a = a + 1;
+                }
+                h = (h * 1103515245 + 12345) & 0x7FFFFFFF;
+                h = (h ^ (h >> 11)) * 2654435 & 0x7FFFFFFF;
+                sum = sum + w * f64_from((h >> 8) % 1000) / 1000.0;
+                c = c + 1;
+            }
+            k = k + 1;
+        }
+        store64(v + i * 8, f64_to(sum * 1000000.0) * n + i);
+        i = i + 1;
+    }
+    _sr_sort_i64(v, n);
+    var out = fl_alloc(n);
+    i = 0;
+    while (i < n) {
+        store8(out + load64(v + i * 8) % n, i * 256 / n);
+        i = i + 1;
+    }
+    fl_free(v);
+    return out;
+}
+
+# A thin layer seen from right below, so that each ray has one place in it.
+fn cl_noise(c) {
+    var ctx = _cl_ctx;
+    test_group("cyrius: a noise makes the cloud there by badal's formula");
+    var cam: VwCamera;
+    vw_camera(&cam, 7.0, 0.0, 3.0, 0.4, 1.5707963267948966, 0.0, 0.1, f64_from(CL_W) / f64_from(CL_H));
+    SrCloudUniforms_default(&_cl_u);
+    cl_set(offsetof(SrCloudUniforms, metres), 24.0);
+    store32(&_cl_u + offsetof(SrCloudUniforms, shape), SR_CLOUD_SHEET);
+    memset(&_cl_u + offsetof(SrCloudUniforms, sun), 0, 12);
+    memset(&_cl_u + offsetof(SrCloudUniforms, sky), 0, 12);
+    cl_clear_depth(1.0);
+    var t = 0;
+    var mixed = 0;
+    while (t < 8) {
+        var level = 30 + 40 * t;
+        if (t == 6) { level = 9; }                          # so little, and so much, that the edge is narrower
+        if (t == 7) { level = 248; }
+        var cover: f64 = f64_from(level) / 255.0;
+        cl_set_even(level);
+        var y: f64 = 100.0 + f64_from(t) * 5.3;
+        cl_set(offsetof(SrCloudUniforms, base), y - 0.05);
+        cl_set(offsetof(SrCloudUniforms, top), y + 0.05);
+        cl_set(offsetof(SrCloudUniforms, extinction), 20.0);
+        cl_set(offsetof(SrCloudUniforms, drift), f64_from(t) * 3.1);
+        cl_set(offsetof(SrCloudUniforms, drift) + 4, f64_from(t) * 1.7);
+        SrClouds_forget(c);
+        assert_eq(SrClouds_update(c, ctx, &_cl_u) + cl_shot(c, &cam), 0, "one of eight covers, heights and winds");
+        var edge: f64 = 0.125;
+        if (2.0 * cover < edge) { edge = 2.0 * cover; }
+        if (2.0 * (1.0 - cover) < edge) { edge = 2.0 * (1.0 - cover); }
+        var bad = 0;
+        var i = 0;
+        while (i < CL_W * CL_H) {
+            var r: f64[3];
+            cl_ray(&cam, i, &r);
+            var far: f64 = y / r[1];
+            var x: f64 = (7.0 + far * r[0] - f64_from(t) * 3.1) / 24.0;
+            var z: f64 = (3.0 + far * r[2] - f64_from(t) * 1.7) / 24.0;
+            var n: f64 = cl_grain(x, y / 24.0, z);
+            # How far off the card's mixing in steps of 1/256 may be, turned into cloud.
+            var m: f64 = 0.5 + (n - (1.0 - cover)) / edge;
+            var low: f64 = cl_held(m - 0.02 / edge);
+            var high: f64 = cl_held(m + 0.02 / edge);
+            var v: f64 = vw_texel(_cl_img, i, 0);
+            var a: f64 = ganita_f64_exp_cr(0.0 - 2.0 / r[1] * high);
+            var b: f64 = ganita_f64_exp_cr(0.0 - 2.0 / r[1] * low);
+            if ((v >= a - 0.002 && v <= b + 0.002) == false) { bad = bad + 1; }
+            if (m > 0.1 && m < 0.9) { mixed = mixed + 1; }
+            i = i + 1;
+        }
+        assert_eq(bad, 0, "each pixel");
+        t = t + 1;
+    }
+    assert(mixed > 5000, "many of them at a cloud's edge");
+    # Grains of a centimetre, a hundred metres away: a pixel has hundreds of them, and looks at one. The mean of what is
+    # seen is that of the formula over the noise, not what the mean of the cloud lets through.
+    cl_set(offsetof(SrCloudUniforms, metres), 0.1);
+    cl_set_even(102);
+    SrClouds_forget(c);
+    assert_eq(SrClouds_update(c, ctx, &_cl_u) + cl_shot(c, &cam), 0, "grains that are much smaller than a pixel");
+    var seen: f64 = 0.0;
+    var should: f64 = 0.0;
+    var j = 0;
+    while (j < CL_W * CL_H) {
+        var up: f64[3];
+        cl_ray(&cam, j, &up);
+        seen = seen + vw_texel(_cl_img, j, 0) / f64_from(CL_W * CL_H);
+        var n: f64 = f64_from(j);
+        var some: f64 = 0.0;                                # the layer is as thick as the noise's period
+        var step = 0;
+        while (step < 24) {
+            var g: f64 = cl_grain(n * 0.8191725134, (f64_from(step) + 0.5) / 24.0, n * 0.6710436067);
+            some = some + cl_held(0.5 + (g - 0.6) / 0.125) / 24.0;
+            step = step + 1;
+        }
+        should = should + ganita_f64_exp_cr(0.0 - 2.0 / up[1] * some) / f64_from(CL_W * CL_H);
+        j = j + 1;
+    }
+    print("    grains smaller than a pixel: seen ", 38);
+    print_num(f64_to(seen * 10000.0));
+    print(", and should be ", 16);
+    print_num(f64_to(should * 10000.0));
+    println(" parts of 10000");
+    assert(vw_near(seen, should, 0.012) == 1, "their mean");
+    _cl_mean = 1.0;
+    assert_eq(gs_clean(), 1, "no error");
+    return 0;
+}
+
+# m held to 0 … 1.
+fn cl_held(m: f64): f64 {
+    if (m < 0.0) { return 0.0; }
+    if (m > 1.0) { return 1.0; }
+    return m;
+}
+
+# ── over several frames ──────────────────────────────────────────────────────────────
+
+# The root of the mean square of how far the picture is from the n-channel sums at ref.
+fn cl_error(ref): f64 {
+    var sum: f64 = 0.0;
+    var i = 0;
+    while (i < CL_W * CL_H * 4) {
+        if (i % 4 != 3) {
+            var d: f64 = f32_to(f16_to(load16(_cl_img + i * 2))) - vw_f(ref, i);
+            sum = sum + d * d;
+        }
+        i = i + 1;
+    }
+    return f64_sqrt(sum / f64_from(CL_W * CL_H * 3));
+}
+
+# The camera and the wind of frame f.
+fn cl_moment(f, cam) {
+    var aspect: f64 = f64_from(CL_W) / f64_from(CL_H);
+    vw_camera(cam, f64_from(f) * 0.5, 2.0, 0.0, 0.3 + f64_from(f) * 0.004, 0.45, 0.0, 0.5, aspect);
+    cl_set(offsetof(SrCloudUniforms, drift), f64_from(f) * 4.0);
+    return cl_set(offsetof(SrCloudUniforms, drift) + 4, f64_from(f) * 2.5);
+}
+
+# The mean of 32 frames of c seen by cam, each begun anew, into ref (a picture's numbers, f64): 0, or how many steps
+# failed.
+fn cl_many(c, cam, ref): i64 {
+    memset(ref, 0, CL_W * CL_H * 4 * 8);
+    var bad = 0;
+    var k = 0;
+    while (k < 32) {
+        SrClouds_forget(c);
+        bad = bad + cl_shot(c, cam);
+        var i = 0;
+        while (i < CL_W * CL_H * 4) {
+            vw_set(ref, i, vw_f(ref, i) + f32_to(f16_to(load16(_cl_img + i * 2))) / 32.0);
+            i = i + 1;
+        }
+        k = k + 1;
+    }
+    return bad;
+}
+
+# A sky of clouds while the wind blows and the camera turns, as c works it out in 24 steps: against the mean of 32
+# frames without a wind, each begun anew with 128 steps, so that what is left is what the movement does.
+fn cl_frames(c) {
+    var ctx = _cl_ctx;
+    SrCloudUniforms_default(&_cl_u);
+    cl_set(offsetof(SrCloudUniforms, extinction), 0.01);
+    cl_set(offsetof(SrCloudUniforms, base), 600.0);
+    cl_set(offsetof(SrCloudUniforms, top), 1100.0);
+    cl_set(offsetof(SrCloudUniforms, metres), 900.0);
+    cl_set(0, 0.0 - 800.0);
+    cl_set(4, 0.0 - 1500.0);
+    cl_set(8, 700.0);
+    cl_set(12, 700.0);
+    cl_sun(0.5, 0.6, 0.4);
+    var k = 0;
+    while (k < 3) {
+        cl_set(offsetof(SrCloudUniforms, sun) + k * 4, 6.0);
+        k = k + 1;
+    }
+    var cam: VwCamera;
+    var ref = fl_alloc(CL_W * CL_H * 4 * 8);
+    cl_moment(23, &cam);
+    store32(&_cl_u + offsetof(SrCloudUniforms, steps), 128);
+    var bad = SrClouds_update(c, ctx, &_cl_u) + cl_many(c, &cam, ref);
+    assert_eq(bad, 0, "the mean of many");
+    store32(&_cl_u + offsetof(SrCloudUniforms, steps), 24);
+    bad = SrClouds_update(c, ctx, &_cl_u);
+    var one: f64 = 0.0;
+    k = 0;
+    while (k < 8) {
+        SrClouds_forget(c);
+        bad = bad + cl_shot(c, &cam);
+        var e: f64 = cl_error(ref);
+        one = one + e / 8.0;
+        k = k + 1;
+    }
+    store32(&_cl_u + offsetof(SrCloudUniforms, steps), 6);
+    var same = fl_alloc(CL_W * CL_H * 4 * 8);               # so few steps have a mean of their own
+    bad = bad + SrClouds_update(c, ctx, &_cl_u) + cl_many(c, &cam, same);
+    SrClouds_forget(c);
+    bad = bad + cl_shot(c, &cam);
+    var few: f64 = cl_error(same);
+    k = 0;
+    while (k < 40) {
+        bad = bad + cl_shot(c, &cam);
+        k = k + 1;
+    }
+    var still: f64 = cl_error(same);
+    fl_free(same);
+    print("    standing still, 6 steps: one frame: ", 40);
+    print_num(f64_to(few * 1000.0));
+    print(", many: ", 8);
+    print_num(f64_to(still * 1000.0));
+    println(" parts of 1000 off on the average");
+    assert(still < few * 0.4, "each frame looks elsewhere along its rays, and many come near to what it should be");
+    store32(&_cl_u + offsetof(SrCloudUniforms, steps), 24);
+    SrClouds_forget(c);
+    k = 0;
+    while (k < 24) {
+        cl_moment(k, &cam);
+        bad = bad + SrClouds_update(c, ctx, &_cl_u) + cl_shot(c, &cam);
+        k = k + 1;
+    }
+    var all: f64 = cl_error(ref);
+    assert_eq(bad, 0, "24 frames");
+    print("    one frame: ", 15);
+    print_num(f64_to(one * 1000.0));
+    print(", the last of 24: ", 18);
+    print_num(f64_to(all * 1000.0));
+    println(" parts of 1000 off on the average");
+    assert(all < one * 0.75, "nearer by a quarter and more than one frame is");
+    fl_free(ref);
+    assert_eq(gs_clean(), 1, "no error");
+    return 0;
+}
+
+# An even sheet behind what stands in _cl_scene, as c draws it after `frames` frames, in each of which the wind moves it
+# by `wind` metres; with the jitter of temporal anti-aliasing where `looks` is 1. How many pixels are more than off from
+# what Beer's law says for the way to what each has: as far as the sheet goes, or to the plane z = −wall; and how many
+# pixels have a thing, into said.
+fn cl_through(c, cam, frames, wind: f64, looks, wall: f64, off: f64, said): i64 {
+    var ctx = _cl_ctx;
+    var d: u8[32];
+    memcpy(&d, &WK_DRAWS, 32);
+    store64(&d, _cl_scene);
+    var clear: u8[16];
+    memset(&clear, 0, 16);
+    var pp: SrModelPassParams;
+    pp.color_view = load64(_cl_hdr);
+    pp.depth = _cl_depth;
+    pp.shadow_bind_group = WK_SHADOW_GROUP;
+    pp.ibl_bind_group = _cl_ambient;
+    pp.clear_color = &clear;
+    pp.load_depth = 0;
+    SrClouds_forget(c);
+    var bad = 0;
+    var f = 0;
+    while (f < frames) {
+        if (looks == 1) { _cl_look = f; }
+        cl_set(offsetof(SrCloudUniforms, drift), f64_from(f) * wind);
+        bad = bad + cl_camera(cam, 0.0) + SrModelPipeline_draw(WK_MODEL, ctx, &pp, &d, 1);
+        bad = bad + SrClouds_update(c, ctx, &_cl_u) + cl_shot(c, cam);
+        f = f + 1;
+    }
+    _cl_look = 0 - 1;
+    assert_eq(bad, 0, "drawn");
+    var z = fl_alloc(CL_W * CL_H * 4);
+    gpu_render_target_read(ctx, load64(_cl_depth), z, CL_W * CL_H * 4);
+    var sigma: f64 = cl_u(offsetof(SrCloudUniforms, extinction));
+    var low: f64 = cl_u(offsetof(SrCloudUniforms, base)) - vw_f(cam, 1);
+    var high: f64 = cl_u(offsetof(SrCloudUniforms, top)) - vw_f(cam, 1);
+    var things = 0;
+    var wrong = 0;
+    var i = 0;
+    while (i < CL_W * CL_H) {
+        var r: f64[3];
+        vw_ray(cam, f64_from(i % CL_W) + 0.5, f64_from(i / CL_W) + 0.5, CL_W, CL_H, &r);
+        var end: f64 = high / r[1];
+        if (load32(z + i * 4) != 0x3F800000) {
+            things = things + 1;
+            var to_it: f64 = 0.0 - wall / r[2];
+            if (to_it < end) { end = to_it; }
+        }
+        var long: f64 = end - low / r[1];
+        if (long < 0.0) { long = 0.0; }
+        var want: f64 = ganita_f64_exp_cr(0.0 - sigma * long);
+        if (vw_near(vw_texel(_cl_img, i, 0), want, off) == 0) {
+            if (wrong < 3) {
+                print("    pixel ", 10);
+                print_num(i % CL_W);
+                print(", ", 2);
+                print_num(i / CL_W);
+                print(" lets through, in 1/10000, ", 27);
+                print_num(f64_to(vw_texel(_cl_img, i, 0) * 10000.0));
+                print(", and should ", 13);
+                print_num(f64_to(want * 10000.0));
+                println("");
+            }
+            wrong = wrong + 1;
+        }
+        i = i + 1;
+    }
+    fl_free(z);
+    store64(said, things);
+    return wrong;
+}
+
+var _cl_scene = 0;                        # an SrMesh
+
+# A row of `count` bars, each `broad` wide and one every `each` metres, 6 metres away.
+fn cl_row(count, each: f64, broad: f64): i64 {
+    wk_begin(48);
+    var i = 0;
+    while (i < count) {
+        var x: f64 = (f64_from(i) - f64_from(count) * 0.5) * each;
+        wk_box(x, 0.0, 0.0 - 6.1, x + broad, 30.0, 0.0 - 6.0);
+        i = i + 1;
+    }
+    _cl_scene = wk_mesh();
+    return _cl_scene;
+}
+
+# Edges before a sky of whole and coarser pixels: what stands before it stays what it was, and the sky beside it is the
+# sky, in the first frame and after many, while the wind blows and the camera looks elsewhere in its pixels.
+fn cl_edges(whole, half, quarter) {
+    test_group("cyrius: things before a sky, with fewer pixels and over many frames");
+    var cam: VwCamera;
+    SrCloudUniforms_default(&_cl_u);
+    store32(&_cl_u + offsetof(SrCloudUniforms, shape), SR_CLOUD_SHEET);
+    cl_set(offsetof(SrCloudUniforms, extinction), 0.0006);
+    memset(&_cl_u + offsetof(SrCloudUniforms, sun), 0, 12);
+    memset(&_cl_u + offsetof(SrCloudUniforms, sky), 0, 12);
+    vw_camera(&cam, 0.0, 2.0, 0.0, 0.0, 0.9, 0.0, 0.3, f64_from(CL_W) / f64_from(CL_H));
+    cl_row(9, 1.3, 0.37);
+    var things = 0;
+    assert_eq(cl_through(quarter, &cam, 1, 0.0, 0, 6.0, 0.01, &things), 0, "bars, one pixel of 16, one frame");
+    assert(things > 3000 && things < CL_W * CL_H - 3000, "bars and sky");
+    assert_eq(cl_through(whole, &cam, 40, 0.6, 0, 6.0, 0.01, &things), 0, "every pixel, 40 frames in the wind");
+    assert_eq(cl_through(half, &cam, 40, 0.6, 1, 6.0, 0.015, &things), 0, "one of 4, and jittered");
+    assert_eq(cl_through(quarter, &cam, 40, 0.6, 0, 6.0, 0.01, &things), 0, "one of 16");
+    assert_eq(cl_through(quarter, &cam, 40, 0.0, 1, 6.0, 0.015, &things), 0, "no wind, jittered");
+    SrMesh_drop(_cl_ctx, _cl_scene);
+    cl_row(90, 0.13, 0.1);
+    assert_eq(cl_through(quarter, &cam, 1, 0.0, 0, 6.0, 0.01, &things), 0, "gaps of a pixel between bars");
+    print("    gaps in ", 12);
+    print_num(CL_W * CL_H - things);
+    print(" of ", 4);
+    print_num(CL_W * CL_H);
+    println(" pixels");
+    assert(things > CL_W * CL_H / 2 && things < CL_W * CL_H - 900, "and there are many");
+    assert_eq(cl_through(half, &cam, 20, 0.6, 1, 6.0, 0.015, &things), 0, "over many frames");
+    SrMesh_drop(_cl_ctx, _cl_scene);
+    # A tower that the clouds are all around of: what is before it is cloud, and behind it much more.
+    wk_begin(48);
+    wk_box(0.0 - 20.0, 0.0, 0.0 - 70.0, 20.0, 400.0, 0.0 - 60.0);
+    _cl_scene = wk_mesh();
+    cl_set(offsetof(SrCloudUniforms, base), 10.0);
+    cl_set(offsetof(SrCloudUniforms, top), 410.0);
+    cl_set(offsetof(SrCloudUniforms, extinction), 0.005);
+    assert_eq(cl_through(quarter, &cam, 1, 0.0, 0, 60.0, 0.03, &things), 0, "a tower in the clouds, one pixel of 16");
+    assert(things > 3000 && things < CL_W * CL_H - 3000, "it and sky");
+    assert_eq(cl_through(quarter, &cam, 30, 0.3, 0, 60.0, 0.03, &things), 0, "30 frames in the wind");
+    assert_eq(cl_through(whole, &cam, 30, 0.3, 1, 60.0, 0.03, &things), 0, "every pixel, jittered");
+    SrMesh_drop(_cl_ctx, _cl_scene);
+    # Posts there that are a pixel or two broad: none of the pixels around them goes as far as they do.
+    wk_begin(48);
+    var post = 0;
+    while (post < 12) {
+        var x: f64 = f64_from(post) * 6.0 - 33.0;
+        wk_box(x, 0.0, 0.0 - 60.5, x + 0.6, 400.0, 0.0 - 60.0);
+        post = post + 1;
+    }
+    _cl_scene = wk_mesh();
+    assert_eq(cl_through(quarter, &cam, 1, 0.0, 0, 60.0, 0.12, &things), 0, "posts in the clouds, one pixel of 16");
+    assert(things > 800, "each of their pixels near to what it should be");
+    assert_eq(cl_through(half, &cam, 30, 0.3, 0, 60.0, 0.12, &things), 0, "one of 4, 30 frames in the wind");
+    SrMesh_drop(_cl_ctx, _cl_scene);
+    cl_clear_depth(1.0);
+    assert_eq(gs_clean(), 1, "no error");
+    return 0;
+}
+
+# A picture whose sides 4 doesn't divide, after 60 frames that are all the same: nothing has crept along, and nothing
+# has got darker.
+fn cl_odd() {
+    var ctx = _cl_ctx;
+    test_group("cyrius: 161 x 121 pixels, one of 16, sixty times over");
+    var hdr = _cl_hdr;
+    var depth = _cl_depth;
+    CL_W = 161;
+    CL_H = 121;
+    _cl_hdr = SrHdrFramebuffer_new(ctx, CL_W, CL_H);
+    _cl_depth = SrDepthBuffer_new(ctx, CL_W, CL_H);
+    cl_clear_depth(1.0);
+    var t, c = SrClouds_new(ctx, _cl_even, 0, CL_W, CL_H, 4, MABDA_TEXFMT_RGBA16F);
+    var cam: VwCamera;
+    vw_camera(&cam, 0.0, 2.0, 0.0, 0.0, 0.75, 0.3, 0.5, f64_from(CL_W) / f64_from(CL_H));
+    SrCloudUniforms_default(&_cl_u);
+    store32(&_cl_u + offsetof(SrCloudUniforms, shape), SR_CLOUD_SHEET);
+    cl_set(offsetof(SrCloudUniforms, extinction), 0.0004);
+    memset(&_cl_u + offsetof(SrCloudUniforms, sun), 0, 12);
+    memset(&_cl_u + offsetof(SrCloudUniforms, sky), 0, 12);
+    var bad = SrClouds_update(c, ctx, &_cl_u);
+    var k = 0;
+    while (k < 60) {
+        bad = bad + cl_shot(c, &cam);
+        k = k + 1;
+    }
+    assert_eq(bad, 0, "drawn");
+    var worst: f64 = 0.0;
+    var mean: f64 = 0.0;
+    var i = 0;
+    while (i < CL_W * CL_H) {
+        var r: f64[3];
+        vw_ray(&cam, f64_from(i % CL_W) + 0.5, f64_from(i / CL_W) + 0.5, CL_W, CL_H, &r);
+        var want: f64 = ganita_f64_exp_cr(0.0 - 0.4 / r[1]);
+        var is_it: f64 = vw_texel(_cl_img, i, 0);
+        var d: f64 = is_it - want;
+        mean = mean + d / f64_from(CL_W * CL_H);
+        if (d < 0.0) { d = 0.0 - d; }
+        if (d > worst) { worst = d; }
+        i = i + 1;
+    }
+    print("    at most ", 12);
+    print_num(f64_to(worst * 10000.0));
+    print(" parts of 10000 off, and the mean by ", 37);
+    print_num(f64_to(mean * 10000.0));
+    println("");
+    assert(worst < 0.006, "each pixel, the last column and row among them");
+    assert(mean < 0.0012 && mean > 0.0 - 0.0012, "and as bright as at first");
+    SrClouds_drop(ctx, c);
+    SrHdrFramebuffer_drop(ctx, _cl_hdr);
+    SrDepthBuffer_drop(ctx, _cl_depth);
+    _cl_hdr = hdr;
+    _cl_depth = depth;
+    CL_W = 160;
+    CL_H = 120;
+    assert_eq(gs_clean(), 1, "no error");
+    return 0;
+}
+
+# A dense sheet towards the horizon: it fades from half as far away as clouds are drawn to the whole of that, and there
+# is no hard line.
+fn cl_horizon(c) {
+    var ctx = _cl_ctx;
+    test_group("cyrius: clouds fade where they end");
+    var cam: VwCamera;
+    vw_camera(&cam, 0.0, 2.0, 0.0, 0.0, 0.1, 0.0, 0.08, f64_from(CL_W) / f64_from(CL_H));
+    SrCloudUniforms_default(&_cl_u);
+    store32(&_cl_u + offsetof(SrCloudUniforms, shape), SR_CLOUD_SHEET);
+    cl_set(offsetof(SrCloudUniforms, extinction), 0.5);
+    cl_set(offsetof(SrCloudUniforms, base), 102.0);
+    cl_set(offsetof(SrCloudUniforms, top), 202.0);
+    cl_set(offsetof(SrCloudUniforms, reaches), 2000.0);
+    memset(&_cl_u + offsetof(SrCloudUniforms, sun), 0, 12);
+    memset(&_cl_u + offsetof(SrCloudUniforms, sky), 0, 12);
+    SrClouds_forget(c);
+    assert_eq(SrClouds_update(c, ctx, &_cl_u) + cl_shot(c, &cam), 0, "drawn");
+    var bad = 0;
+    var half = 0;
+    var i = 0;
+    while (i < CL_W * CL_H) {
+        var r: f64[3];
+        cl_ray(&cam, i, &r);
+        # The cloud is dense, so all of it is where the first of its 32 steps looks.
+        var from: f64 = 2000.0;
+        var to: f64 = 2000.0;
+        if (r[1] > 0.05) {
+            from = 100.0 / r[1];
+            to = 200.0 / r[1];
+            if (to > 2000.0) { to = 2000.0; }
+            to = from + (to - from) / 32.0;
+        }
+        var v: f64 = vw_texel(_cl_img, i, 0);
+        if ((v >= cl_fades(from / 2000.0) - 0.002 && v <= cl_fades(to / 2000.0) + 0.002) == false) { bad = bad + 1; }
+        if (v > 0.1 && v < 0.9) { half = half + 1; }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "each pixel");
+    assert(half > 20 * CL_W, "over many rows");
+    assert_eq(gs_clean(), 1, "no error");
+    return 0;
+}
+
+# The share of the sky that is seen past a dense cloud at the share x of how far they are drawn.
+fn cl_fades(x: f64): f64 {
+    var s: f64 = cl_held(2.0 * x - 1.0);
+    return s * s * (3.0 - 2.0 * s);
+}
+
+# The mean of what c lets through between the upward parts low and high of a ray, seen by cam over n frames.
+fn cl_band(c, cam, n, low: f64, high: f64): f64 {
+    var sum: f64 = 0.0;
+    var count = 0;
+    var k = 0;
+    while (k < n) {
+        SrClouds_forget(c);
+        cl_shot(c, cam);
+        var i = 0;
+        while (i < CL_W * CL_H) {
+            var r: f64[3];
+            cl_ray(cam, i, &r);
+            if (r[1] >= low && r[1] < high) {
+                sum = sum + vw_texel(_cl_img, i, 0);
+                count = count + 1;
+            }
+            i = i + 1;
+        }
+        k = k + 1;
+    }
+    return sum / f64_from(count);
+}
+
+# Broken clouds 24 km away, where a pixel is as broad as seven grains of the noise: as many gaps as one sees there
+# through a telescope.
+fn cl_far(c) {
+    var ctx = _cl_ctx;
+    test_group("cyrius: far clouds keep their gaps");
+    SrCloudUniforms_default(&_cl_u);
+    store32(&_cl_u + offsetof(SrCloudUniforms, shape), SR_CLOUD_ROLLS);
+    cl_set(offsetof(SrCloudUniforms, extinction), 0.039);
+    cl_set(offsetof(SrCloudUniforms, base), 3000.0);
+    cl_set(offsetof(SrCloudUniforms, top), 3300.0);
+    cl_set(offsetof(SrCloudUniforms, metres), 900.0);
+    cl_set(offsetof(SrCloudUniforms, reaches), 200000.0);
+    store32(&_cl_u + offsetof(SrCloudUniforms, steps), 96);
+    memset(&_cl_u + offsetof(SrCloudUniforms, sun), 0, 12);
+    memset(&_cl_u + offsetof(SrCloudUniforms, sky), 0, 12);
+    cl_set_even(20);
+    var aspect: f64 = f64_from(CL_W) / f64_from(CL_H);
+    var cam: VwCamera;
+    vw_camera(&cam, 0.0, 2.0, 0.0, 0.0, 0.13, 0.0, 0.5, aspect);
+    assert_eq(SrClouds_update(c, ctx, &_cl_u), 0, "clouds over a twelfth of the sky, and many behind one another");
+    var wide: f64 = cl_band(c, &cam, 6, 0.118, 0.142);
+    var near: f64 = 0.0;
+    var k = 0;
+    while (k < 10) {
+        vw_camera(&cam, 0.0, 2.0, 0.0, f64_from(k) * 0.11 - 0.5, 0.13, 0.0, 0.02, aspect);
+        near = near + cl_band(c, &cam, 1, 0.118, 0.142) * 0.1;
+        k = k + 1;
+    }
+    cl_set_even(255);
+    print("    of the sky is seen with the eye ", 36);
+    print_num(f64_to(wide * 1000.0));
+    print(", with a telescope ", 19);
+    print_num(f64_to(near * 1000.0));
+    println(" parts of 1000");
+    assert(near > 0.05 && near < 0.7, "clouds with gaps");
+    assert(vw_near(wide, near, 0.05) == 1, "the same");
+    assert_eq(gs_clean(), 1, "no error");
+    return 0;
+}
+
+# A camera that turns at once: what comes into the picture has no frame before, and is what a first frame has there.
+fn cl_turn(c) {
+    var ctx = _cl_ctx;
+    test_group("cyrius: what a turning camera brings into the picture begins anew");
+    SrCloudUniforms_default(&_cl_u);
+    cl_set(offsetof(SrCloudUniforms, extinction), 0.01);
+    cl_set(8, 700.0);
+    cl_set(12, 700.0);
+    var aspect: f64 = f64_from(CL_W) / f64_from(CL_H);
+    var old: VwCamera;
+    var cam: VwCamera;
+    vw_camera(&old, 0.0, 2.0, 0.0, 0.0, 0.6, 0.0, 0.5, aspect);
+    vw_camera(&cam, 0.0, 2.0, 0.0, 0.5, 0.8, 0.0, 0.5, aspect);
+    var bad = SrClouds_update(c, ctx, &_cl_u);
+    SrClouds_forget(c);
+    store64(c + offsetof(SrClouds, frame), 0);
+    var k = 0;
+    while (k < 8) {
+        bad = bad + cl_shot(c, &old);
+        k = k + 1;
+    }
+    bad = bad + cl_shot(c, &cam);
+    var turned = fl_alloc(CL_W * CL_H * 8);
+    memcpy(turned, _cl_img, CL_W * CL_H * 8);
+    SrClouds_forget(c);
+    store64(c + offsetof(SrClouds, frame), 8);
+    bad = bad + cl_shot(c, &cam);
+    assert_eq(bad, 0, "drawn");
+    var m: u8[64];
+    vw_matrix(&old, 0.1, 500.0, &m);
+    var fresh = 0;
+    var wrong = 0;
+    var kept = 0;
+    var i = 0;
+    while (i < CL_W * CL_H) {
+        var r: f64[3];
+        cl_ray(&cam, i, &r);
+        var p: f64[4];
+        var row = 0;
+        while (row < 4) {
+            p[row] = r[0] * f32_to(load32(&m + row * 4)) + r[1] * f32_to(load32(&m + 16 + row * 4)) +
+            r[2] * f32_to(load32(&m + 32 + row * 4));
+            row = row + 1;
+        }
+        var far: f64 = 1.05 * p[3];
+        var new = p[3] <= 0.0 || p[0] > far || p[0] < 0.0 - far || p[1] > far || p[1] < 0.0 - far;
+        var same = load64(turned + i * 8) == load64(_cl_img + i * 8);
+        if (new == 1) {
+            fresh = fresh + 1;
+            if (same == 0) { wrong = wrong + 1; }
+        } elif (same == 0) {
+            kept = kept + 1;
+        }
+        i = i + 1;
+    }
+    fl_free(turned);
+    assert(fresh > 3000, "much of it is new");
+    assert_eq(wrong, 0, "and as in a first frame");
+    assert(kept > 3000, "and in the rest the frames before count");
+    assert_eq(gs_clean(), 1, "no error");
+    return 0;
+}
+
+# What the caller takes off the drift when it gets large: two turns of a map that the noise repeats in as well.
+fn cl_wind(c) {
+    var ctx = _cl_ctx;
+    test_group("cyrius: the wind's metres begin anew");
+    SrCloudUniforms_default(&_cl_u);
+    cl_set(offsetof(SrCloudUniforms, extinction), 0.01);
+    cl_set(offsetof(SrCloudUniforms, base), 600.0);
+    cl_set(offsetof(SrCloudUniforms, top), 1100.0);
+    cl_set(offsetof(SrCloudUniforms, metres), 700.0);
+    cl_set(8, 700.0);
+    cl_set(12, 350.0);
+    var cam: VwCamera;
+    vw_camera(&cam, 0.0, 2.0, 0.0, 0.3, 0.45, 0.0, 0.5, f64_from(CL_W) / f64_from(CL_H));
+    var ref = fl_alloc(CL_W * CL_H * 4 * 8);
+    var off: f64 = 0.0;
+    var run = 0;
+    while (run < 2) {
+        store64(c + offsetof(SrClouds, frame), 0);
+        SrClouds_forget(c);
+        var bad = 0;
+        var k = 0;
+        while (k < 24) {
+            var x: f64 = 6950.0 + f64_from(k) * 4.0;
+            var z: f64 = 3470.0 + f64_from(k) * 2.5;
+            if (run == 1 && k >= 22) {
+                x = x - 7000.0;
+                z = z - 3500.0;
+            }
+            cl_set(offsetof(SrCloudUniforms, drift), x);
+            cl_set(offsetof(SrCloudUniforms, drift) + 4, z);
+            bad = bad + SrClouds_update(c, ctx, &_cl_u) + cl_shot(c, &cam);
+            k = k + 1;
+        }
+        assert_eq(bad, 0, "24 frames");
+        if (run == 0) {
+            var i = 0;
+            while (i < CL_W * CL_H * 4) {
+                vw_set(ref, i, f32_to(f16_to(load16(_cl_img + i * 2))));
+                i = i + 1;
+            }
+        }
+        off = cl_error(ref);
+        run = run + 1;
+    }
+    fl_free(ref);
+    print("    off by ", 11);
+    print_num(f64_to(off * 10000.0));
+    println(" parts of 10000 on the average");
+    assert(off < 0.004, "the same clouds, and the frames before are kept");
+    return 0;
+}
+
+# Sizes and refusals.
+fn cl_rest(c, noise) {
+    var ctx = _cl_ctx;
+    test_group("cyrius: sizes and refusals");
+    assert_eq(SrClouds_resize(c, ctx, 9000, 9), SR_ERR_TEXTURE, "too large");
+    gpu_error_clear();
+    assert_eq(SrClouds_resize(c, ctx, 31, 17), 0, "another size");
+    assert(load64(c + offsetof(SrClouds, width)) == 31 && load64(c + offsetof(SrClouds, known)) == 0, "begun anew");
+    var t, x = SrClouds_new(ctx, _cl_cover, noise, 16, 16, 3, MABDA_TEXFMT_RGBA16F);
+    assert(is_err_result(t) == 1 && x == SR_ERR_PIPELINE, "a third as fine: Err(Pipeline)");
+    t, x = SrClouds_new(ctx, 0, noise, 16, 16, 1, MABDA_TEXFMT_RGBA16F);
+    assert(is_err_result(t) == 1 && x == SR_ERR_PIPELINE, "no map: Err(Pipeline)");
+    t, x = SrCloudNoise_new(ctx, &_cl_grains, 8, 257);
+    assert(is_err_result(t) == 1 && x == SR_ERR_TEXTURE, "257 slices: Err(Texture)");
+    var flat: u8[192];
+    SrCameraUniforms_default(&flat);
+    assert_eq(SrClouds_draw(c, ctx, load64(_cl_hdr), _cl_depth, &flat), SR_ERR_OTHER, "a camera without perspective");
+    assert_eq(SrClouds_drop(ctx, 0) + SrCloudNoise_drop(ctx, 0), 0, "nothing to drop");
+    assert_eq(gs_clean(), 1, "no error");
+    return 0;
+}
+
+# The launcher's entry. Exit code: failed assertions, or 77 without an adapter.
+fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
+    wgpu_ffi_init_table(fn_table_ptr);
+    if (preinit_ptr == 0) {
+        println("gpu_clouds: no adapter");
+        return 77;
+    }
+    var rt, ctx = gpu_context_from_preinit(preinit_ptr);
+    if (ctx == 0) {
+        println("gpu_clouds: no context");
+        return 77;
+    }
+    _cl_ctx = ctx;
+    gpu_error_clear();
+    test_group("cyrius: clouds");
+    assert_eq(wk_make(ctx, 64, 48), 1, "the models' and the hair's pipelines");
+    _cl_hdr = SrHdrFramebuffer_new(ctx, CL_W, CL_H);
+    _cl_depth = SrDepthBuffer_new(ctx, CL_W, CL_H);
+    _cl_img = fl_alloc(CL_W * CL_H * 8);
+    var i = 0;
+    while (i < CL_MAP * CL_MAP) {
+        store32(&_cl_map + i * 4, (i * 97 + 31) % 256 | 0xFF000000);
+        i = i + 1;
+    }
+    var s = gpu_sampler_object_create(ctx, GPU_FILTER_LINEAR, GPU_ADDRESS_MIRROR, GPU_COMPARE_NONE);
+    var ct, cover = SrTexture_from_rgba_linear(ctx, &_cl_map, 100, CL_MAP, CL_MAP, s);
+    _cl_cover = cover;
+    var px: u8[4];
+    store32(&px, 0xFFFFFFFF);
+    var et, even = SrTexture_from_rgba_linear(ctx, &px, 4, 1, 1, sr_create_default_sampler(ctx));
+    _cl_even = even;
+    i = 0;
+    while (i < 192) {
+        store8(&_cl_grains + i, (i * 151 + 77) % 256);
+        i = i + 1;
+    }
+    var nt, noise = SrCloudNoise_new(ctx, &_cl_grains, 8, 3);
+    assert(is_ok(ct) == 1 && is_ok(et) == 1 && is_ok(nt) == 1, "a map, an even one, a noise");
+    var t, c = SrClouds_new(ctx, cover, 0, CL_W, CL_H, 1, MABDA_TEXFMT_RGBA16F);
+    assert_eq(is_ok(t), 1, "Ok(them)");
+    assert_eq(gs_clean(), 1, "no error");
+    if (is_ok(t) != 1) { return assert_summary(); }
+    var zero: u8[48];
+    memset(&zero, 0, 48);
+    var a = arena_allocator_growable(1 << 16);
+    var bt, black = SrEnvironmentMap_solid_color(ctx, &zero);
+    store32(&px, 0xFF000000);
+    var lt, lut = SrTexture_from_rgba_linear(ctx, &px, 4, 1, 1, sr_create_default_sampler(ctx));
+    _cl_ambient = load64(SrIblBindGroup_new(ctx, SrModelPipeline_ibl_bind_group_layout(WK_MODEL), black, black, lut));
+    # No shadow map: every place's w is 0 there.
+    var sp: u8[80];
+    SrShadowPassUniforms_default(&sp);
+    memset(&sp, 0, 64);
+    SrModelPipeline_update_shadow_pass(WK_MODEL, ctx, &sp);
+    SrHairPipeline_update_shadow_pass(WK_HAIR, ctx, &sp);
+    cl_land(c);
+    var t2, whole = SrClouds_new(ctx, even, 0, CL_W, CL_H, 1, MABDA_TEXFMT_RGBA16F);
+    cl_layers(whole);
+    var t3, grainy = SrClouds_new(ctx, even, noise, CL_W, CL_H, 1, MABDA_TEXFMT_RGBA16F);
+    cl_noise(grainy);
+    cl_set_even(255);
+    var t4, coarse = SrClouds_new(ctx, even, 0, CL_W, CL_H, 4, MABDA_TEXFMT_RGBA16F);
+    var t7, half = SrClouds_new(ctx, even, 0, CL_W, CL_H, 2, MABDA_TEXFMT_RGBA16F);
+    cl_edges(whole, half, coarse);
+    SrClouds_drop(ctx, half);
+    cl_odd();
+    cl_horizon(whole);
+    var soft = cl_soft(32);
+    var mt, smooth = SrCloudNoise_new(ctx, soft, 32, 32);
+    fl_free(soft);
+    var t5, fine = SrClouds_new(ctx, cover, smooth, CL_W, CL_H, 1, MABDA_TEXFMT_RGBA16F);
+    var t6, quarter = SrClouds_new(ctx, cover, smooth, CL_W, CL_H, 2, MABDA_TEXFMT_RGBA16F);
+    test_group("cyrius: over several frames, while the wind blows and the camera turns");
+    cl_frames(fine);
+    cl_frames(quarter);
+    cl_wind(fine);
+    cl_turn(fine);
+    var t8, veiled = SrClouds_new(ctx, even, smooth, CL_W, CL_H, 1, MABDA_TEXFMT_RGBA16F);
+    cl_far(veiled);
+    SrClouds_drop(ctx, veiled);
+    cl_rest(c, noise);
+    SrClouds_drop(ctx, c);
+    SrClouds_drop(ctx, whole);
+    SrClouds_drop(ctx, grainy);
+    SrClouds_drop(ctx, coarse);
+    SrClouds_drop(ctx, fine);
+    SrClouds_drop(ctx, quarter);
+    SrCloudNoise_drop(ctx, noise);
+    SrCloudNoise_drop(ctx, smooth);
+    gpu_context_release(ctx);
+    return assert_summary();
+}

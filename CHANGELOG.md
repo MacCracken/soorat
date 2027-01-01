@@ -5,6 +5,115 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.6.0] - 2027-01-01
+
+A level has a sky behind it now, and holds still when one walks: edges, leaves and hair are smooth with one look into
+each pixel. Corners have their soft shade, the ground has four materials, pictures lie on whatever is there, and clouds
+drift over all of it and darken the land. kiran asked for the last three. **No signature changes, and who uses none of it
+gets the pictures of 2.5.0, bit for bit** (six frames of a walk at 1080p, with shadows and hair, drawn by both). The
+toolchain and the dependency versions are 2.5.0's.
+
+### Added
+- **sky** — `SrSkyPipeline` draws the environment that surfaces mirror where nothing else is, infinitely far away, with one
+  or four samples in each pixel (ADR 0002 #104): `SrSkyPipeline_set_environment`, `_update`, `_draw` or
+  `_draw_into_pass`.
+- **taa** — **temporal anti-aliasing** (`SrTaa`, ADR 0002 #105): each frame looks at the world from a part of a pixel
+  beside the last one, and the mean of the last 16 is shown.
+  - `SrTaa_begin` takes the camera's matrix and gives the one to draw with. What stands still needs nothing else. What
+    moves by itself is drawn once more by `SrTaa_render_motion`, with the models it had before
+    (`SrTaa_update_before`), the bones (`SrTaa_update_figure_before`) and hair (`SrTaa_follow_hair`, once, and
+    `SrTaa_update_hair_before`).
+    `SrTaa_resolve` makes the finished picture, `SrTaa_output`, an `SrHdrFramebuffer` that stays the same one.
+  - What was hidden and comes to light begins anew, what has changed its colour is let go, and after a cut
+    `SrTaa_forget`. A wire thinner than a pixel keeps its light while the camera stands still, about half of it while it
+    turns, and little while it walks past. What is there for single frames only, over and over, as a light that flashes,
+    can't be told from such a wire: a quarter of it lasts on.
+  - `sr_jitter`, `sr_jittered`, `sr_reprojection` and `sr_depth_scale` (**jitter**, in the core) are the mathematics of
+    it, for a pass of somebody's own. `SrHairPipeline_set_frame` moves the pattern of thin hairs on, which `SrTaa_begin`
+    does by itself.
+- **gtao** — **ambient occlusion from the horizons around each pixel** (`SrGtao`, `SrGtaoLook`, ADR 0002 #106), from the
+  normals and depths that `SrNormalPipeline` draws. `SrModelPipeline_update_occlusion` has the surfaces take it. It is
+  meant to take SSAO's place, which stays as it is until a major version.
+- **normal_pipeline** — `SrNormalPipeline_render_more` draws onto what is there: for more draws than there are slots.
+- **decal** — **pictures on whatever is there** (`SrDecalPipeline`, `SrDecal`, ADR 0002 #107; issue,
+  [archived](docs/development/issues/archived/2026-12-31-decals.md)): bullet holes, footprints, puddles, posters. Each is a
+  box in the world with a part of a picture: a colour, bumps, roughness, or any of them alone; as strong as one likes, and
+  hundreds in one draw. They lie on what is drawn before them and not on what comes after, so nobody carries a bullet
+  hole along.
+- **ground** — **ground of four materials** (`SrGroundPipeline`, `SrGroundMaterial`, `SrGroundUniforms`, ADR 0002 #108;
+  issue, [archived](docs/development/issues/archived/2026-12-31-ground-of-several-materials.md)), mixed by a picture of
+  weights, and by heights, so that sand fills the gaps between stones first; each repeats after a width in metres of its
+  own; in the lights, shadows and ambient light of the models.
+- **layers** — `SrTextureLayers`: up to six pictures of one size in one texture, with all their smaller copies, from
+  KTX2 files (`_from_ktx2`) or from texels (`_from_rgba`).
+- **texture** — `SrTexture_write_rect` writes a part of a texture, for an editor that paints the ground's weights.
+- **clouds** — **clouds with depth, and their shadow on the land** (`SrClouds`, `SrCloudUniforms`, `SrCloudNoise`, ADR
+  0002 #109; issue, [archived](docs/development/issues/archived/2026-12-31-clouds-with-depth.md)): a map of how much of the
+  sky they cover, a base and a top, one of five shapes, a noise for their edges, the wind, the sun and the sky, all handed
+  in. How dense they are at a point and how much sun they let through is the formula of badal 2.3.0, in the picture as in
+  a game that works it out on the processor. `SrModelPipeline_update_clouds` and `SrHairPipeline_update_clouds` put
+  surfaces, ground, decals and hair in their shadow.
+
+### Changed
+- `SrHair`, `SrHairPipeline` and `SrModelPipeline` are longer: what is new comes after what there was, so a program only
+  has to be built anew.
+- **model.wgsl** — the lamps' light and the light from all sides are functions of their own, which decals and ground call;
+  the shaders `motion.wgsl`, `decal.wgsl` and `ground.wgsl` go behind it into one module, as `hair_motion.wgsl` does behind
+  `hair.wgsl`, in place of more copies. The model shader reads 16 textures now, as many as every card offers, and so do
+  the ground's and the decals': the next one has to take another's place.
+- A frame that uses none of it takes 4 % longer: 1.53 ms in place of 1.47 for that walk (old and new in turns, eight times
+  each, at a load of 3). The shaders ask whether there are clouds and read one pixel in place of the occlusion.
+
+### Performance
+On the development machine, whose Radeon is part of a Ryzen 7 5800H, at 1920 × 1080 (at a load of 4 to 5; each the
+fastest of six runs). These are rows of the [benchmark record](docs/benchmarks-rust-v-cyrius.md) now, made by
+tests/gpu_times.cyr:
+
+| Pass | Time |
+|---|---:|
+| the sky | 127 µs |
+| temporal anti-aliasing: what has moved, and the mean | 281 µs + 2.62 ms |
+| normals and depths, for the next three | 275 µs |
+| SSAO, 16 samples, as it was | 4.14 ms |
+| GTAO from one pixel of four | 2.57 ms |
+| GTAO from every pixel | 5.67 ms |
+| a floor of one material with five pictures, as it was | 878 µs |
+| the same floor of four materials with four pictures each | 1.61 ms |
+| 300 decals of 30 cm with colour, bumps and roughness; 1,000 | 1.23 ms; 1.91 ms |
+| clouds of 32 steps for one pixel of sixteen; 64 steps | 2.44 ms; 4.10 ms |
+
+How good they are, held against what is known to be right:
+
+| | one look into each pixel | temporal anti-aliasing |
+|---|---:|---:|
+| a walk past a fence, leaves and hair | 0.026 off | 0.014 |
+| standing still | 0.023 | 0.006 |
+| standing still while things move | 0.023 | 0.007 |
+
+(the root of the mean square against 64 looks into each pixel, with 1 for white). At the foot of a wall GTAO is 0.027 off
+what geometry says, and SSAO 0.24.
+
+On the processor: a frame's matrices for anti-aliasing 1.41 µs, 300 decals written 96.3 µs, four 512 × 512 pictures in
+BC7 loaded as layers 252 µs. The two benches that 2.5.0 owed are recorded with them: `texture/load_png_512` 6.97 ms,
+`texture/load_ktx2_512` 64.7 µs. The 90 older ones lie 5 % above the last recorded run (the median; 2.3.0's, on a
+quieter machine), and nothing that they measure has changed.
+
+### Security
+- `SrTextureLayers_from_ktx2` reads the header and the level table of KTX2 files by itself, as mabda loads none with
+  layers: the [threat model](docs/development/threat-model.md) says what is checked.
+
+### Tests
+- Nine new programs for the card: tests/gpu_sky.cyr, gpu_taa.cyr, gpu_gtao.cyr, gpu_decal.cyr, gpu_ground.cyr and
+  gpu_clouds.cyr hold each pixel against geometry, closed integrals or badal's formula, worked out in f64;
+  gpu_memory.cyr makes each pipeline with one block after the other refused; gpu_times.cyr has the times, and gpu_show.cyr
+  draws pictures to look at (`build/show/`). The shaders were broken on purpose in some 200 ways, one at a time: each
+  that changes a picture fails a test.
+- Without a card: tests/jitter.tcyr against exact fractions (`scripts/oracle/gen_taa.py`), tests/layers.tcyr with files cut
+  off at every length and headers that lie, tests/ktx2.fcyr with damaged ones, which may not be taken as layers when they
+  are refused as a texture, and tests/frame.bcyr.
+- Five independent reviews of it, in two rounds, found some 45 faults that all of these had passed, halos around what stands before clouds and
+  decals that broke up a kilometre from the world's middle among them. Each that could be made to show has a test now.
+
 ## [2.5.0] - 2026-12-31
 
 A material's pictures can be KTX2 files: compressed blocks that the card reads as they are, with all their smaller copies.

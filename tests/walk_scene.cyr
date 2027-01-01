@@ -1,0 +1,628 @@
+# walk_scene.cyr — a walk past a fence, a wire fence, a tree and a head of hair, on a floor of squares under a sky:
+# what crawls and flickers when it moves (the roadmap's "done when" for 2.6.0). tests/gpu_taa.cyr measures it, and the
+# other programs of 2.6.0 draw it for their pictures and their times. Include it after soorat's modules,
+# tests/shadow_scene.cyr and tests/sky_scene.cyr.
+#
+# One sample in each pixel, the sun with a shadow map, ambient light from the sky. Three things move by themselves: a
+# crate slides, a mast of 9 bones bends, and the hair swings.
+
+var WK_W = 0;                     # the picture's size
+var WK_H = 0;
+var WK_CTX = 0;
+var WK_MODEL = 0;                 # the pipelines: models, hair, the sky
+var WK_HAIR = 0;
+var WK_SKY = 0;
+var WK_HDR = 0;                   # an SrHdrFramebuffer and an SrDepthBuffer
+var WK_DEPTH = 0;
+var WK_SHADOW = 0;                # the sun's SrShadowMap, its group and the sky's
+var WK_SHADOW_GROUP = 0;
+var WK_IBL = 0;
+var WK_ENV = 0;
+var WK_STRANDS = 0;               # the SrHair
+var WK_DRAWS: u8[256];            # 8 SrModelDraw: what stands still first, then the crate and the mast
+const WK_ALL = 6;
+const WK_STILL = 4;
+var WK_TIME: f64 = 0.0;           # of the frame that was drawn last
+var WK_SUN: u8[64];
+var _wk_v = 0;                    # vertices and indices in the making
+var _wk_i = 0;
+var _wk_nv = 0;
+var _wk_ni = 0;
+var _wk_size = 48;
+var _wk_seed = 7;
+var _wk_rows = 0;
+const WK_HAIRS = 2400;
+const WK_POINTS = 12;
+
+# A number from 0 to 1.
+fn wk_any(): f64 {
+    _wk_seed = (_wk_seed * 1103515245 + 12345) & 0x7FFFFFFF;
+    return f64_from(_wk_seed >> 8) / 8388608.0;
+}
+
+# ── meshes ───────────────────────────────────────────────────────────────────────────
+
+# A corner: a place, a normal and texture coordinates; the next one's number follows.
+fn wk_corner(x: f64, y: f64, z: f64, nx: f64, ny: f64, nz: f64, u: f64, v: f64) {
+    var q = _wk_v + _wk_nv * _wk_size;
+    memset(q, 0, _wk_size);
+    store32(q, f32_from(x));
+    store32(q + 4, f32_from(y));
+    store32(q + 8, f32_from(z));
+    store32(q + 12, f32_from(nx));
+    store32(q + 16, f32_from(ny));
+    store32(q + 20, f32_from(nz));
+    store32(q + 24, f32_from(u));
+    store32(q + 28, f32_from(v));
+    store64(q + 32, 0x3F8000003F800000);
+    store64(q + 40, 0x3F8000003F800000);
+    _wk_nv = _wk_nv + 1;
+    return 0;
+}
+
+# The two triangles of the last four corners, which go round counter-clockwise.
+fn wk_face() {
+    var a = _wk_nv - 4;
+    var q = _wk_i + _wk_ni * 4;
+    store32(q, a);
+    store32(q + 4, a + 1);
+    store32(q + 8, a + 2);
+    store32(q + 12, a);
+    store32(q + 16, a + 2);
+    store32(q + 20, a + 3);
+    _wk_ni = _wk_ni + 6;
+    return 0;
+}
+
+# A box from (x0, y0, z0) to (x1, y1, z1).
+fn wk_box(x0: f64, y0: f64, z0: f64, x1: f64, y1: f64, z1: f64) {
+    var z: f64 = 0.0;
+    var o: f64 = 1.0;
+    var m: f64 = 0.0 - 1.0;
+    wk_corner(x0, y0, z1, z, z, o, z, o);
+    wk_corner(x1, y0, z1, z, z, o, o, o);
+    wk_corner(x1, y1, z1, z, z, o, o, z);
+    wk_corner(x0, y1, z1, z, z, o, z, z);
+    wk_face();
+    wk_corner(x1, y0, z0, z, z, m, z, o);
+    wk_corner(x0, y0, z0, z, z, m, o, o);
+    wk_corner(x0, y1, z0, z, z, m, o, z);
+    wk_corner(x1, y1, z0, z, z, m, z, z);
+    wk_face();
+    wk_corner(x1, y0, z1, o, z, z, z, o);
+    wk_corner(x1, y0, z0, o, z, z, o, o);
+    wk_corner(x1, y1, z0, o, z, z, o, z);
+    wk_corner(x1, y1, z1, o, z, z, z, z);
+    wk_face();
+    wk_corner(x0, y0, z0, m, z, z, z, o);
+    wk_corner(x0, y0, z1, m, z, z, o, o);
+    wk_corner(x0, y1, z1, m, z, z, o, z);
+    wk_corner(x0, y1, z0, m, z, z, z, z);
+    wk_face();
+    wk_corner(x0, y1, z1, z, o, z, z, o);
+    wk_corner(x1, y1, z1, z, o, z, o, o);
+    wk_corner(x1, y1, z0, z, o, z, o, z);
+    wk_corner(x0, y1, z0, z, o, z, z, z);
+    return wk_face();
+}
+
+# Begins a mesh of vertices of size bytes.
+fn wk_begin(size) {
+    _wk_nv = 0;
+    _wk_ni = 0;
+    _wk_size = size;
+    return 0;
+}
+
+# The mesh that was made.
+fn wk_mesh(): i64 {
+    if (_wk_size == 96) { return SrMesh_new_skinned(WK_CTX, _wk_v, _wk_nv, _wk_i, _wk_ni); }
+    return SrMesh_new(WK_CTX, _wk_v, _wk_nv, _wk_i, _wk_ni);
+}
+
+# The floor, 60 by 60 metres, with a square of the picture to each metre.
+fn wk_floor(): i64 {
+    wk_begin(48);
+    var z: f64 = 0.0;
+    var o: f64 = 1.0;
+    wk_corner(0.0 - 30.0, z, 30.0, z, o, z, z, 30.0);
+    wk_corner(30.0, z, 30.0, z, o, z, 30.0, 30.0);
+    wk_corner(30.0, z, 0.0 - 30.0, z, o, z, 30.0, z);
+    wk_corner(0.0 - 30.0, z, 0.0 - 30.0, z, o, z, z, z);
+    wk_face();
+    return wk_mesh();
+}
+
+# A fence of pickets 5 cm broad every 12 cm with two rails, and behind it one of wires of 6 mm every 10 cm.
+fn wk_fences(): i64 {
+    wk_begin(48);
+    var i = 0;
+    while (i < 110) {
+        var x: f64 = f64_from(i) * 0.12 - 6.6;
+        wk_box(x, 0.0, 0.0 - 5.02, x + 0.05, 1.1, 0.0 - 5.0);
+        i = i + 1;
+    }
+    wk_box(0.0 - 6.7, 0.3, 0.0 - 5.05, 6.7, 0.36, 0.0 - 5.02);
+    wk_box(0.0 - 6.7, 0.8, 0.0 - 5.05, 6.7, 0.86, 0.0 - 5.02);
+    i = 0;
+    while (i < 200) {
+        var w: f64 = f64_from(i) * 0.1 - 10.0;
+        wk_box(w, 0.0, 0.0 - 9.0, w + 0.006, 1.9, 0.0 - 8.994);
+        i = i + 1;
+    }
+    i = 0;
+    while (i < 5) {
+        var h: f64 = f64_from(i) * 0.45 + 0.05;
+        wk_box(0.0 - 10.0, h, 0.0 - 9.0, 10.0, h + 0.008, 0.0 - 8.992);
+        i = i + 1;
+    }
+    return wk_mesh();
+}
+
+# A tree: a trunk, and 700 leaves that a picture cuts out, each turned some way.
+fn wk_trunk(): i64 {
+    wk_begin(48);
+    wk_box(1.9, 0.0, 0.0 - 7.1, 2.1, 1.9, 0.0 - 6.9);
+    return wk_mesh();
+}
+
+# Its leaves.
+fn wk_leaves(): i64 {
+    wk_begin(48);
+    var i = 0;
+    while (i < 700) {
+        var a: f64 = wk_any() * 6.283185307179586;
+        var b: f64 = wk_any() * 2.0 - 1.0;
+        var r: f64 = 1.1 * (0.5 + 0.5 * wk_any());
+        var s: f64 = f64_sqrt(1.0 - b * b);
+        var x: f64 = 2.0 + r * s * f64_cos(a);
+        var y: f64 = 2.6 + 0.8 * r * b;
+        var z: f64 = 0.0 - 7.0 + r * s * f64_sin(a);
+        var t: f64 = wk_any() * 6.283185307179586;
+        var h: f64 = 0.07;
+        var ux: f64 = h * f64_cos(t);
+        var uz: f64 = h * f64_sin(t);
+        var vy: f64 = h * (0.4 + 0.6 * wk_any());
+        var k: f64 = wk_any() * h;
+        var nx: f64 = (0.0 - f64_sin(t)) * 0.9;
+        var nz: f64 = f64_cos(t) * 0.9;
+        wk_corner(x - ux, y - vy, z - uz - k, nx, 0.43, nz, 0.0, 1.0);
+        wk_corner(x + ux, y - vy, z + uz - k, nx, 0.43, nz, 1.0, 1.0);
+        wk_corner(x + ux, y + vy, z + uz + k, nx, 0.43, nz, 1.0, 0.0);
+        wk_corner(x - ux, y + vy, z - uz + k, nx, 0.43, nz, 0.0, 0.0);
+        wk_face();
+        i = i + 1;
+    }
+    return wk_mesh();
+}
+
+# A crate of half a metre.
+fn wk_crate(): i64 {
+    wk_begin(48);
+    wk_box(0.0 - 0.25, 0.0, 0.0 - 0.25, 0.25, 0.5, 0.25);
+    return wk_mesh();
+}
+
+# A mast of 8 pieces, 1.6 metres high, with a bone at each joint: each ring of corners belongs to one.
+fn wk_mast(): i64 {
+    wk_begin(96);
+    var i = 0;
+    while (i < 8) {
+        var y: f64 = f64_from(i) * 0.2;
+        var was = _wk_nv;
+        wk_box(0.0 - 0.03, y, 0.0 - 0.03, 0.03, y + 0.2, 0.03);
+        while (was < _wk_nv) {
+            var q = _wk_v + was * 96;
+            var bone = i;
+            if (f32_to(load32(q + 4)) > y + 0.1) { bone = i + 1; }
+            store32(q + 64, bone);
+            store32(q + 80, 0x3F800000);
+            was = was + 1;
+        }
+        i = i + 1;
+    }
+    return wk_mesh();
+}
+
+# ── materials ────────────────────────────────────────────────────────────────────────
+
+# A material of a colour, a roughness and a picture or 0, cut out by it or not, seen from both sides or one.
+fn wk_material(r: f64, g: f64, b: f64, rough: f64, picture, cut, two_sided): i64 {
+    var u: u8[64];
+    SrModelMaterialUniforms_default(&u);
+    store32(&u, f32_from(r));
+    store32(&u + 4, f32_from(g));
+    store32(&u + 8, f32_from(b));
+    store32(&u + 12, 0x3F800000);
+    store32(&u + 32, 0);
+    store32(&u + 36, f32_from(rough));
+    if (cut == 1) { store32(&u + 48, SR_ALPHA_MODE_MASK); }
+    var pics: i64[5];
+    var i = 0;
+    while (i < 5) {
+        pics[i] = 0;
+        i = i + 1;
+    }
+    pics[0] = picture;
+    var t, m = SrModelMaterial_new(WK_MODEL, WK_CTX, &u, &pics, two_sided);
+    if (is_ok(t) != 1) { return 0; }
+    return m;
+}
+
+# A picture of 64 × 64 with its smaller copies, repeated: kind 0 squares, two dark and two light; 1 a leaf.
+fn wk_picture(kind): i64 {
+    var px = fl_alloc(64 * 64 * 4);
+    var i = 0;
+    while (i < 4096) {
+        var x = i % 64;
+        var y = i / 64;
+        var c = 0xFFB0B0B0;
+        if ((x < 32) != (y < 32)) { c = 0xFF606060; }
+        if (kind == 1) {
+            var dx = 2 * x - 63;
+            var dy = 2 * y - 63;
+            c = 0xFF40C070;
+            if (dx * dx * 2 + dy * dy > 3800) { c = 0x0040C070; }
+        }
+        store32(px + i * 4, c);
+        i = i + 1;
+    }
+    var tex = gpu_texture_create_2d_fmt_mipped(WK_CTX, 64, 64, MABDA_TEXFMT_RGBA8_SRGB, 0);
+    if (gpu_texture_write_level(WK_CTX, tex, 0, px, 16384) != 0) { return 0; }
+    if (gpu_texture_generate_mipmaps(WK_CTX, tex) != 0) { return 0; }
+    fl_free(px);
+    var t = fl_alloc(sizeof(SrTexture));
+    store64(t, tex);
+    store64(t + 8, gpu_sampler_object_create(WK_CTX, GPU_FILTER_LINEAR, GPU_ADDRESS_REPEAT, GPU_COMPARE_NONE));
+    store64(t + 16, 64);
+    store64(t + 24, 64);
+    return t;
+}
+
+# The sky: blue above, pale at the horizon, brown below; 32 × 32 a face.
+fn wk_environment(a): i64 {
+    var side = 32;
+    var n = side * side * 8;
+    var buf = fl_alloc(6 * n);
+    var faces: u8[96];
+    var f = 0;
+    while (f < 6) {
+        var i = 0;
+        while (i < side * side) {
+            var d: f64[3];
+            var u: f64 = (f64_from(i % side) + 0.5) / 16.0 - 1.0;
+            var v: f64 = (f64_from(i / side) + 0.5) / 16.0 - 1.0;
+            vw_on_cube(f, u, v, &d);
+            var up: f64 = d[1];
+            var r: f64 = 0.16;
+            var g: f64 = 0.13;
+            var b: f64 = 0.1;
+            if (up > 0.0) {
+                var k: f64 = f64_sqrt(up);
+                r = 0.75 - 0.6 * k;
+                g = 0.85 - 0.5 * k;
+                b = 1.0 - 0.15 * k;
+            }
+            var q = buf + f * n + i * 8;
+            store16(q, f16_from(f32_from(r)));
+            store16(q + 2, f16_from(f32_from(g)));
+            store16(q + 4, f16_from(f32_from(b)));
+            store16(q + 6, 0x3C00);
+            i = i + 1;
+        }
+        store64(&faces + f * 16, buf + f * n);
+        store64(&faces + f * 16 + 8, n);
+        f = f + 1;
+    }
+    var t, e = SrEnvironmentMap_from_faces_hdr(WK_CTX, &faces, side, a);
+    fl_free(buf);
+    if (is_ok(t) != 1) { return 0; }
+    return e;
+}
+
+# ── making it ────────────────────────────────────────────────────────────────────────
+
+# Makes the scene for pictures of w × h: 1, or 0.
+fn wk_make(ctx, w, h): i64 {
+    WK_CTX = ctx;
+    WK_W = w;
+    WK_H = h;
+    var a = arena_allocator_growable(1 << 20);
+    _wk_v = fl_alloc(8000 * 96);
+    _wk_i = fl_alloc(64000);
+    _wk_rows = fl_alloc(WK_HAIRS * WK_POINTS * 16);
+    var mt, mp = SrModelPipeline_new(ctx, MABDA_TEXFMT_RGBA16F);
+    var ht, hp = SrHairPipeline_new(ctx, MABDA_TEXFMT_RGBA16F, 1);
+    var st, sp = SrSkyPipeline_new(ctx, MABDA_TEXFMT_RGBA16F, 1);
+    if (is_ok(mt) != 1 || is_ok(ht) != 1 || is_ok(st) != 1) { return 0; }
+    WK_MODEL = mp;
+    WK_HAIR = hp;
+    WK_SKY = sp;
+    WK_HDR = SrHdrFramebuffer_new(ctx, w, h);
+    WK_DEPTH = SrDepthBuffer_new(ctx, w, h);
+    WK_SHADOW = SrShadowMap_new(ctx, 2048);
+    var gt, g = SrModelPipeline_create_shadow_bind_group(mp, ctx, WK_SHADOW);
+    WK_SHADOW_GROUP = g;
+    WK_ENV = wk_environment(a);
+    if (is_ok(gt) != 1 || WK_HDR == 0 || WK_DEPTH == 0 || WK_ENV == 0) { return 0; }
+    SrSkyPipeline_set_environment(sp, ctx, WK_ENV);
+    var pt, pre = SrEnvironmentMap_prefiltered(ctx, WK_ENV, 32);
+    var it, irr = SrEnvironmentMap_irradiance(ctx, WK_ENV, 16);
+    var px: u8[4];
+    store32(&px, 0xFF0008F0);                     # the split sum of a fairly smooth surface: about (0.94, 0.03)
+    var lt, lut = SrTexture_from_rgba_linear(ctx, &px, 4, 1, 1, sr_create_default_sampler(ctx));
+    if (is_ok(pt) != 1 || is_ok(it) != 1 || is_ok(lt) != 1) { return 0; }
+    WK_IBL = load64(SrIblBindGroup_new(ctx, SrModelPipeline_ibl_bind_group_layout(mp), irr, pre, lut));
+
+    var squares = wk_material(0.7, 0.75, 0.6, 0.9, wk_picture(0), 0, 0);
+    var wood = wk_material(0.55, 0.36, 0.2, 0.7, 0, 0, 0);
+    var leaf = wk_material(1.0, 1.0, 1.0, 0.8, wk_picture(1), 1, 1);
+    var red = wk_material(0.8, 0.12, 0.08, 0.4, 0, 0, 0);
+    wk_draw(0, wk_floor(), squares, 0, 0 - 1);
+    wk_draw(1, wk_fences(), wood, 0, 0 - 1);
+    wk_draw(2, wk_trunk(), wood, 0, 0 - 1);
+    wk_draw(3, wk_leaves(), leaf, 0, 0 - 1);
+    wk_draw(4, wk_crate(), red, 1, 0 - 1);
+    wk_draw(5, wk_mast(), wood, 2, 0);
+    var look: u8[64];
+    SrHairLook_default(&look);
+    var lk, strands = SrHair_new(hp, ctx, &look, WK_HAIRS, WK_POINTS);
+    if (is_ok(lk) != 1) { return 0; }
+    WK_STRANDS = strands;
+    return wk_lights();
+}
+
+# Draw i: mesh with material from slot slot, bent by figure figure.
+fn wk_draw(i, mesh, material, slot, figure) {
+    var d = &WK_DRAWS + i * 32;
+    store64(d, mesh);
+    store64(d + 8, material);
+    store64(d + 16, slot);
+    store64(d + 24, figure);
+    return 0;
+}
+
+# The sun and the sky's light: 1, or 0.
+fn wk_lights(): i64 {
+    var dir: u8[12];
+    store32(&dir, 0xBF000000);
+    store32(&dir + 4, 0xBF59999A);
+    store32(&dir + 8, 0xBEB33333);
+    var sun: u8[12];
+    store32(&sun, 0x3F800000);
+    store32(&sun + 4, 0x3F70F0F1);
+    store32(&sun + 8, 0x3F59999A);
+    var g: u8[64];
+    SrGpuLight_directional(&dir, &sun, 0x40400000, &g);
+    var la: u8[544];
+    SrLightArrayUniforms_default(&la);
+    SrLightArrayUniforms_set_lights(&la, &g, 1);
+    SrLightArrayUniforms_set_ambient(&la, &sun, 0x3F800000);
+    var at: u8[12];
+    store32(&at, 0);
+    store32(&at + 4, 0x3F800000);
+    store32(&at + 8, 0xC0A00000);
+    sr_directional_light_matrix_at(&dir, &at, 0x41300000, 0xC1A00000, 0x41F00000, &WK_SUN);
+    var pass: u8[80];
+    SrShadowPassUniforms_default(&pass);
+    memcpy(&pass, &WK_SUN, 64);
+    store32(&pass + 64, 0x45000000);
+    var bad = SrModelPipeline_update_lights(WK_MODEL, WK_CTX, &la);
+    bad = bad + SrModelPipeline_update_shadow_pass(WK_MODEL, WK_CTX, &pass);
+    bad = bad + SrHairPipeline_update_lights(WK_HAIR, WK_CTX, &la);
+    bad = bad + SrHairPipeline_update_shadow_pass(WK_HAIR, WK_CTX, &pass);
+    return bad == 0;
+}
+
+# ── a moment of it ───────────────────────────────────────────────────────────────────
+
+# The camera at the time t (seconds), into c: it walks to the right at speed metres a second and looks at the fence.
+fn wk_camera(t: f64, speed: f64, c) {
+    return vw_camera(c, t * speed - 1.0, 1.55, 0.3, 0.0 - 0.12, 0.0 - 0.1, 0.0, 0.5, f64_from(WK_W) / f64_from(WK_H));
+}
+
+# The models of the slots 0 to 2 at the time t, 3 SrM4 at out: nothing, the crate's, the mast's.
+fn wk_models(t: f64, out) {
+    var i = 0;
+    while (i < 3) {
+        memcpy(out + i * 64, SR_IDENTITY_MAT4, 64);
+        i = i + 1;
+    }
+    store32(out + 64 + 48, f32_from(f64_sin(t * 1.5) * 1.2 - 0.6));
+    store32(out + 64 + 56, f32_from(0.0 - 3.6));
+    store32(out + 128 + 48, f32_from(1.0));
+    store32(out + 128 + 56, f32_from(0.0 - 3.2));
+    return out;
+}
+
+# The mast's joints at the time t, into out (an SrJointUniforms): each turned a little further about z than the last.
+fn wk_joints(t: f64, out) {
+    SrJointUniforms_default(out);
+    store32(out, f32_from_i64(9));
+    var bend: f64 = f64_sin(t * 2.5) * 0.14;
+    var x: f64 = 0.0;
+    var y: f64 = 0.0;
+    var turn: f64 = 0.0;
+    var i = 0;
+    while (i < 9) {
+        # Joint i: turned by `turn` about the place (x, y) where its ring is, which was at (0, 0.2 i).
+        var c: f64 = f64_cos(turn);
+        var s: f64 = f64_sin(turn);
+        var at: f64 = f64_from(i) * 0.2;
+        var m = out + 16 + i * 64;
+        memcpy(m, SR_IDENTITY_MAT4, 64);
+        store32(m, f32_from(c));
+        store32(m + 4, f32_from(s));
+        store32(m + 16, f32_from(0.0 - s));
+        store32(m + 20, f32_from(c));
+        store32(m + 48, f32_from(x + s * at));
+        store32(m + 52, f32_from(y - c * at));
+        turn = turn + bend;
+        x = x - f64_sin(turn) * 0.2;
+        y = y + f64_cos(turn) * 0.2;
+        i = i + 1;
+    }
+    return out;
+}
+
+# The hair's rows at the time t, into _wk_rows: a tuft that hangs from a ball and swings.
+fn wk_strands(t: f64) {
+    var was = _wk_seed;
+    _wk_seed = 99;
+    var swing: f64 = f64_sin(t * 3.0) * 0.25;
+    var i = 0;
+    while (i < WK_HAIRS) {
+        var a: f64 = wk_any() * 6.283185307179586;
+        var b: f64 = wk_any();
+        var r: f64 = 0.09 * f64_sqrt(b);
+        var x: f64 = r * f64_cos(a);
+        var z: f64 = r * f64_sin(a);
+        var j = 0;
+        while (j < WK_POINTS) {
+            var d: f64 = f64_from(j) / f64_from(WK_POINTS - 1);
+            var q = _wk_rows + (i * WK_POINTS + j) * 16;
+            store32(q, f32_from(x * (1.0 + d) + swing * d * d * 0.5 - 0.35));
+            store32(q + 4, f32_from(1.75 - d * 0.55 + 0.05 * f64_sin(a + d * 9.0) * d));
+            store32(q + 8, f32_from(z * (1.0 + d) - 1.3));
+            store32(q + 12, f32_from(0.0002));
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    _wk_seed = was;
+    return 0;
+}
+
+# Writes all that the moment t needs, seen by the camera c with the matrix m (an SrM4); the hair's rows too when hair is
+# 1. 0, or how many writes failed.
+fn wk_write(t: f64, c, m, hair): i64 {
+    WK_TIME = t;
+    var models: u8[192];
+    wk_models(t, &models);
+    var cam: u8[192];
+    SrCameraUniforms_default(&cam);
+    memcpy(&cam, m, 64);
+    store32(&cam + 128, f32_from(vw_f(c, 0)));
+    store32(&cam + 132, f32_from(vw_f(c, 1)));
+    store32(&cam + 136, f32_from(vw_f(c, 2)));
+    var cast: u8[128];
+    memcpy(&cast, &WK_SUN, 64);
+    var bad = 0;
+    var i = 0;
+    while (i < 3) {
+        SrCameraUniforms_set_model(&cam, &models + i * 64);
+        memcpy(&cast + 64, &models + i * 64, 64);
+        bad = bad + SrModelPipeline_update_camera_at(WK_MODEL, WK_CTX, i, &cam);
+        bad = bad + SrModelPipeline_update_caster_at(WK_MODEL, WK_CTX, i, &cast);
+        i = i + 1;
+    }
+    SrCameraUniforms_set_model(&cam, &models);
+    memcpy(&cast + 64, &models, 64);
+    bad = bad + SrHairPipeline_update_camera_at(WK_HAIR, WK_CTX, 0, &cam, WK_W, WK_H);
+    bad = bad + SrHairPipeline_update_caster_at(WK_HAIR, WK_CTX, 0, &cast);
+    var js: u8[8208];
+    bad = bad + SrModelPipeline_update_figure_at(WK_MODEL, WK_CTX, 0, wk_joints(t, &js));
+    if (hair == 1) {
+        wk_strands(t);
+        bad = bad + SrHair_update(WK_STRANDS, WK_CTX, _wk_rows, WK_HAIRS, WK_POINTS);
+    }
+    var light: u8[12];
+    store32(&light, 0x3F800000);
+    store32(&light + 4, 0x3F800000);
+    store32(&light + 8, 0x3F800000);
+    return bad + SrSkyPipeline_update(WK_SKY, WK_CTX, m, &light, 0);
+}
+
+# Draws the shadows of the moment that was written: 0, or how many steps failed.
+fn wk_shadows(): i64 {
+    var d: SrHairDraw;
+    d.hair = WK_STRANDS;
+    d.slot = 0;
+    var bad = SrModelPipeline_render_shadows(WK_MODEL, WK_CTX, WK_SHADOW, &WK_DRAWS, WK_ALL, 0);
+    return bad + SrHairPipeline_render_shadows(WK_HAIR, WK_CTX, WK_SHADOW, &d, 1, 1);
+}
+
+# Draws the colours and the depths of the moment that was written into WK_HDR and WK_DEPTH: 0, or how many steps failed.
+fn wk_colors(): i64 {
+    var clear: u8[16];
+    memset(&clear, 0, 16);
+    var pp: SrModelPassParams;
+    pp.color_view = load64(WK_HDR);
+    pp.depth = WK_DEPTH;
+    pp.shadow_bind_group = WK_SHADOW_GROUP;
+    pp.ibl_bind_group = WK_IBL;
+    pp.clear_color = &clear;
+    pp.load_depth = 0;
+    var bad = SrModelPipeline_draw(WK_MODEL, WK_CTX, &pp, &WK_DRAWS, WK_ALL);
+    pp.clear_color = 0;
+    pp.load_depth = 1;
+    var d: SrHairDraw;
+    d.hair = WK_STRANDS;
+    d.slot = 0;
+    bad = bad + SrHairPipeline_draw(WK_HAIR, WK_CTX, &pp, &d, 1);
+    return bad + SrSkyPipeline_draw(WK_SKY, WK_CTX, load64(WK_HDR), WK_DEPTH);
+}
+
+# Draws how the scene has moved from the time `was` to the one that was written, for the SrTaa taa: 0, or how many steps
+# failed.
+fn wk_motion(taa, was: f64): i64 {
+    var models: u8[192];
+    var bad = SrTaa_update_before(taa, WK_CTX, 0, wk_models(was, &models), 3);
+    var js: u8[8208];
+    bad = bad + SrTaa_update_figure_before(taa, WK_CTX, 0, wk_joints(was, &js));
+    var d: SrHairDraw;
+    d.hair = WK_STRANDS;
+    d.slot = 0;
+    bad = bad + SrTaa_update_hair_before(taa, WK_CTX, 0, SR_IDENTITY_MAT4, 1);
+    return bad + SrTaa_render_motion(taa, WK_CTX, WK_DEPTH, &WK_DRAWS + WK_STILL * 32, WK_ALL - WK_STILL, &d, 1);
+}
+
+# ── pictures of it ───────────────────────────────────────────────────────────────────
+
+# The w × h rgba16float picture at img as a screen shows it (c / (1 + the largest channel), sRGB-encoded), in the PNG
+# file at path: 1, or 0.
+fn wk_save(img, w, h, path): i64 {
+    var px = fl_alloc(w * h * 4);
+    var i = 0;
+    while (i < w * h) {
+        var c: f64[3];
+        wk_shown(img + i * 8, &c);
+        var word = 0xFF000000;
+        var k = 0;
+        while (k < 3) {
+            var v: f64 = c[k];
+            var e: f64 = v * 12.92;
+            var root: f64 = ganita_f64_pow(v, 0.4166666666666667);
+            if (v > 0.0031308) { e = 1.055 * root - 0.055; }
+            word = word | (f64_to(e * 255.0 + 0.5) & 0xFF) << (8 * k);
+            k = k + 1;
+        }
+        store32(px + i * 4, word);
+        i = i + 1;
+    }
+    var len = 0;
+    var t, png = sr_encode_pixels(w, h, px, w * h * 4, SR_SCREENSHOT_FORMAT_PNG, &len);
+    fl_free(px);
+    if (is_ok(t) != 1) { return 0; }
+    var rc = sr_save_to_file(png, len, path);
+    fl_free(png);
+    return rc == 0;
+}
+
+# The colour of the 4 f16 at p over 1 and its largest channel, 3 f64 at out.
+fn wk_shown(p, out) {
+    var largest: f64 = 0.0;
+    var k = 0;
+    while (k < 3) {
+        var v: f64 = f32_to(f16_to(load16(p + k * 2)));
+        vw_set(out, k, v);
+        if (v > largest) { largest = v; }
+        k = k + 1;
+    }
+    k = 0;
+    while (k < 3) {
+        vw_set(out, k, vw_f(out, k) / (1.0 + largest));
+        k = k + 1;
+    }
+    return out;
+}

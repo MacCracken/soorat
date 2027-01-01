@@ -1,0 +1,291 @@
+# gpu_times.cyr — how long the passes of 2.6.0 take on a real device (scripts/gpu_test.sh times), at 1920 × 1080 on the
+# walk of tests/walk_scene.cyr. mabda can't have a pass write a timestamp yet (ledger L42), so each is drawn a number of
+# times in a row and waited for, and the smallest of several such runs, divided, is printed: other programs on the card
+# only make it longer. Nothing is held against the numbers; what is checked is that every pass could be drawn.
+#
+# The lines are as `cyrius bench` has them, so that scripts/bench_record.py --append takes a log of both. The record has
+# the development machine's numbers, a Radeon that is part of a processor (Ryzen 7 5800H).
+
+include "tests/lib.cyr"
+include "src/compute.cyr"
+include "src/texture.cyr"
+include "src/sprite_pipeline.cyr"
+include "src/mesh_pipeline.cyr"
+include "src/shadow.cyr"
+include "src/model_pipeline.cyr"
+include "src/hair.cyr"
+include "src/environment.cyr"
+include "src/hdr.cyr"
+include "src/prefilter.cyr"
+include "src/sky.cyr"
+include "src/taa.cyr"
+include "src/layers.cyr"
+include "src/decal.cyr"
+include "src/ground.cyr"
+include "src/ssao.cyr"
+include "src/normal_pipeline.cyr"
+include "src/gtao.cyr"
+include "src/clouds.cyr"
+include "src/selah_enc.cyr"
+include "src/screenshot.cyr"
+include "tests/shadow_scene.cyr"
+include "tests/sky_scene.cyr"
+include "tests/walk_scene.cyr"
+
+const TM_W = 1920;
+const TM_H = 1080;
+var _tm_ctx = 0;
+var _tm_taa = 0;
+var _tm_gtao = 0;
+var _tm_ssao = 0;
+var _tm_ssao_group = 0;
+var _tm_ssao_out = 0;
+var _tm_np = 0;
+var _tm_normals = 0;
+var _tm_view: u8[64];
+
+# One of the passes, by its number: 0, or how many steps failed.
+fn tm_pass(k): i64 {
+    var ctx = _tm_ctx;
+    if (k == 0) { return wk_colors(); }
+    if (k == 1) { return SrSkyPipeline_draw(WK_SKY, ctx, load64(WK_HDR), WK_DEPTH); }
+    if (k == 2) { return wk_motion(_tm_taa, WK_TIME); }
+    if (k == 3) { return SrTaa_resolve(_tm_taa, ctx, WK_HDR, WK_DEPTH); }
+    if (k == 4) { return SrNormalPipeline_render(_tm_np, ctx, &_tm_view, _tm_normals, WK_DEPTH, &WK_DRAWS, WK_ALL); }
+    if (k == 5) { return SrSsaoPipeline_render(_tm_ssao, ctx, _tm_ssao_out, _tm_ssao_group); }
+    if (k == 6) { return SrGtao_render(_tm_gtao, ctx, WK_DEPTH, _tm_normals); }
+    var pp: SrModelPassParams;
+    pp.color_view = load64(WK_HDR);
+    pp.depth = WK_DEPTH;
+    pp.shadow_bind_group = WK_SHADOW_GROUP;
+    pp.ibl_bind_group = WK_IBL;
+    pp.clear_color = 0;
+    pp.load_depth = 0;
+    if (k == 7) { return SrDecalPipeline_draw(_tm_decals, ctx, &pp, &_tm_cam); }
+    if (k == 8) { return SrClouds_draw(_tm_clouds, ctx, load64(WK_HDR), WK_DEPTH, &_tm_cam); }
+    if (k == 9) { return SrModelPipeline_draw(WK_MODEL, ctx, &pp, &_tm_floor, 1); }
+    return SrGroundPipeline_draw(_tm_ground, ctx, &pp, &_tm_land, 1);
+}
+
+var _tm_decals = 0;
+var _tm_clouds = 0;
+var _tm_ground = 0;
+var _tm_cam: u8[192];
+var _tm_floor: u8[32];                    # the floor as a model with five pictures, and as ground of four materials
+var _tm_land: u8[32];
+
+# 64 × 64 texels of gray noise with their smaller copies as an SrTexture, or in four layers.
+fn tm_pictures(layers): i64 {
+    var px = fl_alloc(64 * 64 * 4);
+    var i = 0;
+    while (i < 4096) {
+        store32(px + i * 4, ((i * 2654435761 >> 7) & 0x3F3F3F) + 0xFF808080);
+        i = i + 1;
+    }
+    var four: i64[4];
+    i = 0;
+    while (i < 4) {
+        four[i] = px;
+        i = i + 1;
+    }
+    if (layers == 1) {
+        var t, l = SrTextureLayers_from_rgba(_tm_ctx, &four, 4, 64, 0);
+        fl_free(px);
+        if (is_ok(t) != 1) { return 0; }
+        return l;
+    }
+    fl_free(px);
+    return wk_picture(0);
+}
+
+# Ground, decals and clouds.
+fn tm_more(camera) {
+    var ctx = _tm_ctx;
+    memcpy(&_tm_cam, camera, 192);
+    var pics: i64[5];
+    var layers: i64[4];
+    var i = 0;
+    while (i < 5) {
+        pics[i] = tm_pictures(0);
+        if (i < 4) { layers[i] = tm_pictures(1); }
+        i = i + 1;
+    }
+    var u: u8[64];
+    SrModelMaterialUniforms_default(&u);
+    var mt, plain = SrModelMaterial_new(WK_MODEL, ctx, &u, &pics, 0);
+    memcpy(&_tm_floor, &WK_DRAWS, 32);
+    store64(&_tm_floor + 8, plain);
+    tm_time("gpu/floor_model", 9, 20);
+    var gt, g = SrGroundPipeline_new(ctx, WK_MODEL);
+    _tm_ground = g;
+    var w: u8[16];
+    store32(&w, 0x40404040);
+    store32(&w + 4, 0x80204010);
+    store32(&w + 8, 0x20804020);
+    store32(&w + 12, 0x10204080);
+    var s = gpu_sampler_object_create(ctx, GPU_FILTER_LINEAR, GPU_ADDRESS_REPEAT, GPU_COMPARE_NONE);
+    var wt, weights = SrTexture_from_rgba_linear(ctx, &w, 16, 2, 2, s);
+    var gu: u8[160];
+    SrGroundUniforms_default(&gu);
+    var ut, m = SrGroundMaterial_new(g, ctx, &gu, &layers, weights);
+    memcpy(&_tm_land, &WK_DRAWS, 32);
+    store64(&_tm_land + 8, m);
+    tm_time("gpu/floor_ground_4", 10, 20);
+    # The scene again, for its depths.
+    assert_eq(wk_colors(), 0, "the walk again");
+    var dt, q = SrDecalPipeline_new(ctx, WK_MODEL, 1000);
+    _tm_decals = q;
+    var dp: i64[3];
+    dp[0] = pics[0];
+    dp[1] = pics[1];
+    dp[2] = pics[2];
+    SrDecalPipeline_set_surface(q, ctx, WK_DEPTH, 0, &dp);
+    var list = fl_alloc(1000 * sizeof(SrDecal));
+    i = 0;
+    while (i < 1000) {
+        var d = list + i * sizeof(SrDecal);
+        SrDecal_default(d);
+        store32(d, 0x3E99999A);
+        store32(d + 20, 0x3E99999A);
+        store32(d + 40, 0x3E99999A);
+        store32(d + 48, f32_from(f64_from(i % 25) * 0.4 - 5.0));
+        store32(d + 56, f32_from(0.0 - 2.0 - f64_from(i / 25) * 0.3));
+        store32(d + offsetof(SrDecal, parts), 7);
+        i = i + 1;
+    }
+    var scratch = fl_alloc(1000 * 160);
+    SrDecalPipeline_update(q, ctx, list, 300, scratch);
+    tm_time("gpu/decals_300", 7, 20);
+    SrDecalPipeline_update(q, ctx, list, 1000, scratch);
+    tm_time("gpu/decals_1000", 7, 10);
+    fl_free(scratch);
+    fl_free(list);
+    var grains = fl_alloc(64 * 64 * 64);
+    i = 0;
+    while (i < 262144) {
+        store8(grains + i, (i * 2654435761 >> 13) & 0xFF);
+        i = i + 1;
+    }
+    var nt, noise = SrCloudNoise_new(ctx, grains, 64, 64);
+    fl_free(grains);
+    var cu: u8[96];
+    SrCloudUniforms_default(&cu);
+    store32(&cu + offsetof(SrCloudUniforms, extinction), 0x3CA3D70A);
+    var coarse = 4;
+    while (coarse >= 2) {
+        var ct, c = SrClouds_new(ctx, weights, noise, TM_W, TM_H, coarse, MABDA_TEXFMT_RGBA16F);
+        _tm_clouds = c;
+        SrClouds_update(c, ctx, &cu);
+        if (coarse == 4) {
+            tm_time("gpu/clouds_32_steps", 8, 20);
+            store32(&cu + offsetof(SrCloudUniforms, steps), 64);
+            SrClouds_update(c, ctx, &cu);
+            tm_time("gpu/clouds_64_steps", 8, 20);
+            store32(&cu + offsetof(SrCloudUniforms, steps), 32);
+        } else {
+            tm_time("gpu/clouds_32_steps_fine", 8, 10);
+        }
+        SrClouds_drop(ctx, c);
+        coarse = coarse / 2;
+    }
+    return 0;
+}
+
+# Prints how long pass k takes, as the bench `name`: the fastest of 6 runs of n.
+fn tm_time(name, k, n) {
+    var best = 0x7FFFFFFFFFFFFFFF;
+    var bad = 0;
+    var r = 0;
+    while (r < 6) {
+        gpu_device_wait_idle(_tm_ctx);
+        var t0 = clock_now_ns();
+        var i = 0;
+        while (i < n) {
+            bad = bad + tm_pass(k);
+            i = i + 1;
+        }
+        gpu_device_wait_idle(_tm_ctx);
+        var t = (clock_now_ns() - t0) / n;
+        if (t < best) { best = t; }
+        r = r + 1;
+    }
+    print("  ", 2);
+    print(name, strlen(name));
+    print(": ", 2);
+    print_num(best / 1000);
+    println("us avg (the fastest of 6 runs)");
+    assert_eq(bad, 0, name);
+    return 0;
+}
+
+# The launcher's entry. Exit code: failed assertions, or 77 without an adapter.
+fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
+    wgpu_ffi_init_table(fn_table_ptr);
+    if (preinit_ptr == 0) {
+        println("gpu_times: no adapter");
+        return 77;
+    }
+    var rt, ctx = gpu_context_from_preinit(preinit_ptr);
+    if (ctx == 0) {
+        println("gpu_times: no context");
+        return 77;
+    }
+    _tm_ctx = ctx;
+    gpu_error_clear();
+    test_group("cyrius: what each pass takes at 1920 x 1080");
+    assert_eq(wk_make(ctx, TM_W, TM_H), 1, "the walk");
+    var t, taa = SrTaa_new(ctx, WK_MODEL, WK_HAIR, TM_W, TM_H);
+    _tm_taa = taa;
+    SrTaa_follow_hair(taa, ctx, WK_STRANDS);
+    var nt, np = SrNormalPipeline_new(ctx, WK_MODEL);
+    _tm_np = np;
+    _tm_normals = SrHdrFramebuffer_new(ctx, TM_W, TM_H);
+    var c: VwCamera;
+    var m: u8[64];
+    wk_camera(0.5, 1.4, &c);
+    SrTaa_begin(taa, vw_matrix(&c, 0.05, 200.0, &m), &m);
+    assert_eq(wk_write(0.5, &c, &m, 1) + wk_shadows(), 0, "a moment of it");
+    memcpy(&_tm_view, SR_IDENTITY_MAT4, 64);
+    tm_time("gpu/walk_models_hair_sky", 0, 10);
+    tm_time("gpu/sky", 1, 50);
+    tm_time("gpu/taa_motion", 2, 50);
+    tm_time("gpu/taa_resolve", 3, 30);
+    tm_time("gpu/normals", 4, 20);
+    var own: VwCamera;
+    var proj: u8[64];
+    vw_camera(&own, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, f64_from(TM_W) / f64_from(TM_H));
+    vw_matrix(&own, 0.05, 200.0, &proj);
+    var st, s = SrSsaoPipeline_new(ctx, MABDA_TEXFMT_R8);
+    _tm_ssao = s;
+    _tm_ssao_out = gpu_render_target_create(ctx, TM_W, TM_H, MABDA_TEXFMT_R8, 1);
+    var u: u8[144];
+    SrSsaoUniforms_default(&u);
+    memcpy(&u + 16, &proj, 64);
+    memcpy(&u + 80, &proj, 64);
+    SrSsaoPipeline_update_uniforms(s, ctx, &u);
+    var near = sr_create_default_sampler(ctx);
+    var gt, bg = SrSsaoPipeline_create_bind_group(s, ctx, load64(WK_DEPTH), near, load64(_tm_normals), near);
+    _tm_ssao_group = bg;
+    tm_time("gpu/ssao_16", 5, 10);
+    var coarse = 1;
+    while (coarse <= 2) {
+        var at, g = SrGtao_new(ctx, TM_W, TM_H, coarse);
+        _tm_gtao = g;
+        var look: SrGtaoLook;
+        SrGtaoLook_default(&look);
+        SrGtao_update(g, ctx, &proj, &look, 0);
+        if (coarse == 1) { tm_time("gpu/gtao", 6, 10); } else { tm_time("gpu/gtao_quarter", 6, 20); }
+        SrGtao_drop(ctx, g);
+        coarse = coarse + 1;
+    }
+    var cam: u8[192];
+    SrCameraUniforms_default(&cam);
+    memcpy(&cam, &m, 64);
+    store32(&cam + 128, f32_from(vw_f(&c, 0)));
+    store32(&cam + 132, f32_from(vw_f(&c, 1)));
+    store32(&cam + 136, f32_from(vw_f(&c, 2)));
+    tm_more(&cam);
+    assert_eq(gs_clean(), 1, "no error");
+    gpu_context_release(ctx);
+    return assert_summary();
+}
