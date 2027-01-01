@@ -10,7 +10,7 @@ through soorat today; joshua and salai are still Rust, and on soorat 1.2. An ite
 cleanliness check on three targets, and gets a CHANGELOG entry. A behaviour that differs from Rust 1.2.0 gets an ADR
 0002 row. A gap in a dependency is filed upstream with soorat's numbers and tracked in the port plan's §10 ledger.
 
-## 2.4.x — repairs
+## 2.5.x — repairs
 
 Fixes, and no new functions, unless the maintainer decides otherwise (2.4.3 has the names of a model's nodes).
 
@@ -18,7 +18,7 @@ Fixes, and no new functions, unless the maintainer decides otherwise (2.4.3 has 
       [threat model](threat-model.md), 2.4.2). It is cyrius' `_f64p_exact` that takes 40 µs for each, so the repair is a
       faster one there.
 
-## 2.5.0 — Skies, and pictures that hold still
+## 2.6.0 — Skies, and pictures that hold still
 
 *Done when* a kiran level has a sky behind it, and a slow walk past a fence, leaves and hair shows no crawling edges
 with one sample in each pixel.
@@ -30,7 +30,7 @@ with one sample in each pixel.
 - [ ] **GTAO** in place of the SSAO by samples in a half sphere, which is noisy for what it costs. SSAO's hash by a
       sine, which bands on some cards, goes with it.
 
-## 2.6.0 — Large levels
+## 2.7.0 — Large levels
 
 *Done when* a level of 10,000 meshes with 100 in view costs little more than 100 do.
 
@@ -43,7 +43,7 @@ with one sample in each pixel.
 - [ ] **A lost device**: say so, and make everything anew.
 - [ ] **Animations of several skins**: a clip's channels go to a file's first skin only.
 
-## 2.7.0 — Data to look at
+## 2.8.0 — Data to look at
 
 *Done when* joshua shows a field with a scale beside it, and says what is under the pointer.
 
@@ -52,7 +52,7 @@ with one sample in each pixel.
 - [ ] **Streamlines and pathlines** through a field.
 - [ ] **Labels at places in the world**, through the text batch.
 
-## 2.8.0 — Volumes
+## 2.9.0 — Volumes
 
 - [ ] **Volume rendering**: 3D textures, rays through them, and how a value becomes a colour and a density.
 - [ ] **Surfaces of one value** (marching cubes, in a compute shader).
@@ -82,6 +82,8 @@ No release has them until a consumer wants one:
 
 - **mabda**, a shader path that renders on its native backends (L7; its v5.0 plans a WGSL front end): then soorat's
   shaders move to it and leave the wgpu-on-AMD route. That is soorat's part of mabda's v5.1 gate (plan §13).
+- **mabda**, smaller levels that can be bound on its native AMD backend ("native sampleable mip chains" on its roadmap):
+  a KTX2 file with several levels loads there, and nothing can sample it. It counts once soorat's shaders run there.
 - **mabda**, timestamps in a pass (L42): how long each pass takes on the card, into mabda's profiler. The device has
   them, but the public pass descriptor can't be told to write any.
 - **goonj and pravash**, one `logging_init` less (L20): each has a prefixed one and keeps the old name until a major
@@ -108,7 +110,7 @@ every row without it.
 ## Dependency map
 
 ```
-soorat 2.4 (Cyrius)
+soorat 2.5 (Cyrius)
   ├── the Cyrius stdlib          alloc, freelist, ganita, sakshi, …                      [core]
   ├── mabda 4.5.4                GPU layer (wgpu-native; native AMD / NVIDIA)             [gpu]
   ├── chitra 1.4.2               image decode (PNG, JPEG, BMP, GIF)                       [gpu]

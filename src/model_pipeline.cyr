@@ -24,8 +24,8 @@
 # ── materials ────────────────────────────────────────────────────────────────────────
 
 # A material on the card: its uniform buffer (an SrModelMaterialUniforms), its bind group, whether it is seen from both
-# sides, whether its picture cuts it out (alpha mode mask), whether it has a normal picture, and whether it is blended.
-# It doesn't own its pictures: several materials often share one.
+# sides, whether its picture cuts it out (alpha mode mask), whether it has a normal picture (1, or 2 for one of x and y
+# alone, as BC5 has them), and whether it is blended. It doesn't own its pictures: several materials often share one.
 struct SrModelMaterial { uniform_buffer; bind_group; two_sided; cut_out; has_normal; blended; }
 
 # Releases the material m (m may be 0), not its pictures.
@@ -37,11 +37,12 @@ fn SrModelMaterial_drop(ctx, m) {
     return 0;
 }
 
-# Copies the 64 bytes at uniforms to out for the material m, the normal scale 0 without a normal picture: the shader
-# then takes the vertices' normals exactly.
+# Copies the 64 bytes at uniforms to out for the material m, with what its normal picture has: the shader works z out
+# where that is x and y alone. Without one the normal scale is 0, and the shader takes the vertices' normals exactly.
 fn _sr_mm_fill(m, uniforms, out) {
     memcpy(out, uniforms, 64);
     if (load64(m + 32) == 0) { store32(out + 40, 0); }
+    store32(out + offsetof(SrModelMaterialUniforms, _normal_parts), load64(m + 32));
     return out;
 }
 
@@ -63,9 +64,12 @@ fn SrModelMaterial_update(m, ctx, uniforms): i64 {
 # SrModelMaterialUniforms_default makes one) and the five pictures at pictures: SrTexture pointers for the base colour,
 # the metalness and roughness, the normal, the occlusion and the emission, each 0 for none (a white one, which leaves
 # the numbers as they are; for the normal, the vertices' own). The base colour's and the emission's texels are
-# sRGB-encoded (SrTexture_from_rgba_with_sampler), the others' linear (SrTexture_from_rgba_linear). two_sided 1 draws it
-# from behind as well, its normals turned round there. Ok(an SrModelMaterial, freed with SrModelMaterial_drop before its
-# pictures), or Err(SR_ERR_OTHER) when mabda refuses the buffer or the bind group, or memory runs out.
+# sRGB-encoded (SrTexture_from_rgba_with_sampler), the others' linear (SrTexture_from_rgba_linear); a KTX2 file says
+# which itself (SrTexture_from_ktx2). Of a normal picture in BC5, which has x and y alone, the shader works z out; any
+# other has to have all three. One in BC4 has red alone and is for occlusion: roughness is green and metalness blue,
+# and a 0 for both makes a mirror. two_sided 1 draws it from behind as well, its normals turned round there. Ok(an
+# SrModelMaterial, freed with SrModelMaterial_drop before its pictures), or Err(SR_ERR_OTHER) when mabda refuses the
+# buffer or the bind group, or memory runs out.
 fn SrModelMaterial_new(p, ctx, uniforms, pictures, two_sided): Result {
     var m = fl_alloc(sizeof(SrModelMaterial));
     if (m == 0) { return Err(SR_ERR_OTHER); }
@@ -73,7 +77,8 @@ fn SrModelMaterial_new(p, ctx, uniforms, pictures, two_sided): Result {
     if (two_sided == 1) { store64(m + 16, 1); }
     store64(m + 24, _sr_mm_cut(uniforms));
     store64(m + 40, load32(uniforms + 48) == SR_ALPHA_MODE_BLEND);
-    if (load64(pictures + 16) != 0) { store64(m + 32, 1); }
+    var bumps = load64(pictures + 16);
+    if (bumps != 0) { store64(m + 32, 1 + (gpu_texture_format(ctx, load64(bumps)) == MABDA_TEXFMT_BC5)); }
     var u: u8[64];
     store64(m, _sr_uniform_buffer(ctx, _sr_mm_fill(m, uniforms, &u), 64));
     var g = 0;

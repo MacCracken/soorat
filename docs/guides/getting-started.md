@@ -9,7 +9,7 @@ from the Rust crate, [the migration guide](migration-2.0.md). This page is for w
 cyrius deps --features optics,physics-debug,acoustics,thermo,fluids,em,gpu,ranga,screenshot,drm
 cyrius build                       # the smoke program, src/main.cyr
 scripts/test_all.sh --bounds       # every tests/*.tcyr, with bounds checks; a warning fails too (also --aarch64, --win)
-cyrius fuzz --poison=ab            # tests/*.fcyr: damaged glTF, JSON, images and text
+cyrius fuzz --poison=ab            # tests/*.fcyr: damaged glTF, KTX2, JSON, images and text
 cyrius distlib --all               # dist/soorat.cyr and every profile's bundle
 sh scripts/gpu_test.sh             # the GPU programs (tests/gpu_*.cyr) on a device
 sh scripts/gpu_test.sh --example basic   # the ported example, from a Wayland session

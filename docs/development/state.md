@@ -21,7 +21,8 @@
   `[2.4.0]`). **2.4.1** (2026-12-31) has the glTF check go over nothing twice, where a small file could take minutes
   (CHANGELOG `[2.4.1]`). **2.4.2** (2026-12-31) limits what a glTF file may ask for by its size, and refuses one that
   asks for more (CHANGELOG `[2.4.2]`). **2.4.3** (2026-12-31) hands out a model's nodes: their names, what they hang on
-  and where they stand there, and the node of each bone (CHANGELOG `[2.4.3]`). `VERSION` is the single source;
+  and where they stand there, and the node of each bone (CHANGELOG `[2.4.3]`). **2.5.0** (2026-12-31) takes KTX2 files as
+  a material's pictures, and normals in BC5 (CHANGELOG `[2.5.0]`). `VERSION` is the single source;
   `cyrius.cyml` reads it through `${file:VERSION}`. Open work: [roadmap.md](roadmap.md).
 
 ## Port progress
@@ -68,6 +69,7 @@ Decisions: [ADR 0001](../adr/0001-cyrius-port-with-rust-oracle.md),
 | 2.4.1: small glTF files that took minutes | ✅ 2026-12-31. kiran's issue about skinned nodes ([archived](issues/archived/)) and eleven more of its kind in `src/gltf_check.cyr`: what is found out about an accessor, a mesh or a list is kept (ADR 0002 #62). The same files are taken and refused, with the same reasons |
 | 2.4.2: a limit on what a glTF file may ask for | ✅ 2026-12-31, the maintainer's decision. 2^20 units of work and 64 for each byte, for the check and the loaders together (ADR 0002 #62, #90): about a second a megabyte at the worst. Of 480 models found and 259 packed again, none needs more than a quarter of what it may |
 | 2.4.3: a model's nodes by name | ✅ 2026-12-31, katachi's and ayatsuri's requests ([archived](issues/archived/)); the maintainer's decision to have new functions in a patch release once more. `SrGltfModel.nodes` and `joint_nodes` (ADR 0002 #90) |
+| 2.5.0: KTX2 pictures | ✅ 2026-12-31, hada's request for kiran ([archived](issues/archived/); ADR 0002 #103). `SrTexture_from_ktx2` with every level, normals of two channels in BC5, a card of paper for tests without one; the roadmap's releases from "skies" on are one later |
 | 2.1.0: cyrius 6.7.24 and the upstream fixes | ✅ 2026-12-26. ganita's correctly rounded functions, prakash's allocation-free colours, mabda's R8 and R16F targets, limits and size queries, agnodrm's connector and render-node queries, bayan's options: each in place of its stand-in; the 25 pending golden rows replay; `sr_list_render_nodes` and `sr_list_connectors` are new; module state moved off the bump heap |
 
 The milestone notes below are as they were written: a version, a count or a "waits on" is of that date.
@@ -243,19 +245,19 @@ so the cross-target builds use `--locked`.
 
 - **Rust 1.2.0:** not built or run (ADR 0003). Its 502 tests are the functionality the Rust-test ledger tracks.
 - **Cyrius:**
-  - `CYRIUS_DCE=1 cyrius test`, with `--bounds` and without, passes with zero warnings: 67 test files, holding the 470
+  - `CYRIUS_DCE=1 cyrius test`, with `--bounds` and without, passes with zero warnings: 68 test files, holding the 470
     ported Rust tests, the port's own unit tests, the smoke test, and the six parity replays (core, features,
     acoustics, thermo, fluids, em). All 29,490 rows are class A against the correct value and pass bit for bit; none is
     pending (2026-12-30). `scripts/test_all.sh` runs them several at a time;
-  - `cyrius fuzz --poison=ab`: four harnesses (glTF, JSON, images, text) find nothing; 4.5 million inputs over three
-    more seeds neither (2026-12-30);
-  - `sh scripts/gpu_test.sh` (the dev box): twenty GPU programs pass on the Radeon, on mabda's public API, with
-    2,211 assertions (2026-12-30; without a Wayland session `gpu_window` skips its end-to-end frame). Every upload is
+  - `cyrius fuzz --poison=ab`: five harnesses (glTF, KTX2, JSON, images, text) find nothing; 4.5 million inputs over three
+    more seeds neither (2026-12-30), nor 2.1 million KTX2 files (2026-12-31);
+  - `sh scripts/gpu_test.sh` (the dev box): twenty-one GPU programs pass on the Radeon, on mabda's public API, with
+    2,400 assertions (2026-12-31; without a Wayland session `gpu_window` skips its end-to-end frame). Every upload is
     read back, class G's analytic scenes are compared bit for bit, its lit, shadowed, IBL and post scenes lie within
     derived ranges, and the shadow pass's depths within WebGPU's biased depth;
   - `cyrius audit` exits 0; `cyrius distlib --check` is current (15 bundles: the core and 14 profiles, `em` the newest); `cyrius vet` is clean;
-  - all 67 test files pass on x86_64 Linux, aarch64 Linux (qemu) and x86_64 Windows (wine), the golden rows bit for bit
-    on each (2026-12-30; `drm`'s kernel queries run on Linux only), here and, since 2.2.0, in CI, a job per platform.
+  - all 68 test files pass on x86_64 Linux, aarch64 Linux (qemu) and x86_64 Windows (wine), the golden rows bit for bit
+    on each (2026-12-31; `drm`'s kernel queries run on Linux only), here and, since 2.2.0, in CI, a job per platform.
 - **Ledgers:**
   - surface: 912 public items, 793 ported, 119 n/a, none deferred (`scripts/surface_parity.py`);
   - Rust tests: 502, 470 ported, 32 n/a, none deferred or pending (`docs/development/rust-test-ledger.md`);

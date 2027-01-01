@@ -145,8 +145,17 @@ fn main() {
     assert_eq(memeq(&o, &u, 64), 1, "the rest as given");
     store64(&m + 32, 1);
     store32(&u + 48, SR_ALPHA_MODE_MASK);
+    var parts = offsetof(SrModelMaterialUniforms, _normal_parts);
+    store32(&u + parts, 9);
     _sr_mm_fill(&m, &u, &o);
-    assert(memeq(&o, &u, 64) == 1 && _sr_mm_cut(&u) == 1, "with one: all of it; a mask: cut out");
+    assert(load32(&o + parts) == 1 && _sr_mm_cut(&u) == 1, "with one: its parts, the pipeline's word; a mask: cut out");
+    store32(&o + parts, 9);
+    assert_eq(memeq(&o, &u, 64), 1, "and all else the caller's");
+    store32(&u + parts, 0);
+    store64(&m + 32, 2);
+    _sr_mm_fill(&m, &u, &o);
+    assert_eq(load32(&o + parts), 2, "x and y alone");
+    store64(&m + 32, 1);
     store32(&u + 48, SR_ALPHA_MODE_BLEND);
     assert_eq(_sr_mm_cut(&u), 0, "blended: not cut out");
     assert_eq(SrModelMaterial_update(&m, 0, &u), SR_ERR_OTHER, "an update the card doesn't get");

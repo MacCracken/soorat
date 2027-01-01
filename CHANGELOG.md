@@ -5,6 +5,63 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.5.0] - 2026-12-31
+
+A material's pictures can be KTX2 files: compressed blocks that the card reads as they are, with all their smaller copies.
+Such a picture takes a third of the memory, loads without being unpacked, and doesn't flicker in the distance. hada makes
+these files, and asked for this for kiran. No signature changes, and nothing is drawn differently unless it has a picture
+of the new kind. The toolchain and the dependency versions are 2.4.3's. What the roadmap had as 2.5.0, skies and pictures
+that hold still, is 2.6.0 now, and each release after it one later.
+
+### Added
+- **texture** — `SrTexture_from_ktx2(ctx, bytes, len, sampler)`: an `SrTexture` of a KTX2 file, whose blocks (BC1, BC3, BC4,
+  BC5, BC7) go to the card with every level (issue,
+  [archived](docs/development/issues/archived/2026-12-31-ktx2-pictures-for-a-material.md); ADR 0002 #103). The file says
+  whether it holds sRGB-encoded colours, so there is one function for both kinds. A sampler of `GPU_FILTER_LINEAR` goes
+  smoothly from level to level. `SR_ERR_TEXTURE`, with the sampler released and no texture left behind, for:
+  - a file that is cut off or lies, and one of several layers or faces;
+  - one whose levels are packed by Zstandard or ZLIB, unless the program has given mabda a decoder for them;
+  - BC1 that says it can't be seen through but has black as a block's fourth colour, which would show as nothing;
+  - any other format, floats above all, since a NaN in a file would get into the frame;
+  - a side past the device's limit, and a picture that isn't a multiple of 4 wide and high (WebGPU takes no other);
+  - a card without such blocks, and when there is no memory.
+- **model_pipeline**, **model.wgsl** — **normal pictures in BC5**, which keeps x and y alone: `SrModelMaterial_new` sees it
+  from the picture, and the shader works out z = √(1 − x² − y²), for the colours and for the normals that SSAO reads.
+  Until now such a surface was nearly black. `SrModelMaterialUniforms._pad0` is `_normal_parts` now, which the pipeline
+  fills; `_pad1` and `_pad2` are `_pad0` and `_pad1`. `SrModelMaterial.has_normal` is 2 for such a picture.
+
+### Security
+- KTX2 files are a new kind of file from outside: the [threat model](docs/development/threat-model.md) says what is checked,
+  by whom, and what is left.
+
+### Performance
+Loading the same picture (a slope under noise) as PNG and as a KTX2 file of BC7 blocks with all its smaller copies, until
+it is a texture, on the development machine's Radeon (a busy machine; the average of 96 loads), and what its texels or
+blocks take:
+
+| Picture | time, PNG | time, KTX2 | memory, PNG | memory, KTX2 with its copies |
+|---|---|---|---|---|
+| 512 × 512 | 21.5 ms | 0.16 ms | 1.00 MiB | 0.33 MiB |
+| 1024 × 1024 | 78 ms | 0.21 ms | 4.00 MiB | 1.33 MiB |
+| 2048 × 2048 | 270 ms | 0.5 ms | 16.0 MiB | 5.33 MiB |
+
+The card rounds up: 256 MiB held 64 of the PNGs of 1024 × 1024 and 170 of the KTX2 pictures. BC1 and BC4 take half of what
+BC7 takes. The two files are about equally large. New benches: `texture/load_png_512` and `texture/load_ktx2_512`, the
+processor's part alone; the machine was too busy for a run worth recording. Other pictures cost what they did: how they
+are loaded hasn't changed, and the surface shader has 9 instructions more (1,602 → 1,611 on the Radeon) in as many
+registers.
+
+### Tests
+- tests/gpu_ktx2.cyr, on the card: every level of nine files of hada's, texel by texel, against what ImageMagick and
+  ffmpeg unpacked from them; one half ball in BC5 and in BC7, lit, each pixel within a range that
+  `scripts/oracle/gen_model.py` derives, and as SSAO's normals; transparency solid, cut out, blended and as a shadow; files
+  cut off at every length and 20,000 damaged ones.
+- tests/ktx2.tcyr, on every platform and without a card: each level's blocks against the same texels, all the refusals,
+  and that nothing is left behind; tests/ktx2.fcyr damages files at random. tests/paper_card.cyr is a mabda context for
+  both, which draws nothing, counts what is made and given back, and refuses when it is told to.
+- tests/gpu_model_pipeline.cyr: a direction in BC5 lit as the oracle says, at its full and at half its strength. What it
+  shares with the new program is in tests/model_scene.cyr.
+
 ## [2.4.3] - 2026-12-31
 
 A game can find the parts of a glTF model by their names and turn them with all that they carry, and find bones by name.

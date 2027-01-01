@@ -164,7 +164,7 @@ jobs:
       - uses: ./.github/actions/setup-cyrius
       # Each harness twice, its memory filled with one byte and then another: an overwrite traps, and a read of memory
       # nobody wrote makes the two outputs differ.
-      - name: glTF, JSON, images and text, damaged
+      - name: glTF, KTX2, JSON, images and text, damaged
         run: sh scripts/zero_warnings.sh cyrius fuzz --poison=ab
 
   bench:

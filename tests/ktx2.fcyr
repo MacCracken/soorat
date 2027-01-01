@@ -1,0 +1,87 @@
+# ktx2.fcyr — KTX2 files with random damage, most of it to their headers, or cut short, given to SrTexture_from_ktx2
+# (src/texture.cyr, mabda's loader) on a card of paper (tests/paper_card.cyr): each is refused, or is one texture of the
+# size its header says, every byte of every level of which can be read; and whatever happens, nothing is left behind.
+# The files are hada's nine (tests/data/ktx2), and some made here: of one level, one block high, of sides that are no
+# powers of two. tests/gpu_ktx2.cyr gives such files to a real card.
+
+include "tests/lib.cyr"
+include "src/compute.cyr"
+include "src/texture.cyr"
+include "tests/fuzz_lib.cyr"
+include "tests/ktx2_files.cyr"
+include "tests/paper_card.cyr"
+
+const _CAP = 16384;
+
+# Takes a level's bytes into the hash.
+fn see(t, level, src, n): i64 {
+    fz_word(level);
+    return fz_hash(src, n);
+}
+
+# Puts an edge into a field of the header or of the level index of the FZ_LEN bytes at b.
+fn lie(b) {
+    if (FZ_LEN < 104) { return 0; }
+    if (fz_below(2) == 0) { return store32(b + 12 + 4 * fz_below(9), _fz_edge()); }
+    var at = 80 + 8 * fz_below(3);
+    if (fz_below(2) == 0 && FZ_LEN >= 200) { at = 80 + 8 * fz_below(15); }
+    var v = _fz_edge();
+    var k = fz_below(4);
+    if (k == 0) { v = 0 - v; }
+    if (k == 1) { v = load64(b + at) + fz_below(33) - 16; }
+    return store64(b + at, v);
+}
+
+# Runs the harness.
+fn main() {
+    var rounds = fz_start(40000);
+    var k = 0;
+    while (k < KX_FILES) {
+        fz_add(kx_file(k), KX_LEN);
+        k = k + 1;
+    }
+    fz_add(kx_make(133, 5, 9, 4, 0x80), KX_LEN);
+    fz_add(kx_make(139, 64, 1, 1, 0x40), KX_LEN);
+    fz_add(kx_make(145, 12, 20, 5, 0x20), KX_LEN);
+    var made = _fz_count;
+    var b = alloc(_CAP);
+    var bad = 0;
+    var taken = 0;
+    if (made != 12) { bad = bad + 1; }
+    var i = 0;
+    while (i < made + rounds) {
+        pc_open();
+        PC_SEE = &see;
+        PC_SIDE = 4096;
+        var x = 0;
+        if (i < made) {                                    # each as it is first
+            _fz_copy(b, _CAP, i);
+            x = _fz_exact(b);
+        } else {
+            x = fz_damaged(b, _CAP, 0);
+            if (fz_below(2) == 0) { lie(x); }
+            if (fz_below(64) == 0) { PC_REFUSE_WRITE = fz_below(5); }
+        }
+        var s = gpu_sampler_object_create(&PC_CTX, GPU_FILTER_LINEAR, GPU_ADDRESS_REPEAT, GPU_COMPARE_NONE);
+        var t, v = SrTexture_from_ktx2(&PC_CTX, x, FZ_LEN, s);
+        if (is_ok(t) == 1) {
+            var w, h = SrTexture_size(v);
+            if (w != kx_width(x) || h != kx_height(x)) { bad = bad + 1; }
+            if (w < 1 || h < 1 || w > PC_SIDE || h > PC_SIDE) { bad = bad + 1; }
+            if (PC_MADE != 1 || PC_TEXTURES != 1 || PC_SAMPLERS != 1 || PC_WRITES != PC_LEVELS) { bad = bad + 1; }
+            fz_word(w << 32 | h);
+            SrTexture_drop(&PC_CTX, v);
+            taken = taken + 1;
+        } else {
+            if (i < made || v != SR_ERR_TEXTURE) { bad = bad + 1; }
+            fz_word(0);
+        }
+        if (PC_BAD != 0 || pc_empty() != 1) { bad = bad + 1; }
+        fl_free(x);
+        i = i + 1;
+    }
+    return fz_end("ktx2", rounds, taken, bad);
+}
+
+var r = main();
+sys_exit_group(r);

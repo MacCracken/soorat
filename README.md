@@ -21,6 +21,8 @@ context. Coming from 1.2: [the migration guide](docs/guides/migration-2.0.md).
 - **Models** (2.1.2): glTF materials with five pictures (colour, metalness and roughness, normals, occlusion, emission),
   opaque, cut out or blended, one- or two-sided; meshes bent by up to 128 joints on the card, 64 figures at a time; their
   shadows
+- **Compressed pictures** (2.5): KTX2 files of BC1, BC3, BC4, BC5 or BC7 blocks go to the card as they are, with all
+  their smaller copies: a third of the memory, nothing to unpack, and no flicker in the distance; normals in BC5, too
 - **Hair** (2.3): thousands of hairs from rows of points, new ones in each frame; the light of Kajiya and Kay, shadows
   that fade within the hair, and hairs thinner than a pixel that don't break or flicker; grass and fur, too; or the
   light of single fibres, with the sky's shine (2.4)
@@ -58,7 +60,7 @@ names the one it wants in its `cyrius.cyml` and runs `cyrius deps`:
 ```toml
 [deps.soorat]
 git = "https://github.com/MacCracken/soorat.git"
-tag = "2.4.3"
+tag = "2.5.0"
 modules = ["dist/soorat.cyr"]          # or dist/soorat-gpu.cyr, dist/soorat-optics.cyr, …
 ```
 
@@ -126,7 +128,7 @@ run it from a Wayland session with `sh scripts/gpu_test.sh --example basic`.
 ```sh
 cyrius deps --features optics,physics-debug,acoustics,thermo,fluids,em,gpu,ranga,screenshot,drm
 cyrius build
-scripts/test_all.sh --bounds             # 67 test files, the 29,490-row corpus replay among them
+scripts/test_all.sh --bounds             # 68 test files, the 29,490-row corpus replay among them
 cyrius distlib --all                     # dist/soorat.cyr and the profiles
 sh scripts/gpu_test.sh                   # the GPU programs, on a device (mabda's checkout beside this one)
 ```
@@ -139,7 +141,7 @@ runs Rust.
 ## Stats
 
 793 of 1.2.0's 912 public items ported (the rest not carried, each with its reason); 470 of its 502 tests ported; all 35
-of its benchmarks twinned; 74 source files; 13 WGSL shaders; 20 GPU test programs.
+of its benchmarks twinned; 74 source files; 13 WGSL shaders; 21 GPU test programs.
 
 ## License
 

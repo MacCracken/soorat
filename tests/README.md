@@ -23,6 +23,10 @@ several files at a time. Tests that the port carries over from the frozen Rust 1
   to them), run on a device by `sh scripts/gpu_test.sh`, not by `cyrius test`. Without an adapter a program exits
   77, which the dev-box gate counts as a failure (Rust's skip and pass).
 
+- What needs a card but not its pictures runs on a card of paper in any test: `paper_card.cyr` is a mabda context that
+  counts what is made and given back, looks at what is written, and can refuse (`ktx2.tcyr`, `ktx2.fcyr`,
+  `texture.bcyr`).
+
 `python3 -I -B scripts/rust_test_ledger.py .` prints the ledger, and `--write` writes
 `docs/development/rust-test-ledger.md`.
 

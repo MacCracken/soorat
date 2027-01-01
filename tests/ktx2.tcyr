@@ -1,0 +1,410 @@
+# ktx2.tcyr — SrTexture_from_ktx2 (src/texture.cyr; Cyrius only, 2.5.0, ADR 0002 #103) on a card of paper
+# (tests/paper_card.cyr), so on every platform: hada's nine files of tests/data/ktx2, each level's blocks unpacked and
+# held against what other programs unpacked (expected.txt); the same files cut off at every length and with headers that
+# lie, each refused before a texture is made; memory and cards that fail, with nothing left behind; and what a material
+# says of a normal picture that has x and y alone. tests/gpu_ktx2.cyr draws the files on a real card.
+#
+# A file lies at the very end of readable memory here, so that a read past it ends the program.
+
+include "tests/lib.cyr"
+include "src/compute.cyr"
+include "src/texture.cyr"
+include "src/sprite_pipeline.cyr"
+include "src/mesh_pipeline.cyr"
+include "src/shadow.cyr"
+include "src/model_pipeline.cyr"
+include "tests/support.cyr"
+include "tests/ktx2_files.cyr"
+include "tests/paper_card.cyr"
+
+var _kt_end = 0;                                         # the first byte that can't be read
+
+# The n bytes at b, copied to the end of readable memory.
+fn kt_edge(b, n): i64 {
+    if (_kt_end == 0) {
+        # The guard is 64 KiB, aarch64's largest page. Windows needs none: it reserves 64 KiB granules, and nothing is
+        # mapped past a partly used one.
+        var size = 0x10000;
+        var guard = 0x10000;
+        #ifdef CYRIUS_TARGET_WIN
+        size = 0x1000;
+        guard = 0;
+        #endif
+        var m = cyr_mmap(0, size + guard, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, 0 - 1, 0);
+        if (guard > 0) { cyr_mprotect(m + size, guard, PROT_NONE); }
+        _kt_end = m + size;
+    }
+    memcpy(_kt_end - n, b, n);
+    return _kt_end - n;
+}
+
+# SrTexture_from_ktx2 of the n bytes at b on the paper card, with a sampler of its own: the SrTexture, or 0 for
+# Err(SR_ERR_TEXTURE), or −1 for anything else.
+fn kt_load(b, n): i64 {
+    var s = gpu_sampler_object_create(&PC_CTX, GPU_FILTER_LINEAR, GPU_ADDRESS_REPEAT, GPU_COMPARE_NONE);
+    var t, v = SrTexture_from_ktx2(&PC_CTX, b, n, s);
+    if (is_ok(t) == 1) { return v; }
+    if (v == SR_ERR_TEXTURE) { return 0; }
+    return 0 - 1;
+}
+
+var _kt_file = 0;                                        # which file is loaded, and the texels that aren't its own
+var _kt_wrong = 0;
+
+# The paper card's look at a level: its blocks, unpacked, against expected.txt.
+fn kt_see(t, level, src, n): i64 {
+    var got: u8[1024];
+    var want: u8[1024];
+    var w = mip_level_dim(load64(t), level);
+    var h = mip_level_dim(load64(t + 8), level);
+    memset(&got, 0, 1024);
+    mabda_bc_decode(load64(t + 16), src, n, w, h, &got, w * h * 4, w * 4);
+    if (kx_texels(_kt_file, level, &want) != w * h) {
+        _kt_wrong = _kt_wrong + 1;
+        return 0;
+    }
+    var off = 3;                                         # as far as unpackers differ in BC1 and BC3, 2 in BC4 and BC5
+    if (load64(t + 16) == MABDA_TEXFMT_BC4 || load64(t + 16) == MABDA_TEXFMT_BC5) { off = 2; }
+    if (mabda_texfmt_unorm_of(load64(t + 16)) == MABDA_TEXFMT_BC7) { off = 0; }
+    var i = 0;
+    while (i < w * h * 4) {
+        var d = load8(&got + i) - load8(&want + i);
+        if (d > off || d < 0 - off) { _kt_wrong = _kt_wrong + 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# The nine files.
+fn kt_files() {
+    test_group("cyrius: a KTX2 file's blocks go to the card as they are, every level");
+    var k = 0;
+    while (k < KX_FILES) {
+        println(kx_name(k));
+        var f = kx_file(k);
+        assert(f != 0, "the file is read");
+        if (f == 0) { return 0; }
+        pc_open();
+        PC_SEE = &kt_see;
+        _kt_file = k;
+        _kt_wrong = 0;
+        var t = kt_load(kt_edge(f, KX_LEN), KX_LEN);
+        assert(t > 0, "Ok");
+        if (t <= 0) { return 0; }
+        var w, h = SrTexture_size(t);
+        assert(w == kx_width(f) && h == kx_height(f), "its size");
+        assert_eq(gpu_texture_format(&PC_CTX, load64(t)), mabda_texfmt_from_vk_format(kx_vk(f)), "its format");
+        assert(load64(t + 8) != 0 && PC_SAMPLERS == 1, "its sampler");
+        assert(PC_MADE == 1 && PC_LEVELS == mip_level_count(w, h) && PC_WRITES == PC_LEVELS && PC_BAD == 0,
+          "one texture, each level written once, whole");
+        assert_eq(_kt_wrong, 0, "every texel of every level is expected.txt's");
+        assert_eq(gpu_last_error(), GPU_ERR_NONE, "no error");
+        SrTexture_drop(&PC_CTX, t);
+        assert(pc_empty() == 1, "dropped, nothing is left");
+        k = k + 1;
+    }
+    pc_open();
+    var tall = kt_load(kx_make(145, 12, 20, 5, 0), KX_LEN);
+    assert(tall > 0, "one that isn't square");
+    if (tall <= 0) { return 0; }
+    var tw, th = SrTexture_size(tall);
+    assert(tw == 12 && th == 20, "is as wide and as high as it says");
+    SrTexture_drop(&PC_CTX, tall);
+    return 0;
+}
+
+# Each file cut off at every length.
+fn kt_cut() {
+    test_group("cyrius: a KTX2 file cut off anywhere is refused before a texture is made");
+    var k = 0;
+    var tried = 0;
+    while (k < KX_FILES) {
+        var f = kx_file(k);
+        var n = 0;
+        var bad = 0;
+        pc_open();
+        while (n < KX_LEN) {
+            if (kt_load(kt_edge(f, n), n) != 0 || PC_MADE != 0 || pc_empty() != 1) { bad = bad + 1; }
+            n = n + 1;
+        }
+        tried = tried + n;
+        assert_eq(bad, 0, kx_name(k));
+        k = k + 1;
+    }
+    assert_eq(tried, 5128, "as many lengths as the files have bytes");
+    pc_open();
+    assert(kt_load(0, 640) == 0 && pc_empty() == 1, "no bytes at all");
+    assert(kt_load(kt_edge(kx_file(0), 0), 0 - 1) == 0 && pc_empty() == 1, "fewer than none");
+    return 0;
+}
+
+# dome-bc7.ktx2 with the word v of size bytes (4 or 8) at offset off: 1 when it is refused, with nothing made and
+# nothing left.
+fn kt_lie(off, size, v): i64 {
+    var f = kx_file(5);
+    var e = kt_edge(f, KX_LEN);
+    if (size == 8) { store64(e + off, v); } else { store32(e + off, v); }
+    var t = kt_load(e, KX_LEN);
+    return t == 0 && PC_MADE == 0 && pc_empty() == 1;
+}
+
+# The same with a word that changes nothing of the picture: 1 when it is taken.
+fn kt_takes(off, v): i64 {
+    var f = kx_file(5);
+    var e = kt_edge(f, KX_LEN);
+    store32(e + off, v);
+    var made = PC_MADE;
+    var t = kt_load(e, KX_LEN);
+    if (t <= 0) { return 0; }
+    SrTexture_drop(&PC_CTX, t);
+    PC_MADE = made;
+    return pc_empty();
+}
+
+# The VkFormats of BC1, BC3, BC4, BC5 and BC7 (vulkan_core.h).
+var KT_TEN: i64[10] = { 131, 132, 133, 134, 137, 138, 139, 141, 145, 146 };
+
+# Headers that lie, or say what soorat can't show.
+fn kt_headers() {
+    pc_open();
+    test_group("cyrius: layers and faces are refused: texture_2d has neither");
+    assert(kt_takes(32, 0) == 1 && kt_takes(32, 1) == 1, "no layers, or one: a picture");
+    assert(kt_lie(32, 4, 2) == 1 && kt_lie(32, 4, 6) == 1, "two, six");
+    assert(kt_lie(32, 4, 0x80000000) == 1 && kt_lie(32, 4, 0xFFFFFFFF) == 1, "2^31, 2^32 − 1");
+    assert(kt_lie(36, 4, 0) == 1 && kt_lie(36, 4, 2) == 1 && kt_lie(36, 4, 6) == 1, "no face, two, a cube's six");
+    assert(kt_lie(36, 4, 0xFFFFFFFF) == 1, "2^32 − 1 faces");
+    # A whole cube, and two whole layers, which mabda would load.
+    var cube = kx_make(145, 4, 4, 1, 0);
+    var e = alloc(KX_LEN + 80);
+    memcpy(e, cube, KX_LEN);
+    store64(e + 88, 96);
+    store64(e + 96, 96);
+    store32(e + 36, 6);
+    assert(kt_load(kt_edge(e, 208), 208) == 0 && PC_MADE == 0 && pc_empty() == 1, "a cube with all its faces");
+    gpu_texture_release(&PC_CTX, gpu_texture_load_ktx2(&PC_CTX, e, 208));
+    assert_eq(PC_MADE, 1, "(mabda takes it)");
+    PC_MADE = 0;
+    store32(e + 36, 1);
+    store32(e + 32, 2);
+    store64(e + 88, 32);
+    store64(e + 96, 32);
+    assert(kt_load(kt_edge(e, 144), 144) == 0 && PC_MADE == 0 && pc_empty() == 1, "two layers with their blocks");
+    gpu_texture_release(&PC_CTX, gpu_texture_load_ktx2(&PC_CTX, e, 144));
+    assert(PC_MADE == 1 && pc_empty() == 1, "(mabda takes them)");
+
+    test_group("cyrius: sides that aren't there, or too long");
+    pc_open();
+    assert(kt_lie(20, 4, 0) == 1 && kt_lie(24, 4, 0) == 1, "no width, no height");
+    assert(kt_lie(20, 4, 32) == 1 && kt_lie(24, 4, 32) == 1, "one twice as long as its blocks reach");
+    assert(kt_lie(20, 4, 8193) == 1 && kt_lie(24, 4, 0xFFFFFFFF) == 1, "8193, 2^32 − 1");
+    assert(kt_lie(28, 4, 2) == 1, "two deep: a volume");
+    PC_SIDE = 15;
+    assert(kt_lie(44, 4, 0) == 1, "16 × 16 on a card that has 15 at the most");
+    PC_SIDE = 16;
+    assert(kt_takes(44, 0) == 1, "and on one that has 16");
+    PC_SIDE = 12;
+    assert(kt_load(kx_make(145, 16, 4, 1, 0), KX_LEN) == 0 && PC_MADE == 0 && pc_empty() == 1, "too wide alone");
+    assert(kt_load(kx_make(145, 4, 16, 1, 0), KX_LEN) == 0 && PC_MADE == 0 && pc_empty() == 1, "too high alone");
+    var wide = kx_make(145, 8196, 4, 1, 0);
+    PC_SIDE = 16384;
+    assert(kt_load(wide, KX_LEN) == 0 && PC_MADE == 0 && pc_empty() == 1, "8196 wide: past mabda's own bound");
+
+    test_group("cyrius: every format of BC1, BC3, BC4, BC5 and BC7 is taken, and no other");
+    # What soorat says by itself, for every VkFormat there is up to 199 and some far ones (ASTC of floats, 2^32 − 1):
+    # mabda has floats, ETC2 and ASTC too, and the paper card would refuse most of them in soorat's place.
+    var head = kx_make(145, 16, 16, 1, 0);
+    var vk = 0;
+    var odd = 0;
+    while (vk < 200) {
+        var ours = 0;
+        var i = 0;
+        while (i < 10) {
+            if (KT_TEN[i] == vk) { ours = 1; }
+            i = i + 1;
+        }
+        store32(head + 12, vk);
+        if (_sr_ktx2_picture(head, 80, 8192) != ours) { odd = odd + 1; }
+        vk = vk + 1;
+    }
+    store32(head + 12, 1000066000);
+    odd = odd + _sr_ktx2_picture(head, 80, 8192);
+    store32(head + 12, 0xFFFFFFFF);
+    odd = odd + _sr_ktx2_picture(head, 80, 8192);
+    assert_eq(odd, 0, "these ten numbers alone");
+    pc_open();
+    vk = 0;
+    var took = 0;
+    while (vk < 10) {
+        var t = kt_load(kx_make(KT_TEN[vk], 16, 16, 1, 0), KX_LEN);
+        if (t > 0) { took = took + 1; }
+        SrTexture_drop(&PC_CTX, t);
+        vk = vk + 1;
+    }
+    assert(took == 10 && PC_MADE == 10 && pc_empty() == 1, "and a file of each loads");
+    var plain = kx_make(37, 16, 16, 1, 0);
+    assert(kt_load(plain, KX_LEN) == 0 && PC_MADE == 10, "one of RGBA8 doesn't");
+    gpu_texture_release(&PC_CTX, gpu_texture_load_ktx2(&PC_CTX, plain, KX_LEN));
+    assert_eq(PC_MADE, 11, "(mabda and this card take it)");
+
+    test_group("cyrius: black as a fourth colour, which mabda would show as nothing (BC1)");
+    pc_open();
+    var ink = kx_make(131, 4, 4, 1, 0xFF);               # both ends white and every texel the fourth of three colours
+    assert(kt_load(ink, KX_LEN) == 0 && PC_MADE == 1 && pc_empty() == 1, "refused, its texture given back");
+    store32(ink + 12, 133);
+    var clear = kt_load(ink, KX_LEN);
+    assert(clear > 0, "taken from a file that says it can be seen through");
+    SrTexture_drop(&PC_CTX, clear);
+
+    test_group("cyrius: levels, formats and places that lie");
+    pc_open();
+    assert(kt_lie(40, 4, 0) == 1 && kt_lie(40, 4, 6) == 1 && kt_lie(40, 4, 0xFFFFFFFF) == 1, "no level, six, 2^32 − 1");
+    assert(kt_lie(12, 4, 0) == 1 && kt_lie(12, 4, 135) == 1 && kt_lie(12, 4, 142) == 1, "no format, BC2, signed BC5");
+    assert(kt_lie(12, 4, 131) == 1 && kt_lie(12, 4, 37) == 1, "one whose blocks are smaller, and one without blocks");
+    assert(kt_lie(44, 4, 1) == 1 && kt_lie(44, 4, 2) == 1 && kt_lie(44, 4, 3) == 1, "packed, which nothing unpacks");
+    assert(kt_lie(80, 8, 0) == 1 && kt_lie(80, 8, 199) == 1, "a level in the header, and in the index");
+    assert(kt_lie(80, 8, 385) == 1, "one that ends a byte past the file");
+    assert(kt_lie(80, 8, 0x7FFFFFFFFFFFFFF0) == 1 && kt_lie(80, 8, 0 - 16) == 1, "one at 2^63 − 16, and at 2^64 − 16");
+    assert(kt_lie(88, 8, 255) == 1 && kt_lie(88, 8, 0 - 1) == 1 && kt_lie(96, 8, 255) == 1, "one of another length");
+    assert(kt_lie(0, 4, 0) == 1 && kt_lie(8, 4, 0) == 1, "no KTX2 file at all");
+    return 0;
+}
+
+# A card without blocks, one that refuses, and no memory.
+fn kt_failures() {
+    test_group("cyrius: a card without these blocks");
+    pc_open();
+    pc_without_bc();
+    var k = 0;
+    while (k < KX_FILES) {
+        var f = kx_file(k);
+        assert(kt_load(f, KX_LEN) == 0 && PC_MADE == 0 && pc_empty() == 1, kx_name(k));
+        assert_eq(gpu_last_error(), GPU_ERR_FORMAT_UNSUPPORTED, "mabda says why");
+        gpu_error_clear();
+        k = k + 1;
+    }
+
+    test_group("cyrius: a card that refuses the texture, or a level of it");
+    var dome = kx_file(4);
+    var n = KX_LEN;
+    pc_open();
+    PC_REFUSE_MAKE = 1;
+    assert(kt_load(dome, n) == 0 && pc_empty() == 1, "the texture");
+    k = 0;
+    while (k < 5) {
+        pc_open();
+        PC_REFUSE_WRITE = k;
+        var r0 = kt_load(dome, n);
+        assert(r0 == 0 && PC_MADE == 1 && PC_WRITES == k + 1 && pc_empty() == 1, "a level: the texture given back");
+        k = k + 1;
+    }
+
+    test_group("cyrius: without memory");
+    pc_open();
+    fl_poison_enable();                                  # fl_live_count counts from here
+    k = 0;
+    var bad = 0;
+    var t = 0;
+    var live = 0;
+    while (k < 10 && t == 0) {
+        live = fl_live_count();
+        var s = gpu_sampler_object_create(&PC_CTX, GPU_FILTER_LINEAR, GPU_ADDRESS_REPEAT, GPU_COMPARE_NONE);
+        fl_fail_after(k);
+        var r, v = SrTexture_from_ktx2(&PC_CTX, dome, n, s);
+        fl_fail_after(0 - 1);
+        if (is_ok(r) == 1) {
+            t = v;
+        } elif (v != SR_ERR_TEXTURE || pc_empty() != 1 || fl_live_count() != live) {
+            bad = bad + 1;
+        }
+        if (t == 0) { k = k + 1; }
+    }
+    assert(k == 1 && bad == 0 && PC_MADE == 1, "none for the record: an Err, no texture made and nothing left");
+    SrTexture_drop(&PC_CTX, t);
+    assert(pc_empty() == 1 && PC_BAD == 0, "and with it, it loads");
+    live = fl_live_count();
+    PC_REFUSE_MAKE = 1;
+    assert(kt_load(dome, 79) == 0 && kt_load(dome, n - 1) == 0, "refused by soorat, and by mabda");
+    assert_eq(kt_load(dome, n), 0, "and by the card");
+    assert_eq(fl_live_count(), live, "and the record's memory given back each time");
+    fl_poison_disable();
+
+    test_group("cyrius: without a context, or a sampler");
+    var nr, nv = SrTexture_from_ktx2(0, dome, n, 0);
+    assert(is_err_result(nr) == 1 && nv == SR_ERR_TEXTURE, "no context: Err(Texture)");
+    pc_open();
+    var sr, sv = SrTexture_from_ktx2(&PC_CTX, dome, n, 0);
+    assert(is_ok(sr) == 1 && load64(sv + 8) == 0, "no sampler: a texture without one, as SrTexture_from_rgba_linear's");
+    SrTexture_drop(&PC_CTX, sv);
+    assert(pc_empty() == 1, "dropped, nothing is left");
+    var cr, cv = SrTexture_from_ktx2(&PC_CTX, dome, n - 1, 0);
+    assert(is_err_result(cr) == 1 && cv == SR_ERR_TEXTURE && pc_empty() == 1, "and none to release on an error");
+    return 0;
+}
+
+# What the shader is told of the normal picture at picture (an SrTexture, or 0), by a material of the uniforms u.
+fn kt_parts(u, picture): i64 {
+    var p: SrModelPipeline;
+    memset(&p, 0, sizeof(SrModelPipeline));
+    var layout = offsetof(SrModelPipeline, material_layout);
+    var white = offsetof(SrModelPipeline, white);
+    var spare: SrTexture;                                # the white picture's record: the card asks for neither
+    store64(&spare, 1);
+    store64(&spare + 8, 1);
+    store64(&p + layout, 1);
+    store64(&p + white, &spare);
+    var pics: i64[5];
+    memset(&pics, 0, 40);
+    pics[2] = picture;
+    var t, m = SrModelMaterial_new(&p, &PC_CTX, u, &pics, 0);
+    if (is_ok(t) != 1) { return 0 - 1; }
+    var parts = load32(&PC_UNIFORMS + offsetof(SrModelMaterialUniforms, _normal_parts));
+    # An update keeps it: the numbers come anew, the picture is the same.
+    memset(&PC_UNIFORMS, 0x77, 64);
+    if (SrModelMaterial_update(m, &PC_CTX, u) != 0) { parts = 0 - 2; }
+    if (load32(&PC_UNIFORMS + offsetof(SrModelMaterialUniforms, _normal_parts)) != parts) { parts = 0 - 3; }
+    SrModelMaterial_drop(&PC_CTX, m);
+    return parts;
+}
+
+# Materials and their normal pictures.
+fn kt_normals() {
+    test_group("cyrius: a material sees from its normal picture that z has to be worked out");
+    pc_open();
+    var u: u8[64];
+    SrModelMaterialUniforms_default(&u);
+    store32(&u + offsetof(SrModelMaterialUniforms, _normal_parts), 7);
+    var k = 0;
+    while (k < KX_FILES) {
+        var f = kx_file(k);
+        var t = kt_load(f, KX_LEN);
+        var want = 1;
+        if (kx_vk(f) == 141) { want = 2; }
+        assert_eq(kt_parts(&u, t), want, kx_name(k));
+        SrTexture_drop(&PC_CTX, t);
+        k = k + 1;
+    }
+    var px: u8[4];
+    store32(&px, 0xFFFF8080);
+    var s = gpu_sampler_object_create(&PC_CTX, GPU_FILTER_LINEAR, GPU_ADDRESS_REPEAT, GPU_COMPARE_NONE);
+    var r, rgba = SrTexture_from_rgba_linear(&PC_CTX, &px, 4, 1, 1, s);
+    assert_eq(kt_parts(&u, rgba), 1, "an RGBA8 picture: all three parts are there");
+    SrTexture_drop(&PC_CTX, rgba);
+    assert_eq(kt_parts(&u, 0), 0, "no picture: nothing, whatever the caller left in that word");
+    assert(pc_empty() == 1, "nothing is left");
+    return 0;
+}
+
+# Runs the tests.
+fn main() {
+    alloc_init();
+    kt_files();
+    kt_cut();
+    kt_headers();
+    kt_failures();
+    kt_normals();
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

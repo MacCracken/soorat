@@ -189,9 +189,9 @@ fn _lp_ModelMaterialUniforms(out): i64 {
     t.normal_scale = _lp_mk(6);
     t.occlusion_strength = _lp_mk(7);
     t.alpha_mode = 1007;
-    t._pad0 = _lp_mk(9);
-    t._pad1 = _lp_mk(10);
-    t._pad2 = _lp_mk(11);
+    t._normal_parts = 1008;
+    t._pad0 = _lp_mk(10);
+    t._pad1 = _lp_mk(11);
     store64(out, sizeof(SrModelMaterialUniforms));
     store64(out + 8, _lp_find(base, sizeof(SrModelMaterialUniforms), _lp_mk(1)));
     store64(out + 16, _lp_find(base, sizeof(SrModelMaterialUniforms), _lp_mk(2)));
@@ -201,7 +201,7 @@ fn _lp_ModelMaterialUniforms(out): i64 {
     store64(out + 48, _lp_find(base, sizeof(SrModelMaterialUniforms), _lp_mk(6)));
     store64(out + 56, _lp_find(base, sizeof(SrModelMaterialUniforms), _lp_mk(7)));
     store64(out + 64, _lp_find(base, sizeof(SrModelMaterialUniforms), 1007));
-    store64(out + 72, _lp_find(base, sizeof(SrModelMaterialUniforms), _lp_mk(9)));
+    store64(out + 72, _lp_find(base, sizeof(SrModelMaterialUniforms), 1008));
     store64(out + 80, _lp_find(base, sizeof(SrModelMaterialUniforms), _lp_mk(10)));
     store64(out + 88, _lp_find(base, sizeof(SrModelMaterialUniforms), _lp_mk(11)));
     return 11;

@@ -91,6 +91,20 @@ We are porting **away from Rust to Cyrius**.
   there needs its tokens in `validate.py`'s `gl_model_ref` and `_gl_model_tokens` and in tests/parity.tcyr, and its
   words in tests/gltf.tcyr's hand counts. Adding an offset to a typed pointer (`n + offsetof(…)`) counts in records, not
   bytes: take the address as an i64.
+- **2.5.0 (2026-12-31):** CHANGELOG `[2.5.0]`, ADR 0002 #103. `SrTexture_from_ktx2` in `src/texture.cyr`, the third part of
+  a BC5 normal in `turned` (`shaders/model.wgsl`) by `SrModelMaterialUniforms._normal_parts`. New files:
+  `tests/paper_card.cyr`, a mabda context that draws nothing but counts and refuses, with which CI goes through a
+  constructor that needs a card; `tests/ktx2_files.cyr`, `ktx2.tcyr`, `ktx2.fcyr`, `gpu_ktx2.cyr`, `tests/data/ktx2/`; and
+  `tests/model_scene.cyr`, what two GPU programs share. Patterns worth keeping: a test that refuses something on a card of
+  paper has to have that card *able* to do it, or the card refuses in soorat's place (arrays and cubes first had no slot
+  there, and the check passed for the wrong reason; floats were the same a second time, so what soorat decides by itself
+  is asked of its own function); what soorat allocates and what the paper card allocates come from different allocators,
+  so that a refused block is soorat's; one picture at every level, each texel on a pixel of its own, needs no shader of
+  the test's, since what a surface emits is its picture; and **`x > off` lets a NaN through where `(x <= off) == false`
+  doesn't**, which a shader broken on purpose found, and a reviewer once more elsewhere. mabda's loaders take more than a
+  material's picture can be, floats with NaNs among them, which the first review found: take what was asked for and
+  refuse the rest. mabda keeps 16 bytes for each file it refuses (`gpu_err_new`). **Owed:** a recorded bench run
+  (`bench-history.csv`) with the two new `texture/load_*`: the machine was 2 to 3 times slower than at the last one.
 - **Rust 1.2.0** (tag `1.2.0`) is frozen in `rust-old/` as the functionality reference.
 - **The Cyrius port (2.0.0) has M0–M8 ported: the CPU track, the GPU core, shadows with image-based lighting, and
   post-processing, particles and screenshots. Part 0 is complete** (2026-12-03). M9 is complete too. The

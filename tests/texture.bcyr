@@ -1,14 +1,88 @@
-# texture.bcyr — TextureCache lookups (M6 part a). Rust 1.2.0 has no bench for them, so this is an extra: a sprite batch
-# draws by texture id, so each draw call asks the cache for an id's bind group. A cache of 256 ids, 1,000 lookups per
-# batch, every one a hit (no GPU objects: a texture pointer of 0 and a bind group of id + 1 stand in, never released).
+# texture.bcyr — what src/texture.cyr takes; Rust 1.2.0 has no bench for any of it, so these are extras.
+#
+# - TextureCache lookups (M6 part a): a sprite batch draws by texture id, so each draw call asks the cache for an id's
+#   bind group. A cache of 256 ids, 1,000 lookups per batch, every one a hit (no GPU objects: a texture pointer of 0 and
+#   a bind group of id + 1 stand in, never released).
+# - A picture of 512 × 512 from a file to the card (2.5.0): as a PNG, which has to be unpacked, and as a KTX2 file of
+#   BC7 blocks with all ten levels, which hasn't. The card is one of paper (tests/paper_card.cyr) that copies what it is
+#   given, as a driver does, so this is the processor's part, the same on every machine. What the PNG shows counts for
+#   its time (a slope under noise, as a photographed surface has); what the blocks hold doesn't.
 
 include "tests/lib.cyr"
 include "src/compute.cyr"
 include "src/texture.cyr"
+include "src/sprite_pipeline.cyr"
+include "src/mesh_pipeline.cyr"
+include "src/shadow.cyr"
+include "src/environment.cyr"
+include "src/hdr.cyr"
+include "src/postprocess.cyr"
+include "src/ssao.cyr"
+include "src/gpu_particles.cyr"
+include "src/selah_enc.cyr"
+include "src/screenshot.cyr"
+include "tests/ktx2_files.cyr"
+include "tests/paper_card.cyr"
 
 var _sink = 0;
+var _staging = 0;                                        # where the paper card copies what it is given
 
-# Runs the texture cache bench.
+# The paper card's copy of a level.
+fn take(t, level, src, n): i64 {
+    memcpy(_staging, src, n);
+    return 0;
+}
+
+# The PNG of the picture: its bytes from the freelist, their number at len.
+fn picture(side, len): i64 {
+    var px = alloc(side * side * 4);
+    var seed = 1;
+    var i = 0;
+    while (i < side * side) {
+        seed = (seed * 1103515245 + 12345) & 0x7FFFFFFF;
+        var v = (i % side + i / side) * 160 / (2 * side) + 40 + (seed >> 16) % 24;
+        store32(px + i * 4, v | (v * 7 / 8) << 8 | (v * 3 / 4) << 16 | 0xFF000000);
+        i = i + 1;
+    }
+    var t, png = sr_encode_pixels(side, side, px, side * side * 4, SR_SCREENSHOT_FORMAT_PNG, len);
+    if (is_ok(t) != 1) { return 0; }
+    return png;
+}
+
+# The two ways to load it.
+fn loading(): i64 {
+    pc_open();
+    PC_SEE = &take;
+    _staging = alloc(512 * 512 * 4);
+    var len = 0;
+    var png = picture(512, &len);
+    var ktx = kx_make(146, 512, 512, 10, 0);
+    var b = bench_new("texture/load_png_512");
+    var bad = 0;
+    bench_batch_start(b);
+    var i = 0;
+    while (i < 50) {
+        var t, v = SrTexture_from_bytes(&PC_CTX, png, len);
+        if (is_ok(t) == 1) { SrTexture_drop(&PC_CTX, v); } else { bad = bad + 1; }
+        i = i + 1;
+    }
+    bench_batch_stop(b, 50);
+    bench_report(b);
+    var c = bench_new("texture/load_ktx2_512");
+    bench_batch_start(c);
+    i = 0;
+    while (i < 5000) {
+        var t2, v2 = SrTexture_from_ktx2(&PC_CTX, ktx, KX_LEN, sr_create_default_sampler(&PC_CTX));
+        if (is_ok(t2) == 1) { SrTexture_drop(&PC_CTX, v2); } else { bad = bad + 1; }
+        i = i + 1;
+    }
+    bench_batch_stop(c, 5000);
+    bench_report(c);
+    if (bad != 0 || pc_empty() != 1) { return 1; }
+    return 0;
+}
+
+# Runs the texture benches.
 fn main(): i64 {
     alloc_init();
     var c = SrTextureCache_new();
@@ -30,7 +104,7 @@ fn main(): i64 {
     }
     bench_batch_stop(b, 200);
     bench_report(b);
-    return 0;
+    return loading();
 }
 
 var exit_code = main();

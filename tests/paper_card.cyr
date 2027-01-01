@@ -1,0 +1,164 @@
+# paper_card.cyr — a graphics card on paper: a mabda context whose backend draws nothing, but counts what is made and
+# given back, and can refuse. With it the tests, the fuzzers and the benches go all the way through soorat's
+# constructors on any machine (CI has no card). Include it after src/texture.cyr.
+#
+# Its kind is mabda's native AMD, which has RGBA8, BC1, BC3, BC4, BC5 and BC7 for mabda's loaders without asking a
+# device; pc_without_bc makes it one that has no blocks.
+
+var PC_CTX: u8[GPU_CONTEXT_SIZE];
+var _PC_BE: u8[BACKEND_SIZE];
+
+# How many textures, samplers, buffers and bind groups there are now.
+var PC_TEXTURES = 0;
+var PC_SAMPLERS = 0;
+var PC_BUFFERS = 0;
+var PC_GROUPS = 0;
+var PC_MADE = 0;                                         # textures made since pc_open
+var PC_LEVELS = 0;                                       # of the texture made last
+var PC_WRITES = 0;                                       # levels written since pc_open
+var PC_SIDE = 8192;                                      # the longest side a texture may have
+var PC_REFUSE_MAKE = 0;                                  # 1: no texture is made
+var PC_REFUSE_WRITE = 0 - 1;                             # the write refused, counted from 0
+var PC_BAD = 0;                                          # what mabda asked that makes no sense
+var PC_SEE = 0;                                          # fn(texture, level, bytes, n): sees each level written, or 0
+var PC_UNIFORMS: u8[64];                                 # the first 64 bytes of the buffer written last
+
+# The device's limits.
+fn _pc_limits(ctx, caps): i64 {
+    store64(caps + 32, PC_SIDE);
+    return 0;
+}
+
+# A texture of levels levels: a record (width, height, format, levels), or 0. It doesn't come from the freelist, whose
+# refusals (fl_fail_after) are then soorat's own alone.
+fn _pc_texture(ctx, w, h, fmt, levels): i64 {
+    if (PC_REFUSE_MAKE == 1) { return 0; }
+    var t = alloc(32);
+    if (t == 0) { return 0; }
+    store64(t, w);
+    store64(t + 8, h);
+    store64(t + 16, fmt);
+    store64(t + 24, levels);
+    PC_TEXTURES = PC_TEXTURES + 1;
+    PC_MADE = PC_MADE + 1;
+    PC_LEVELS = levels;
+    return t;
+}
+
+# The same of one level.
+fn _pc_texture_one(ctx, w, h, fmt): i64 { return _pc_texture(ctx, w, h, fmt, 1); }
+
+# An array or a cube: mabda loads files of both, and only soorat refuses them.
+fn _pc_texture_array(ctx, w, h, fmt, layers): i64 { return _pc_texture(ctx, w, h, fmt, 1); }
+fn _pc_texture_cube(ctx, size, fmt, levels): i64 { return _pc_texture(ctx, size, size, fmt, 1); }
+
+# Writes level level of t: refused as the card would, and when its turn comes.
+fn _pc_write(ctx, t, level, src, n): i64 {
+    if (level < 0 || level >= load64(t + 24)) { PC_BAD = PC_BAD + 1; }
+    var w = mip_level_dim(load64(t), level);
+    var h = mip_level_dim(load64(t + 8), level);
+    if (n != mabda_texfmt_data_size(load64(t + 16), w, h)) { PC_BAD = PC_BAD + 1; }
+    PC_WRITES = PC_WRITES + 1;
+    if (PC_WRITES - 1 == PC_REFUSE_WRITE) { return GPU_ERR_TEXTURE; }
+    if (PC_SEE != 0) { fncall4(PC_SEE, t, level, src, n); }
+    return 0;
+}
+
+# The same of a texture's only level.
+fn _pc_write_one(ctx, t, src, n): i64 { return _pc_write(ctx, t, 0, src, n); }
+
+# The same of a layer or a face.
+fn _pc_write_layer(ctx, t, layer, level, src, n): i64 { return _pc_write(ctx, t, level, src, n); }
+
+# Gives the texture t back: it has no levels from then on, so a write or a second release shows.
+fn _pc_release(ctx, t): i64 {
+    if (load64(t + 24) == 0) { PC_BAD = PC_BAD + 1; }
+    store64(t + 24, 0);
+    PC_TEXTURES = PC_TEXTURES - 1;
+    return 0;
+}
+
+# What the texture t is.
+fn _pc_info(ctx, t, out): i64 {
+    memcpy(out, t, 24);
+    return 0;
+}
+
+# A sampler, a buffer and a bind group: a number each.
+fn _pc_sampler(ctx, d): i64 {
+    PC_SAMPLERS = PC_SAMPLERS + 1;
+    return 0x5A;
+}
+fn _pc_sampler_release(ctx, s): i64 {
+    PC_SAMPLERS = PC_SAMPLERS - 1;
+    return 0;
+}
+fn _pc_buffer(ctx, size, usage): i64 {
+    PC_BUFFERS = PC_BUFFERS + 1;
+    return 0x5B;
+}
+fn _pc_buffer_write(ctx, b, off, p, n): i64 {
+    if (n >= 64) { memcpy(&PC_UNIFORMS, p, 64); }
+    return 0;
+}
+fn _pc_buffer_release(ctx, b): i64 {
+    PC_BUFFERS = PC_BUFFERS - 1;
+    return 0;
+}
+fn _pc_group(ctx, g): i64 {
+    PC_GROUPS = PC_GROUPS + 1;
+    return 0x5C;
+}
+fn _pc_group_release(ctx, g): i64 {
+    PC_GROUPS = PC_GROUPS - 1;
+    return 0;
+}
+
+# Gives the card what it can do, and sets the counts and refusals back: its context.
+fn pc_open(): i64 {
+    memset(&PC_CTX, 0, GPU_CONTEXT_SIZE);
+    memset(&_PC_BE, 0, BACKEND_SIZE);
+    store64(&PC_CTX + 32, &_PC_BE);
+    backend_set_kind(&_PC_BE, BACKEND_KIND_AMD);
+    backend_set_slot(&_PC_BE, BACKEND_SLOT_DEVICE_LIMITS, &_pc_limits);
+    backend_set_slot(&_PC_BE, BACKEND_SLOT_TEXTURE_CREATE_2D_SAMPLEABLE, &_pc_texture_one);
+    backend_set_slot(&_PC_BE, BACKEND_SLOT_TEXTURE_CREATE_2D_FMT_MIPPED, &_pc_texture);
+    backend_set_slot(&_PC_BE, BACKEND_SLOT_TEXTURE_CREATE_2D_ARRAY, &_pc_texture_array);
+    backend_set_slot(&_PC_BE, BACKEND_SLOT_TEXTURE_CREATE_CUBE, &_pc_texture_cube);
+    backend_set_slot(&_PC_BE, BACKEND_SLOT_TEXTURE_WRITE_LAYER_LEVEL, &_pc_write_layer);
+    backend_set_slot(&_PC_BE, BACKEND_SLOT_TEXTURE_WRITE, &_pc_write_one);
+    backend_set_slot(&_PC_BE, BACKEND_SLOT_TEXTURE_WRITE_LEVEL, &_pc_write);
+    backend_set_slot(&_PC_BE, BACKEND_SLOT_TEXTURE_RELEASE, &_pc_release);
+    backend_set_slot(&_PC_BE, BACKEND_SLOT_TEXTURE_INFO, &_pc_info);
+    backend_set_slot(&_PC_BE, BACKEND_SLOT_SAMPLER_OBJECT_CREATE, &_pc_sampler);
+    backend_set_slot(&_PC_BE, BACKEND_SLOT_SAMPLER_OBJECT_RELEASE, &_pc_sampler_release);
+    backend_set_slot(&_PC_BE, BACKEND_SLOT_BUFFER_CREATE, &_pc_buffer);
+    backend_set_slot(&_PC_BE, BACKEND_SLOT_BUFFER_WRITE, &_pc_buffer_write);
+    backend_set_slot(&_PC_BE, BACKEND_SLOT_BUFFER_RELEASE, &_pc_buffer_release);
+    backend_set_slot(&_PC_BE, BACKEND_SLOT_BIND_GROUP_CREATE, &_pc_group);
+    backend_set_slot(&_PC_BE, BACKEND_SLOT_BIND_GROUP_RELEASE, &_pc_group_release);
+    PC_TEXTURES = 0;
+    PC_SAMPLERS = 0;
+    PC_BUFFERS = 0;
+    PC_GROUPS = 0;
+    PC_MADE = 0;
+    PC_WRITES = 0;
+    PC_SIDE = 8192;
+    PC_REFUSE_MAKE = 0;
+    PC_REFUSE_WRITE = 0 - 1;
+    PC_BAD = 0;
+    PC_SEE = 0;
+    gpu_error_clear();
+    return &PC_CTX;
+}
+
+# Takes the compressed formats away: what is left has RGBA8 alone.
+fn pc_without_bc() {
+    backend_set_kind(&_PC_BE, BACKEND_KIND_NVIDIA);
+    return 0;
+}
+
+# 1 when nothing the card made is left.
+fn pc_empty(): i64 {
+    return PC_TEXTURES == 0 && PC_SAMPLERS == 0 && PC_BUFFERS == 0 && PC_GROUPS == 0;
+}

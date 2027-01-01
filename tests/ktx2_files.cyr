@@ -1,0 +1,147 @@
+# ktx2_files.cyr — the KTX2 files of tests/data/ktx2 (hada's, nine of them) with the texels that other programs unpacked
+# from them (expected.txt), and KTX2 files made here. Shared by tests/ktx2.tcyr, ktx2.fcyr, gpu_ktx2.cyr and
+# texture.bcyr; include it after src/texture.cyr.
+
+const KX_FILES = 9;
+
+# File k's name (0 to KX_FILES − 1).
+fn kx_name(k): cstring {
+    match k {
+        0 => { return "color-bc7.ktx2"; }
+        1 => { return "color-bc1.ktx2"; }
+        2 => { return "leaf-bc7.ktx2"; }
+        3 => { return "leaf-bc3.ktx2"; }
+        4 => { return "dome-bc5.ktx2"; }
+        5 => { return "dome-bc7.ktx2"; }
+        6 => { return "slope-bc5.ktx2"; }
+        7 => { return "orm-bc7.ktx2"; }
+        _ => { return "shade-bc4.ktx2"; }
+    }
+    return "";
+}
+
+var KX_LEN = 0;                                          # of what kx_file or kx_make gave last
+
+# File k: its KX_LEN bytes, or 0.
+fn kx_file(k): i64 {
+    var path: u8[64];
+    var n = strlen(kx_name(k));
+    memcpy(&path, "tests/data/ktx2/", 16);
+    memcpy(&path + 16, kx_name(k), n + 1);
+    return file_read_whole(&path, &KX_LEN);
+}
+
+# The VkFormat of the KTX2 file at b.
+fn kx_vk(b): i64 { return load32(b + 12); }
+
+# Its width.
+fn kx_width(b): i64 { return load32(b + 20); }
+
+# Its height.
+fn kx_height(b): i64 { return load32(b + 24); }
+
+# How many levels it has.
+fn kx_levels(b): i64 { return load32(b + 40); }
+
+# Where its level l is.
+fn kx_level(b, l): i64 { return b + load64(b + 80 + 24 * l); }
+
+# How many bytes its level l has.
+fn kx_level_len(b, l): i64 { return load64(b + 88 + 24 * l); }
+
+# How many of 255 steps a card's texels may lie from expected.txt's, by the file's VkFormat: what a Radeon and Mesa's
+# software driver have been seen to do with what the specification leaves open (the issue). BC7's texels are exact; one
+# step is for the sampler.
+fn kx_off(vk): i64 {
+    if (vk == 139 || vk == 141) { return 2; }
+    if (vk == 145 || vk == 146) { return 1; }
+    return 3;
+}
+
+# 1 when the VkFormat vk says that the colours are sRGB-encoded.
+fn kx_srgb(vk): i64 { return vk == 132 || vk == 138 || vk == 146 || vk == 43; }
+
+var _kx_text = 0;
+var _kx_text_len = 0;
+
+# The value of the hex digit c, or −1.
+fn _kx_hex(c): i64 {
+    if (c >= 48 && c <= 57) { return c - 48; }
+    if (c >= 97 && c <= 102) { return c - 87; }
+    return 0 - 1;
+}
+
+# Where the line that begins with the C string s is in expected.txt from at on, or −1.
+fn _kx_find(s, at): i64 {
+    var n = strlen(s);
+    while (at + n <= _kx_text_len) {
+        if (memeq(_kx_text + at, s, n) == 1) { return at; }
+        while (at < _kx_text_len && load8(_kx_text + at) != 10) { at = at + 1; }
+        at = at + 1;
+    }
+    return 0 - 1;
+}
+
+# The texels of level l of file k as expected.txt has them, into out (RGBA8, room for 1,024 bytes): how many, or 0.
+fn kx_texels(k, l, out): i64 {
+    if (_kx_text == 0) { _kx_text = file_read_whole("tests/data/ktx2/expected.txt", &_kx_text_len); }
+    if (_kx_text == 0) { return 0; }
+    var at = _kx_find(kx_name(k), 0);
+    if (at < 0) { return 0; }
+    var want: u8[8];
+    memcpy(&want, "level 0", 8);
+    store8(&want + 6, 48 + l);
+    at = _kx_find(&want, at);
+    if (at < 0) { return 0; }
+    while (load8(_kx_text + at) != 10) { at = at + 1; }
+    at = at + 1;
+    var n = 0;
+    while (at + 8 <= _kx_text_len && n < 256) {
+        var i = 0;
+        while (i < 4) {
+            var hi = _kx_hex(load8(_kx_text + at + 2 * i));
+            var lo = _kx_hex(load8(_kx_text + at + 2 * i + 1));
+            if (hi < 0 || lo < 0) { return n; }          # the next level's or file's line
+            store8(out + n * 4 + i, hi * 16 + lo);
+            i = i + 1;
+        }
+        n = n + 1;
+        at = at + 9;
+    }
+    return n;
+}
+
+# A KTX2 file of the VkFormat vk, w × h texels with levels levels, all their bytes fill: KX_LEN bytes from the bump
+# allocator. The smallest level lies first, each at a multiple of 16, as KTX2 wants it.
+fn kx_make(vk, w, h, levels, fill): i64 {
+    var fmt = mabda_texfmt_from_vk_format(vk);
+    var size = (80 + 24 * levels + 15) & (0 - 16);
+    var l = 0;
+    while (l < levels) {
+        size = size + ((mabda_texfmt_data_size(fmt, mip_level_dim(w, l), mip_level_dim(h, l)) + 15) & (0 - 16));
+        l = l + 1;
+    }
+    var b = alloc(size);
+    if (b == 0) { return 0; }
+    memset(b, 0, size);
+    memcpy(b, "\xABKTX 20\xBB\x0D\x0A\x1A\x0A", 12);
+    store32(b + 12, vk);
+    store32(b + 16, 1);
+    store32(b + 20, w);
+    store32(b + 24, h);
+    store32(b + 36, 1);
+    store32(b + 40, levels);
+    var at = (80 + 24 * levels + 15) & (0 - 16);
+    l = levels - 1;
+    while (l >= 0) {
+        var n = mabda_texfmt_data_size(fmt, mip_level_dim(w, l), mip_level_dim(h, l));
+        store64(b + 80 + 24 * l, at);
+        store64(b + 88 + 24 * l, n);
+        store64(b + 96 + 24 * l, n);
+        memset(b + at, fill, n);
+        at = at + ((n + 15) & (0 - 16));
+        l = l - 1;
+    }
+    KX_LEN = size;
+    return b;
+}

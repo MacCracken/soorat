@@ -22,6 +22,14 @@
 # 0002 #15), budgeted at the largest texture the device accepts (4 bytes a texel): a decompression bomb is refused
 # before it allocates, and any image past the budget would fail the dimension check anyway.
 #
+# from_ktx2 (Cyrius only, 2.5.0; ADR 0002 #103) decodes nothing: a KTX2 file's blocks (BC1, BC3, BC4, BC5, BC7) go to
+# the card as they are, each level of the picture, and take there what they take in the file: a quarter of RGBA8's
+# bytes, BC1 and BC4 an eighth, and a third more for the smaller levels. mabda reads the file
+# (`gpu_texture_load_ktx2`) and checks its header and where each level lies before it makes a texture. It loads more
+# than these pictures, and the rest is refused here: layers and faces, which texture_2d can't show, and every other
+# format. Floats are the reason for that: a NaN or an infinity in a stranger's file would go through the lighting into
+# the frame, and bloom would spread it.
+#
 # Rust's copy_texture_to_texture is mabda's own `gpu_texture_copy_rect(ctx, src, 0, 0, dst, 0, 0, w, h)` (one
 # namespace), as CubemapTexture is mabda's cube texture.
 #
@@ -182,6 +190,54 @@ fn SrTexture_from_bytes(ctx, bytes, len): Result {
     chitra_image_free(img);
     if (is_err_result(t) == 1) { return Err(v); }
     return Ok(v);
+}
+
+# 1 when vk is the VkFormat of BC1 (131 to 134), BC3, BC4, BC5 or BC7, sRGB-encoded or not: blocks of numbers from 0
+# to 1, which is what every picture of a material holds.
+#must_use
+fn _sr_ktx2_blocks(vk): i64 {
+    if (vk >= 131 && vk <= 134) { return 1; }
+    return vk == 137 || vk == 138 || vk == 139 || vk == 141 || vk == 145 || vk == 146;
+}
+
+# 1 when the len bytes at bytes begin as a KTX2 file of one picture in such blocks does, no array and no cube, neither
+# side longer than side. What else there is to check is mabda's to check.
+#must_use
+fn _sr_ktx2_picture(bytes, len, side): i64 {
+    if (bytes == 0 || len < 80) { return 0; }
+    if (load32(bytes + 32) > 1 || load32(bytes + 36) != 1) { return 0; }        # layerCount and faceCount
+    if (_sr_ktx2_blocks(load32(bytes + 12)) == 0) { return 0; }
+    return load32(bytes + 20) <= side && load32(bytes + 24) <= side;
+}
+
+# A texture from the len bytes of a KTX2 file at bytes, with sampler (owned): its blocks go to the card as they are,
+# with every level the file has, so nothing is decoded, and bytes can go once this returns. The file says itself whether
+# it holds sRGB-encoded colour (its VkFormat), so there is no second function for linear data. A sampler of
+# GPU_FILTER_LINEAR also goes smoothly from level to level; sr_create_default_sampler's shows the nearest one. Ok(an
+# SrTexture to free with SrTexture_drop), or Err(SR_ERR_TEXTURE) with the sampler released: for a format other than
+# BC1, BC3, BC4, BC5 and BC7, several layers or faces, a side past the device's limit, or without memory; and when
+# mabda refuses it, which leaves its reason in gpu_last_error_message: a file that is cut off or lies, a card without
+# blocks, a picture that isn't a multiple of 4 wide and high (WebGPU takes no other), levels packed by Zstandard or
+# ZLIB (unless the program has given mabda a decoder), or BC1 that says it can't be seen through (131, 132) and has
+# black as a block's fourth colour, which would show as nothing. The first row is the top one; `KTXorientation` isn't
+# read. Cyrius only (2.5.0).
+fn SrTexture_from_ktx2(ctx, bytes, len, sampler): Result {
+    _sr_debug("soorat::texture: loading a KTX2 texture");
+    var tex = 0;
+    var t = fl_alloc(sizeof(SrTexture));
+    if (t != 0 && _sr_ktx2_picture(bytes, len, _sr_max_texture_side(ctx)) == 1) {
+        tex = gpu_texture_load_ktx2(ctx, bytes, len);
+    }
+    if (tex == 0) {
+        if (t != 0) { fl_free(t); }
+        if (sampler != 0) { gpu_sampler_object_release(ctx, sampler); }
+        return Err(SR_ERR_TEXTURE);
+    }
+    store64(t, tex);
+    store64(t + 8, sampler);
+    store64(t + 16, load32(bytes + 20));
+    store64(t + 24, load32(bytes + 24));
+    return Ok(t);
 }
 
 # A bind group for t in layout (a mabda bind group layout): its texture at binding 0 and its sampler at binding 1, the

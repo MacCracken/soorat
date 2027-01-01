@@ -48,7 +48,7 @@ layout rules) through an independent model.
   the 128 KiB static-data advisory, which is a warning (`[build] dce` in the manifest covers `cyrius build` only);
 - `cyrius fmt --check`, `cyrius lint`;
 - `cyrius audit`, run directly and not through a pipe, so its exit status counts;
-- `cyrius fuzz --poison=ab` when a reader of files changed (glTF, JSON, images, text: `tests/*.fcyr`);
+- `cyrius fuzz --poison=ab` when a reader of files changed (glTF, KTX2, JSON, images, text: `tests/*.fcyr`);
 - the other platforms when arithmetic or a reader changed: `scripts/test_all.sh --aarch64` and `--win`. CI runs all
   three on every push.
 - on the dev box, from M6: `sh scripts/gpu_test.sh`, the GPU programs (`tests/gpu_*.cyr`) on the device; it logs first.

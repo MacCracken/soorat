@@ -1,0 +1,369 @@
+# model_scene.cyr — what the GPU programs that draw with the model pipeline share (tests/gpu_model_pipeline.cyr and
+# tests/gpu_ktx2.cyr): the pipeline with a 16 × 16 rgba16float target, pictures, quads on whole pixels, materials that
+# are what they emit, a pass of draws, and the looks at its pixels. Include it after soorat's modules,
+# tests/shadow_scene.cyr, tests/model_cases.cyr and tests/ktx2_files.cyr.
+
+var _mo_ctx = 0;
+var _mo_p = 0;                    # the SrModelPipeline, its targets and the two shared bind groups
+var _mo_rt = 0;
+var _mo_depth = 0;
+var _mo_shadow = 0;
+var _mo_black = 0;
+
+# ── making things ────────────────────────────────────────────────────────────────────
+
+# A linear 1 × 1 or n × 1 texture of the n RGBA8 texels at px, sampled nearest (srgb 1: sRGB-encoded). The SrTexture.
+fn mo_texture(px, n, srgb): i64 {
+    var s = gpu_sampler_object_create(_mo_ctx, GPU_FILTER_NEAREST, GPU_ADDRESS_CLAMP, GPU_COMPARE_NONE);
+    var t = 0;
+    var v = 0;
+    if (srgb == 1) {
+        t, v = SrTexture_from_rgba_with_sampler(_mo_ctx, px, n * 4, n, 1, s);
+    } else {
+        t, v = SrTexture_from_rgba_linear(_mo_ctx, px, n * 4, n, 1, s);
+    }
+    if (is_ok(t) != 1) { return 0; }
+    return v;
+}
+
+# The file name of tests/data/ktx2 as a texture, sampled by filter (GPU_FILTER_*): the SrTexture, or 0.
+fn mo_file(name, filter): i64 {
+    var k = 0;
+    while (k < KX_FILES - 1 && streq(kx_name(k), name) == 0) { k = k + 1; }
+    var b = kx_file(k);
+    var s = gpu_sampler_object_create(_mo_ctx, filter, GPU_ADDRESS_CLAMP, GPU_COMPARE_NONE);
+    var t, v = SrTexture_from_ktx2(_mo_ctx, b, KX_LEN, s);
+    if (is_ok(t) != 1) { return 0; }
+    return v;
+}
+
+# A 1 × 1 HDR environment map of the three f16 at h (words), alpha 1.
+fn mo_map(h, a): i64 {
+    var face: u8[8];
+    store16(&face, load64(h));
+    store16(&face + 2, load64(h + 8));
+    store16(&face + 4, load64(h + 16));
+    store16(&face + 6, 0x3C00);
+    var faces: u8[96];
+    var f = 0;
+    while (f < 6) {
+        store64(&faces + f * 16, &face);
+        store64(&faces + f * 16 + 8, 8);
+        f = f + 1;
+    }
+    var t, e = SrEnvironmentMap_from_faces_hdr(_mo_ctx, &faces, 1, a);
+    if (is_ok(t) != 1) { return 0; }
+    return e;
+}
+
+# The image-based lighting group of the irradiance and prefiltered texels at h (6 f16 words) and the LUT bytes x and y.
+fn mo_ibl(h, x, y): i64 {
+    var a = arena_allocator_growable(65536);
+    var irr = mo_map(h, a);
+    var pre = mo_map(h + 24, a);
+    var px: u8[4];
+    store32(&px, x | y << 8 | 0xFF000000);
+    var lut = mo_texture(&px, 1, 0);
+    if (irr == 0 || pre == 0 || lut == 0) { return 0; }
+    return SrIblBindGroup_new(_mo_ctx, SrModelPipeline_ibl_bind_group_layout(_mo_p), irr, pre, lut);
+}
+
+# The normal of the quads mo_quad makes, and what bends them: a joint for each of the left and the right corners, with
+# their weights (4 joints and 4 f32 a side at _mo_bones: left, right).
+var _mo_nrm: u8[12];
+var _mo_bones: u8[64];
+
+# Sets _mo_nrm to the f32 bits x, y and z.
+fn mo_normal(x, y, z) {
+    store32(&_mo_nrm, x);
+    store32(&_mo_nrm + 4, y);
+    store32(&_mo_nrm + 8, z);
+    return 0;
+}
+
+# Every corner bent by the joints a and b with weights wa and wb (f32 bits).
+fn mo_bones(a, b, wa, wb) {
+    memset(&_mo_bones, 0, 64);
+    var s = 0;
+    while (s < 2) {
+        store32(&_mo_bones + s * 32, a);
+        store32(&_mo_bones + s * 32 + 4, b);
+        store32(&_mo_bones + s * 32 + 16, wa);
+        store32(&_mo_bones + s * 32 + 20, wb);
+        s = s + 1;
+    }
+    return 0;
+}
+
+# A quad over the pixels [x0, x1) × [y0, y1) of a 16 × 16 target at depth z8/8: counter-clockwise from the front, or
+# clockwise when cw is 1; u from 0 to 1 left to right (the other way when mir is 1) and v top to bottom; white; the
+# normal _mo_nrm; with the joints and weights of _mo_bones when skinned is 1. The SrMesh.
+fn mo_quad(x0, y0, x1, y1, z8, cw, mir, skinned): i64 {
+    var v: u8[384];
+    var ix: u8[24];
+    memset(&v, 0, 384);
+    var size = 48;
+    if (skinned == 1) { size = 96; }
+    var k = 0;
+    while (k < 4) {
+        var q = &v + k * size;
+        var right = 0;
+        if (k == 1 || k == 2) { right = 1; }
+        var px = x0 + (x1 - x0) * right;
+        var low = 0;
+        if (k < 2) { low = 1; }
+        var py = y0 + (y1 - y0) * low;
+        store32(q, gs_q(2 * px - 16, 16));
+        store32(q + 4, gs_q(16 - 2 * py, 16));
+        store32(q + 8, gs_q(z8, 8));
+        memcpy(q + 12, &_mo_nrm, 12);
+        store32(q + 24, f32_from_i64(right ^ mir));
+        store32(q + 28, f32_from_i64(low));
+        store32(q + 32, 0x3F800000);
+        store32(q + 36, 0x3F800000);
+        store32(q + 40, 0x3F800000);
+        store32(q + 44, 0x3F800000);
+        if (skinned == 1) { memcpy(q + 64, &_mo_bones + right * 32, 32); }
+        k = k + 1;
+    }
+    var order = 0x030200020100;                    # 0 1 2, 0 2 3 (a byte each)
+    if (cw == 1) { order = 0x020300010200; }       # 0 2 1, 0 3 2
+    k = 0;
+    while (k < 6) {
+        store32(&ix + k * 4, (order >> (k * 8)) & 0xFF);
+        k = k + 1;
+    }
+    if (skinned == 1) { return SrMesh_new_skinned(_mo_ctx, &v, 4, &ix, 6); }
+    return SrMesh_new(_mo_ctx, &v, 4, &ix, 6);
+}
+
+# A material that is what it emits: black, rough, r, g and b (f32 bits) of light, alpha mode mode with a cutoff of ½
+# and alpha the factor's (f32 bits), base its base colour picture or 0.
+fn mo_glow(r, g, b, mode, alpha, base, two_sided): i64 {
+    var u: u8[64];
+    SrModelMaterialUniforms_default(&u);
+    store64(&u, 0);
+    store32(&u + 8, 0);
+    store32(&u + 12, alpha);
+    store32(&u + 16, r);
+    store32(&u + 20, g);
+    store32(&u + 24, b);
+    store32(&u + 48, mode);
+    var pics: i64[5];
+    var i = 0;
+    while (i < 5) {
+        pics[i] = 0;
+        i = i + 1;
+    }
+    pics[0] = base;
+    var t, m = SrModelMaterial_new(_mo_p, _mo_ctx, &u, &pics, two_sided);
+    if (is_ok(t) != 1) { return 0; }
+    return m;
+}
+
+# Writes draw i of the SrModelDraw array d.
+fn mo_draw(d, i, mesh, material, slot, figure) {
+    store64(d + i * 32, mesh);
+    store64(d + i * 32 + 8, material);
+    store64(d + i * 32 + 16, slot);
+    store64(d + i * 32 + 24, figure);
+    return d;
+}
+
+# Draws the n draws at d into the target cleared to zeros, with the image-based lighting ibl: the result code.
+fn mo_pass(d, n, ibl): i64 {
+    var clear: u8[16];
+    memset(&clear, 0, 16);
+    var pp: u8[48];
+    store64(&pp, _mo_rt);
+    store64(&pp + 8, _mo_depth);
+    store64(&pp + 16, _mo_shadow);
+    store64(&pp + 24, ibl);
+    store64(&pp + 32, &clear);
+    store64(&pp + 40, 0);
+    return SrModelPipeline_draw(_mo_p, _mo_ctx, &pp, d, n);
+}
+
+# Camera slot slot: far back at (0, 0, 2^40), its model a move by tx and ty pixels (right and down).
+fn mo_camera(slot, tx, ty): i64 {
+    var cam: u8[192];
+    SrCameraUniforms_default(&cam);
+    store32(&cam + 136, 0x53800000);
+    store32(&cam + 64 + 48, gs_q(2 * tx, 16));
+    store32(&cam + 64 + 52, gs_q(0 - 2 * ty, 16));
+    return SrModelPipeline_update_camera_at(_mo_p, _mo_ctx, slot, &cam);
+}
+
+# Figure fig: n joints, joint k a move by k·tx pixels right and k·ty down.
+fn mo_figure(fig, n, tx, ty): i64 {
+    var js: u8[8208];
+    SrJointUniforms_default(&js);
+    store32(&js, f32_from_i64(n));
+    var k = 0;
+    while (k < n) {
+        store32(&js + 16 + k * 64 + 48, gs_q(2 * k * tx, 16));
+        store32(&js + 16 + k * 64 + 52, gs_q(0 - 2 * k * ty, 16));
+        k = k + 1;
+    }
+    return SrModelPipeline_update_figure_at(_mo_p, _mo_ctx, fig, &js);
+}
+
+# No lights and no ambient, or the light and the ambient of case c (tests/model_cases.cyr).
+fn mo_lights(c): i64 {
+    var la: u8[544];
+    memset(&la, 0, 544);
+    if (c != 0) {
+        store32(&la + 12, load64(c + 23 * 8));
+        store32(&la + 16, 0x3F800000);
+        var i = 0;
+        while (i < 3) {
+            store32(&la + 32 + i * 4, load64(c + (16 + i) * 8));
+            i = i + 1;
+        }
+        i = 0;
+        while (i < 4) {
+            store32(&la + 64 + i * 4, load64(c + (19 + i) * 8));
+            i = i + 1;
+        }
+    }
+    return SrModelPipeline_update_lights(_mo_p, _mo_ctx, &la);
+}
+
+# ── checking ─────────────────────────────────────────────────────────────────────────
+
+# A key that orders the f16 bits h by value.
+fn mo_key(h): i64 {
+    if (h >= 0x8000) { return 0 - (h & 0x7FFF); }
+    return h;
+}
+
+# How many of the target's channels lie outside the four (lo, hi) f16 ranges at r (words); the first few printed.
+fn mo_misses(r): i64 {
+    var got: u8[2048];
+    memset(&got, 0x55, 2048);
+    if (gpu_render_target_read(_mo_ctx, _mo_rt, &got, 2048) != 0) { return 0 - 1; }
+    var bad = 0;
+    var i = 0;
+    while (i < 1024) {
+        var h = load16(&got + i * 2);
+        var ch = i % 4;
+        if (mo_key(h) < mo_key(load64(r + ch * 16)) || mo_key(h) > mo_key(load64(r + ch * 16 + 8))) {
+            if (bad < 4) {
+                print("    pixel ", 10);
+                print_num(i / 4);
+                print(" channel ", 9);
+                print_num(ch);
+                print(": f16 ", 6);
+                fmt_hex(h);
+                println("");
+            }
+            bad = bad + 1;
+        }
+        i = i + 1;
+    }
+    return bad;
+}
+
+# The placed scenes' model: rectangles of pixels, 5 words each (x0, y0, x1, y1, the four f16 as one word), a later one
+# over an earlier one; the clear is all zeros.
+var _mo_rects: u8[2560];
+var _mo_nr = 0;
+
+# Expects the pixels [x0, x1) × [y0, y1) to be the f16 r, g, b and alpha 1.
+fn mo_expect(x0, y0, x1, y1, r, g, b) {
+    var q = &_mo_rects + _mo_nr * 40;
+    store64(q, x0);
+    store64(q + 8, y0);
+    store64(q + 16, x1);
+    store64(q + 24, y1);
+    store64(q + 32, r | g << 16 | b << 32 | 0x3C00 << 48);
+    _mo_nr = _mo_nr + 1;
+    return 0;
+}
+
+# 1 when every pixel is as expected; then forgets the rectangles.
+fn mo_as_expected(): i64 {
+    var got: u8[2048];
+    memset(&got, 0x55, 2048);
+    if (gpu_render_target_read(_mo_ctx, _mo_rt, &got, 2048) != 0) { return 0; }
+    var bad = 0;
+    var i = 0;
+    while (i < 256) {
+        var want = 0;
+        var k = 0;
+        while (k < _mo_nr) {
+            var q = &_mo_rects + k * 40;
+            if (i % 16 >= load64(q) && i % 16 < load64(q + 16) && i / 16 >= load64(q + 8) && i / 16 < load64(q + 24)) {
+                want = load64(q + 32);
+            }
+            k = k + 1;
+        }
+        if (load64(&got + i * 8) != want) {
+            if (bad < 4) {
+                print("    pixel (", 11);
+                print_num(i % 16);
+                print(", ", 2);
+                print_num(i / 16);
+                print("): ", 3);
+                fmt_hex(load64(&got + i * 8));
+                println("");
+            }
+            bad = bad + 1;
+        }
+        i = i + 1;
+    }
+    _mo_nr = 0;
+    if (bad == 0) { return 1; }
+    return 0;
+}
+
+# 1 when the channels r, g and b of pixel (x, y) of the 16 × 16 rgba16float picture at got are the vector (a, b, c),
+# stored as (v + 1)/2, within `off`.
+fn mo_faces(got, x, y, a: f64, b: f64, c: f64, off: f64): i64 {
+    var q = got + (y * 16 + x) * 8;
+    var one: f64 = 1.0;
+    var two: f64 = 2.0;
+    var r: f64 = f32_to(f16_to(load16(q)));
+    var g: f64 = f32_to(f16_to(load16(q + 2)));
+    var u: f64 = f32_to(f16_to(load16(q + 4)));
+    var dr: f64 = _sr_abs64(r - (a + one) / two);
+    var dg: f64 = _sr_abs64(g - (b + one) / two);
+    var du: f64 = _sr_abs64(u - (c + one) / two);
+    if ((dr <= off && dg <= off && du <= off) == false) { return 0; }        # nor is a NaN within it
+    return load16(q + 6) == 0x3C00;
+}
+
+# Makes the pipeline on the context ctx, its targets, a shadow map that shadows nothing and light from nowhere, and a
+# camera far away: 1, or 0 when there is no pipeline.
+fn mo_start(ctx): i64 {
+    _mo_ctx = ctx;
+    _gs_ctx = ctx;
+    test_group("cyrius: the model pipeline, its targets and groups");
+    gpu_error_clear();
+    var t0 = clock_now_ns();
+    var pt, p = SrModelPipeline_new(ctx, MABDA_TEXFMT_RGBA16F);
+    print("    made in us: ", 16);
+    print_num((clock_now_ns() - t0) / 1000);
+    println("");
+    assert(is_ok(pt) == 1, "Ok(the pipeline)");
+    assert(gs_clean() == 1, "no error");
+    if (is_ok(pt) != 1) { return 0; }
+    _mo_p = p;
+    _mo_rt = gpu_render_target_create(ctx, 16, 16, MABDA_TEXFMT_RGBA16F, 1);
+    _mo_depth = SrDepthBuffer_new(ctx, 16, 16);
+    var none = SrShadowMap_new(ctx, 1);
+    var st, sg = SrModelPipeline_create_shadow_bind_group(p, ctx, none);
+    _mo_shadow = sg;
+    var zero: u8[48];
+    memset(&zero, 0, 48);
+    var black = mo_ibl(&zero, 0, 0);
+    assert(_mo_rt != 0 && _mo_depth != 0 && is_ok(st) == 1 && black != 0, "every object");
+    _mo_black = load64(black);
+    var sp: u8[80];
+    SrShadowPassUniforms_default(&sp);
+    memset(&sp, 0, 64);                           # light_view_proj all zero: every shadow coordinate's w is 0
+    assert_eq(SrModelPipeline_update_shadow_pass(p, ctx, &sp), 0, "the zero shadow projection");
+    assert_eq(mo_camera(0, 0, 0), 0, "the far camera");
+    assert(gs_clean() == 1, "no error");
+    return 1;
+}

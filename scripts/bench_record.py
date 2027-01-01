@@ -90,6 +90,10 @@ EXTRA = {
     "draw/order_1000": "2.4.0: 1,000 draws put in order, an eighth of them blended; no Rust bench",
     "mesh/set_model_1000": "M6: 1,000 compose_trs models through CameraUniforms::set_model (the normal matrix exactly rounded); no Rust bench",
     "texture/cache_lookup_1000": "M6 (`gpu`): 1,000 bind-group lookups in a TextureCache of 256 ids, every one a hit; no Rust bench",
+    "texture/load_png_512": "2.5.0 (`gpu`): a 512 × 512 PNG unpacked and handed to a card that only copies it, one level "
+                            "of 1,048,576 bytes; no Rust bench",
+    "texture/load_ktx2_512": "2.5.0 (`gpu`): the same picture as a KTX2 file of BC7 blocks, its ten levels of 349,552 "
+                             "bytes handed over as they are; no Rust bench",
     # The acoustic renderers (M5 part a, the `acoustics` profile) have no Rust bench.
     "acoustic/ray_paths_64x8": "M5 (`acoustics`): 64 goonj ray paths of 8 bounces each, drawn as 512 lines; no Rust bench",
     "acoustic/portal": "M5 (`acoustics`): one goonj portal drawn as 7 lines; no Rust bench",

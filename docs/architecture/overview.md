@@ -23,7 +23,7 @@ chains, the render graph's order. The GPU half uploads those bytes through mabda
 internal wgpu layer) and records the passes. The WGSL shaders in `shaders/`, embedded at build time (`[embed]`), are
 1.2.0's, but for soorat's own `model.wgsl`, `hair.wgsl`, `prefilter.wgsl` and `clear_depth.wgsl`, the colour grading
 that ends `postprocess.wgsl`, the GGX term of the two PBR shaders and what `pbr.wgsl` takes shadows from (ADR 0002
-#90–#102).
+#90–#103).
 
 ## The core (`dist/soorat.cyr`, 35 modules)
 
@@ -60,6 +60,19 @@ that ends `postprocess.wgsl`, the GGX term of the two PBR shaders and what `pbr.
 `SrModelPipeline_update_figure_at` uploads it, `SrModelPipeline_render_shadows` and `SrModelPipeline_draw` draw it, and
 the post-process pipeline makes a picture of it. `tests/gpu_model_pipeline.cyr`'s `mo_file_scene` is all of that in
 code.
+
+**A picture from a file to a surface:** `SrTexture_from_bytes` unpacks a PNG, JPEG, BMP or GIF into four bytes a texel.
+`SrTexture_from_ktx2` (2.5) hands a KTX2 file's blocks over as they are, with all the smaller copies, which a sampler of
+`GPU_FILTER_LINEAR` goes through smoothly as the surface gets farther away. Whether a picture holds colours or numbers
+is in the KTX2 file, and a material sees by itself that a normal picture in BC5 has x and y alone. Colours and glow are
+best in BC7 or, for drafts, BC1 and BC3; normals in BC5 or BC7; occlusion, roughness and metalness together in BC7 or
+BC1; BC4, which has one number, does for occlusion alone. The function's comment says which files it refuses.
+
+```cyrius ignore
+var s = gpu_sampler_object_create(ctx, GPU_FILTER_LINEAR, GPU_ADDRESS_REPEAT, GPU_COMPARE_NONE);
+var t, bumps = SrTexture_from_ktx2(ctx, bytes, len, s);    # owns s, also when it fails
+if (is_ok(t) == 1) { store64(pictures + 16, bumps); }      # the third of SrModelMaterial_new's five
+```
 
 **Hair from rows to screen** (2.3): `SrHair_new` makes room for a head's rows of (x, y, z, breadth), `SrHair_update`
 writes them anew in each frame. `SrHairPipeline_render_shadows` puts their shadows into the map the meshes' are in, with

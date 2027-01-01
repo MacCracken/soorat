@@ -1,6 +1,6 @@
 # A KTX2 file as a picture of a material
 
-**Status:** open.
+**Status:** ✅ **RESOLVED** in 2.5.0 (2026-12-31). See Resolution at the end.
 **Placement:** unpinned. `src/texture.cyr`, `src/model_pipeline.cyr`, `shaders/model.wgsl`.
 **Discovered:** 2026-12-31, hada 0.6.0 (phase 8.2, its request T4).
 **Severity:** Medium: a gap. Textures are four times as large on the card as they need to be, and have no smaller copies, so they flicker in the distance.
@@ -102,7 +102,7 @@ A board of 1 m in a frame of 512 × 512, with a low sun, drawn by kiran 2.0.0's 
 
 ## To test against
 
-[2026-12-31-ktx2-pictures/](2026-12-31-ktx2-pictures/) has nine small files of hada's, 16 × 16 or 4 × 4 with every level, and in `expected.txt` the texels of every level. They were unpacked by ImageMagick and ffmpeg, not by hada or mabda; `make.py` says how. mabda's own unpacking is the same for BC7, and apart by 1 for BC1, BC3 and BC5 and by 2 for BC4, where the specification leaves the values in between open. So is a card's: on a Radeon and with Mesa's software driver up to 3 in BC1 and BC3, 2 in BC4 and BC5, and 1 in BC7 have been seen.
+[tests/data/ktx2/](../../../../tests/data/ktx2/) (they came in a folder beside this issue) has nine small files of hada's, 16 × 16 or 4 × 4 with every level, and in `expected.txt` the texels of every level. They were unpacked by ImageMagick and ffmpeg, not by hada or mabda; `make.py` says how. mabda's own unpacking is the same for BC7, and apart by 1 for BC1, BC3 and BC5 and by 2 for BC4, where the specification leaves the values in between open. So is a card's: on a Radeon and with Mesa's software driver up to 3 in BC1 and BC3, 2 in BC4 and BC5, and 1 in BC7 have been seen.
 
 - **`slope-bc5.ktx2`** has the direction (0.6, 0, 0.8) everywhere, in bytes 204 and 128: exact for a lit case of `gen_model.py`. z is √(1 − x² − y²) from these two bytes, 0.79999; the picture with all three parts would say 230, which is 0.8039.
 - **`dome-bc5.ktx2` and `dome-bc7.ktx2`** are the same half ball with and without the third part: drawn, they are to agree.
@@ -113,3 +113,36 @@ A board of 1 m in a frame of 512 × 512, with a low sun, drawn by kiran 2.0.0's 
 
 - **Native AMD and mipmaps.** On mabda's native AMD backend a KTX2 file with several levels is loaded but can't be bound (its roadmap: "Native sampleable mip chains"). On wgpu it works. mabda says that wgpu on AMD will go one day; by then this has to be there.
 - **Cards without BC** are refused by mabda with its reason, and soorat has nothing to add.
+
+## Resolution
+
+2.5.0 has both, close to the code above; ADR 0002 #103.
+
+- **`SrTexture_from_ktx2(ctx, bytes, len, sampler)`** as proposed. Besides, it takes no bytes at all (0) for an answer, and
+  the size comes from the file's header. And it takes the formats of the table above and BC1 with transparency (133, 134),
+  and no other that mabda loads: a NaN in a file of floats would get into the frame. What is refused, and by whom:
+
+  | | |
+  |---|---|
+  | fewer than 80 bytes, another format, several layers or faces, a side past the device's limit | soorat, before mabda sees it |
+  | cut off anywhere, no KTX2, a card without blocks, levels that lie, a volume | mabda, before it makes a texture; `gpu_last_error_message` has its reason |
+  | blocks for a picture whose sides aren't multiples of 4 | WebGPU, and mabda hands it on as a refusal |
+
+- **Normals in BC5**: the number in the material, not a look at blue. The word is the pipeline's
+  (`SrModelMaterialUniforms._normal_parts`), and a caller never sets it. It adds 9 instructions to the surface shader's
+  1,602 on the Radeon and no register, whether a material has such a picture or not. `fs_normal` goes the same
+  way. No other shader that a pipeline has reads a normal picture.
+- **Solid colours in BC1** whose blocks use black as their fourth colour: mabda refuses those (vkFormat 131 and 132),
+  as it would show that black as transparent. None of the nine files has any.
+- **Packed files** (Zstandard, ZLIB) are refused too, unless the program gives mabda a decoder, and `KTXorientation` isn't
+  read: the first row is the top one.
+
+**On mabda's native AMD backend** (tried with the nine files on the Radeon) they load, and then no bind group can be made
+with them, so `SrTexture_bind_group` gives 0, and `SrTextureCache_insert` and `SrModelMaterial_new` their errors. That
+is so for any texture there yet, as is the refusal of the pipelines: nothing of soorat's draws there until its shaders
+run there (ledger L7). By then mabda has to have levels that can be bound.
+
+**Tested** with the nine files, which are in [tests/data/ktx2](../../../../tests/data/ktx2/) now: `tests/ktx2.tcyr` on a
+card of paper, so in CI and on every platform; `tests/gpu_ktx2.cyr` on the Radeon, with every level of every file texel by
+texel, the domes, the leaves by all three alpha modes and as shadows, and 20,000 damaged files; `slope-bc5` in
+`tests/gpu_model_pipeline.cyr`, by `gen_model.py`; and `tests/ktx2.fcyr`.

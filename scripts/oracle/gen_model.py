@@ -21,6 +21,11 @@ light, a shadow projection of zeros (always lit), the target cleared to (0, 0, 0
 - **From behind**: the quad wound the other way and drawn two-sided, so front_facing is false.
 - **A joint**: the vertex stage's `bend` with one joint of weight 1, whose matrix leaves the positions where they are
   and changes the normal.
+- **A normal picture in BC5** (2.5.0; ADR 0002 #103), x and y alone: z is √(1 − x² − y²) before the picture's strength
+  counts, as it would stand in the picture. tests/data/ktx2/slope-bc5.ktx2 is one direction all over, whose blocks have
+  each channel's one byte at both ends, so that no card has anything to interpolate.
+- **The domes** (tests/gpu_ktx2.cyr): one half ball as a BC5 and as a BC7 file (tests/data/ktx2/), 16 x 16 texels on the
+  16 x 16 pixels, nearest. Each texel is expected.txt's, give or take what cards differ by (CARD).
 Each case's range must hold the exact value at the quad's centre, and be at most 8 f16 wide unless it says why. Stdlib
 only.
 """
@@ -39,6 +44,10 @@ ROOT, CHECK = L.ROOT, L.CHECK
 OUT = os.path.join(ROOT, "tests", "model_cases.cyr")
 f32 = L.f32
 HALF = 65504                              # the largest finite f16
+KTX2 = os.path.join(ROOT, "tests", "data", "ktx2", "expected.txt")
+# How many of 255 steps a card's texel may lie from expected.txt's, by VkFormat: the specification leaves the values in
+# between a BC5 block's two ends open; BC7's are exact (one step for what the sampler does to it).
+CARD = {141: 2, 145: 1}
 
 
 def cross(a, b):
@@ -46,8 +55,9 @@ def cross(a, b):
     return [sub(rnd(_mul(a[(i + 1) % 3], b[(i + 2) % 3])), rnd(_mul(a[(i + 2) % 3], b[(i + 1) % 3]))) for i in range(3)]
 
 
-def texel(b):
-    return widen(I(Q(b, 255)), DELTA * Q(b, 255))
+def texel(b, off=0):
+    """A sampled channel of byte b, which the card may have `off` steps higher or lower."""
+    return widen(I(Q(max(b - off, 0), 255), Q(min(b + off, 255), 255)), DELTA * Q(min(b + off, 255), 255))
 
 
 def around(x, mag):
@@ -95,8 +105,12 @@ def turned(case, ng):
     assert way.lo > 0 or way.hi < 0, way
     if way.hi < 0:
         b = [neg(x) for x in b]
-    tx = [texel(c) for c in case["pictures"]["normal"]]
+    tx = [texel(c, case.get("off", 0)) for c in case["pictures"]["normal"]]
     m = [sub(rnd(_mul(x, I(2))), I(1)) for x in tx]
+    if case.get("xy"):
+        left = sub(I(1), dot(m[:2], m[:2]))
+        assert left.lo > 0, left                                             # so max(left, 0) is left
+        m[2] = L.sqrt(left)
     m = [rnd(_mul(m[0], s)), rnd(_mul(m[1], s)), m[2]]
     return normalize([add_all([rnd(_mul(t[k], m[0])), rnd(_mul(b[k], m[1])), rnd(_mul(ng[k], m[2]))]) for k in range(3)])
 
@@ -118,12 +132,12 @@ def fs_model(case):
     v = normalize([sub([I(0), I(0), I(Q(2) ** 40)][k], p_in[k]) for k in range(3)])
     n_dot_v = vmax(dot(n, v), lit(Q("0.001")))
     f0 = [mix(lit(Q("0.04")), albedo[k], m) for k in range(3)]
-    assert n_dot_v.hi < 1, n_dot_v
     # The image-based light: (diffuse + specular) * ambient.a * open.
     amb = I(case["ambient"])
     one_m = sub(I(1), m)
     ambient = [I(0)] * 3
     if not amb.zero():
+        assert n_dot_v.hi < 1, n_dot_v
         pw = pow_(sub(I(1), clamp(n_dot_v, 0, 1)), I(5))
         reach = [vmax(sub(I(1), rough), f0[k]) for k in range(3)]
         k_s = [add_all([f0[k], rnd(_mul(sub(reach[k], f0[k]), pw))]) for k in range(3)]
@@ -210,7 +224,10 @@ def exact(case):
         if b[1] < 0:
             b = [-x for x in b]
         s = D(case["normal_scale"])
-        mm = [(2 * by(pics["normal"], 0) - 1) * s, (2 * by(pics["normal"], 1) - 1) * s, 2 * by(pics["normal"], 2) - 1]
+        mm = [2 * by(pics["normal"], k) - 1 for k in range(3)]
+        if case.get("xy"):
+            mm[2] = (1 - mm[0] ** 2 - mm[1] ** 2).sqrt()
+        mm = [mm[0] * s, mm[1] * s, mm[2]]
         n = nrm([t[k] * mm[0] + b[k] * mm[1] + n[k] * mm[2] for k in range(3)])
     if case.get("back"):
         n = [-x for x in n]
@@ -258,7 +275,7 @@ def _c(name, pictures=None, span=8, **kw):
              intensity=0.0, ambient=0.0, irradiance=[0.0] * 3, prefiltered=[0.0] * 3, lut=[0, 0])
     c.update(kw)
     for k, v in c.items():
-        if k in ("name", "span", "pictures", "alpha_mode", "lut", "back", "mirror_u", "cw"):
+        if k in ("name", "span", "pictures", "alpha_mode", "lut", "back", "mirror_u", "cw", "xy", "off"):
             continue
         c[k] = [f32(x) for x in v] if isinstance(v, (list, tuple)) else f32(v)
     return c
@@ -295,7 +312,47 @@ CASES = [
        joint=[1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 4, 0, 0, 0, -1.5, 1], **LIT),
     _c("bent by a joint that mirrors z: its front, wound and facing the other way, comes round", cw=1, joint=[1, 0, 0, 0, 0, 1, 0, 0, 0, 0, -4, 0, 0, 0, 2.5, 1],
        normal=[0.0, 0.6, -0.8], **LIT),
+    _c("a normal picture in BC5, x and y alone: z from these two", {"normal": [204, 128, 0, 255]}, xy=1,
+       normal=[0.1, 0.2, 0.9], **LIT),
+    _c("the same, half as strong: z stays what it was", {"normal": [204, 128, 0, 255]}, xy=1, normal=[0.1, 0.2, 0.9],
+       normal_scale=0.5, **LIT),
 ]
+
+
+def picture(name):
+    """tests/data/ktx2/expected.txt's level 0 of a file: its VkFormat and its texels, row by row."""
+    with open(KTX2, encoding="ascii") as f:
+        lines = f.read().split("\n")
+    at = next(i for i, line in enumerate(lines) if line.startswith(name + " "))
+    vk, _, h = (int(x) for x in lines[at].split()[1:4])
+    return vk, [list(bytes.fromhex(t)) for line in lines[at + 2:at + 2 + h] for t in line.split()]
+
+
+# What both domes are drawn with: a rough white surface, and a light from the upper right that reaches all of a dome.
+DOME = dict(roughness=1.0, factor=[1.0, 1.0, 1.0, 1.0], normal=[0.0, 0.0, 1.0], light_dir=[-0.2, -0.3, -1.0], intensity=2.0)
+
+
+def domes():
+    """For each pixel the f16 range of its grey in BC5 and in BC7; how far the two exact values are apart; and what is
+    wrong. They are that far apart by what hada's blocks lose, BC7's most of all: three channels that go their own ways
+    in 16 x 16 texels are the hardest thing for it. A surface that faces away would be 0.3 to 0.6 off."""
+    out, problems, apart = [], [], []
+    files = [picture("dome-bc5.ktx2"), picture("dome-bc7.ktx2")]
+    for k in range(256):
+        word, values = [], []
+        for vk, texels in files:
+            c = _c("dome", {"normal": texels[k]}, xy=vk == 141, off=CARD[vk], **DOME)
+            acc, e = stored(fs_model(c))[0], exact(c)[0]
+            if not acc[0] <= Q(e) <= acc[1]:
+                problems.append(f"dome texel {k} ({vk}): exact {float(e)} outside [{float(acc[0])}, {float(acc[1])}]")
+            word += acc
+            values.append(e)
+        apart.append(abs(values[0] - values[1]))
+        out.append(word)
+    most, mean = max(apart), sum(apart) / 256
+    if most > D("0.06") or mean > D("0.015"):
+        problems.append(f"the domes are up to {most:.4f} apart, {mean:.4f} on the average")
+    return out, (most, mean), problems
 
 
 def derive():
@@ -310,14 +367,14 @@ def derive():
                 problems.append(f"case {k} ({c['name']}) channel {ch}: {float((hi - lo) / L.ulp16(hi)):.1f} f16 wide")
         rows.append((c, acc, ex))
     # What the ranges must tell apart: each picture, the sides, the joints, and the highlight's old denominator.
-    for a, b in ((0, 1), (2, 3), (2, 4), (5, 6), (0, 9), (2, 10), (0, 13), (0, 14)):
+    for a, b in ((0, 1), (2, 3), (2, 4), (5, 6), (0, 9), (2, 10), (0, 13), (0, 14), (15, 16)):
         if all(rows[a][1][ch][0] <= rows[b][1][ch][1] and rows[b][1][ch][0] <= rows[a][1][ch][1] for ch in range(4)) \
                 and (a, b) not in ((0, 9), (2, 10)):
             problems.append(f"cases {a} and {b} can't be told apart")
     return rows, problems
 
 
-def render(rows):
+def render(rows, dome, apart):
     out = ["# model_cases.cyr — generated by scripts/oracle/gen_model.py; do not edit (regenerate: python3 -I -B",
            "# scripts/oracle/gen_model.py .). Each lit case of tests/gpu_model_pipeline.cyr: its inputs and the f16 values",
            "# (bits, inclusive) each channel may hold, derived from WGSL's and Vulkan's rules (see the script's docstring).",
@@ -327,10 +384,11 @@ def render(rows):
            "# irradiance and 27 the prefiltered texel (3 f16 bits each); 30 the LUT's two bytes; 32 the five pictures' texels",
            "# (RGBA8 words, base, rough, normal, occlusion, emissive), 37 a bit for each that is there; 38 bit 0 from",
            "# behind and two-sided, bit 1 the mesh wound clockwise; 39 u mirrored; 40 a joint's 16 f32 (bits), 56 whether",
-           "# there is one; 57 the f16 ranges (lo, hi) of r, g, b, a.",
+           "# there is one; 57 the f16 ranges (lo, hi) of r, g, b, a; 65 whether the normal picture is BC5 (slope-bc5.ktx2).",
            "fn moc_case(k, out) {", "    memset(out, 0, 640);"]
     b32, b16 = L.bits32, L.f16_bits
-    for k, (c, acc, ex) in enumerate(rows):
+
+    def record(c, acc):
         w = {}
         nums = c["factor"] + c["emissive"] + [0.5, c["metallic"], c["roughness"], c["normal_scale"], c["occlusion_strength"]]
         for i, x in enumerate(nums):
@@ -353,24 +411,40 @@ def render(rows):
                 w[40 + i] = b32(x)
         for ch, (lo, hi) in enumerate(acc):
             w[57 + 2 * ch], w[58 + 2 * ch] = b16(lo), b16(hi)
+        w[65] = c.get("xy", 0)
+        return [f"store64(out + {i * 8}, 0x{x:X});" for i, x in sorted(w.items()) if x]
+    for k, (c, acc, ex) in enumerate(rows):
         out += [f"    if (k == {k}) {{", f"        # {c['name']}",
                 "        # exact value at the centre (r, g, b, a): " + ", ".join(f"{float(e):.7g}" for e in ex)]
-        out += [f"        store64(out + {i * 8}, 0x{x:X});" for i, x in sorted(w.items()) if x]
+        out += ["        " + line for line in record(c, acc)]
         out += ["    }"]
-    return "\n".join(out + ["    return out;", "}", ""])
+    out += ["    return out;", "}", "",
+            "# What the domes of tests/gpu_ktx2.cyr are drawn with, as moc_case: no pictures, and no ranges.",
+            "fn moc_dome_case(out) {", "    memset(out, 0, 640);"]
+    out += ["    " + line for line in record(_c("domes", **DOME), [])]
+    out += ["    return out;", "}", "",
+            "# The domes of tests/gpu_ktx2.cyr, a word for each pixel, row by row: the f16 range of its grey (lo, hi) for",
+            "# dome-bc5.ktx2 in the low half, and for dome-bc7.ktx2 in the high one. The two pictures' exact values are",
+            f"# {float(apart[1]):.4f} apart on the average and {float(apart[0]):.4f} at the most.", "var _moc_dome: i64[256] = {"]
+    words = [f"0x{b16(a) | b16(b) << 16 | b16(c) << 32 | b16(d) << 48:016X}" for a, b, c, d in dome]
+    out += ["    " + ", ".join(words[i:i + 5]) + ("," if i + 5 < 256 else "") for i in range(0, 256, 5)]
+    out += ["};", "", "# Pixel k's word of the domes.", "fn moc_dome(k): i64 { return _moc_dome[k]; }", ""]
+    return "\n".join(out)
 
 
 def main():
     rows, problems = derive()
+    dome, apart, wrong = domes()
+    problems += wrong
     for p in problems:
         print("gen_model:", p)
-    text = render(rows)
+    text = render(rows, dome, apart)
     if CHECK and not problems:
         with open(OUT, encoding="utf-8") as f:
             if f.read() != text:
                 print("gen_model: tests/model_cases.cyr is stale (run without --check)")
                 return 1
-        print(f"gen_model: ok ({len(rows)} cases, every exact value inside its accepted range)")
+        print(f"gen_model: ok ({len(rows)} cases and two domes, every exact value inside its accepted range)")
         return 0
     if not CHECK:
         for c, acc, ex in rows:

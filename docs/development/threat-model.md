@@ -49,6 +49,19 @@
 > **What is left:** a JSON number of 20 digits that lies halfway between two doubles takes some 40 µs in cyrius' stdlib
 > (`_f64p_exact`), and a file with a repeated key is read twice: a megabyte of such numbers takes 1.5 to 3 s before
 > anything is counted.
+>
+> **2.5.0.** A new kind of file from outside: KTX2 pictures (`SrTexture_from_ktx2`). Nothing in them is unpacked, so there
+> is no decoder to attack, and hardly anything grows: the blocks that go to the card are in the file. (Levels may lie on
+> the same bytes, which makes at most twice the file.) mabda's loader checks the header and where each level lies before
+> it makes a texture. Of what it loads soorat takes only pictures of BC1, BC3, BC4, BC5 and BC7, whose numbers are all
+> from 0 to 1: a NaN in a file of floats would get into the frame, and bloom would spread it. A file that mabda refuses
+> leaves 16 bytes of the global heap behind, its record of the reason, and nothing else. Tried with files cut off at every
+> length, with their last byte at the end of readable memory, with 2 million damaged ones on a card of paper, and with
+> 20,000 on a real one.
+> **What is left:** a program that gives mabda a decoder for packed KTX2 files (`gpu_ktx2_set_zstd_decoder`,
+> `_zlib_decoder`) lets a small file ask for as much as the largest picture takes, 8192 × 8192 with all its
+> levels, 86 MiB: soorat sets no decoder, and without one such files are refused. And a card that runs out of memory says
+> so only later (`gpu_error_take`), as for every texture.
 
 Soorat runs inside games, editors and visualization tools that load content
 they did not author. The relevant failure modes are crashes (panics, wgpu

@@ -13,7 +13,7 @@ layout::LineVertex	A	-	i:28 v:2 i:0 i:12	size 28; position color; vertex attribu
 layout::GpuLight	A	-	i:64 v:4 i:0 i:16 i:32 i:48	size 64; position_type direction_range color_intensity spot_params; WGSL uniform (pbr.wgsl GpuLight)
 layout::LightArrayUniforms	A	-	i:544 v:3 i:0 i:16 i:32	size 544; ambient light_count lights; WGSL uniform (pbr.wgsl LightArrayUniforms)
 layout::MaterialUniforms	A	-	i:32 v:5 i:0 i:16 i:20 i:24 i:28	size 32; base_color_factor metallic roughness _pad0 _pad1; WGSL uniform (pbr.wgsl MaterialUniforms)
-layout::ModelMaterialUniforms	A	-	i:64 v:11 i:0 i:16 i:28 i:32 i:36 i:40 i:44 i:48 i:52 i:56 i:60	size 64; base_color_factor emissive_factor alpha_cutoff metallic roughness normal_scale occlusion_strength alpha_mode _pad0 _pad1 _pad2; WGSL uniform (model.wgsl MaterialUniforms)
+layout::ModelMaterialUniforms	A	-	i:64 v:11 i:0 i:16 i:28 i:32 i:36 i:40 i:44 i:48 i:52 i:56 i:60	size 64; base_color_factor emissive_factor alpha_cutoff metallic roughness normal_scale occlusion_strength alpha_mode _normal_parts _pad0 _pad1; WGSL uniform (model.wgsl MaterialUniforms)
 layout::HairLook	A	-	i:64 v:10 i:0 i:12 i:16 i:28 i:32 i:44 i:48 i:52 i:56 i:60	size 64; root_color variation tip_color fade shine_color shine hardness hairs points fiber; WGSL uniform (hair.wgsl HairLook)
 layout::SsaoUniforms	A	-	i:144 v:3 i:0 i:16 i:80	size 144; params projection inv_projection; WGSL uniform (ssao.wgsl SsaoUniforms)
 layout::CameraUniforms	A	-	i:192 v:6 i:0 i:64 i:128 i:144 i:160 i:176	size 192; view_proj model camera_pos normal_matrix_0 normal_matrix_1 normal_matrix_2; WGSL uniform (pbr.wgsl CameraUniforms)

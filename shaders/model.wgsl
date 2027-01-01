@@ -25,6 +25,9 @@ const LARGEST_HALF: f32 = 65504.0;
 const ALPHA_OPAQUE: u32 = 0u;
 const ALPHA_MASK: u32 = 1u;
 
+// MaterialUniforms.normal_parts for a picture of BC5's two channels.
+const NORMAL_XY: u32 = 2u;
+
 // ── Uniforms ────────────────────────────────────────────────────────────────
 
 struct CameraUniforms {
@@ -83,9 +86,9 @@ struct MaterialUniforms {
     normal_scale: f32,
     occlusion_strength: f32,
     alpha_mode: u32,
+    normal_parts: u32,             // NORMAL_XY: the normal picture has x and y alone (the pipeline says so)
     _pad0: f32,
     _pad1: f32,
-    _pad2: f32,
 }
 
 @group(0) @binding(0) var<uniform> camera: CameraUniforms;
@@ -518,9 +521,9 @@ fn compute_light_contribution(
 // ── Normal picture ──────────────────────────────────────────────────────────
 
 // The unit normal ng turned as the normal picture says (texel, 0 to 1 a channel; glTF 2.0 §3.9.3: x along u, y the way
-// v shrinks). Those two directions on the surface come from how the position (dpx, dpy) and the texture coordinates
-// (dux, duy) change from one pixel to the next; where they don't say (no picture, or coordinates that stand still), it
-// is ng.
+// v shrinks). Of a picture that has x and y alone, z is what makes their direction 1 long (soorat 2.5.0). Those two
+// directions on the surface come from how the position (dpx, dpy) and the texture coordinates (dux, duy) change from one
+// pixel to the next; where they don't say (no picture, or coordinates that stand still), it is ng.
 fn turned(
     ng: vec3<f32>,
     texel: vec3<f32>,
@@ -545,7 +548,11 @@ fn turned(
     if dot(b, up) < 0.0 {
         b = -b;
     }
-    let m = (texel * 2.0 - 1.0) * vec3<f32>(material.normal_scale, material.normal_scale, 1.0);
+    var arrow = texel * 2.0 - 1.0;
+    if material.normal_parts == NORMAL_XY {
+        arrow.z = sqrt(max(1.0 - dot(arrow.xy, arrow.xy), 0.0));
+    }
+    let m = arrow * vec3<f32>(material.normal_scale, material.normal_scale, 1.0);
     return normalize(t * m.x + b * m.y + ng * m.z);
 }
 

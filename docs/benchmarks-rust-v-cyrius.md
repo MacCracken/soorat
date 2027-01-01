@@ -100,6 +100,8 @@
 | `tables/srgb_to_linear` | M1: sRGB decode, f32 with a correctly rounded pow; no Rust bench (environment, M4) | 127.00 ns |
 | `text/draw_text_40` | M2: a 40-character line as glyph sprites, each position and size correctly rounded (Part 0c); no Rust bench | 3.75 µs |
 | `texture/cache_lookup_1000` | M6 (`gpu`): 1,000 bind-group lookups in a TextureCache of 256 ids, every one a hit; no Rust bench | 11.35 µs |
+| `texture/load_ktx2_512` | 2.5.0 (`gpu`): the same picture as a KTX2 file of BC7 blocks, its ten levels of 349,552 bytes handed over as they are; no Rust bench | — |
+| `texture/load_png_512` | 2.5.0 (`gpu`): a 512 × 512 PNG unpacked and handed to a card that only copies it, one level of 1,048,576 bytes; no Rust bench | — |
 | `thermo/cycle_2x100` | M5 (`thermo`): a cycle's T-s and P-v diagrams of 100 points each as lines; no Rust bench | 14.66 µs |
 | `thermo/flux_32x32` | M5 (`thermo`): a 32 × 32 ushma heat-flux field as arrows (3 lines each); no Rust bench | 203.83 µs |
 | `thermo/flux_uniform_32x32` | 2.0.1 (audit M6): the same field with every flux (1/3, 1/7), each magnitude tying the largest; no Rust bench | 176.03 µs |

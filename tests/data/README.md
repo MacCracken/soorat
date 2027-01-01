@@ -8,3 +8,7 @@ Inputs for the GPU programs that are not golden rows.
   loader (src/gltf_check.cyr) accepts it.
 - `model_external_image.gltf`: the same with its image in an external file (`texture.png`, absent), which the
   loader leaves as an empty slot: `sr_load_model` gives it a white pixel, as Rust's `load_model` does.
+- `ktx2/`: nine small KTX2 files of hada's, 16 × 16 or 4 × 4 texels with every level, in each format that it writes, and
+  `expected.txt`, the texels of every level as ImageMagick and ffmpeg unpacked them, which have nothing to do with hada,
+  mabda or soorat. `make.py` made both (it needs hada; nothing here runs it). tests/ktx2_files.cyr reads them for
+  `ktx2.tcyr`, `ktx2.fcyr`, `gpu_ktx2.cyr` and `gpu_model_pipeline.cyr`, and scripts/oracle/gen_model.py the two domes.

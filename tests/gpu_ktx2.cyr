@@ -1,0 +1,535 @@
+# gpu_ktx2.cyr — KTX2 files as a material's pictures on a real device (scripts/gpu_test.sh ktx2; src/texture.cyr's
+# SrTexture_from_ktx2 and the third part of a normal in shaders/model.wgsl; 2.5.0, ADR 0002 #103), drawn by the model
+# pipeline on a 16 × 16 rgba16float target. The files are hada's (tests/data/ktx2), with the texels that other programs
+# unpacked from them; how far a card may lie from these is tests/ktx2_files.cyr's kx_off.
+#
+# - **Levels**: each level of each file, as light that a surface emits, a pixel for each texel.
+# - **Two domes**: one half ball in BC5 (x and y) and in BC7 (all three), lit; each pixel within the range that
+#   scripts/oracle/gen_model.py derives for its texel, and their normals as SSAO gets them.
+# - **Transparency**: the leaves cut out, blended, solid, and as shadows.
+# - **What is refused**, with nothing left behind and nothing for wgpu to complain of; damaged files by the thousand.
+
+include "tests/lib.cyr"
+include "src/compute.cyr"
+include "src/texture.cyr"
+include "src/sprite_pipeline.cyr"
+include "src/mesh_pipeline.cyr"
+include "src/shadow.cyr"
+include "src/model_pipeline.cyr"
+include "src/environment.cyr"
+include "src/hdr.cyr"
+include "src/ssao.cyr"
+include "src/normal_pipeline.cyr"
+include "tests/shadow_scene.cyr"
+include "tests/model_cases.cyr"
+include "tests/ktx2_files.cyr"
+include "tests/model_scene.cyr"
+include "tests/fuzz_lib.cyr"
+
+# A material of the 64 bytes at u whose picture number i (0 base colour … 4 emission) is t.
+fn kg_material(u, i, t): i64 {
+    var pics: i64[5];
+    memset(&pics, 0, 40);
+    pics[i] = t;
+    var r, m = SrModelMaterial_new(_mo_p, _mo_ctx, u, &pics, 0);
+    if (is_ok(r) != 1) { return 0; }
+    return m;
+}
+
+# Draws the material m on a quad of w × h pixels from the corner on, with no light but the material's own (or the
+# lights that are set): the picture, in got (2,048 bytes). The result code.
+fn kg_draw(m, w, h, got): i64 {
+    var q = mo_quad(0, 0, w, h, 4, 0, 0, 0);
+    var d: u8[32];
+    var rc = mo_pass(mo_draw(&d, 0, q, m, 0, 0 - 1), 1, _mo_black);
+    SrMesh_drop(_mo_ctx, q);
+    if (rc != 0) { return rc; }
+    return gpu_render_target_read(_mo_ctx, _mo_rt, got, 2048);
+}
+
+# The light that byte b stands for, between 0 and 1: b/255, or sRGB's curve.
+fn kg_light(b, srgb): f64 {
+    var c = b;
+    if (c < 0) { c = 0; }
+    if (c > 255) { c = 255; }
+    if (srgb == 1) { return f32_to(_sr_srgb8_decode(c)); }
+    return f64_from(c) / 255.0;
+}
+
+# 1 when the f16 bits h are the light of byte b, give or take off steps and what an f16 rounds.
+fn kg_is(h, b, off, srgb): i64 {
+    var x: f64 = f32_to(f16_to(h));
+    var lo: f64 = kg_light(b - off, srgb);
+    var hi: f64 = kg_light(b + off, srgb);
+    lo = lo * 0.999 - 0.000001;
+    hi = hi * 1.001 + 0.000001;
+    if (x >= lo && x <= hi) { return 1; }
+    return 0;                                            # a NaN, too
+}
+
+# ── levels ───────────────────────────────────────────────────────────────────────────
+
+# Level l of file k by what a surface emits: how many of its pixels' channels are not the level's texels, and how many
+# pixels beside it aren't empty.
+fn kg_level(k, f, m, l): i64 {
+    var got: u8[2048];
+    var want: u8[1024];
+    memset(&got, 0x55, 2048);
+    var w = mip_level_dim(kx_width(f), l);
+    var h = mip_level_dim(kx_height(f), l);
+    if (kg_draw(m, w, h, &got) != 0 || kx_texels(k, l, &want) != w * h) { return 0 - 1; }
+    var vk = kx_vk(f);
+    var bad = 0;
+    var i = 0;
+    while (i < 256) {
+        var x = i % 16;
+        var y = i / 16;
+        if (x < w && y < h) {
+            var c = 0;
+            while (c < 3) {
+                var byte = load8(&want + (y * w + x) * 4 + c);
+                if (kg_is(load16(&got + i * 8 + c * 2), byte, kx_off(vk), kx_srgb(vk)) == 0) { bad = bad + 1; }
+                c = c + 1;
+            }
+        } elif (load64(&got + i * 8) != 0) {
+            bad = bad + 1;
+        }
+        i = i + 1;
+    }
+    return bad;
+}
+
+# Every level of every file.
+fn kg_levels() {
+    test_group("cyrius: each level of a KTX2 file is on the card, texel by texel");
+    var u: u8[64];
+    SrModelMaterialUniforms_default(&u);
+    store64(&u, 0);
+    store32(&u + 8, 0);
+    store64(&u + 16, 0x3F8000003F800000);
+    store32(&u + 24, 0x3F800000);
+    var k = 0;
+    while (k < KX_FILES) {
+        println(kx_name(k));
+        var f = kx_file(k);
+        var t = mo_file(kx_name(k), GPU_FILTER_NEAREST);
+        assert(t != 0, "Ok");
+        if (t == 0) { return 0; }
+        assert(load64(t + 16) == kx_width(f) && load64(t + 24) == kx_height(f), "its size");
+        assert_eq(gpu_texture_format(_mo_ctx, load64(t)), mabda_texfmt_from_vk_format(kx_vk(f)), "its format");
+        var m = kg_material(&u, 4, t);
+        var l = 0;
+        while (l < kx_levels(f)) {
+            assert_eq(kg_level(k, f, m, l), 0, "a level: its texels, and nothing beside them");
+            l = l + 1;
+        }
+        assert(gs_clean() == 1, "no error");
+        SrModelMaterial_drop(_mo_ctx, m);
+        SrTexture_drop(_mo_ctx, t);
+        k = k + 1;
+    }
+
+    test_group("cyrius: between two levels a linear sampler mixes them, a nearest one takes one");
+    # White, then black, then white: 12 pixels across 16 texels lie 0.415 of the way from the first to the second.
+    var f3 = kx_make(139, 16, 16, 3, 0);                 # BC4: 0 and 0 as a block's two ends, or 255 and 255
+    var e = 0;
+    while (e < kx_level_len(f3, 0)) {
+        store32(kx_level(f3, 0) + e, 0xFFFF);
+        store32(kx_level(f3, 0) + e + 4, 0);
+        e = e + 8;
+    }
+    store32(kx_level(f3, 2), 0xFFFF);
+    var n = 0;
+    while (n < 2) {
+        var filter = GPU_FILTER_LINEAR;
+        if (n == 1) { filter = GPU_FILTER_NEAREST; }
+        var s = gpu_sampler_object_create(_mo_ctx, filter, GPU_ADDRESS_CLAMP, GPU_COMPARE_NONE);
+        var r, v = SrTexture_from_ktx2(_mo_ctx, f3, KX_LEN, s);
+        assert(is_ok(r) == 1, "the file");
+        var mm = kg_material(&u, 4, v);
+        var got: u8[2048];
+        assert_eq(kg_draw(mm, 12, 12, &got), 0, "drawn");
+        var g: f64 = f32_to(f16_to(load16(&got + (5 * 16 + 5) * 8)));
+        if (n == 0) { assert(g > 0.45 && g < 0.72, "0.585 of the white one is left"); }
+        if (n == 1) { assert(load16(&got + (5 * 16 + 5) * 8) == 0x3C00, "the nearer one alone: white"); }
+        SrModelMaterial_drop(_mo_ctx, mm);
+        SrTexture_drop(_mo_ctx, v);
+        n = n + 1;
+    }
+    assert(gs_clean() == 1, "no error");
+    return 0;
+}
+
+# ── normals ──────────────────────────────────────────────────────────────────────────
+
+# The dome file name, lit: how many pixels lie outside the range of their texel (the low half of moc_dome's words for
+# BC5, half 0, the high one for BC7), its red in out (256 f64).
+fn kg_dome(name, half, out): i64 {
+    var c: u8[640];
+    moc_dome_case(&c);
+    var u: u8[64];
+    memset(&u, 0, 64);
+    var i = 0;
+    while (i < 13) {
+        store32(&u + i * 4, load64(&c + i * 8));
+        i = i + 1;
+    }
+    mo_lights(&c);
+    mo_normal(load64(&c + 13 * 8), load64(&c + 14 * 8), load64(&c + 15 * 8));
+    var t = mo_file(name, GPU_FILTER_NEAREST);
+    var m = kg_material(&u, 2, t);
+    var got: u8[2048];
+    memset(&got, 0x55, 2048);
+    if (kg_draw(m, 16, 16, &got) != 0) { return 0 - 1; }
+    var bad = 0;
+    i = 0;
+    while (i < 256) {
+        var w = (moc_dome(i) >> (32 * half)) & 0xFFFFFFFF;
+        var ok = load16(&got + i * 8 + 6) == 0x3C00;
+        var ch = 0;
+        while (ch < 3) {
+            var h = load16(&got + i * 8 + ch * 2);
+            if (h < (w & 0xFFFF) || h > w >> 16) { ok = 0; }
+            ch = ch + 1;
+        }
+        if (ok == 0) { bad = bad + 1; }
+        store64(out + i * 8, f32_to(f16_to(load16(&got + i * 8))));
+        i = i + 1;
+    }
+    SrModelMaterial_drop(_mo_ctx, m);
+    SrTexture_drop(_mo_ctx, t);
+    return bad;
+}
+
+# The normals that SSAO gets of the texture t on a surface that faces the eye: the picture, in got. The result code.
+fn kg_normals(np, fb, db, t, got): i64 {
+    var u: u8[64];
+    SrModelMaterialUniforms_default(&u);
+    var m = kg_material(&u, 2, t);
+    var q = mo_quad(0, 0, 16, 16, 4, 0, 0, 0);
+    var d: u8[32];
+    mo_draw(&d, 0, q, m, 0, 0 - 1);
+    var rc = SrNormalPipeline_render(np, _mo_ctx, SR_IDENTITY_MAT4, fb, db, &d, 1);
+    if (rc == 0) { rc = gpu_render_target_read(_mo_ctx, load64(fb), got, 2048); }
+    SrMesh_drop(_mo_ctx, q);
+    SrModelMaterial_drop(_mo_ctx, m);
+    return rc;
+}
+
+# The two domes, lit and as normals, and a direction that is longer than 1.
+fn kg_domes() {
+    test_group("cyrius: class G, a half ball in BC5 and in BC7, lit: every pixel in its range");
+    var a: f64[256];
+    var b: f64[256];
+    assert_eq(kg_dome("dome-bc5.ktx2", 0, &a), 0, "x and y alone");
+    assert_eq(kg_dome("dome-bc7.ktx2", 1, &b), 0, "all three parts");
+    var most: f64 = 0.0;
+    var sum: f64 = 0.0;
+    var i = 0;
+    while (i < 256) {
+        var d: f64 = _sr_abs64(a[i] - b[i]);
+        sum = sum + d;
+        if (d > most) { most = d; }
+        i = i + 1;
+    }
+    var mean: f64 = sum / 256.0;
+    print("    apart, ten-thousandths of the light: on the average ", 56);
+    print_num(f64_to(mean * 10000.0));
+    print(", at the most ", 14);
+    print_num(f64_to(most * 10000.0));
+    println("");
+    assert(mean < 0.015 && most < 0.07, "and both look the same");
+    mo_lights(0);
+    assert(gs_clean() == 1, "no error");
+
+    test_group("cyrius: class G, the same as the normals that SSAO reads");
+    var nt, np = SrNormalPipeline_new(_mo_ctx, _mo_p);
+    var fb = SrHdrFramebuffer_new(_mo_ctx, 16, 16);
+    var db = SrDepthBuffer_new(_mo_ctx, 16, 16);
+    assert(is_ok(nt) == 1 && fb != 0 && db != 0, "a normal pipeline and its targets");
+    if (is_ok(nt) != 1) { return 0; }
+    mo_normal(0, 0, 0x3F800000);
+    var got: u8[2048];
+    var k = 4;
+    while (k < 6) {                                      # dome-bc5 and dome-bc7
+        var t = mo_file(kx_name(k), GPU_FILTER_NEAREST);
+        var want: u8[1024];
+        memset(&got, 0x55, 2048);
+        assert(kg_normals(np, fb, db, t, &got) == 0 && kx_texels(k, 0, &want) == 256, "drawn");
+        var bad = 0;
+        i = 0;
+        while (i < 256) {
+            var x: f64 = f64_from(load8(&want + i * 4)) / 127.5 - 1.0;
+            var y: f64 = f64_from(load8(&want + i * 4 + 1)) / 127.5 - 1.0;
+            var z: f64 = f64_from(load8(&want + i * 4 + 2)) / 127.5 - 1.0;
+            var off: f64 = 0.0045;                       # a step of 255 in each of three parts, and their length
+            if (k == 4) {
+                # Two steps in x and y, and in z what they make of it: (x·dx + y·dy)/z, and z is 0.43 at the least.
+                z = f64_sqrt(1.0 - x * x - y * y);
+                off = 0.0082;
+                var ax: f64 = _sr_abs64(x);
+                var ay: f64 = _sr_abs64(y);
+                var dz: f64 = (ax + ay) * (1.02 * 0.00785) / z;
+                if (dz > off) { off = dz; }
+            }
+            var len: f64 = f64_sqrt(x * x + y * y + z * z);
+            if (mo_faces(&got, i % 16, i / 16, x / len, y / len, z / len, off) == 0) { bad = bad + 1; }
+            i = i + 1;
+        }
+        assert_eq(bad, 0, kx_name(k));
+        SrTexture_drop(_mo_ctx, t);
+        k = k + 1;
+    }
+    # Blocks can hold an x and a y that no direction has, both 1 here: z is 0 then, not a root of less than nothing.
+    var f = kx_file(6);
+    i = 0;
+    while (i < 3) {
+        memset(kx_level(f, i), 0xFF, 2);
+        memset(kx_level(f, i) + 8, 0xFF, 2);
+        i = i + 1;
+    }
+    var s = gpu_sampler_object_create(_mo_ctx, GPU_FILTER_NEAREST, GPU_ADDRESS_CLAMP, GPU_COMPARE_NONE);
+    var r, v = SrTexture_from_ktx2(_mo_ctx, f, KX_LEN, s);
+    assert(is_ok(r) == 1 && kg_normals(np, fb, db, v, &got) == 0, "x and y both 1: drawn");
+    var steep: f64 = 0.7071067811865476;
+    var off = 0;
+    i = 0;
+    while (i < 256) {
+        if (mo_faces(&got, i % 16, i / 16, steep, steep, 0.0, 0.001) == 0) { off = off + 1; }
+        i = i + 1;
+    }
+    assert_eq(off, 0, "halfway between x and y, flat on the surface");
+    SrTexture_drop(_mo_ctx, v);
+    SrNormalPipeline_drop(_mo_ctx, np);
+    assert(gs_clean() == 1, "no error");
+    return 0;
+}
+
+# ── transparency ─────────────────────────────────────────────────────────────────────
+
+# Level l of the leaf file k as the base colour picture of a red light, by alpha mode mode: how many pixels are wrong.
+fn kg_leaf(k, l, mode): i64 {
+    var one = 0x3F800000;
+    var t = mo_file(kx_name(k), GPU_FILTER_NEAREST);
+    var m = mo_glow(one, 0, 0, mode, one, t, 0);
+    var got: u8[2048];
+    var want: u8[1024];
+    memset(&got, 0x55, 2048);
+    var w = 16 >> l;
+    if (kg_draw(m, w, w, &got) != 0 || kx_texels(k, l, &want) != w * w) { return 0 - 1; }
+    var off = kx_off(kx_vk(kx_file(k)));
+    var bad = 0;
+    var i = 0;
+    while (i < w * w) {
+        var p = &got + (i / w * 16 + i % w) * 8;
+        var alpha = load8(&want + i * 4 + 3);
+        var r = load16(p);
+        var a = load16(p + 6);
+        var ok = r == 0x3C00 && a == 0x3C00;             # there, whole
+        if (mode == SR_ALPHA_MODE_BLEND) {
+            ok = kg_is(r, alpha, off, 0) == 1 && kg_is(a, alpha, off, 0) == 1;
+        }
+        if (mode == SR_ALPHA_MODE_MASK && alpha < 128 + off) {
+            var gone = load64(p) == 0;
+            if (alpha < 128 - off) { ok = gone; } else { ok = ok | gone; }
+        }
+        if (ok == 0) { bad = bad + 1; }
+        i = i + 1;
+    }
+    SrModelMaterial_drop(_mo_ctx, m);
+    SrTexture_drop(_mo_ctx, t);
+    return bad;
+}
+
+# The leaves by the three alpha modes, at each level, and the shadow of one.
+fn kg_leaves() {
+    test_group("cyrius: a KTX2 picture's transparency: solid, cut out at one half, and blended");
+    var k = 2;
+    while (k < 4) {
+        println(kx_name(k));
+        var l = 0;
+        while (l < 5) {
+            assert_eq(kg_leaf(k, l, SR_ALPHA_MODE_OPAQUE), 0, "solid: all of it is there");
+            assert_eq(kg_leaf(k, l, SR_ALPHA_MODE_MASK), 0, "cut out: what is at least one half");
+            assert_eq(kg_leaf(k, l, SR_ALPHA_MODE_BLEND), 0, "blended: by the texel's alpha");
+            l = l + 1;
+        }
+        k = k + 1;
+    }
+    assert(gs_clean() == 1, "no error");
+
+    test_group("cyrius: and its shadow has the same shape");
+    var one = 0x3F800000;
+    var map = SrShadowMap_new(_mo_ctx, 16);
+    var su: u8[128];
+    SrShadowUniforms_default(&su);
+    assert_eq(SrModelPipeline_update_caster_at(_mo_p, _mo_ctx, 0, &su), 0, "the light's view");
+    k = 2;
+    while (k < 4) {
+        var t = mo_file(kx_name(k), GPU_FILTER_NEAREST);
+        var m = mo_glow(one, 0, 0, SR_ALPHA_MODE_MASK, one, t, 0);
+        var q = mo_quad(0, 0, 16, 16, 4, 0, 0, 0);
+        var d: u8[32];
+        mo_draw(&d, 0, q, m, 0, 0 - 1);
+        assert_eq(SrModelPipeline_render_shadows(_mo_p, _mo_ctx, map, &d, 1, 0), 0, "thrown");
+        var deep: u8[1024];
+        var want: u8[1024];
+        kx_texels(k, 0, &want);
+        assert_eq(gpu_render_target_read(_mo_ctx, load64(map), &deep, 1024), 0, "read back");
+        var bad = 0;
+        var i = 0;
+        while (i < 256) {
+            var there = load32(&deep + i * 4) != one;
+            if (there != (load8(&want + i * 4 + 3) >= 128)) { bad = bad + 1; }
+            i = i + 1;
+        }
+        assert_eq(bad, 0, "where the leaf is, and nowhere else");
+        SrMesh_drop(_mo_ctx, q);
+        SrModelMaterial_drop(_mo_ctx, m);
+        SrTexture_drop(_mo_ctx, t);
+        k = k + 1;
+    }
+    assert(gs_clean() == 1, "no error");
+    return 0;
+}
+
+# ── refusals ─────────────────────────────────────────────────────────────────────────
+
+# SrTexture_from_ktx2 of the n bytes at b with a sampler of its own: 1 for Ok (and dropped again), 0 for
+# Err(SR_ERR_TEXTURE), −1 for anything else. mabda's word on a refusal is cleared.
+fn kg_load(b, n): i64 {
+    var s = gpu_sampler_object_create(_mo_ctx, GPU_FILTER_LINEAR, GPU_ADDRESS_REPEAT, GPU_COMPARE_NONE);
+    var t, v = SrTexture_from_ktx2(_mo_ctx, b, n, s);
+    if (is_ok(t) == 1) {
+        SrTexture_drop(_mo_ctx, v);
+        return 1;
+    }
+    gpu_error_clear();
+    if (v == SR_ERR_TEXTURE) { return 0; }
+    return 0 - 1;
+}
+
+# What the device has to refuse, and what wgpu would.
+fn kg_refused() {
+    test_group("cyrius: what the card or soorat can't take is an error, and wgpu hears of nothing it can't bear");
+    var k = 0;
+    while (k < KX_FILES) {
+        var f = kx_file(k);
+        var n = 0;
+        var bad = 0;
+        while (n < KX_LEN) {
+            if (kg_load(f, n) != 0) { bad = bad + 1; }
+            n = n + 1;
+        }
+        assert_eq(bad, 0, kx_name(k));
+        assert_eq(kg_load(f, n), 1, "whole, it loads");
+        k = k + 1;
+    }
+    # WebGPU takes blocks only for sides that are multiples of 4; their smaller levels may be anything.
+    assert(kg_load(kx_make(145, 6, 8, 1, 0), KX_LEN) == 0 && kg_load(kx_make(145, 8, 13, 4, 0), KX_LEN) == 0,
+      "blocks for 6 × 8 and 8 × 13 texels");
+    # RGBA8, RGBA16F, R16F and BC6H, which mabda loads and this card has: a picture is never of floats.
+    assert(kg_load(kx_make(37, 16, 16, 1, 0), KX_LEN) == 0 && kg_load(kx_make(97, 16, 16, 1, 0), KX_LEN) == 0,
+      "formats without blocks");
+    assert(kg_load(kx_make(76, 16, 16, 1, 0), KX_LEN) == 0 && kg_load(kx_make(143, 16, 16, 1, 0), KX_LEN) == 0,
+      "nor one channel of floats, nor blocks of them");
+    var half = kx_make(97, 16, 16, 1, 0);
+    var h = gpu_texture_load_ktx2(_mo_ctx, half, KX_LEN);
+    assert(h != 0, "(mabda takes them)");
+    gpu_texture_release(_mo_ctx, h);
+    assert_eq(kg_load(kx_make(145, 12, 20, 5, 0), KX_LEN), 1, "12 × 20 in blocks, its levels 6 × 10, 3 × 5, …");
+    assert_eq(kg_load(kx_make(145, 8196, 4, 1, 0), KX_LEN), 0, "8196 wide");
+    assert_eq(kg_load(kx_make(145, 8192, 4, 14, 0), KX_LEN), 1, "8192 wide");
+    var two = kx_make(145, 4, 8, 1, 0);                  # two rows of blocks: two layers of 4 × 4
+    store32(two + 24, 4);
+    store32(two + 32, 2);
+    assert_eq(kg_load(two, KX_LEN), 0, "two layers");
+    assert_eq(gpu_error_take(_mo_ctx), 0, "and the device has heard of none of it");
+
+    test_group("cyrius: damaged files by the thousand, on the card");
+    _fz_files = alloc(16 * 1024);
+    k = 0;
+    while (k < KX_FILES) {
+        fz_add(kx_file(k), KX_LEN);
+        k = k + 1;
+    }
+    fz_add(kx_make(133, 16, 16, 1, 0x80), KX_LEN);
+    var b = alloc(16384);
+    var took = 0;
+    var odd = 0;
+    var i = 0;
+    while (i < 20000) {
+        var x = fz_damaged(b, 16384, 0);
+        if (FZ_LEN >= 104 && fz_below(2) == 0) { store32(x + 12 + 4 * fz_below(22), _fz_edge()); }
+        var got = kg_load(x, FZ_LEN);
+        if (got == 1) { took = took + 1; }
+        if (got < 0) { odd = odd + 1; }
+        fl_free(x);
+        i = i + 1;
+    }
+    print("    of 20000 taken: ", 20);
+    print_num(took);
+    println("");
+    assert(odd == 0 && took > 1000 && took < 19000, "each taken or refused, and enough of both");
+    assert_eq(gpu_error_take(_mo_ctx), 0, "and the device has heard of nothing");
+
+    test_group("cyrius: loading and dropping takes no memory for good");
+    var f0 = kx_file(0);
+    var n0 = KX_LEN;
+    i = 0;
+    while (i < 200) {
+        kg_load(f0, n0);
+        kg_load(f0, n0 - 1);
+        i = i + 1;
+    }
+    var used = alloc_used();
+    i = 0;
+    while (i < 2000) {
+        kg_load(f0, n0);
+        i = i + 1;
+    }
+    assert_eq(alloc_used(), used, "2,000 loaded: the heap is as it was");
+    i = 0;
+    while (i < 2000) {
+        kg_load(f0, n0 - 1);
+        i = i + 1;
+    }
+    assert(alloc_used() - used <= 2000 * 16, "2,000 refused: 16 bytes each at the most, mabda's record of the reason");
+
+    test_group("cyrius: a texture with all its levels in the sprites' bind group, and in the cache");
+    var l = gpu_bind_group_layout_new();
+    gpu_bgl_texture(l, 0, GPU_STAGE_FRAGMENT, GPU_SAMPLE_FLOAT, GPU_VIEW_2D, 0);
+    gpu_bgl_sampler(l, 1, GPU_STAGE_FRAGMENT, GPU_SAMPLER_FILTERING);
+    var layout = gpu_bind_group_layout_create(_mo_ctx, l);
+    var c = SrTextureCache_new();
+    assert_eq(SrTextureCache_insert(c, _mo_ctx, 3, mo_file("leaf-bc7.ktx2", GPU_FILTER_LINEAR), layout), 0, "inserted");
+    assert(SrTextureCache_get_bind_group(c, 3) != 0, "its bind group");
+    SrTextureCache_drop(c, _mo_ctx);
+    gpu_bind_group_layout_release(_mo_ctx, layout);
+    assert(gs_clean() == 1, "no error");
+    return 0;
+}
+
+# The launcher's entry. Exit code: failed assertions, or 77 without an adapter.
+fn mabda_main(fn_table_ptr, preinit_ptr): i64 {
+    wgpu_ffi_init_table(fn_table_ptr);
+    if (preinit_ptr == 0) {
+        println("gpu_ktx2: no adapter");
+        return 77;
+    }
+    var rt0, ctx = gpu_context_from_preinit(preinit_ptr);
+    if (ctx == 0) {
+        println("gpu_ktx2: no context");
+        return 77;
+    }
+    if (mo_start(ctx) == 0) { return assert_summary(); }
+    mo_lights(0);
+    mo_normal(0, 0, 0x3F800000);
+    kg_levels();
+    kg_domes();
+    kg_leaves();
+    kg_refused();
+    SrModelPipeline_drop(ctx, _mo_p);
+    gpu_context_release(ctx);
+    return assert_summary();
+}
