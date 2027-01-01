@@ -42,6 +42,9 @@ with one sample in each pixel.
       copies that `gen_layout.py` compares. `pbr_skinned.wgsl`, which no pipeline has, goes then.
 - [ ] **A lost device**: say so, and make everything anew.
 - [ ] **Animations of several skins**: a clip's channels go to a file's first skin only.
+- [ ] **Ground of several materials**, mixed by a painted picture, and in parts for near and far. kiran asks for it for its
+      2.5.0 ([request](issues/2026-12-31-ground-of-several-materials.md)).
+- [ ] **Decals**: pictures on whatever is there. kiran asks for them for its 2.8.0 ([request](issues/2026-12-31-decals.md)).
 
 ## 2.8.0 — Data to look at
 
@@ -57,6 +60,8 @@ with one sample in each pixel.
 - [ ] **Volume rendering**: 3D textures, rays through them, and how a value becomes a colour and a density.
 - [ ] **Surfaces of one value** (marching cubes, in a compute shader).
 - [ ] **Fog that light shines through**, with the shadows of lamps in it.
+- [ ] **Clouds with depth**, seen from the ground, with shadows on the land. kiran asks for this part to come first
+      ([request](issues/2026-12-31-clouds-with-depth.md)).
 
 ## 3.0.0 — Changed signatures
 
