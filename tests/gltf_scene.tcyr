@@ -12,7 +12,7 @@ include "tests/support.cyr"
 var A = 0;
 var BUF = 0;
 var LEN = 0;
-var OUT: u8[112];                 # an SrGltfModel
+var OUT: u8[136];                 # an SrGltfModel
 
 # Reads tests/golden/gltf/<name> into BUF, its length into LEN.
 fn fixture(name) {
@@ -35,6 +35,100 @@ fn piece(i): i64 { return load64(&OUT + offsetof(SrGltfModel, pieces)) + i * siz
 
 # Material i of OUT.
 fn material(i): i64 { return load64(&OUT + offsetof(SrGltfModel, materials)) + i * sizeof(SrGltfMaterial); }
+
+# Node i of OUT.
+fn node(i): i64 { return load64(&OUT + offsetof(SrGltfModel, nodes)) + i * sizeof(SrGltfNode); }
+
+# 1 when node i of OUT is called name (a C string), with a zero byte after it, and hangs on the node parent.
+fn node_is(i, name, parent): i64 {
+    var n = strlen(name);
+    if (load64(node(i)) == 0 || load64(node(i) + 8) != n || load64(node(i) + 16) != parent) { return 0; }
+    return memeq(load64(node(i)), name, n + 1);
+}
+
+# 1 when the place of each piece of the fixture name that no bone bends is, to 2^-18 of its largest number, the product
+# of the locals from its node up to its root.
+fn hangs_together(name): i64 {
+    if (model(name) != 0) { return 0; }
+    var m: f32[16];
+    var up: f32[16];
+    var i = 0;
+    while (i < load64(&OUT + offsetof(SrGltfModel, piece_count))) {
+        var x = load64(piece(i) + 8);
+        var steps = 0;
+        memcpy(&m, node(x) + offsetof(SrGltfNode, local), 64);
+        x = load64(node(x) + 16);
+        while (x >= 0 && steps < 1000) {
+            sr_mul_mat4(node(x) + offsetof(SrGltfNode, local), &m, &up);
+            memcpy(&m, &up, 64);
+            x = load64(node(x) + 16);
+            steps = steps + 1;
+        }
+        var most: f64 = 1.0;
+        var k = 0;
+        while (k < 16) {
+            var w: f64 = f32_to(load32(piece(i) + 32 + k * 4));
+            var big: f64 = _sr_abs64(w);
+            if (big > most) { most = big; }
+            k = k + 1;
+        }
+        k = 0;
+        while (k < 16 && load64(piece(i) + 16) < 0) {
+            var p: f64 = f32_to(load32(piece(i) + 32 + k * 4));
+            var q: f64 = f32_to(load32(&m + k * 4));
+            var d: f64 = _sr_abs64(p - q);
+            if (d > most * 0.000003814697265625) { return 0; }
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# A cart with a wheel of an uneven scale and the rotation rot (JSON numbers), a hub on it that stands askew, and a rider
+# whose bones hang on the wheel, into OUT: the loader's answer. The wheel is node 5, and its parent node 6.
+fn cart(rot): i64 {
+    var p = say(BUF, "{\"asset\":{\"version\":\"2.0\"},\"accessors\":[");
+    p = say(p, "{\"componentType\":5126,\"type\":\"VEC3\",\"count\":3,");
+    p = say(p, "\"min\":[0,0,0],\"max\":[0,0,0]},{\"componentType\":5121,\"type\":\"VEC4\",\"count\":3},");
+    p = say(p, "{\"componentType\":5126,\"type\":\"VEC4\",\"count\":3}],\"meshes\":[{\"primitives\":[{\"attributes\":");
+    p = say(p, "{\"POSITION\":0}}]},{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"JOINTS_0\":1,");
+    p = say(p, "\"WEIGHTS_0\":2}}]}],");
+    p = say(p, "\"skins\":[{\"joints\":[2,1]}],\"scenes\":[{\"nodes\":[6]}],\"nodes\":[{\"name\":\"hub\",\"mesh\":0,");
+    p = say(p, "\"translation\":[0.5,1,-2],\"rotation\":[0,0.6,0,0.8]},{\"name\":\"hand\"},{\"name\":\"arm\",");
+    p = say(p, "\"translation\":[1,0,0],\"children\":[1]},{\"mesh\":1,\"skin\":0},{\"name\":\"seat\",");
+    p = say(p, "\"children\":[2],");
+    p = say(p, "\"translation\":[0,3,0],\"scale\":[2,1,1]},{\"name\":\"wheel\",\"mesh\":0,\"children\":[0,4,3],");
+    p = say(say(p, "\"translation\":[4,5,6],\"scale\":[1,0.25,-2],\"rotation\":["), rot);
+    p = say(p, "]},{\"name\":\"cart\",\"children\":[5],\"translation\":[7,0,0],\"scale\":[3,3,3]}]}");
+    reset_via(A);
+    return sr_load_gltf_model(BUF, p - BUF, A, &OUT);
+}
+
+# The product of the locals from OUT's root down to node x, with now (16 f32) in the place of node part's, into to.
+fn world(x, part, now, to) {
+    memcpy(to, SR_IDENTITY_MAT4, 64);
+    while (x >= 0) {
+        var m = node(x) + offsetof(SrGltfNode, local);
+        if (x == part) { m = now; }
+        sr_mul_mat4(m, to, to);
+        x = load64(node(x) + 16);
+    }
+    return to;
+}
+
+# 1 when each of the 16 f32 at p is within 2^-16 of the one at q.
+fn alike(p, q): i64 {
+    var i = 0;
+    while (i < 16) {
+        var x: f64 = f32_to(load32(p + i * 4));
+        var y: f64 = f32_to(load32(q + i * 4));
+        var d: f64 = _sr_abs64(x - y);
+        if (d > 0.0000152587890625) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
 
 # 1 when the n words at p are all 0.
 fn zeros(p, n): i64 {
@@ -288,6 +382,8 @@ fn gain_is(a: f64, b: f64, c: f64, least: f64, most: f64): i64 {
     return 0;
 }
 
+var ONES: f32[3] = { 1.0, 1.0, 1.0 };
+
 # ── refused allocations ──
 
 # CAPPED is an allocator that gives CAP blocks of A's and then none.
@@ -353,7 +449,9 @@ fn main() {
 
     test_group("layouts");
     assert(sizeof(SrGltfTexture) == 48 && sizeof(SrGltfMaterial) == 312, "a picture, a material");
-    assert(sizeof(SrGltfPiece) == 96 && sizeof(SrGltfModel) == 112, "a piece, a model");
+    assert(sizeof(SrGltfPiece) == 96 && sizeof(SrGltfModel) == 136, "a piece, a model");
+    assert(sizeof(SrGltfNode) == 88 && offsetof(SrGltfNode, local) == 24, "a node");
+    assert(offsetof(SrGltfModel, piece_count) == 104 && offsetof(SrGltfModel, nodes) == 112, "after what 2.1.2 had");
     assert(sizeof(SrModelMaterialUniforms) == 64 && offsetof(SrGltfMaterial, double_sided) == 64,
       "a material begins with what the shader takes");
     assert(offsetof(SrGltfModel, skeletons) == 32, "a model begins with the two loaders' records");
@@ -537,6 +635,120 @@ fn main() {
     assert(why != 0 && streq(why, "it asks for more work than its size allows") == 1, "refused");
     _SR_GL_WORK_ANY = any;
     assert_eq(model("spec_model_places.glb"), 0, "and the next file loads");
+
+    # What a part is called, what it hangs on and where it stands there (2.4.3): for who turns a wheel.
+    test_group("nodes_by_name");
+    assert_eq(model("spec_model_names.glb"), 0, "a cart");
+    assert_eq(load64(&OUT + offsetof(SrGltfModel, node_count)), 9, "nine nodes, in the scene or not");
+    assert(node_is(0, "cart", 0 - 1) == 1 && node_is(1, "wheel", 0) == 1, "a wheel on a cart");
+    assert(node_is(2, "wheel", 0) == 1 && node_is(3, "hub", 1) == 1, "another, and the first one's hub");
+    assert(load64(node(4)) == 0 && load64(node(4) + 8) == 0 && load64(node(4) + 16) == 2, "a node without a name");
+    assert(node_is(5, "", 0) == 1, "and one with an empty one, which is an address");
+    assert_eq(load64(node(6) + 8), 21, "a name with letters of more bytes, and a zero byte");
+    assert(memeq(load64(node(6)), "R\xc3\xa4der \xe2\x86\x92 \xf0\x9f\x9b\x9e \"2\"", 19) == 1, "as UTF-8");
+    assert(load8(load64(node(6)) + 19) == 0 && load8(load64(node(6)) + 20) == '!', "and the zero byte among them");
+    assert(node_is(7, "arm", 6) == 1 && node_is(8, "hand", 7) == 1, "bones");
+    var jn = load64(&OUT + offsetof(SrGltfModel, joint_nodes));
+    assert(load64(load64(jn)) == 7 && load64(load64(jn) + 8) == 8, "each joint's node, which has its name");
+    assert(load64(load64(jn + 8)) == 8 && load64(load64(jn + 8) + 8) == 7, "in each skin's own order");
+    # Turning the wheel: what it carries is what finds it among its parents.
+    var carried = 0;
+    var pi = 0;
+    while (pi < load64(&OUT + offsetof(SrGltfModel, piece_count))) {
+        var on = load64(piece(pi) + 8);
+        while (on > 1) { on = load64(node(on) + 16); }
+        if (on == 1) { carried = carried + 1; }
+        pi = pi + 1;
+    }
+    assert_eq(carried, 1, "the hub turns with the first wheel, and nothing else does");
+    # All of it is the caller's: it is as it was when the reader's own memory holds something else.
+    reset_via(_sr_gl_arena);
+    memset(alloc_via(_sr_gl_arena, 65536), 0x55, 65536);
+    assert(node_is(1, "wheel", 0) == 1 && node_is(3, "hub", 1) == 1, "names and nodes");
+    assert(load64(load64(jn)) == 7 && load64(load64(jn + 8)) == 8, "and the joints'");
+    # Turned by what is handed out, as the record's comment says, and the same file with the wheel written turned:
+    # (0.6, 0, 0, 0.8) and then a turn about its own z, (0, 0, 0.6, 0.8).
+    assert_eq(cart("0.6,0,0,0.8"), 0, "a wheel with an uneven scale");
+    var l = node(5) + offsetof(SrGltfNode, local);
+    var zx: f64 = f32_to(load32(l + 32));
+    var zy: f64 = f32_to(load32(l + 36));
+    var zz: f64 = f32_to(load32(l + 40));
+    var far2: f64 = f64_sqrt(((zx * zx) + (zy * zy)) + (zz * zz));
+    var sin: f64 = 0.0 - 0.6;                                # its scale is negative there: the other way round
+    var q4: f32[4];
+    store32(&q4, f32_from((zx / far2) * sin));
+    store32(&q4 + 4, f32_from((zy / far2) * sin));
+    store32(&q4 + 8, f32_from((zz / far2) * sin));
+    store32(&q4 + 12, 0x3F4CCCCD);
+    var turn: f32[16];
+    var now: f32[16];
+    sr_compose_trs(SR_IDENTITY_MAT4 + 4, &q4, &ONES, &turn);
+    sr_mul_mat4(&turn, l, &now);
+    memcpy(&now + 48, l + 48, 16);
+    var hub: f32[16];
+    var rim: f32[16];
+    var seat: f32[16];
+    world(0, 5, &now, &hub);
+    world(5, 5, &now, &rim);
+    world(4, 5, &now, &seat);
+    assert_eq(cart("0.48,-0.36,0.48,0.64"), 0, "the same, written turned");
+    assert_eq(load64(&OUT + offsetof(SrGltfModel, piece_count)), 3, "hub, rider and rim");
+    assert(load64(piece(0) + 8) == 0 && alike(&hub, piece(0) + 32) == 1, "the hub goes round with it");
+    assert(load64(piece(2) + 8) == 5 && alike(&rim, piece(2) + 32) == 1, "the rim as well");
+    assert(load64(piece(1) + 16) == 0 && alike(SR_IDENTITY_MAT4, piece(1) + 32) == 1, "the rider's place is no place");
+    var over = load64(load64(&OUT + offsetof(SrGltfModel, above)));
+    assert(alike(&seat, over) == 1 && alike(&seat, over + 64) == 1, "but what its bones hang on goes round");
+    # More names than a block has bytes to spare: each has its own zero byte.
+    var many = say(BUF, "{\"asset\":{\"version\":\"2.0\"},\"skins\":[{\"joints\":[0]}],\"nodes\":[{\"name\":\"n0\"}");
+    var mk = 1;
+    while (mk < 60) {
+        many = say(many, ",{\"name\":\"n");
+        if (mk >= 10) {
+            store8(many, 48 + mk / 10);
+            many = many + 1;
+        }
+        store8(many, 48 + mk % 10);
+        many = say(many + 1, "\"}");
+        mk = mk + 1;
+    }
+    many = say(many, "]}");
+    reset_via(A);
+    assert_eq(sr_load_gltf_model(BUF, many - BUF, A, &OUT), 0, "60 names");
+    var right = 0;
+    mk = 0;
+    while (mk < 60) {
+        var called: u8[8];
+        store64(&called, 110);                               # "n"
+        if (mk >= 10) { called[1] = 48 + mk / 10; }
+        called[1 + (mk >= 10)] = 48 + mk % 10;
+        right = right + node_is(mk, &called, 0 - 1);
+        mk = mk + 1;
+    }
+    assert_eq(right, 60, "each where it was put");
+    assert_eq(hangs_together("spec_model_names.glb"), 1, "the locals up to the root make the place");
+    assert_eq(hangs_together("spec_model_places.glb"), 1, "of pieces below turns, scales and matrices");
+    assert_eq(hangs_together("spec_model_mirrored.glb"), 1, "and below mirrors");
+    assert_eq(hangs_together("spec_model_deep.glb"), 1, "and 128 nodes deep");
+    assert_eq(model("spec_mesh_flat.glb"), 0, "a file without nodes");
+    assert_eq(load64(&OUT + offsetof(SrGltfModel, node_count)), 0, "has none");
+    # A node that isn't drawn may lie as deep as it likes.
+    var deep = say(BUF, "{\"asset\":{\"version\":\"2.0\"},\"nodes\":[{\"name\":\"last\"}");
+    var dk = 0;
+    while (dk < 299) {
+        deep = say(deep, ",{\"children\":[");
+        store8(deep, 48 + dk / 100);
+        store8(deep + 1, 48 + (dk / 10) % 10);
+        store8(deep + 2, 48 + dk % 10);
+        if (dk < 100) { memcpy(deep, deep + 1, 3); }
+        if (dk < 10) { memcpy(deep, deep + 1, 3); }
+        deep = deep + 1 + (dk >= 10) + (dk >= 100);
+        deep = say(deep, "]}");
+        dk = dk + 1;
+    }
+    deep = say(deep, "]}");
+    reset_via(A);
+    assert_eq(sr_load_gltf_model(BUF, deep - BUF, A, &OUT), 0, "300 nodes one below the other");
+    assert(node_is(0, "last", 1) == 1 && load64(node(298) + 16) == 299 && load64(node(299) + 16) == 0 - 1, "in order");
 
     test_group("refused_allocations");
     var level = sakshi_get_level();

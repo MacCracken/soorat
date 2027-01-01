@@ -647,6 +647,31 @@ def model_wide():
     return b.finish()
 
 
+def model_names():
+    """What nodes are called and what they hang on (§3.5, §5.25), as in a cart whose wheels turn: two nodes of one name,
+    one of them without a mesh, which carries a hub; a node without a name and one whose name is empty; a name with
+    letters of two, three and four bytes, a quotation mark and a zero byte, on a node that isn't in the scene; local
+    transforms by a matrix with a -0 and by each of translation, rotation and scale alone; and two skins of the same
+    bones in another order."""
+    b = Builder()
+    b.add("meshes", {"primitives": [{"attributes": _triangle(b)}]})
+    for n in ({"name": "cart", "mesh": 0, "children": [2, 1, 5], "translation": [f32(0.1), 0.5, -2.0]},
+              {"name": "wheel", "children": [3], "translation": [-1.0, 0.0, f32(0.3)],
+               "rotation": [0.0, 0.0, f32(0.6), f32(0.8)], "scale": [f32(1.1), f32(1.1), 1.0]},
+              {"name": "wheel", "mesh": 0, "children": [4],
+               "matrix": [0.0, 1.0, 0.0, 0.0, -1.0, -0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, f32(0.3), 1.0]},
+              {"name": "hub", "mesh": 0, "scale": [-1.0, f32(0.1), 2.0]},
+              {"mesh": 0, "rotation": [f32(0.70710678), 0.0, 0.0, f32(0.70710678)]},
+              {"name": ""},
+              {"name": "R\u00e4der \u2192 \U0001f6de \"2\"\u0000!", "children": [7]},
+              {"name": "arm", "children": [8]}, {"name": "hand", "translation": [0.0, 1.0, 0.0]}):
+        b.add("nodes", n)
+    b.add("skins", {"joints": [7, 8]})
+    b.add("skins", {"joints": [8, 7]})
+    b.add("scenes", {"nodes": [0]})
+    return b.finish()
+
+
 def _chain(depth, matrix=None):
     """A mesh on the last of depth nodes, each below the one before; no scenes, so every node is drawn. matrix: the
     index of a node given by one."""
@@ -1531,7 +1556,7 @@ def fixtures():
                      (mesh_flat_exact, "mesh_flat_exact"), (mesh_colors, "mesh_colors"), (anim_weights, "anim_weights"),
                      (tight_attributes, "tight_attributes"), (model_places, "model_places"),
                      (model_materials, "model_materials"), (model_bones, "model_bones"), (model_deep, "model_deep"), (model_figure, "model_figure"),
-                     (model_mirrored, "model_mirrored"), (model_wide, "model_wide"),
+                     (model_mirrored, "model_mirrored"), (model_wide, "model_wide"), (model_names, "model_names"),
                      (model_deep_matrix, "model_deep_matrix"), (model_too_deep, "model_too_deep")):
         d, bn = fn()
         out.append((f"spec_{name}.glb", glb(d, bn)))

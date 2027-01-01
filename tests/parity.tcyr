@@ -1765,6 +1765,26 @@ fn _par_gltf_model(n, a): i64 {
         _par_got_g32s(load64(load64(g + offsetof(SrGltfModel, above)) + i * 8), nj * 16);
         i = i + 1;
     }
+    _par_got_i(load64(g + offsetof(SrGltfModel, node_count)));
+    i = 0;
+    while (i < load64(g + offsetof(SrGltfModel, node_count))) {
+        var nd = load64(g + offsetof(SrGltfModel, nodes)) + i * sizeof(SrGltfNode);
+        if (load64(nd) == 0) { _par_got_none(); } else { _par_got_text(load64(nd), load64(nd + 8)); }
+        _par_got_i(load64(nd + offsetof(SrGltfNode, parent)));
+        _par_got_g32s(nd + offsetof(SrGltfNode, local), 16);
+        i = i + 1;
+    }
+    i = 0;
+    while (i < load64(g + offsetof(SrGltfModel, skeleton_count))) {
+        var mj = load64(load64(g + offsetof(SrGltfModel, skeletons)) + i * 16 + 8);
+        _par_got_seq(mj);
+        j = 0;
+        while (j < mj) {
+            _par_got_i(load64(load64(load64(g + offsetof(SrGltfModel, joint_nodes)) + i * 8) + j * 8));
+            j = j + 1;
+        }
+        i = i + 1;
+    }
     return 1;
 }
 

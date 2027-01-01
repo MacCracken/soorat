@@ -441,7 +441,7 @@ fn t_says(a, b, r): i64 {
 # ── files that ask for more than their size allows ──
 # The rule (src/gltf.cyr, _sr_gl_spend) is 2^20 and 64 a byte, written out here: the tests are about these numbers.
 
-var MODEL: u8[112];                                      # an SrGltfModel
+var MODEL: u8[136];                                      # an SrGltfModel
 
 # What a file of n bytes may ask for.
 fn may(n): i64 { return 1048576 + n * 64; }
@@ -461,11 +461,11 @@ fn w_copies(n, k): i64 {
 # What w_copies(n, k) asks for, counted by hand: 3 components for min and max and 3 for being finite, as zeros are
 # looked at once; a copy of the positions; each primitive's indices and vertices, and 32 for each triangle's normal;
 # the lists of meshes (40 bytes each) and of their skinned vertices (a word each); and one each for the empty lists of
-# images, skeletons, clips, what is above those, materials and pieces. 8 bytes of memory count one, and a block has 8
-# spare, the indices' 4.
+# images, skeletons, clips, what is above those, materials, pieces, nodes, their names and the joints' nodes. 8 bytes
+# of memory count one, and a block has 8 spare, the indices' 4.
 fn w_copies_ask(n, k): i64 {
     var each = (n * 4 + 4) / 8 + (n * 48 + 8) / 8 + n / 3 * 32;
-    return 6 + (n * 12 + 8) / 8 + k * each + (k * 40 + 8) / 8 + (k * 8 + 8) / 8 + 6;
+    return 6 + (n * 12 + 8) / 8 + k * each + (k * 40 + 8) / 8 + (k * 8 + 8) / 8 + 9;
 }
 
 # k primitives, the i-th with joints i mod 20 and weights i / 20 of 20 each, all zeros at n vertices, into BUF: the
@@ -665,12 +665,12 @@ fn w_shape(shape, k): i64 {
 fn w_alone(n): i64 {
     _SR_GL_WORK_ANY = 0;
     reset_via(A);
-    memset(&MODEL, 0x55, 112);
+    memset(&MODEL, 0x55, sizeof(SrGltfModel));
     var r = sr_load_gltf_model(BUF, n, A, &MODEL);
     _SR_GL_WORK_ANY = 1048576;
     if (r == 0) { return 1; }
     var i = 0;
-    while (i < 14) {
+    while (i < sizeof(SrGltfModel) / 8) {
         if (load64(&MODEL + i * 8) != 0) { return 0 - 1; }
         i = i + 1;
     }
@@ -1296,12 +1296,12 @@ fn main() {
     assert_eq(ok, 1, "pairs of joints and weights, the same");
     assert(took > 20 && took < 60, "the first ones load");
     # To the byte: what is refused at n bytes loads at the size that allows it, here by spaces after the JSON.
-    var bn = w_copies(3000, 47);
-    var need = (w_copies_ask(3000, 47) - 1048576) / 64;
-    assert_eq(may(need), w_copies_ask(3000, 47), "47 primitives ask for what some size allows, and no more");
+    var bn = w_copies(3003, 58);
+    var need = (w_copies_ask(3003, 58) - 1048576) / 64;
+    assert_eq(may(need), w_copies_ask(3003, 58), "58 primitives ask for what some size allows, and no more");
     assert_gt(need, bn, "which is more than theirs");
-    assert(as_it_may(padded(bn, need - 1), w_copies_ask(3000, 47), 1) == 1 && too_much() == 1, "refused a byte short");
-    assert(as_it_may(padded(bn, need), w_copies_ask(3000, 47), 1) == 1 && load64(&MODEL + 8) == 47, "loaded with it");
+    assert(as_it_may(padded(bn, need - 1), w_copies_ask(3003, 58), 1) == 1 && too_much() == 1, "refused a byte short");
+    assert(as_it_may(padded(bn, need), w_copies_ask(3003, 58), 1) == 1 && load64(&MODEL + 8) == 58, "loaded with it");
     # The three files that were left in 2.4.1: 250 million zeros in some 400 bytes (10 s), 400 pairs of 262,144 vertices
     # in 29 KB (12 s), and 500 primitives on 262,143 positions in 15 KB, 6 GB of vertices.
     var zn = t_put(w_zeros(BUF, 16777216), ",") - BUF;
@@ -1350,8 +1350,8 @@ fn main() {
     assert_eq(_sr_jtag(_sr_jg(_sr_gl_item(SR_GL_C_VIEWS, 0), "byteLength")), JTAG_INT, "it is an integer then");
     reset_via(A);
     assert_eq(t_full_model(0), 0, "a small model of every kind of object");
-    var m0: u8[112];
-    memcpy(&m0, &MODEL, 112);
+    var m0: SrGltfModel;
+    memcpy(&m0, &MODEL, sizeof(SrGltfModel));
     assert(load64(&m0 + 8) == 1 && load64(&m0 + 24) == 1, "one shape and one picture");
     assert(load64(&m0 + 40) == 1 && load64(&m0 + 56) == 1, "one skeleton and one clip");
     var fold = 1;
@@ -1423,9 +1423,10 @@ fn main() {
     # and normals 36 each, colours 48 and indices 3; indices 12 and 4, vertices 144; a skeleton 16, bind matrices 128
     # and joints 224; a clip 40 and its channel 40, times 8 and values 24, each twice; four keyframes of 40, as STEP may
     # have. What a model has besides: a list of one mesh's bones and of one skeleton's 8 each, no material; joints 12,
-    # weights and tangents 48 each, vertices with bones 288; what is above two joints 128; and one piece of 96.
+    # weights and tangents 48 each, vertices with bones 288; what is above two joints 128; one piece of 96; three
+    # nodes of 88, no name, and the two joints' nodes, a word each, in a list of one.
     var made = 1 + 6 + 5 + 5 + 7 + 1 + 2 + 19 + 3 + 17 + 29 + 6 + 6 + 2 * 2 + 2 * 4 + 20;
-    made = made + 2 + 2 + 1 + 2 + 7 + 7 + 37 + 17 + 13;
+    made = made + 2 + 2 + 1 + 2 + 7 + 7 + 37 + 17 + 13 + 34 + 1 + 2 + 3;
     reset_via(A);
     assert_eq(sr_load_gltf_model(BUF, fn_, A, &MODEL), 0, "and loads");
     assert_eq(may(fn_) - _sr_gl_left, fig + made, "with the loaders");

@@ -86,6 +86,11 @@ We are porting **away from Rust to Cyrius**.
   since nearly every node of theirs took the exact path: the repair was to need it less and make it cheaper, not to
   allow more. What a small file asks for is counted by hand in tests/gltf.tcyr, number by number, so a count that is
   forgotten fails there. An independent review found six more faults after all tests passed.
+- **2.4.3 (2026-12-31):** CHANGELOG `[2.4.3]`, ADR 0002 #90. `_sr_gm_nodes` in `src/gltf_scene.cyr`. What `SrGltfModel`
+  gets new goes at its end, so that its users need nothing but a build; they take its size from `sizeof`. A new list
+  there needs its tokens in `validate.py`'s `gl_model_ref` and `_gl_model_tokens` and in tests/parity.tcyr, and its
+  words in tests/gltf.tcyr's hand counts. Adding an offset to a typed pointer (`n + offsetof(…)`) counts in records, not
+  bytes: take the address as an i64.
 - **Rust 1.2.0** (tag `1.2.0`) is frozen in `rust-old/` as the functionality reference.
 - **The Cyrius port (2.0.0) has M0–M8 ported: the CPU track, the GPU core, shadows with image-based lighting, and
   post-processing, particles and screenshots. Part 0 is complete** (2026-12-03). M9 is complete too. The

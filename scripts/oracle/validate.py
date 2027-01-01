@@ -5860,7 +5860,7 @@ def _xr_flips(m):
 
 
 def gl_model_ref(g):
-    """load_gltf_model beside the two loaders' own results: (pieces, materials, skinned, above).
+    """load_gltf_model beside the two loaders' own results: (pieces, materials, skinned, above, nodes, joint nodes).
     - a piece per kept primitive of the mesh of each node of the scene to be seen (`scene`, else the first, else every
       node: §3.5.1), by node and primitive: (mesh, node, skin or -1, mirrored, place), a skinned one's place the
       identity (§3.7.3.3), mirrored where the determinant of what puts it there is negative (§3.7.4's winding rule): the
@@ -5868,7 +5868,11 @@ def gl_model_ref(g):
       (2.0.1 names the node there too, whose transform a skinned mesh ignores; the geometry is what turns);
     - a material's numbers, alpha mode, sidedness and five pictures (§3.9, §5.19, §5.26), defaults filled in;
     - skinned: per kept primitive its tangents and weights, and its joints, in the mesh's vertex order, or None;
-    - above: per skeleton and joint the global transform of its root joint's parent node, or the identity."""
+    - above: per skeleton and joint the global transform of its root joint's parent node, or the identity;
+    - nodes: every node of the file (§3.5), by its number: its name's UTF-8 or None (§5.25: optional, and not unique), the
+      node whose child it is or -1, and its local transform (§3.5.3): its matrix's numbers, or T·R·S, each entry rounded
+      once (local_transform's reference);
+    - joint nodes: per skeleton the numbers of its joints' nodes, in the skin's order (§3.7.3.1)."""
     N, first, kept = g.c("nodes"), [], []
     for m in g.c("meshes"):
         first.append(len(kept))
@@ -5946,12 +5950,20 @@ def gl_model_ref(g):
         else:
             place, flip = _gl_place(g, ni), _xr_flips(_gl_exact(g, ni))
         pieces += [(k, ni, skin, flip, place) for k in rng]
-    return pieces, mats, skinned, above
+    nodes = []
+    for ni, n in enumerate(N):
+        loc = [x.f32() for x in n["matrix"]] if "matrix" in n else _local_exact(
+            {"t": [x.f32() for x in n["translation"]] if "translation" in n else [0.0] * 3,
+             "r": [x.f32() for x in n["rotation"]] if "rotation" in n else [0.0, 0.0, 0.0, 1.0],
+             "s": [x.f32() for x in n["scale"]] if "scale" in n else [1.0] * 3})
+        nodes.append((n["name"].encode("utf-8") if "name" in n else None, -1 if g.parent[ni] is None else g.parent[ni],
+                      loc))
+    return pieces, mats, skinned, above, nodes, [[_i(x) for x in s["joints"]] for s in g.c("skins")]
 
 
 # ── gltf: the rows ──────────────────────────────────────────────────────────────────────
 
-def _gl_model_tokens(pieces, mats, skinned, above):
+def _gl_model_tokens(pieces, mats, skinned, above, nodes, joint_nodes):
     out = [f"i:{len(pieces)}"]
     for k, ni, skin, flip, place in pieces:
         out += [f"i:{k}", f"i:{ni}", f"i:{skin}", f"i:{flip}", "v:16"] + ["g:%08x" % bits(x) for x in place]
@@ -5968,6 +5980,11 @@ def _gl_model_tokens(pieces, mats, skinned, above):
     out.append(f"i:{len(above)}")
     for ms in above:
         out += [f"v:{16 * len(ms)}"] + ["g:%08x" % bits(x) for m in ms for x in m]
+    out.append(f"i:{len(nodes)}")
+    for name, parent, loc in nodes:
+        out += ["n:" if name is None else s_token(name), f"i:{parent}", "v:16"] + ["g:%08x" % bits(x) for x in loc]
+    for js in joint_nodes:
+        out += [f"v:{len(js)}"] + [f"i:{x}" for x in js]
     return " ".join(out)
 
 

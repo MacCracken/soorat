@@ -81,7 +81,8 @@ fn _sr_gl_fail(msg): i64 {
 # - about as much exact arithmetic (_sr_gl_bmul, _sr_gl_badd).
 # Each takes some nanoseconds: a megabyte that asks for all it may takes up to a second on the dev box. Files as
 # programs write them need a hundredth of it. Of 480 that were found the most is a quarter, for grids of spheres that
-# share the vertices of one (ADR 0002 #62). What isn't counted is reading the JSON, which takes what its length says.
+# share the vertices of one (ADR 0002 #62). What isn't counted takes what the JSON's length says: reading it, and where
+# each node stands on its parent.
 
 var _SR_GL_WORK = 64;
 var _SR_GL_WORK_ANY = 1048576;

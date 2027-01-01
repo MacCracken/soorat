@@ -41,8 +41,8 @@ context. Coming from 1.2: [the migration guide](docs/guides/migration-2.0.md).
 - **Scientific visualisation**: acoustic ray paths, pressure maps, room modes and directivity (goonj); thermal grids,
   profiles and cycles (ushma); SPH particles and shallow water (pravash); electromagnetic field slices, field lines,
   charges, radiation patterns and vector fields (bijli, 2.2)
-- **glTF 2.0**: whole models (pieces in their places, materials, bones) and animations, assets checked against the
-  specification and refused when invalid
+- **glTF 2.0**: whole models (pieces in their places, materials, bones, and each part by its name; 2.4) and animations,
+  assets checked against the specification and refused when invalid
 - **Screenshots**: PNG, BMP and JPEG encoding; capture, annotation, redaction and the clipboard (selah)
 - **Windows**: a Wayland surface per window, any number sharing one GPU context
 - **DRM**: card and render-node lists, driver version, connectors and PRIME support (Linux; elsewhere the card and node
@@ -58,7 +58,7 @@ names the one it wants in its `cyrius.cyml` and runs `cyrius deps`:
 ```toml
 [deps.soorat]
 git = "https://github.com/MacCracken/soorat.git"
-tag = "2.4.2"
+tag = "2.4.3"
 modules = ["dist/soorat.cyr"]          # or dist/soorat-gpu.cyr, dist/soorat-optics.cyr, …
 ```
 

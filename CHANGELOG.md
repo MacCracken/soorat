@@ -5,6 +5,43 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.4.3] - 2026-12-31
+
+A game can find the parts of a glTF model by their names and turn them with all that they carry, and find bones by name.
+katachi and ayatsuri asked for it, and kiran needs it for 2.4.0. New functions come in a patch release here by the
+maintainer's decision. Files are taken, read and refused as by 2.4.2, but for one made to ask for all that its size
+allows, as the new list counts, too (11 for a node, whose text allows 192 at the least). The records' fields stay where
+they are: `SrGltfModel` grows at its end, so whoever uses it builds anew and changes nothing. The toolchain and the
+dependency versions are 2.4.2's.
+
+### Added
+- **gltf_scene** — `SrGltfModel` has every node of the file, in a scene or not (issue,
+  [archived](docs/development/issues/archived/2026-12-31-the-names-of-a-models-parts.md), with an example of turning a
+  wheel; ADR 0002 #90):
+  - `nodes` and `node_count`, by the number that `SrGltfPiece.node` has. An `SrGltfNode` is the node's `name` and
+    `name_len` (UTF-8 with a zero byte after it, or 0 and 0 without one), its `parent` (or -1), and `local`, where it
+    stands on that one: its matrix as the file has it, or its translation, rotation and scale as one, each entry rounded
+    once. So a part that carries others and has no shape of its own, which no piece tells of, can be turned as well;
+  - `joint_nodes`: for each skeleton the number of each joint's node, which has the bone's name (issue,
+    [archived](docs/development/issues/archived/2026-12-31-the-names-of-bones.md)).
+
+  Two nodes can have one name, which is for the caller to settle. The list takes 88 bytes a node and the names from the
+  caller's allocator, and counts as work that a file's size limits.
+
+### Performance
+- `sr_load_gltf_model` on a level of 20,000 nodes: 125 → 137 ms (+9 %); on a megabyte of 349,000 empty nodes, the most it
+  can cost: 0.29 → 0.39 s. Ordinary models take under 1 % more instructions.
+
+### Tests
+- The golden rows have every fixture's names, parents, local transforms and joints' nodes, from the specification by
+  `scripts/oracle/validate.py`, and a new fixture has awkward ones: no name, an empty one, two alike, letters of up to
+  four bytes and a zero byte.
+- tests/gltf_scene.tcyr multiplies the locals from each piece up to its root and holds the product against its place; and
+  it turns a wheel with an uneven scale, a hub and a rider whose bones hang on it, and holds that against the same file
+  written with the wheel turned.
+- tests/gltf.fcyr: in 470,000 damaged files every node that was handed out had its name in its own memory, a way up to a
+  root, and the joints the parents that the skeleton says.
+
 ## [2.4.2] - 2026-12-31
 
 A glTF file can no longer ask for more work or memory than its size allows, which ends what 2.4.1 left open: a few hundred

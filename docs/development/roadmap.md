@@ -12,7 +12,7 @@ cleanliness check on three targets, and gets a CHANGELOG entry. A behaviour that
 
 ## 2.4.x — repairs
 
-Fixes, and no new functions.
+Fixes, and no new functions, unless the maintainer decides otherwise (2.4.3 has the names of a model's nodes).
 
 - [ ] **Numbers halfway between two doubles**: a megabyte of them keeps the JSON reader busy for 1.5 to 3 s (the
       [threat model](threat-model.md), 2.4.2). It is cyrius' `_f64p_exact` that takes 40 µs for each, so the repair is a

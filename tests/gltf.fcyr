@@ -130,6 +130,42 @@ fn model(g: *SrGltfModel) {
         var p: *SrGltfPiece = as_piece(g.pieces + i * sizeof(SrGltfPiece));
         if (p.mesh < 0 || p.mesh >= g.mesh_count) { bad = bad + 1; }
         if (p.skin < 0 - 1 || p.skin >= g.skeleton_count) { bad = bad + 1; }
+        if (p.node < 0 || p.node >= g.node_count) { bad = bad + 1; }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < g.node_count) {
+        var q = g.nodes + i * sizeof(SrGltfNode);
+        var n: *SrGltfNode = as_node(q);
+        fz_word(n.parent);
+        fz_hash(q + offsetof(SrGltfNode, local), 64);
+        if (n.name != 0) { fz_hash(n.name, n.name_len + 1); } elif (n.name_len != 0) { bad = bad + 1; }
+        if (n.name != 0 && load8(n.name + n.name_len) != 0) { bad = bad + 1; }
+        var up = n.parent;                                     # to its root, in no more steps than there are nodes
+        var steps = 0;
+        while (up >= 0 && up < g.node_count && steps <= g.node_count) {
+            up = load64(g.nodes + up * sizeof(SrGltfNode) + offsetof(SrGltfNode, parent));
+            steps = steps + 1;
+        }
+        if (up != 0 - 1) { bad = bad + 1; }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < g.skeleton_count) {
+        var sk2 = g.skeletons + i * sizeof(SrSkeleton);
+        var j = 0;
+        while (j < load64(sk2 + 8)) {
+            # A joint's parent in the skeleton is its node's parent in the file.
+            var at = load64(load64(g.joint_nodes + i * 8) + j * 8);
+            var jp = load64(load64(sk2) + j * sizeof(SrJoint));
+            if (at < 0 || at >= g.node_count) {
+                bad = bad + 1;
+            } elif (jp >= 0) {
+                var np = load64(g.nodes + at * sizeof(SrGltfNode) + offsetof(SrGltfNode, parent));
+                if (np != load64(load64(g.joint_nodes + i * 8) + jp * 8)) { bad = bad + 1; }
+            }
+            j = j + 1;
+        }
         i = i + 1;
     }
     i = 0;
@@ -149,6 +185,8 @@ fn as_channel(p): *SrAnimationChannel { return p; }
 fn as_keyframe(p): *SrKeyframe { return p; }
 # The same for a model's piece.
 fn as_piece(p): *SrGltfPiece { return p; }
+# The same for a model's node.
+fn as_node(p): *SrGltfNode { return p; }
 
 # Runs the harness.
 fn main() {
@@ -165,6 +203,7 @@ fn main() {
     fixture("spec_model_figure.glb");
     fixture("spec_model_materials.glb");
     fixture("spec_model_mirrored.glb");
+    fixture("spec_model_names.glb");
     fixture("spec_model_places.glb");
     fixture("spec_model_deep_matrix.glb");
     fixture("spec_ok_image_uri.glb");
