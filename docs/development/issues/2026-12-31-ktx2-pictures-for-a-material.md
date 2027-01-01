@@ -15,7 +15,7 @@ Two things are missing, and both are small. They were tried in copies of 2.4.1's
 
 ## 1. `SrTexture_from_ktx2`
 
-```cyrius
+```cyrius ignore
 # A texture from the len bytes of a KTX2 file at bytes, with sampler (owned): its blocks go to the card as they are, with
 # every level that the file has, and whether they are sRGB-encoded colour is what the file says. Ok(an SrTexture) or
 # Err(SR_ERR_TEXTURE) for a file that mabda refuses, for several layers or faces, or a side past the device's limit; on
@@ -50,7 +50,7 @@ BC5 keeps two channels, x and y of a direction, and is what hada makes normal ma
 
 z follows from the other two, as a direction has length 1. `SrModelMaterial_new` can see from the texture that it has to be worked out, so no caller has to say anything:
 
-```cyrius
+```cyrius ignore
 # In SrModelMaterial_new: has_normal is 2 for a picture that has x and y only.
 var bumps = load64(pictures + 16);
 if (bumps != 0) { store64(m + 32, 1 + (gpu_texture_format(ctx, load64(bumps)) == MABDA_TEXFMT_BC5)); }

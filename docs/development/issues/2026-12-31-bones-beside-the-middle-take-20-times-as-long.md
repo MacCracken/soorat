@@ -28,7 +28,7 @@ The person of ayatsuri's `docs/examples/models/person.cyr` has 21 bones. While i
 
 ## To reproduce
 
-```cyrius
+```cyrius ignore
 var j: u8[112];
 SrJoint_default(&j);
 store64(&j, 0 - 1);
